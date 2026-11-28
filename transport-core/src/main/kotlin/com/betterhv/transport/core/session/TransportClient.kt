@@ -20,7 +20,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -32,17 +32,18 @@ class TransportClient<F : Any>(
   val config: TransportConfig = TransportConfig.DEFAULT,
   val commands: CommandRegistry<F> = CommandRegistry(),
 ) {
-  suspend fun pair(link: RecordLink, code: String): PairingOutcome = link.use {
-    withTimeout(CONTROL_TIMEOUT_MILLIS) {
-      val srp = PairingInitiator(code, deviceId, deviceName, codec = codec, config = config)
-      val flights = ControlFlights(link, codec, config)
-      flights.sendPairing(srp.start(), response = false, messageId = 1)
-      val reply = flights.receivePairing()
-      val rejection = reply.data as? PairingData.Result
-      if (rejection != null) throw PairingException(rejection.error, "Pairing rejected", rejection.attemptsLeft)
-      flights.sendPairing(srp.onChallenge(reply), response = false, messageId = 2)
-      srp.onResult(flights.receivePairing())
-    }
+  suspend fun pair(link: RecordLink, code: String): PairingOutcome {
+    val srp = PairingInitiator(code, deviceId, deviceName, codec = codec, config = config)
+    val flights = ControlFlights(link, codec, config)
+    flights.sendPairing(srp.start(), response = false, messageId = 1)
+    val reply = withTimeoutOrNull(PAIRING_STEP_TIMEOUT_MILLIS) { flights.receivePairing() }
+      ?: throw PairingException(TransportErrorCode.ERROR_CONNECTION_TIMEOUT, "Peer did not answer pairing request")
+    val rejection = reply.data as? PairingData.Result
+    if (rejection != null) throw PairingException(rejection.error, "Pairing rejected", rejection.attemptsLeft)
+    flights.sendPairing(srp.onChallenge(reply), response = false, messageId = 2)
+    val result = withTimeoutOrNull(PAIRING_STEP_TIMEOUT_MILLIS) { flights.receivePairing() }
+      ?: throw PairingException(TransportErrorCode.ERROR_CONNECTION_TIMEOUT, "Peer did not confirm pairing")
+    return srp.onResult(result)
   }
 
   suspend fun handshake(
@@ -51,24 +52,28 @@ class TransportClient<F : Any>(
     capabilities: TransportCapabilities = TransportCapabilities(),
     requestPayload: ByteArray? = null,
     listenerTicket: SessionTicketData? = null,
+    timeoutMillis: Long = CONTROL_TIMEOUT_MILLIS,
   ): ConnectedPeer<F> {
     try {
-      return withTimeout(CONTROL_TIMEOUT_MILLIS) {
-        val engine = ClientHandshake(
-          peer.psk, deviceId, capabilities, codec, requestPayload, listenerTicket,
-          link.maxRecordBytes - RecordCodec.HELLO_HEADER_BYTES, config = config,
+      val engine = ClientHandshake(
+        peer.psk, deviceId, capabilities, codec, requestPayload, listenerTicket,
+        link.maxRecordBytes - RecordCodec.HELLO_HEADER_BYTES, config = config,
+      )
+      val flights = ControlFlights(link, codec, config)
+      flights.send(engine.start())
+      val reply = withTimeoutOrNull(timeoutMillis) { flights.receiveHello(expectResponse = true) }
+        ?: throw HandshakeException(
+          TransportErrorCode.ERROR_CONNECTION_TIMEOUT,
+          "The peer did not answer the handshake",
         )
-        val flights = ControlFlights(link, codec, config)
-        flights.send(engine.start())
-        val established = engine.complete(flights.receiveHello())
-        val session = ProtocolSession(
-          peer.deviceId, SessionKeys.sessionIdLong(established.sessionId), established.keys,
-          established.capabilities, initiator = true, config,
-        )
-        val connection = routedConnection(session, scope, codec, commands)
-        connection.attach(link, session.handshakeLinkCipher(link.maxRecordBytes))
-        ConnectedPeer(connection, established)
-      }
+      val established = engine.complete(reply)
+      val session = ProtocolSession(
+        peer.deviceId, SessionKeys.sessionIdLong(established.sessionId), established.keys,
+        established.capabilities, initiator = true, config,
+      )
+      val connection = routedConnection(session, scope, codec, commands)
+      connection.attach(link, session.handshakeLinkCipher(link.maxRecordBytes))
+      return ConnectedPeer(connection, established)
     } catch (error: Throwable) {
       runCatching { link.close() }
       throw error
@@ -136,7 +141,7 @@ class TransportClient<F : Any>(
       }
     }
     try {
-      result.await()
+      withTimeoutOrNull(connectTimeoutMillis.toLong() + ATTACH_GRACE_MILLIS) { result.await() } ?: false
     } finally {
       jobs.forEach { it.cancel() }
     }
@@ -161,6 +166,8 @@ class TransportClient<F : Any>(
 
   companion object {
     internal const val CONTROL_TIMEOUT_MILLIS = 10_000L
+    internal const val PAIRING_STEP_TIMEOUT_MILLIS = 15_000L
+    private const val ATTACH_GRACE_MILLIS = 500L
   }
 }
 

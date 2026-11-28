@@ -7,6 +7,8 @@ import com.betterhv.transport.core.crypto.SessionKeys
 import com.betterhv.transport.core.lan.LanDiscovery
 import com.betterhv.transport.core.lan.LanDiscoveryCodec
 import com.betterhv.transport.core.lan.TcpAttach
+import com.betterhv.transport.core.pairing.PairingException
+import com.betterhv.transport.core.pairing.PairingInitiator
 import com.betterhv.transport.core.pairing.PairingOutcome
 import com.betterhv.transport.core.pairing.PairingResponder
 import com.betterhv.transport.core.resume.MemoryByteSink
@@ -27,10 +29,12 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.InetAddress
 import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicReference
 
 class DefaultBinaryEndToEndTest {
   private val codec = DefaultBinaryWireCodec
@@ -89,6 +93,80 @@ class DefaultBinaryEndToEndTest {
   @Test
   fun discoversPairsAttachesAndRunsCommandsAndStreamsOverLoopback() = runBlocking {
     exercise(tcp = true)
+  }
+
+  @Test
+  fun handshakeTimeoutThrowsHandshakeExceptionNotCancellation() = runBlocking {
+    val (dialer, listener) = FakeLink.duplex(mtu = 244)
+    val client = TransportClient(this, codec, "reader", "Sensor Reader")
+    val error = runCatching {
+      client.handshake(dialer, PairingKey("service", ByteArray(32) { 1 }), timeoutMillis = 50L)
+    }.exceptionOrNull()
+    assertTrue("Expected HandshakeException, got $error", error is HandshakeException)
+    assertEquals(TransportErrorCode.ERROR_CONNECTION_TIMEOUT, (error as HandshakeException).code)
+    listener.close()
+  }
+
+  @Test
+  fun cancelledPairingResponderRejectsPendingConfirm() = runBlocking {
+    val responderRef = AtomicReference<PairingResponder?>(
+      PairingResponder("123456", "service", "Sensor Service", codec = codec),
+    )
+    var pairedCalled = false
+    val host = object : TransportHost<BinaryFrame> {
+      override val deviceId = "service"
+      override val commands = CommandRegistry<BinaryFrame>()
+      override fun capabilities() = TransportCapabilities(deviceName = "Sensor Service")
+      override fun pairings() = PairingKeyStore { null }
+      override fun pairingResponder() = responderRef.get()
+      override fun onPaired(outcome: PairingOutcome) { pairedCalled = true }
+    }
+    TransportServer(this, codec, host, tcpPort = 0, discoveryPort = 0).use { server ->
+      val (dialer, listener) = FakeLink.duplex(mtu = 182)
+      server.accept(listener)
+      val initiator = PairingInitiator("123456", "reader", "Sensor Reader", codec = codec)
+      val flights = ControlFlights(dialer, codec, TransportConfig.DEFAULT)
+      flights.sendPairing(initiator.start(), response = false, messageId = 1)
+      val challenge = flights.receivePairing()
+      val confirm = initiator.onChallenge(challenge)
+      // Simulate user cancelling or replacing the code before Confirm arrives.
+      responderRef.set(null)
+      flights.sendPairing(confirm, response = false, messageId = 2)
+      val result = flights.receivePairing()
+      val error = runCatching { initiator.onResult(result) }.exceptionOrNull()
+      assertTrue("Expected PairingException, got $error", error is PairingException)
+      assertEquals(TransportErrorCode.ERROR_PENDING_APPROVAL, (error as PairingException).code)
+      assertFalse(pairedCalled)
+      dialer.close()
+    }
+  }
+
+  @Test
+  fun pairsAndHandshakesOnSameTcpControlLink() = runBlocking {
+    val paired = CompletableDeferred<PairingOutcome>()
+    val srp = PairingResponder("123456", "service", "Sensor Service", codec = codec)
+    val host = object : TransportHost<BinaryFrame> {
+      override val deviceId = "service"
+      override val commands = CommandRegistry<BinaryFrame>()
+      override fun capabilities() = TransportCapabilities(deviceName = "Sensor Service")
+      override fun pairingResponder() = srp
+      override fun pairings() = PairingKeyStore { id ->
+        if (!paired.isCompleted) null else paired.getCompletedSafely()?.takeIf {
+          SessionKeys.keyId(it.psk) == id
+        }?.let { PairingKey(it.peerDeviceId, it.psk) }
+      }
+      override fun onPaired(outcome: PairingOutcome) { paired.complete(outcome) }
+    }
+    val client = TransportClient(this, codec, "reader", "Sensor Reader")
+    TransportServer(this, codec, host, tcpPort = 0, discoveryPort = 0).use { server ->
+      server.start()
+      val link = TcpAttach.dialControl("127.0.0.1", server.boundTcpPort)
+      val outcome = client.pair(link, "123456")
+      assertArrayEquals(paired.await().psk, outcome.psk)
+      client.handshake(link, PairingKey(outcome.peerDeviceId, outcome.psk)).use { peer ->
+        assertTrue(peer.connection.probe(3_000))
+      }
+    }
   }
 
   private suspend fun CoroutineScope.exercise(tcp: Boolean) {

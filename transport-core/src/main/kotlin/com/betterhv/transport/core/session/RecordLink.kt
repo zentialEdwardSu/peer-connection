@@ -31,20 +31,25 @@ class ChannelRecordLink(
   capacity: Int = DEFAULT_CAPACITY,
 ) : RecordLink {
   private val inbound = Channel<ByteArray>(capacity)
+  @Volatile private var closed = false
 
   @Volatile override var maxRecordBytes: Int = maxRecordBytes
 
   /** Called from the transport callback; false means the reader fell behind or the link closed. */
-  fun offer(record: ByteArray): Boolean = inbound.trySend(record).isSuccess
+  fun offer(record: ByteArray): Boolean = !closed && inbound.trySend(record).isSuccess
 
   /** Suspending variant for transports with their own reader coroutine (TCP control links). */
-  suspend fun deliver(record: ByteArray): Boolean = runCatching { inbound.send(record) }.isSuccess
+  suspend fun deliver(record: ByteArray): Boolean = !closed && runCatching { inbound.send(record) }.isSuccess
 
-  override suspend fun send(record: ByteArray) = sender(record)
+  override suspend fun send(record: ByteArray) {
+    if (closed) throw java.io.IOException("Link closed")
+    sender(record)
+  }
 
   override suspend fun receive(): ByteArray? = inbound.receiveCatching().getOrNull()
 
   override fun close() {
+    closed = true
     if (inbound.close()) onClose()
   }
 

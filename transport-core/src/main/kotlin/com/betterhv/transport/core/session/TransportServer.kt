@@ -23,7 +23,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
 
@@ -75,7 +75,7 @@ class TransportServer<F : Any>(
     controls.add(link)
     val job = scope.launch {
       try {
-        withTimeout(TransportClient.CONTROL_TIMEOUT_MILLIS) { acceptControl(link) }
+        acceptControl(link)
       } catch (error: CancellationException) {
         throw error
       } catch (error: Exception) {
@@ -90,29 +90,44 @@ class TransportServer<F : Any>(
 
   private suspend fun acceptControl(link: RecordLink) {
     val flights = ControlFlights(link, codec, config)
-    val first = flights.next()
-    if (PairingRecords.isPairingRecord(first, config)) {
-      val records = PairingRecords.Reassembler(codec, config)
-      var init = records.add(first)
-      while (init == null) init = records.add(flights.next())
-      pairingMutex.withLock { servePairing(flights, init) }
-    } else {
-      val engine = ServerHandshake(
-        host.pairings(), host.capabilities(), codec,
-        replayGuard = replayGuard, maxFragmentBody = ProtocolSession.fragmentBody(link.maxRecordBytes),
-        clock = clock, config = config,
-      )
-      val (reply, established) = try {
-        engine.accept(flights.receiveHello(first), host::helloPayload, host::listenerTicket)
-      } catch (error: TransportException) {
-        flights.reject(error.code)
-        return
-      } catch (error: RecordCodec.RecordException) {
-        flights.reject(error.code)
+    var nextPairingMessageId = 1
+    while (true) {
+      val first = withTimeoutOrNull(TransportClient.CONTROL_TIMEOUT_MILLIS) { link.receive() } ?: return
+      if (PairingRecords.isPairingRecord(first, config)) {
+        val init = withTimeoutOrNull(TransportClient.PAIRING_STEP_TIMEOUT_MILLIS) {
+          flights.receivePairing(first)
+        } ?: return
+        pairingMutex.withLock {
+          nextPairingMessageId = servePairing(flights, init, nextPairingMessageId)
+        }
+      } else {
+        val records = withTimeoutOrNull(TransportClient.CONTROL_TIMEOUT_MILLIS) {
+          flights.receiveHello(first, expectResponse = false)
+        } ?: return
+        val engine = ServerHandshake(
+          host.pairings(), host.capabilities(), codec,
+          replayGuard = replayGuard, maxFragmentBody = ProtocolSession.fragmentBody(link.maxRecordBytes),
+          clock = clock, config = config,
+        )
+        val (reply, established) = try {
+          engine.accept(records, host::helloPayload, host::listenerTicket)
+        } catch (error: TransportException) {
+          flights.reject(error.code, messageId = nextPairingMessageId++)
+          continue
+        } catch (error: RecordCodec.RecordException) {
+          flights.reject(error.code, messageId = nextPairingMessageId++)
+          continue
+        }
+        val prepared = prepareSession(established)
+        try {
+          flights.send(reply)
+        } catch (error: Throwable) {
+          abortPrepared(prepared)
+          throw error
+        }
+        activateSession(link, prepared)
         return
       }
-      flights.send(reply)
-      establish(link, established)
     }
   }
 
@@ -122,29 +137,43 @@ class TransportServer<F : Any>(
     messageId: Int = 1,
   ) = sendPairing(PairingMessage(PairingData.Result(error = code, attemptsLeft = attemptsLeft)), true, messageId)
 
-  private suspend fun servePairing(flights: ControlFlights, init: PairingMessage) {
-    var nextMessageId = 1
+  private suspend fun servePairing(
+    flights: ControlFlights,
+    init: PairingMessage,
+    startingMessageId: Int,
+  ): Int {
+    var nextMessageId = startingMessageId
     try {
       val responder = host.pairingResponder()
         ?: throw PairingException(TransportErrorCode.ERROR_PENDING_APPROVAL, "Pairing code required")
       flights.sendPairing(responder.onInit(init), response = true, messageId = nextMessageId++)
-      val (result, outcome) = responder.onConfirm(flights.receivePairing())
+      val confirm = withTimeoutOrNull(TransportClient.PAIRING_STEP_TIMEOUT_MILLIS) { flights.receivePairing() }
+        ?: throw PairingException(TransportErrorCode.ERROR_CONNECTION_TIMEOUT, "Pairing confirmation timed out")
+      if (host.pairingResponder() !== responder) {
+        throw PairingException(TransportErrorCode.ERROR_PENDING_APPROVAL, "Pairing was cancelled")
+      }
+      val (result, outcome) = responder.onConfirm(confirm)
       if (outcome != null) host.onPaired(outcome)
       else host.onPairingFailed((result.data as PairingData.Result).attemptsLeft)
-      flights.sendPairing(result, response = true, messageId = nextMessageId)
+      flights.sendPairing(result, response = true, messageId = nextMessageId++)
     } catch (error: PairingException) {
-      flights.reject(error.code, error.attemptsLeft, nextMessageId)
+      flights.reject(error.code, error.attemptsLeft, nextMessageId++)
     }
+    return nextMessageId
   }
 
-  @Synchronized
-  private fun establish(link: RecordLink, established: ServerSession) {
+  private class PreparedSession<F : Any>(
+    val deviceId: String,
+    val session: ProtocolSession,
+    val connection: PeerConnection<F>,
+  )
+
+  private fun prepareSession(established: ServerSession): PreparedSession<F> {
     val deviceId = established.clientHello.deviceId
     val session = ProtocolSession(
       deviceId, SessionKeys.sessionIdLong(established.sessionId), established.keys, established.capabilities,
       initiator = false, config,
     )
-    val cipher = session.handshakeLinkCipher(link.maxRecordBytes)
     val connection = routedConnection(session, scope, codec, host.commands) { closed ->
       sessions.remove(session.sessionId, closed)
       if (connections.remove(deviceId, closed)) {
@@ -152,14 +181,28 @@ class TransportServer<F : Any>(
         host.onSessionChanged(deviceId, emptyList())
       }
     }
-    connections.put(deviceId, connection)?.close()
+    // Register before sending ServerHello so an immediate TCP attach finds the session.
     sessions[session.sessionId] = connection
-    connection.attach(link, cipher)
+    return PreparedSession(deviceId, session, connection)
+  }
+
+  private fun abortPrepared(prepared: PreparedSession<F>) {
+    sessions.remove(prepared.session.sessionId, prepared.connection)
+    prepared.connection.close()
+  }
+
+  @Synchronized
+  private fun activateSession(link: RecordLink, prepared: PreparedSession<F>) {
+    val cipher = prepared.session.handshakeLinkCipher(link.maxRecordBytes)
+    connections.put(prepared.deviceId, prepared.connection)?.close()
+    prepared.connection.attach(link, cipher)
     controls.remove(link)
-    connection.scope.launch {
-      connection.links.collect { links ->
+    prepared.connection.scope.launch {
+      prepared.connection.links.collect { links ->
         publishConnected()
-        if (connections[deviceId] === connection) host.onSessionChanged(deviceId, links)
+        if (connections[prepared.deviceId] === prepared.connection) {
+          host.onSessionChanged(prepared.deviceId, links)
+        }
       }
     }
   }
