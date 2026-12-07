@@ -1,0 +1,498 @@
+#include "pt_wfd.h"
+#include "pt_wfd_platform.hpp"
+#include "pt_wfd_ap_clients.hpp"
+#include "pt_wfd_interface.hpp"
+#include "pt_wfd_pairing.hpp"
+#include "pt_wfd_recovery.hpp"
+#include "pt_wfd_wlan_notification.hpp"
+
+#include <atomic>
+#include <cstdlib>
+#include <cstdio>
+#include <future>
+#include <iostream>
+#include <optional>
+#include <thread>
+
+extern "C" int wfd_c_read_query(const uint8_t*, uint32_t);
+extern "C" void wfd_c_write_caps(uint8_t*);
+
+namespace {
+using namespace pt;
+using namespace std::chrono_literals;
+std::atomic<unsigned> starts[3];
+std::atomic<unsigned> releases[3];
+std::atomic<bool> stall = false;
+std::atomic<bool> drop = false;
+std::atomic<unsigned> recoveries = 0;
+
+void require(bool result, const char* label) {
+    if (!result) {
+        std::cerr << "FAIL " << label << '\n';
+        std::exit(1);
+    }
+}
+
+constexpr GUID fixtureAdapter{1};
+constexpr DWORD finalWlanReason = 12345;
+
+void wlanEvent(ConnectNotification& sink, DWORD code, DWORD reason,
+               DWORD source = WLAN_NOTIFICATION_SOURCE_ACM, GUID adapter = fixtureAdapter,
+               const wchar_t* profile = L"temp") {
+    WLAN_CONNECTION_NOTIFICATION_DATA payload{};
+    wcscpy_s(payload.strProfileName, profile);
+    payload.wlanReasonCode = reason;
+    WLAN_NOTIFICATION_DATA event{source, code, adapter, sizeof(payload), &payload};
+    ConnectNotification::callback(&event, &sink);
+}
+
+Fields fixtureGc(const std::string& scenario) {
+    struct Address { unsigned index; struct { unsigned Value; } luid; Bytes ip; };
+    const Bytes ip{0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    auto remoteIp = ip;
+    remoteIp.back() = 2;
+    std::array<Address, 2> candidates{{{7, {11}, ip}, {9, {22}, ip}}};
+    if (scenario.back() == '1') std::ranges::reverse(candidates);
+    const auto scope = scenario.starts_with("bare") ? 0u : 9u;
+    const auto remoteScope = scenario.starts_with("conflict") ? 7u : 0u;
+    GcEndpointSelector<Address> selector;
+    auto follows = [](const auto&) { return true; };
+    const std::optional<Bytes> adapter = scope && !scenario.starts_with("pair")
+        ? std::optional{Bytes(16, 42)} : std::nullopt;
+    unsigned lookups = 0;
+    auto lookupGuid = [&](const auto& luid) -> std::optional<Bytes> {
+        require(luid.Value == 22, "explicit scope selects the only GUID lookup candidate");
+        ++lookups;
+        if (lookups == 1 && scenario.starts_with("lookup")) return std::nullopt;
+        if (lookups == 1 && scenario.starts_with("mismatch")) return Bytes(16, 17);
+        if (lookups == 2 && scenario.starts_with("missing")) return std::nullopt;
+        return Bytes(16, 42);
+    };
+    selector.consider(candidates, {ip, scope}, {remoteIp, remoteScope}, follows, adapter, lookupGuid);
+    if (scenario.starts_with("pair")) {
+        selector.consider(candidates, {ip, 7}, {remoteIp}, follows, std::nullopt, lookupGuid);
+    }
+    const auto selected = selector.result(true);
+    auto fields = endpointFields(selected->local, lookupGuid);
+    fields.emplace(Remote, selected->remote);
+    return fields;
+}
+
+Fields fixtureSta(Operation& operation, bool rejected, const Fields& fields) {
+    ConnectNotification notifications(fixtureAdapter, L"temp");
+    auto phase = Phase::Prepared;
+    unsigned pauses = 0;
+    unsigned probes = 0;
+    return joinStaIntent([&] { operation.checkpoint(); }, [&](Phase next) { phase = next; }, [&] {
+        require(phase == Phase::Submitted, "durable submission precedes native connection");
+        wlanEvent(notifications, wlan_notification_acm_connection_complete, 97, WLAN_NOTIFICATION_SOURCE_MSM);
+        wlanEvent(notifications, wlan_notification_acm_connection_complete, 98, WLAN_NOTIFICATION_SOURCE_ACM, GUID{2});
+        wlanEvent(notifications, wlan_notification_acm_connection_complete, 99, WLAN_NOTIFICATION_SOURCE_ACM,
+                  fixtureAdapter, L"wrong-profile");
+        wlanEvent(notifications, wlan_notification_acm_connection_attempt_fail, 100);
+        require(!notifications.read(), "intermediate, foreign and wrong-profile notifications leave STA pending");
+    }, [&] { return notifications.read(); }, [&]() -> std::optional<Fields> {
+        require(!rejected && pauses > 0, "address checked only after final success");
+        if (++probes == 1) return std::nullopt;
+        require(pauses == 2, "no UP until the second target/address observation succeeds");
+        return fields;
+    }, [&] {
+        if (++pauses == 1) {
+            wlanEvent(notifications, wlan_notification_acm_connection_attempt_fail, 101);
+            wlanEvent(notifications, wlan_notification_acm_connection_complete, rejected ? finalWlanReason : 0);
+        }
+    });
+}
+
+class FakePlatform final : public Platform {
+public:
+    uint32_t capabilities() override { return 3; }
+    void recover() override { ++recoveries; }
+    Fields start(const Frame& request, Operation& operation) override {
+        const auto slot = request.kind == JoinSta ? 0 : request.kind == StartAp ? 1 : 2;
+        active_ = slot;
+        ++starts[slot];
+        while (stall) {
+            operation.checkpoint();
+            std::this_thread::sleep_for(2ms);
+        }
+        Fields fields{{Guid, Bytes(16, 42)}, {Luid, scalar(801, 8)}, {IfIndex, scalar(15)},
+                      {Local, {127, 0, 0, 1}}};
+        if (slot == 1) {
+            fields.emplace(Ssid, Bytes{'s'});
+            fields.emplace(Pass, Bytes(32, 't'));
+        }
+        if (slot == 0 && request.fields.at(Ssid) != Bytes{'s'})
+            return fixtureSta(operation, request.fields.at(Ssid) == Bytes{'f'}, fields);
+        if (slot == 2) {
+            const auto& aep = request.fields.at(Aep);
+            if (aep != Bytes{'i', 'd'}) return fixtureGc(std::string(aep.begin(), aep.end()));
+            auto answer = operation.pair({{Aep, request.fields.at(Aep)}, {PairKind, scalar(3, 1)}});
+            if (number(answer.fields.at(Consent)) == 0) throw Error{Denied};
+            fields.emplace(Remote, Bytes{127, 0, 0, 2});
+        }
+        return fields;
+    }
+    void scan(Operation& operation) override { operation.found({{Aep, {'i', 'd'}}}); }
+    void refresh() override { if (drop) throw Error{GroupLost}; }
+    void release() override {
+        if (active_ >= 0) ++releases[active_];
+        active_ = -1;
+    }
+private:
+    int active_ = -1;
+};
+
+void submit(uint64_t session, const Frame& frame, Status status = Ok) {
+    const auto bytes = encode(frame);
+    require(pt_wfd_submit(session, bytes.data(), static_cast<uint32_t>(bytes.size())) == status, "submit status");
+}
+
+Bytes poll(uint64_t session, Kind kind, Status terminal, uint64_t id, uint64_t lease = 0) {
+    uint32_t needed = 0;
+    require(pt_wfd_poll(session, 1000, nullptr, 0, &needed) == TooLarge, "query event size");
+    Bytes data(needed);
+    uint32_t used = 0;
+    require(pt_wfd_poll(session, 0, data.data(), needed, &used) == Ok && used == needed, "consume same event");
+    auto view = std::span(data);
+    require(number(view.subspan(8, 2)) == kind && number(view.subspan(12, 4)) == terminal, "event kind or status");
+    require(number(view.subspan(16, 8)) == id && number(view.subspan(32, 8)) == lease, "event correlation");
+    return data;
+}
+
+Fields sta() {
+    return {{Ssid, {'s'}}, {Pass, Bytes(8, 'p')}, {Consent, {1}}, {Remaining, scalar(3000)}};
+}
+
+void verifyRecovery() {
+    struct Store {
+        std::optional<Intent> durable;
+        std::optional<Intent> read() const { return durable; }
+        void clear() { durable.reset(); }
+    } store{Intent{IntentType::Gc, L"operation", {}, L"explicitly-owned-AEP", {}}};
+    int unpairs = 0;
+    auto restore = [](const Intent&) { require(false, "GC intent must not restore a WLAN profile"); };
+    try {
+        recoverPending(store, restore, [&](const Intent& value) {
+            require(value.target == L"explicitly-owned-AEP", "exact AEP on recovery");
+            ++unpairs;
+            throw Error{Auth};
+        });
+        require(false, "unpair failure must propagate");
+    } catch (const Error& error) {
+        require(error.status == Auth && store.durable.has_value() && unpairs == 1,
+                "failed unpair retains the durable record");
+    }
+    recoverPending(store, restore, [&](const Intent&) { ++unpairs; });
+    recoverPending(store, restore, [&](const Intent&) { ++unpairs; });
+    require(!store.durable && unpairs == 2, "restart retries unpair once and clears only after success");
+}
+
+void verifyApReferences() {
+    struct Device { bool disconnected = false; };
+    using Pointer = std::shared_ptr<Device>;
+    struct Async {
+        std::optional<Pointer> result;
+        unsigned cancelled = 0;
+    };
+    const auto first = std::make_shared<Async>();
+    const auto second = std::make_shared<Async>();
+    const auto late = std::make_shared<Async>();
+    auto a = std::make_shared<Device>();
+    auto b = std::make_shared<Device>();
+    auto pending = [](const auto& state) { return std::optional{state}; };
+    auto finish = [](const auto& state) { return std::exchange(state->result, std::nullopt); };
+    auto id = [&](const Pointer& device) { return device == a ? L"a" : L"b"; };
+    auto disconnected = [](const Pointer& device) { return device->disconnected; };
+    using Request = std::shared_ptr<Async>;
+    ApAssociations<Request, Request, Pointer> clients;
+    clients.service(std::vector{first, second}, pending, finish, id, disconnected);
+    require(clients.size() == 0, "two independent FromIdAsync requests are pending");
+    second->result = b;
+    first->result = a;
+    clients.service(std::vector<Request>{}, pending, finish, id, disconnected);
+    require(clients.size() == 2 && a.use_count() == 2 && b.use_count() == 2, "AP retains both clients");
+    a->disconnected = true;
+    clients.service(std::vector{late}, pending, finish, id, disconnected);
+    require(a.use_count() == 1 && b.use_count() == 2, "one disconnect does not release the other client");
+    clients.close([](const auto& state) { ++state->cancelled; });
+    late->result = a;
+    clients.service(std::vector{late}, pending, finish, id, disconnected);
+    require(late->cancelled == 1 && clients.size() == 0 && b.use_count() == 1,
+            "late FromIdAsync completion cannot republish after close");
+}
+
+void verifyStaTransitions() {
+    struct Store {
+        std::optional<Intent> stored;
+        auto read() const { return stored; }
+        void clear() { stored.reset(); }
+    } store{Intent{IntentType::Sta, L"op", L"original", L"temp", L"ssid", Phase::Prepared}};
+    int restores = 0;
+    auto connection = StaConnection::Original;
+    int ticks = 0;
+    auto restore = [&](const Intent& value) {
+        restoreStaIntent(value, [&] { return connection; }, [](auto name) { return name == L"original"; },
+            [&](StaRecovery decision) {
+                require(decision == StaRecovery::Restore, "owned target restores only the original profile");
+                ++restores;
+                connection = StaConnection::Original;
+            }, [&] { return ++ticks < 3; });
+    };
+    auto unpair = [](const Intent&) { require(false, "WLAN recovery does not unpair"); };
+    recoverPending(store, restore, unpair);
+    require(!store.stored && restores == 0 && ticks == 0, "crash before submission clears prepared intent");
+    store.stored = Intent{IntentType::Sta, L"op", L"original", L"temp", L"ssid", Phase::Submitted};
+    try {
+        recoverPending(store, restore, unpair);
+        require(false, "OS not yet showing target is not a cleanup acknowledgement");
+    } catch (const Error& e) {
+        require(e.status == Busy && store.stored && restores == 0 && ticks == 3, "unknown keeps journal on budget");
+    }
+    connection = StaConnection::Owned;
+    recoverPending(store, restore, unpair);
+    recoverPending(store, restore, unpair);
+    require(!store.stored && restores == 1, "restart sees late target and restores once");
+    store.stored = Intent{IntentType::Sta, L"op2", L"original", L"temp2", L"ssid", Phase::Submitted};
+    connection = StaConnection::Other;
+    recoverPending(store, restore, unpair);
+    require(!store.stored && restores == 1, "user-switched profile wins");
+
+    ConnectNotification notifications(fixtureAdapter, L"temp");
+    bool cancel = false;
+    store.stored = Intent{IntentType::Sta, L"op3", L"original", L"temp", L"ssid", Phase::Prepared};
+    try {
+        joinStaIntent([&] { if (cancel) throw Error{Cancelled}; }, [&](Phase phase) { store.stored->phase = phase; },
+            [&] { wlanEvent(notifications, wlan_notification_acm_connection_attempt_fail, 100); },
+            [&] { return notifications.read(); }, [] {
+                require(false, "intermediate notification cannot probe for UP");
+                return std::optional<int>{};
+            }, [&] { cancel = true; });
+        require(false, "cancellation must terminate");
+    } catch (const Error& e) {
+        require(e.status == Cancelled && store.stored->phase == Phase::Submitted,
+                "attempt_fail before cancel retains pending association intent");
+    }
+    connection = StaConnection::Original;
+    ticks = 0;
+    try {
+        recoverPending(store, restore, unpair);
+        require(false, "intermediate attempt never acknowledges cleanup");
+    } catch (const Error& e) {
+        require(e.status == Busy && store.stored && restores == 1, "cancel keeps journal on recovery budget");
+    }
+}
+
+void verifyPairDeferrals() {
+    struct Deferral {
+        unsigned* completions;
+        explicit operator bool() const { return completions != nullptr; }
+        void Complete() { ++*completions; }
+    };
+    struct ClockedOperation : Operation {
+        void checkpoint() override {}
+        void found(Fields) override {}
+        Frame pair(Fields) override { throw Error{Internal}; }
+    } operation;
+    for (auto reason : {Denied, Timeout, Cancelled}) {
+        unsigned views = 0, queued = 0, late = 0, cancels = 0;
+        PairingInbox<int, Deferral> inbox;
+        inbox.publish(1, {&views});
+        try {
+            finishPairing(inbox, operation, [] { return true; }, [] { return false; },
+                [&] { ++cancels; }, [&](int args) {
+                    require(args == 1, "one pairing request enters ceremony");
+                    inbox.publish(2, {&queued});
+                    throw Error{reason};
+                }, [] {});
+            require(false, "pairing exits on refusal, timeout or cancellation");
+        } catch (const Error& e) {
+            require(e.status == reason, "original pairing error is preserved");
+        }
+        inbox.publish(3, {&late});
+        inbox.close();
+        require(views == 1 && queued == 1 && late == 1 && cancels == 1, "all pairing deferrals complete once");
+    }
+    struct Store {
+        std::optional<Intent> intent{Intent{IntentType::Gc, L"operation", {}, L"exact-GC-AEP", {}}};
+        auto read() { return intent; }
+        void clear() { intent.reset(); }
+    } store;
+    bool running = true, settle = false;
+    unsigned cancelCount = 0, ticks = 0, unpairs = 0;
+    auto unpair = [&](const Intent& intent) {
+        quiescePairing([&] { return running; }, [&] { ++cancelCount; }, [&] {
+            if (settle && ++ticks == 2) running = false;
+            return settle;
+        });
+        require(intent.target == L"exact-GC-AEP", "retry unpairs only the AEP recorded by this operation");
+        ++unpairs;
+    };
+    auto restore = [](const Intent&) { require(false, "GC recovery must not restore a WLAN profile"); };
+    try {
+        recoverPending(store, restore, unpair);
+        require(false, "release must keep durable DAS intent while pairing is running");
+    } catch (const Error& e) {
+        require(e.status == Timeout && running && store.intent && unpairs == 0, "no early unpair on timeout");
+    }
+    settle = true;
+    recoverPending(store, restore, unpair);
+    recoverPending(store, restore, unpair);
+    require(!running && cancelCount == 2 && !store.intent && unpairs == 1,
+            "retry waits for quiescence, unpairs the target once and clears the record");
+}
+}
+
+namespace pt {
+std::unique_ptr<Platform> openPlatform(const Adapter& adapter) {
+    require(adapter.front() == 0x01 && adapter[1] == 0x23 && adapter[15] == 0xba, "RFC adapter byte order");
+    return std::make_unique<FakePlatform>();
+}
+}
+
+int main() {
+    verifyRecovery();
+    verifyApReferences();
+    std::fprintf(stderr, "Validating frame and open\n");
+    verifyStaTransitions();
+    verifyPairDeferrals();
+    const auto query = encode({Query, 1, 1});
+    require(wfd_c_read_query(query.data(), static_cast<uint32_t>(query.size())), "C golden QUERY");
+    Adapter adapter{0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0x98, 0x76, 0x54, 0x32, 0x10, 0xba};
+    uint64_t session = 0;
+    require(pt_wfd_open(abi, adapter.data(), &session) == Ok && session > 0, "open fake physical adapter");
+    std::cout << "Validating queue, recovery and cancellation" << std::endl;
+    submit(session, {Query, 1, 1});
+    const auto caps = poll(session, Caps, Ok, 1);
+    std::array<uint8_t, 47> cCaps{};
+    wfd_c_write_caps(cCaps.data());
+    require(std::ranges::equal(caps, cCaps), "C golden CAPS");
+    submit(session, {Query, 1, 1}, Stale);
+    auto malformed = query;
+    malformed[0]--;
+    require(pt_wfd_submit(session, malformed.data(), static_cast<uint32_t>(malformed.size())) == Format, "bad length");
+    malformed = query;
+    malformed[8] = 63;
+    require(pt_wfd_submit(session, malformed.data(), static_cast<uint32_t>(malformed.size())) == Format, "closed enum");
+    malformed = encode({JoinGc, 2, 1, 0, Ok, {{Aep, {0xed, 0xa0, 0x80}}, {Consent, {1}}, {Remaining, scalar(2000)}}});
+    require(pt_wfd_submit(session, malformed.data(), static_cast<uint32_t>(malformed.size())) == Format, "invalid UTF-8");
+    submit(session, {JoinSta, 2, 1, 0, Ok, sta()});
+    poll(session, Failed, Approval, 2);
+    require(starts[0] == 0, "recover before first mutation");
+    submit(session, {Recover, 3, 1});
+    poll(session, Done, Ok, 3);
+    stall = true;
+    submit(session, {JoinSta, 4, 1, 0, Ok, sta()});
+    submit(session, {JoinSta, 4, 1, 0, Ok, sta()});
+    auto changed = sta();
+    changed[Ssid] = {'x'};
+    submit(session, {JoinSta, 4, 1, 0, Ok, changed}, Format);
+    submit(session, {Cancel, 5, 1, 0, Ok, {{Target, scalar(4, 8)}}});
+    poll(session, Done, Ok, 5);
+    poll(session, Failed, Cancelled, 4);
+    stall = false;
+    submit(session, {JoinSta, 6, 2, 0, Ok, sta()});
+    poll(session, Up, Ok, 6, 6);
+    submit(session, {Release, 7, 1, 6});
+    poll(session, Failed, Stale, 7, 6);
+    submit(session, {Release, 8, 2, 6});
+    poll(session, Done, Ok, 8, 6);
+    submit(session, {StartAp, 9, 3, 0, Ok, {{Consent, {1}}, {Remaining, scalar(3000)}}});
+    poll(session, Up, Ok, 9, 9);
+    drop = true;
+    poll(session, Lost, GroupLost, 9, 9);
+    drop = false;
+    require(releases[1] == 1, "lost AP releases once");
+    std::cout << "Validating pairing responses and close" << std::endl;
+    submit(session, {Release, 10, 3, 9});
+    poll(session, Done, Ok, 10, 9);
+    submit(session, {FindGc, 11, 4, 0, Ok, {{Remaining, scalar(3000)}}});
+    poll(session, Found, Ok, 11);
+    poll(session, ScanEnd, Ok, 11);
+    stall = true;
+    submit(session, {JoinGc, 12, 4, 0, Ok, {{Aep, {'i', 'd'}}, {Consent, {1}}, {Remaining, scalar(3000)}}});
+    const Fields answer{{Consent, {1}}, {Target, scalar(12, 8)}, {Pin, {'1', '2', '3', '4'}}};
+    submit(session, {Answer, 13, 4, 0, Ok, answer}, Stale);
+    stall = false;
+    poll(session, Ceremony, Ok, 12);
+    submit(session, {Answer, 13, 4, 0, Ok, {{Consent, {1}}, {Target, scalar(12, 8)}}}, Format);
+    submit(session, {Answer, 13, 5, 0, Ok, answer}, Stale);
+    submit(session, {Answer, 14, 4, 0, Ok, answer});
+    submit(session, {Answer, 15, 4, 0, Ok, answer}, Stale);
+    poll(session, Done, Ok, 14);
+    poll(session, Up, Ok, 12, 12);
+    submit(session, {Answer, 15, 4, 0, Ok, answer}, Stale);
+    submit(session, {Release, 15, 4, 12});
+    poll(session, Done, Ok, 15, 12);
+    stall = true;
+    const auto baselineStarts = starts[0].load();
+    submit(session, {JoinSta, 16, 5, 0, Ok, sta()});
+    const auto runningDeadline = Clock::now() + 1s;
+    while (starts[0] == baselineStarts && Clock::now() < runningDeadline) std::this_thread::sleep_for(1ms);
+    require(starts[0] == baselineStarts + 1, "STA mutation entered platform before filling queue");
+    for (uint64_t id = 17; id < 29; ++id) submit(session, {Query, id, 5});
+    submit(session, {JoinSta, 29, 5, 0, Ok, sta()});
+    submit(session, {Query, 30, 5}, Quota);
+    submit(session, {Cancel, 30, 5, 0, Ok, {{Target, scalar(29, 8)}}});
+    submit(session, {Cancel, 31, 5, 0, Ok, {{Target, scalar(16, 8)}}});
+    poll(session, Done, Ok, 30);
+    poll(session, Failed, Cancelled, 29);
+    poll(session, Done, Ok, 31);
+    poll(session, Failed, Cancelled, 16);
+    for (uint64_t id = 17; id < 29; ++id) poll(session, Caps, Ok, id);
+    require(starts[0] == baselineStarts + 1, "cancelled queued STA never reached the platform");
+    stall = false;
+    uint32_t size = 99;
+    require(pt_wfd_poll(session, 0, nullptr, 0, &size) == Timeout && size == 0, "poll timeout");
+    auto blocked = std::async(std::launch::async, [session] {
+        uint32_t received = 99;
+        return pt_wfd_poll(session, 5000, nullptr, 0, &received);
+    });
+    require(pt_wfd_close(session) == Ok && blocked.get() == Cancelled, "close wakes poll");
+    require(pt_wfd_close(session) == Cancelled && releases[2] == 1, "close releases GC once");
+    require(recoveries == 1 && releases[1] == 1, "operation accounting");
+    require(pt_wfd_open(abi, adapter.data(), &session) == Ok, "open notification and scope fixture");
+    submit(session, {Recover, 1, 1});
+    poll(session, Done, Ok, 1);
+    auto successful = sta();
+    successful[Ssid] = {'a'};
+    submit(session, {JoinSta, 2, 1, 0, Ok, successful});
+    poll(session, Up, Ok, 2, 2);
+    submit(session, {Release, 3, 1, 2});
+    poll(session, Done, Ok, 3, 2);
+    auto rejected = sta();
+    rejected[Ssid] = {'f'};
+    submit(session, {JoinSta, 4, 2, 0, Ok, rejected});
+    const auto failed = poll(session, Failed, Unreachable, 4);
+    const auto expectedReason = encode({Failed, 4, 2, 0, Unreachable,
+                                      {{ErrorDomain, {3}}, {ErrorValue, scalar(finalWlanReason)}}});
+    require(failed == expectedReason, "FAILED carries WLAN domain 3 and the final raw reason");
+
+    uint64_t id = 5;
+    for (const auto* scenario : {"scope0", "scope1", "bare0", "bare1", "conflict0", "conflict1",
+                                 "pair0", "lookup1", "mismatch1", "missing1"}) {
+        const std::string name(scenario);
+        submit(session, {JoinGc, id, 3, 0, Ok,
+                         {{Aep, Bytes(name.begin(), name.end())}, {Consent, {1}}, {Remaining, scalar(3000)}}});
+        if (name.starts_with("scope")) {
+            const Fields fields{{Guid, Bytes(16, 42)}, {Luid, scalar(22, 8)}, {IfIndex, scalar(9)},
+                                {Local, {0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}},
+                                {Remote, {0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2}}};
+            require(poll(session, Up, Ok, id, id) == encode({Up, id, 3, id, Ok, fields}),
+                    "UP exports the scoped interface index and LUID independent of iteration order");
+            const auto lease = id++;
+            submit(session, {Release, id, 3, lease});
+            poll(session, Done, Ok, id, lease);
+        } else {
+            const bool unavailable = name.starts_with("lookup") || name.starts_with("missing");
+            const auto failure = poll(session, Failed, unavailable ? Interface : Endpoint, id);
+            require(number(std::span(failure).subspan(12, 4)) == (unavailable ? 26 : 3),
+                    "wire status distinguishes a failed GUID lookup from conflicting adapter evidence");
+            require(pt_wfd_poll(session, 0, nullptr, 0, &size) == Timeout && size == 0,
+                    "failed endpoint never publishes UP");
+        }
+        ++id;
+    }
+    require(pt_wfd_close(session) == Ok, "close notification and scope fixture");
+    std::cout << "C/C++ ABI and fake Windows operation lifecycle PASS\n";
+}

@@ -1,4 +1,6 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import java.security.MessageDigest
+import java.util.HexFormat
 
 plugins {
     alias(libs.plugins.kotlin.jvm)
@@ -51,6 +53,28 @@ tasks.withType<Test>().configureEach {
     val directory = tempDir.get().asFile
     check(directory.isDirectory || directory.mkdirs())
     systemProperty("java.io.tmpdir", directory.absolutePath)
+    System.getenv("PT_WFD_LEGACY_FIXTURE")?.let { systemProperty("peertransport.wfd.legacy.fixture", it) }
+    System.getenv("PT_WFD_ABI_FIXTURE")?.let { systemProperty("peertransport.wfd.abi.fixture", it) }
     environment("LOCALAPPDATA", directory.absolutePath)
+  }
+}
+
+tasks.register<Test>("m2O1") {
+  description = "Runs the Windows C ABI and legacy JNA fixture gate."
+  group = "verification"
+  testClassesDirs = sourceSets.test.get().output.classesDirs
+  classpath = sourceSets.test.get().runtimeClasspath
+  filter.includeTestsMatching("com.betterhv.transport.windows.WfdWireTest")
+  systemProperty("peertransport.wfd.fixtures.required", "true")
+  outputs.upToDateWhen { false }
+  doFirst {
+    val fixtures = listOf("PT_WFD_LEGACY_FIXTURE", "PT_WFD_ABI_FIXTURE").map { key ->
+      val fixture = System.getenv(key)?.let { file(it) }
+      check(fixture != null && fixture.isFile) { "M2-O1 requires a DLL at $key" }
+      val sha = MessageDigest.getInstance("SHA-256").digest(fixture.readBytes())
+      logger.lifecycle("$key ${fixture.canonicalPath} SHA-256 ${HexFormat.of().formatHex(sha)}")
+      fixture.canonicalFile
+    }
+    check(fixtures.distinct().size == fixtures.size) { "M2-O1 requires distinct legacy and C ABI DLLs" }
   }
 }

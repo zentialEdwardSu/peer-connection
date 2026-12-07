@@ -12,8 +12,14 @@ import android.net.wifi.p2p.WifiP2pInfo
 import android.net.wifi.p2p.WifiP2pManager
 import android.os.Build
 import android.util.Log
+import com.betterhv.transport.core.TransportErrorCode
 import kotlinx.coroutines.CompletableDeferred
 import com.betterhv.transport.core.p2p.P2pGroupPolicy
+import com.betterhv.transport.core.spi.WirelessAttempt
+import com.betterhv.transport.core.spi.WirelessBinding
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -22,6 +28,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import java.security.SecureRandom
+import java.net.NetworkInterface
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -92,6 +99,63 @@ class WifiDirectController(
   }
 
   override suspend fun ensureHostedGroup(): WifiDirectSession = ensureHostedGroup(30_000L, true)
+
+  /** Creates a group on a dedicated channel for one upgrade generation. */
+  @SuppressLint("MissingPermission")
+  internal suspend fun ensureHostedGroup(
+    attempt: WirelessAttempt,
+    permission: () -> Boolean,
+    released: () -> Unit,
+    recovery: GoCleanupRecovery,
+  ): WirelessBinding {
+    val service = upgradeGoService()
+    val nonce = ByteArray(16).also(SecureRandom()::nextBytes).joinToString("") { "%02x".format(it) }
+    return UpgradeGo(service, CoroutineScope(Dispatchers.IO + SupervisorJob()), permission, released, recovery).host(
+      "DIRECT-BH-${nonce.take(16)}", nonce, Build.MODEL.equals("N10Pro", ignoreCase = true),
+      attempt.remainingMillis, attempt::authorizeSideEffect,
+    ) { group, endpoint ->
+      currentSession = WifiDirectSession(
+        endpoint.address.hostAddress.orEmpty(), group.deviceAddress, endpoint.deviceName, true,
+        endpoint.address.hostAddress,
+      )
+    }
+  }
+
+  @SuppressLint("MissingPermission")
+  internal fun upgradeGoService(): GoService = object : GoService {
+    override suspend fun group() = requestGroupInfo()?.let {
+      GoGroup(it.isGroupOwner, it.networkName, it.passphrase, it.`interface`,
+        it.owner?.deviceAddress, it.owner?.deviceName)
+    }
+
+    override suspend fun create(name: String, passphrase: String) {
+      val config = WifiP2pConfig.Builder().setNetworkName(name).setPassphrase(passphrase)
+        .setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_AUTO).enablePersistentMode(false).build()
+      try {
+        action { manager.createGroup(channel, config, it) }
+      } catch (failure: WifiP2pOperationException) {
+        if (failure.reason == WifiP2pManager.BUSY) {
+          androidWirelessError(TransportErrorCode.ERROR_BUSY, "Wi-Fi Direct in use")
+        }
+        throw GoConfigRejected()
+      }
+    }
+
+    override suspend fun endpoint(group: GoGroup): GoEndpoint {
+      val info = requestConnectionInfo()
+      val address = info.groupOwnerAddress
+      val networkInterface = group.interfaceName?.let(NetworkInterface::getByName)
+      if (!info.groupFormed || !info.isGroupOwner || address == null || networkInterface == null ||
+        networkInterface.inetAddresses.toList().none { it == address }
+      ) androidWirelessError(TransportErrorCode.ERROR_INVALID_ENDPOINT, "Wi-Fi Direct owner interface unavailable")
+      val name = group.deviceName?.takeIf(String::isNotBlank) ?: requestDeviceInfo()?.deviceName
+      return GoEndpoint(address, networkInterface.index, name)
+    }
+
+    override suspend fun remove() = action { manager.removeGroup(channel, it) }
+
+    override fun close() = this@WifiDirectController.close()
+  }
 
   @SuppressLint("MissingPermission")
   suspend fun ensureHostedGroup(

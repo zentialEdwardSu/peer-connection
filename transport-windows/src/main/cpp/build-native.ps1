@@ -1,7 +1,8 @@
 param(
     [Parameter(Mandatory = $true)][string]$ProjectDirectory,
     [Parameter(Mandatory = $true)][string]$OutputDirectory,
-    [string]$BuildDirectory = ''
+    [string]$BuildDirectory = '',
+    [switch]$RunTests
 )
 
 $ErrorActionPreference = 'Stop'
@@ -25,7 +26,11 @@ $build = if ([string]::IsNullOrWhiteSpace($BuildDirectory)) {
 } else {
     $BuildDirectory
 }
-$command = '"{0}" -arch=x64 -host_arch=x64 && cmake -S "{1}" -B "{2}" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_MAKE_PROGRAM="{3}" && cmake --build "{2}" --config Release' -f $developerShell, $source, $build, $ninja
+$testOption = if ($RunTests) { 'ON' } else { 'OFF' }
+$command = '"{0}" -arch=x64 -host_arch=x64 && cmake -S "{1}" -B "{2}" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_MAKE_PROGRAM="{3}" -DBUILD_TESTING={4} && cmake --build "{2}" --config Release' -f $developerShell, $source, $build, $ninja, $testOption
+if ($RunTests) {
+    $command += ' && ctest --test-dir "{0}" -C Release --output-on-failure' -f $build
+}
 & cmd.exe /d /s /c $command
 if ($LASTEXITCODE -ne 0) { throw "Native build failed with exit code $LASTEXITCODE." }
 
