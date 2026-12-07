@@ -158,6 +158,25 @@ class PeerConnection<F : Any>(
   private val closedSignal = kotlinx.coroutines.CompletableDeferred<Unit>()
 
   private val pipes = PipeMultiplexer(this, resolvePipeHandler)
+  private var upgrade: UpgradeControl? = null
+
+  @JvmSynthetic
+  internal fun installUpgrade(
+    admission: UpgradeAdmission?,
+    log: (String) -> Unit = { java.util.logging.Logger.getLogger(PeerConnection::class.java.name).fine(it) },
+    onProfileAccepted: () -> Unit = {},
+  ): Boolean {
+    if (admission == null) return false
+    check(upgrade == null)
+    check(
+      admission.sessionId == session.sessionId && admission.keys === session.keys &&
+        admission.initiator == session.initiator && admission.recordLimit == session.capabilities.maxRecordBytes,
+    )
+    upgrade = UpgradeControl(admission.profile, admission.recordLimit, session.initiator, onProfileAccepted, log)
+    return true
+  }
+
+  internal fun allowsTickets(): Boolean = upgrade?.allowsTickets() ?: true
 
   val peerDeviceId: String get() = session.peerDeviceId
 
@@ -177,6 +196,7 @@ class PeerConnection<F : Any>(
     @Volatile internal var lastOutbound = clock()
     @Volatile internal var reason: String? = null
     internal var highestRemoteId = 0
+    internal var upgradeControl = false
     internal val done = Job(job)
   }
 
@@ -193,11 +213,25 @@ class PeerConnection<F : Any>(
         entry.done.complete()
         return entry.done
       }
+      upgrade?.start(cipher)?.let { caps ->
+        entry.upgradeControl = true
+        check(entry.controlOutbound.trySend(OutboundRecord(0, caps, RecordCodec.UPGRADE_FLAGS)).isSuccess)
+      }
       attached.value = (attached.value + entry).sortedBy { rank(it.link.label) }
       labels.value = attached.value.map { it.link.label }
     }
     scope.launch { writeLoop(entry) }
     scope.launch { readLoop(entry) }
+    if (entry.upgradeControl) scope.launch {
+      val received = withTimeoutOrNull(TransportClient.CONTROL_TIMEOUT_MILLIS) {
+        checkNotNull(upgrade).capsReceived.await()
+        true
+      }
+      if (received != true) {
+        entry.reason = "Upgrade CAPS timed out"
+        detach(entry)
+      }
+    }
     return entry.done
   }
 
@@ -329,7 +363,8 @@ class PeerConnection<F : Any>(
           entry.reason = entry.reason ?: "peer closed"
           null
         } ?: break
-        val inbound = entry.cipher.openRecord(record) ?: continue
+        val limit = if (entry.upgradeControl) upgrade?.receiveLimit(entry.cipher) else null
+        val inbound = entry.cipher.openRecord(record, limit) ?: continue
         entry.lastInbound = clock()
         dispatchRecord(entry, inbound)
       }
@@ -344,14 +379,33 @@ class PeerConnection<F : Any>(
   }
 
   private suspend fun dispatchRecord(entry: AttachedLink, inbound: InboundRecord) {
-    if (!inbound.isPipe) {
-      dispatch(entry, inbound)
-    } else {
-      if (!supportsPipes) {
-        throw RecordCodec.RecordException(TransportErrorCode.ERROR_PROTOCOL_MISMATCH, "Unexpected pipe record")
+    when {
+      inbound.isUpgrade -> dispatchUpgrade(entry, inbound.plaintext)
+
+      inbound.isPipe -> {
+        if (!supportsPipes) {
+          throw RecordCodec.RecordException(TransportErrorCode.ERROR_PROTOCOL_MISMATCH, "Unexpected pipe record")
+        }
+        pipes.onFrame(entry, inbound.streamId, inbound.plaintext)
       }
-      pipes.onFrame(entry, inbound.streamId, inbound.plaintext)
+
+      else -> dispatch(entry, inbound)
     }
+  }
+
+  private suspend fun dispatchUpgrade(entry: AttachedLink, plaintext: ByteArray) {
+    val control = checkNotNull(upgrade)
+    val matched = control.allowsTickets()
+    val response = try {
+      control.receive(plaintext, entry.cipher)
+    } catch (error: InvalidUpgradeTerminal) {
+      runCatching { control.log(checkNotNull(error.message)) }
+      return
+    }
+    response?.let { reply ->
+      entry.controlOutbound.send(OutboundRecord(0, reply, RecordCodec.UPGRADE_FLAGS))
+    }
+    if (!matched && control.allowsTickets()) control.onProfileAccepted()
   }
 
   private suspend fun dispatch(entry: AttachedLink, inbound: InboundRecord) {

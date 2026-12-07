@@ -1,0 +1,183 @@
+class com.betterhv.transport.core.session.InvalidUpgradeTerminal 17 com.betterhv.transport.core.TransportException <>
+class com.betterhv.transport.core.session.ServerHandshakeFlight 17 java.lang.Object <>
+class com.betterhv.transport.core.session.UnrecognizedUpgradeOpcode 17 com.betterhv.transport.core.TransportException <>
+class com.betterhv.transport.core.session.UpgradeAdmission 1537  <>
+class com.betterhv.transport.core.session.UpgradeCodecV1 17 java.lang.Object <>
+class com.betterhv.transport.core.session.UpgradeCodecV1Kt 17 java.lang.Object <>
+class com.betterhv.transport.core.session.UpgradeControl 17 java.lang.Object <>
+class com.betterhv.transport.core.session.UpgradeControlKt 17 java.lang.Object <>
+class com.betterhv.transport.core.session.UpgradeMessage 17 java.lang.Object <>
+class com.betterhv.transport.core.session.UpgradeOpcode 16401 java.lang.Enum<com.betterhv.transport.core.session.UpgradeOpcode> <>
+class com.betterhv.transport.core.session.UpgradeProposals 17 java.lang.Object <>
+class com.betterhv.transport.core.session.UpgradeTag 16401 java.lang.Enum<com.betterhv.transport.core.session.UpgradeTag> <>
+class com.betterhv.transport.core.TransportRuntime 17 java.lang.Object <>
+class com.betterhv.transport.core.TransportRuntimeKt 17 java.lang.Object <>
+class com.betterhv.transport.core.UpgradeOptions 17 java.lang.Object <>
+class com.betterhv.transport.core.UpgradeProfile 17 java.lang.Object <>
+class com.betterhv.transport.core.UpgradeProfile$Companion 25 java.lang.Object <>
+ctor public com.betterhv.transport.core.session.InboundRecord(int,byte[],boolean,boolean) synthetic=false
+ctor public com.betterhv.transport.core.session.InvalidUpgradeTerminal(com.betterhv.transport.core.session.UpgradeOpcode,com.betterhv.transport.core.TransportErrorCode) synthetic=false
+ctor public com.betterhv.transport.core.session.ServerHandshakeFlight(java.util.List<byte[]>,com.betterhv.transport.core.session.ServerSession,boolean,com.betterhv.transport.core.session.UpgradeAdmission) synthetic=false
+ctor public com.betterhv.transport.core.session.UnrecognizedUpgradeOpcode(byte[]) synthetic=false
+ctor public com.betterhv.transport.core.session.UpgradeControl(com.betterhv.transport.core.UpgradeProfile,int,boolean,kotlin.jvm.functions.Function0,kotlin.jvm.functions.Function1,int,kotlin.jvm.internal.DefaultConstructorMarker) synthetic=true
+ctor public com.betterhv.transport.core.session.UpgradeControl(com.betterhv.transport.core.UpgradeProfile,int,boolean,kotlin.jvm.functions.Function0<kotlin.Unit>,kotlin.jvm.functions.Function1<? super java.lang.String, kotlin.Unit>) synthetic=false
+ctor public com.betterhv.transport.core.session.UpgradeMessage(com.betterhv.transport.core.session.UpgradeOpcode,byte[],java.util.Map<java.lang.Integer, byte[]>) synthetic=false
+ctor public com.betterhv.transport.core.session.UpgradeProposals(boolean) synthetic=false
+ctor public com.betterhv.transport.core.TransportRuntime(com.betterhv.transport.core.TransportConfig,java.lang.String,java.lang.String,com.betterhv.transport.core.UpgradeOptions,int,kotlin.jvm.internal.DefaultConstructorMarker) synthetic=true
+ctor public com.betterhv.transport.core.TransportRuntime(com.betterhv.transport.core.TransportConfig,java.lang.String,java.lang.String,com.betterhv.transport.core.UpgradeOptions) synthetic=false
+ctor public com.betterhv.transport.core.UpgradeOptions() synthetic=false
+ctor public com.betterhv.transport.core.UpgradeOptions(long,int,kotlin.jvm.internal.DefaultConstructorMarker) synthetic=true
+ctor public com.betterhv.transport.core.UpgradeOptions(long) synthetic=false
+ctor public com.betterhv.transport.core.UpgradeProfile(java.lang.String,java.lang.String,com.betterhv.transport.core.UpgradeOptions,kotlin.jvm.internal.DefaultConstructorMarker) synthetic=true
+ctor public com.betterhv.transport.core.UpgradeProfile$Companion(kotlin.jvm.internal.DefaultConstructorMarker) synthetic=true
+field public static final com.betterhv.transport.core.session.UpgradeCodecV1 com.betterhv.transport.core.session.UpgradeCodecV1.INSTANCE
+field public static final com.betterhv.transport.core.session.UpgradeOpcode com.betterhv.transport.core.session.UpgradeOpcode.ABORT
+field public static final com.betterhv.transport.core.session.UpgradeOpcode com.betterhv.transport.core.session.UpgradeOpcode.ACCEPT
+field public static final com.betterhv.transport.core.session.UpgradeOpcode com.betterhv.transport.core.session.UpgradeOpcode.ATTACH
+field public static final com.betterhv.transport.core.session.UpgradeOpcode com.betterhv.transport.core.session.UpgradeOpcode.CAPS
+field public static final com.betterhv.transport.core.session.UpgradeOpcode com.betterhv.transport.core.session.UpgradeOpcode.COMMIT
+field public static final com.betterhv.transport.core.session.UpgradeOpcode com.betterhv.transport.core.session.UpgradeOpcode.PROBE
+field public static final com.betterhv.transport.core.session.UpgradeOpcode com.betterhv.transport.core.session.UpgradeOpcode.PROPOSE
+field public static final com.betterhv.transport.core.session.UpgradeOpcode com.betterhv.transport.core.session.UpgradeOpcode.READY
+field public static final com.betterhv.transport.core.session.UpgradeOpcode com.betterhv.transport.core.session.UpgradeOpcode.READY_ACK
+field public static final com.betterhv.transport.core.session.UpgradeOpcode com.betterhv.transport.core.session.UpgradeOpcode.REJECT
+field public static final com.betterhv.transport.core.session.UpgradeOpcode com.betterhv.transport.core.session.UpgradeOpcode.TIMEOUT
+field public static final com.betterhv.transport.core.session.UpgradeTag com.betterhv.transport.core.session.UpgradeTag.ADDR
+field public static final com.betterhv.transport.core.session.UpgradeTag com.betterhv.transport.core.session.UpgradeTag.ALPN
+field public static final com.betterhv.transport.core.session.UpgradeTag com.betterhv.transport.core.session.UpgradeTag.AUTH
+field public static final com.betterhv.transport.core.session.UpgradeTag com.betterhv.transport.core.session.UpgradeTag.CA
+field public static final com.betterhv.transport.core.session.UpgradeTag com.betterhv.transport.core.session.UpgradeTag.CARRIER
+field public static final com.betterhv.transport.core.session.UpgradeTag com.betterhv.transport.core.session.UpgradeTag.CARRIERS
+field public static final com.betterhv.transport.core.session.UpgradeTag com.betterhv.transport.core.session.UpgradeTag.CODEC
+field public static final com.betterhv.transport.core.session.UpgradeTag com.betterhv.transport.core.session.UpgradeTag.DIGEST
+field public static final com.betterhv.transport.core.session.UpgradeTag com.betterhv.transport.core.session.UpgradeTag.GRACE
+field public static final com.betterhv.transport.core.session.UpgradeTag com.betterhv.transport.core.session.UpgradeTag.LISTENER
+field public static final com.betterhv.transport.core.session.UpgradeTag com.betterhv.transport.core.session.UpgradeTag.MAX_CONTROL
+field public static final com.betterhv.transport.core.session.UpgradeTag com.betterhv.transport.core.session.UpgradeTag.MODE
+field public static final com.betterhv.transport.core.session.UpgradeTag com.betterhv.transport.core.session.UpgradeTag.MODES
+field public static final com.betterhv.transport.core.session.UpgradeTag com.betterhv.transport.core.session.UpgradeTag.NONCE
+field public static final com.betterhv.transport.core.session.UpgradeTag com.betterhv.transport.core.session.UpgradeTag.PASS
+field public static final com.betterhv.transport.core.session.UpgradeTag com.betterhv.transport.core.session.UpgradeTag.PHASE
+field public static final com.betterhv.transport.core.session.UpgradeTag com.betterhv.transport.core.session.UpgradeTag.PIN
+field public static final com.betterhv.transport.core.session.UpgradeTag com.betterhv.transport.core.session.UpgradeTag.PORT
+field public static final com.betterhv.transport.core.session.UpgradeTag com.betterhv.transport.core.session.UpgradeTag.REASON
+field public static final com.betterhv.transport.core.session.UpgradeTag com.betterhv.transport.core.session.UpgradeTag.SERVICE
+field public static final com.betterhv.transport.core.session.UpgradeTag com.betterhv.transport.core.session.UpgradeTag.SSID
+field public static final com.betterhv.transport.core.UpgradeProfile$Companion com.betterhv.transport.core.UpgradeProfile.Companion
+field public static final int com.betterhv.transport.core.codec.RecordCodec.FLAG_UPGRADE value=64
+field public static final int com.betterhv.transport.core.codec.RecordCodec.UPGRADE_FLAGS value=65
+field public static final int com.betterhv.transport.core.session.HandshakeEngineKt.MAX_CAPS_BYTES value=176
+field public static final int com.betterhv.transport.core.session.UpgradeCodecV1.HEADER_BYTES value=20
+field public static final int com.betterhv.transport.core.session.UpgradeCodecV1.MAX_BYTES value=8192
+field public static final int com.betterhv.transport.core.session.UpgradeCodecV1Kt.FEATURE_LINK_UPGRADE value=536870912
+field public static final int com.betterhv.transport.core.session.UpgradeControl.REJECTION_BYTES value=25
+field public static final int com.betterhv.transport.core.session.UpgradeProposals.MAX_HISTORY value=256
+kotlin class com.betterhv.transport.core.TransportRuntime PUBLIC data=false value=false
+kotlin class com.betterhv.transport.core.UpgradeOptions PUBLIC data=false value=false
+kotlin class com.betterhv.transport.core.UpgradeProfile$Companion PUBLIC data=false value=false
+kotlin com.betterhv.transport.core.codec.RecordCodec FLAG_UPGRADE PUBLIC <> (INSTANCE:null:com.betterhv.transport.core.codec.RecordCodec:false:false) : kotlin.Int suspend=false
+kotlin com.betterhv.transport.core.TransportRuntime <init> PUBLIC <> (VALUE:config:com.betterhv.transport.core.TransportConfig:false:false, VALUE:serviceId:kotlin.String:false:false, VALUE:codecId:kotlin.String:false:false, VALUE:options:com.betterhv.transport.core.UpgradeOptions:true:false) : com.betterhv.transport.core.TransportRuntime suspend=false
+kotlin com.betterhv.transport.core.TransportRuntime codecId PUBLIC <> (INSTANCE:null:com.betterhv.transport.core.TransportRuntime:false:false) : kotlin.String suspend=false
+kotlin com.betterhv.transport.core.TransportRuntime newClient PUBLIC <F:INVARIANT:false:[kotlin.Any]> (INSTANCE:null:com.betterhv.transport.core.TransportRuntime:false:false, VALUE:scope:kotlinx.coroutines.CoroutineScope:false:false, VALUE:codec:com.betterhv.transport.core.wire.WireCodec<F>:false:false, VALUE:deviceId:kotlin.String:false:false, VALUE:deviceName:kotlin.String:false:false, VALUE:commands:com.betterhv.transport.core.session.CommandRegistry<F>:true:false, VALUE:enablePipes:kotlin.Boolean:true:false) : com.betterhv.transport.core.session.TransportClient<F> suspend=false
+kotlin com.betterhv.transport.core.TransportRuntime newServer PUBLIC <F:INVARIANT:false:[kotlin.Any]> (INSTANCE:null:com.betterhv.transport.core.TransportRuntime:false:false, VALUE:parentScope:kotlinx.coroutines.CoroutineScope:false:false, VALUE:codec:com.betterhv.transport.core.wire.WireCodec<F>:false:false, VALUE:host:com.betterhv.transport.core.session.TransportHost<F>:false:false, VALUE:tcpPort:kotlin.Int:true:false, VALUE:discoveryPort:kotlin.Int:true:false, VALUE:enablePipes:kotlin.Boolean:true:false) : com.betterhv.transport.core.session.TransportServer<F> suspend=false
+kotlin com.betterhv.transport.core.TransportRuntime options PUBLIC <> (INSTANCE:null:com.betterhv.transport.core.TransportRuntime:false:false) : com.betterhv.transport.core.UpgradeOptions suspend=false
+kotlin com.betterhv.transport.core.TransportRuntime serviceId PUBLIC <> (INSTANCE:null:com.betterhv.transport.core.TransportRuntime:false:false) : kotlin.String suspend=false
+kotlin com.betterhv.transport.core.UpgradeOptions <init> PUBLIC <> (VALUE:graceMillis:kotlin.Long:true:false) : com.betterhv.transport.core.UpgradeOptions suspend=false
+kotlin com.betterhv.transport.core.UpgradeOptions graceMillis PUBLIC <> (INSTANCE:null:com.betterhv.transport.core.UpgradeOptions:false:false) : kotlin.Long suspend=false
+metadata com.betterhv.transport.core.session.InvalidUpgradeTerminal 1 2.4.0
+metadata com.betterhv.transport.core.session.ServerHandshakeFlight 1 2.4.0
+metadata com.betterhv.transport.core.session.UnrecognizedUpgradeOpcode 1 2.4.0
+metadata com.betterhv.transport.core.session.UpgradeAdmission 1 2.4.0
+metadata com.betterhv.transport.core.session.UpgradeCodecV1 1 2.4.0
+metadata com.betterhv.transport.core.session.UpgradeCodecV1Kt 2 2.4.0
+metadata com.betterhv.transport.core.session.UpgradeControl 1 2.4.0
+metadata com.betterhv.transport.core.session.UpgradeControlKt 2 2.4.0
+metadata com.betterhv.transport.core.session.UpgradeMessage 1 2.4.0
+metadata com.betterhv.transport.core.session.UpgradeOpcode 1 2.4.0
+metadata com.betterhv.transport.core.session.UpgradeProposals 1 2.4.0
+metadata com.betterhv.transport.core.session.UpgradeTag 1 2.4.0
+metadata com.betterhv.transport.core.TransportRuntime 1 2.4.0
+metadata com.betterhv.transport.core.TransportRuntimeKt 2 2.4.0
+metadata com.betterhv.transport.core.UpgradeOptions 1 2.4.0
+metadata com.betterhv.transport.core.UpgradeProfile 1 2.4.0
+metadata com.betterhv.transport.core.UpgradeProfile$Companion 1 2.4.0
+method public abstract boolean com.betterhv.transport.core.session.UpgradeAdmission.getInitiator() default=false bridge=false synthetic=false
+method public abstract com.betterhv.transport.core.crypto.SessionKeys com.betterhv.transport.core.session.UpgradeAdmission.getKeys() default=false bridge=false synthetic=false
+method public abstract com.betterhv.transport.core.UpgradeProfile com.betterhv.transport.core.session.UpgradeAdmission.getProfile() default=false bridge=false synthetic=false
+method public abstract int com.betterhv.transport.core.session.UpgradeAdmission.getRecordLimit() default=false bridge=false synthetic=false
+method public abstract long com.betterhv.transport.core.session.UpgradeAdmission.getSessionId() default=false bridge=false synthetic=false
+method public final <F> com.betterhv.transport.core.session.TransportClient<F> com.betterhv.transport.core.TransportRuntime.newClient(kotlinx.coroutines.CoroutineScope,com.betterhv.transport.core.wire.WireCodec<F>,java.lang.String,java.lang.String,com.betterhv.transport.core.session.CommandRegistry<F>,boolean) default=false bridge=false synthetic=false
+method public final <F> com.betterhv.transport.core.session.TransportServer<F> com.betterhv.transport.core.TransportRuntime.newServer(kotlinx.coroutines.CoroutineScope,com.betterhv.transport.core.wire.WireCodec<F>,com.betterhv.transport.core.session.TransportHost<F>,int,int,boolean) default=false bridge=false synthetic=false
+method public final boolean com.betterhv.transport.core.codec.RecordCodec.hasUpgradeFlag$com_betterhv_peertransport_transport_core(byte[]) default=false bridge=false synthetic=false
+method public final boolean com.betterhv.transport.core.session.InboundRecord.isUpgrade() default=false bridge=false synthetic=false
+method public final boolean com.betterhv.transport.core.session.PeerConnection.allowsTickets$com_betterhv_peertransport_transport_core() default=false bridge=false synthetic=false
+method public final boolean com.betterhv.transport.core.session.PeerConnection.installUpgrade$com_betterhv_peertransport_transport_core(com.betterhv.transport.core.session.UpgradeAdmission,kotlin.jvm.functions.Function1,kotlin.jvm.functions.Function0) default=false bridge=false synthetic=true
+method public final boolean com.betterhv.transport.core.session.PeerConnection$AttachedLink.getUpgradeControl$com_betterhv_peertransport_transport_core() default=false bridge=false synthetic=false
+method public final boolean com.betterhv.transport.core.session.ServerHandshakeFlight.getLegacyAccess() default=false bridge=false synthetic=false
+method public final boolean com.betterhv.transport.core.session.UpgradeProposals.finish(byte[],boolean,com.betterhv.transport.core.TransportErrorCode) default=false bridge=false synthetic=false
+method public final boolean com.betterhv.transport.core.session.UpgradeProposals.isActive(byte[],boolean) default=false bridge=false synthetic=false
+method public final byte[] com.betterhv.transport.core.session.UnrecognizedUpgradeOpcode.getUpgradeId() default=false bridge=false synthetic=false
+method public final byte[] com.betterhv.transport.core.session.UpgradeCodecV1.encode(com.betterhv.transport.core.session.UpgradeMessage,int) default=false bridge=false synthetic=false
+method public final byte[] com.betterhv.transport.core.session.UpgradeMessage.get(com.betterhv.transport.core.session.UpgradeTag) default=false bridge=false synthetic=false
+method public final byte[] com.betterhv.transport.core.session.UpgradeMessage.getUpgradeId() default=false bridge=false synthetic=false
+method public final com.betterhv.transport.core.session.ServerHandshakeFlight com.betterhv.transport.core.session.ServerHandshake.acceptRegistered$com_betterhv_peertransport_transport_core(java.util.List,kotlin.jvm.functions.Function1,kotlin.jvm.functions.Function2,com.betterhv.transport.core.UpgradeProfile) default=false bridge=false synthetic=true
+method public final com.betterhv.transport.core.session.ServerSession com.betterhv.transport.core.session.ServerHandshakeFlight.getSession() default=false bridge=false synthetic=false
+method public final com.betterhv.transport.core.session.UpgradeAdmission com.betterhv.transport.core.session.ServerHandshakeFlight.getAdmission() default=false bridge=false synthetic=false
+method public final com.betterhv.transport.core.session.UpgradeMessage com.betterhv.transport.core.session.UpgradeCodecV1.decode(byte[],int) default=false bridge=false synthetic=false
+method public final com.betterhv.transport.core.session.UpgradeMessage com.betterhv.transport.core.session.UpgradeCodecV1.readEnvelope(byte[],int) default=false bridge=false synthetic=false
+method public final com.betterhv.transport.core.session.UpgradeOpcode com.betterhv.transport.core.session.UpgradeMessage.getOpcode() default=false bridge=false synthetic=false
+method public final com.betterhv.transport.core.session.UpgradeTag[] com.betterhv.transport.core.session.UpgradeOpcode.getRequired() default=false bridge=false synthetic=false
+method public final com.betterhv.transport.core.TransportErrorCode com.betterhv.transport.core.session.UpgradeMessage.reason() default=false bridge=false synthetic=false
+method public final com.betterhv.transport.core.TransportErrorCode com.betterhv.transport.core.session.UpgradeProposals.propose(byte[],byte[],boolean,com.betterhv.transport.core.TransportErrorCode) default=false bridge=false synthetic=false
+method public final com.betterhv.transport.core.TransportErrorCode com.betterhv.transport.core.session.UpgradeProposals.recordUnexpectedFlight(byte[],byte[],com.betterhv.transport.core.TransportErrorCode) default=false bridge=false synthetic=false
+method public final com.betterhv.transport.core.TransportErrorCode com.betterhv.transport.core.session.UpgradeProposals.rejectRemote(byte[],byte[],com.betterhv.transport.core.TransportErrorCode) default=false bridge=false synthetic=false
+method public final com.betterhv.transport.core.UpgradeOptions com.betterhv.transport.core.TransportRuntime.getOptions() default=false bridge=false synthetic=false
+method public final com.betterhv.transport.core.UpgradeOptions com.betterhv.transport.core.UpgradeProfile.getOptions() default=false bridge=false synthetic=false
+method public final com.betterhv.transport.core.UpgradeProfile com.betterhv.transport.core.UpgradeProfile$Companion.create$com_betterhv_peertransport_transport_core(java.lang.String,java.lang.String,com.betterhv.transport.core.UpgradeOptions) default=false bridge=false synthetic=true
+method public final int com.betterhv.transport.core.session.UpgradeControl.receiveLimit(com.betterhv.transport.core.session.LinkCipher) default=false bridge=false synthetic=false
+method public final int com.betterhv.transport.core.session.UpgradeMessage.number(com.betterhv.transport.core.session.UpgradeTag) default=false bridge=false synthetic=false
+method public final int com.betterhv.transport.core.session.UpgradeOpcode.getWireCode() default=false bridge=false synthetic=false
+method public final int com.betterhv.transport.core.session.UpgradeTag.getWireCode() default=false bridge=false synthetic=false
+method public final java.lang.String com.betterhv.transport.core.TransportRuntime.getCodecId() default=false bridge=false synthetic=false
+method public final java.lang.String com.betterhv.transport.core.TransportRuntime.getServiceId() default=false bridge=false synthetic=false
+method public final java.lang.String com.betterhv.transport.core.UpgradeProfile.getCodecId() default=false bridge=false synthetic=false
+method public final java.lang.String com.betterhv.transport.core.UpgradeProfile.getServiceId() default=false bridge=false synthetic=false
+method public final java.util.List<byte[]> com.betterhv.transport.core.session.ServerHandshakeFlight.getRecords() default=false bridge=false synthetic=false
+method public final java.util.Map<java.lang.Integer, byte[]> com.betterhv.transport.core.session.UpgradeMessage.getFields() default=false bridge=false synthetic=false
+method public final kotlin.jvm.functions.Function0<kotlin.Unit> com.betterhv.transport.core.session.UpgradeControl.getOnProfileAccepted() default=false bridge=false synthetic=false
+method public final kotlin.jvm.functions.Function1<java.lang.String, kotlin.Unit> com.betterhv.transport.core.session.UpgradeControl.getLog() default=false bridge=false synthetic=false
+method public final kotlin.Pair com.betterhv.transport.core.session.ClientHandshake.completeRegistered$com_betterhv_peertransport_transport_core(java.util.List,com.betterhv.transport.core.UpgradeProfile) default=false bridge=false synthetic=true
+method public final kotlinx.coroutines.CompletableDeferred<kotlin.Unit> com.betterhv.transport.core.session.UpgradeControl.getCapsReceived() default=false bridge=false synthetic=false
+method public final long com.betterhv.transport.core.UpgradeOptions.getGraceMillis() default=false bridge=false synthetic=false
+method public final synchronized boolean com.betterhv.transport.core.session.UpgradeControl.allowsTickets() default=false bridge=false synthetic=false
+method public final synchronized byte[] com.betterhv.transport.core.session.UpgradeControl.receive(byte[],com.betterhv.transport.core.session.LinkCipher) default=false bridge=false synthetic=false
+method public final synchronized byte[] com.betterhv.transport.core.session.UpgradeControl.start(com.betterhv.transport.core.session.LinkCipher) default=false bridge=false synthetic=false
+method public final synchronized com.betterhv.transport.core.session.InboundRecord com.betterhv.transport.core.session.LinkCipher.openRecord$com_betterhv_peertransport_transport_core(byte[],java.lang.Integer) default=false bridge=false synthetic=false
+method public final void com.betterhv.transport.core.lan.TcpAttachListener.installActivationGate$com_betterhv_peertransport_transport_core(kotlin.jvm.functions.Function2) default=false bridge=false synthetic=true
+method public final void com.betterhv.transport.core.session.PeerConnection$AttachedLink.setUpgradeControl$com_betterhv_peertransport_transport_core(boolean) default=false bridge=false synthetic=false
+method public final void com.betterhv.transport.core.session.TransportClient.installRuntime$com_betterhv_peertransport_transport_core(com.betterhv.transport.core.UpgradeProfile,com.betterhv.transport.core.TransportConfig) default=false bridge=false synthetic=true
+method public final void com.betterhv.transport.core.session.TransportServer.installRuntime$com_betterhv_peertransport_transport_core(com.betterhv.transport.core.UpgradeProfile) default=false bridge=false synthetic=true
+method public final void com.betterhv.transport.core.session.UpgradeCodecV1.validate(com.betterhv.transport.core.session.UpgradeMessage) default=false bridge=false synthetic=false
+method public static boolean com.betterhv.transport.core.session.PeerConnection.installUpgrade$com_betterhv_peertransport_transport_core$default(com.betterhv.transport.core.session.PeerConnection,com.betterhv.transport.core.session.UpgradeAdmission,kotlin.jvm.functions.Function1,kotlin.jvm.functions.Function0,int,java.lang.Object) default=false bridge=false synthetic=true
+method public static byte[] com.betterhv.transport.core.session.UpgradeCodecV1.encode$default(com.betterhv.transport.core.session.UpgradeCodecV1,com.betterhv.transport.core.session.UpgradeMessage,int,int,java.lang.Object) default=false bridge=false synthetic=true
+method public static com.betterhv.transport.core.session.TransportClient com.betterhv.transport.core.TransportRuntime.newClient$default(com.betterhv.transport.core.TransportRuntime,kotlinx.coroutines.CoroutineScope,com.betterhv.transport.core.wire.WireCodec,java.lang.String,java.lang.String,com.betterhv.transport.core.session.CommandRegistry,boolean,int,java.lang.Object) default=false bridge=false synthetic=true
+method public static com.betterhv.transport.core.session.TransportServer com.betterhv.transport.core.TransportRuntime.newServer$default(com.betterhv.transport.core.TransportRuntime,kotlinx.coroutines.CoroutineScope,com.betterhv.transport.core.wire.WireCodec,com.betterhv.transport.core.session.TransportHost,int,int,boolean,int,java.lang.Object) default=false bridge=false synthetic=true
+method public static com.betterhv.transport.core.session.UpgradeMessage com.betterhv.transport.core.session.UpgradeCodecV1.decode$default(com.betterhv.transport.core.session.UpgradeCodecV1,byte[],int,int,java.lang.Object) default=false bridge=false synthetic=true
+method public static com.betterhv.transport.core.session.UpgradeOpcode com.betterhv.transport.core.session.UpgradeOpcode.valueOf(java.lang.String) default=false bridge=false synthetic=false
+method public static com.betterhv.transport.core.session.UpgradeOpcode[] com.betterhv.transport.core.session.UpgradeOpcode.values() default=false bridge=false synthetic=false
+method public static com.betterhv.transport.core.session.UpgradeTag com.betterhv.transport.core.session.UpgradeTag.valueOf(java.lang.String) default=false bridge=false synthetic=false
+method public static com.betterhv.transport.core.session.UpgradeTag[] com.betterhv.transport.core.session.UpgradeTag.values() default=false bridge=false synthetic=false
+method public static com.betterhv.transport.core.TransportErrorCode com.betterhv.transport.core.session.UpgradeProposals.propose$default(com.betterhv.transport.core.session.UpgradeProposals,byte[],byte[],boolean,com.betterhv.transport.core.TransportErrorCode,int,java.lang.Object) default=false bridge=false synthetic=true
+method public static final boolean com.betterhv.transport.core.session.HandshakeEngineKt.canCarryUpgrade(int,int) default=false bridge=false synthetic=false
+method public static final boolean com.betterhv.transport.core.TransportRuntimeKt.validUpgradeId(java.lang.String) default=false bridge=false synthetic=false
+method public static final byte[] com.betterhv.transport.core.session.UpgradeControlKt.upgradeShort(int) default=false bridge=false synthetic=false
+method public static final com.betterhv.transport.core.session.UpgradeControl com.betterhv.transport.core.session.PeerConnection.access$getUpgrade$p(com.betterhv.transport.core.session.PeerConnection) default=false bridge=false synthetic=true
+method public static final com.betterhv.transport.core.session.UpgradeMessage com.betterhv.transport.core.session.UpgradeControlKt.upgradeMessage(com.betterhv.transport.core.session.UpgradeOpcode,byte[],kotlin.Pair<? extends com.betterhv.transport.core.session.UpgradeTag, byte[]>...) default=false bridge=false synthetic=false
+method public static final com.betterhv.transport.core.UpgradeProfile com.betterhv.transport.core.session.TransportServer.access$getRuntime$p(com.betterhv.transport.core.session.TransportServer) default=false bridge=false synthetic=true
+method public static final java.lang.Object com.betterhv.transport.core.lan.TcpAttachListener.access$handleWithActivation(com.betterhv.transport.core.lan.TcpAttachListener,java.net.Socket,kotlin.jvm.functions.Function2,kotlin.coroutines.Continuation) default=false bridge=false synthetic=true
+method public static final java.lang.Object com.betterhv.transport.core.session.PeerConnection.access$dispatchUpgrade(com.betterhv.transport.core.session.PeerConnection,com.betterhv.transport.core.session.PeerConnection$AttachedLink,byte[],kotlin.coroutines.Continuation) default=false bridge=false synthetic=true
+method public static final java.lang.Object com.betterhv.transport.core.session.TransportServer.access$awaitTicketActivation(com.betterhv.transport.core.session.TransportServer,com.betterhv.transport.core.session.ProtocolSession,kotlin.coroutines.Continuation) default=false bridge=false synthetic=true
+method public static final java.lang.Void com.betterhv.transport.core.session.UpgradeControlKt.mismatch(java.lang.String) default=false bridge=false synthetic=false
+method public static final kotlin.jvm.functions.Function2 com.betterhv.transport.core.lan.TcpAttachListener.access$getActivationGate$p(com.betterhv.transport.core.lan.TcpAttachListener) default=false bridge=false synthetic=true
+method public static kotlin.enums.EnumEntries<com.betterhv.transport.core.session.UpgradeOpcode> com.betterhv.transport.core.session.UpgradeOpcode.getEntries() default=false bridge=false synthetic=false
+method public static kotlin.enums.EnumEntries<com.betterhv.transport.core.session.UpgradeTag> com.betterhv.transport.core.session.UpgradeTag.getEntries() default=false bridge=false synthetic=false

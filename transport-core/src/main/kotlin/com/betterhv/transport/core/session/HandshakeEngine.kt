@@ -8,6 +8,7 @@ import com.betterhv.transport.core.wire.TransportCapabilities
 import com.betterhv.transport.core.wire.WireCodec
 import com.betterhv.transport.core.TransportErrorCode
 import com.betterhv.transport.core.TransportCrypto
+import com.betterhv.transport.core.UpgradeProfile
 import com.betterhv.transport.core.codec.RecordCodec
 import com.betterhv.transport.core.crypto.Direction
 import com.betterhv.transport.core.crypto.SessionKeys
@@ -51,6 +52,38 @@ data class ServerSession(
   val clientNonce: ByteArray,
   val serverNonce: ByteArray,
 )
+
+internal sealed interface UpgradeAdmission {
+  val profile: UpgradeProfile
+  val sessionId: Long
+  val keys: SessionKeys
+  val initiator: Boolean
+  val recordLimit: Int
+}
+
+private class HandshakeAdmission(
+  override val profile: UpgradeProfile,
+  id: ByteArray,
+  override val keys: SessionKeys,
+  override val initiator: Boolean,
+  override val recordLimit: Int,
+) : UpgradeAdmission {
+  override val sessionId = SessionKeys.sessionIdLong(id)
+}
+
+internal class ServerHandshakeFlight(
+  val records: List<ByteArray>,
+  val session: ServerSession,
+  val legacyAccess: Boolean,
+  val admission: UpgradeAdmission?,
+)
+
+// Hello cannot predict the peer's two identifiers. Reserve room for the largest legal CAPS.
+internal const val MAX_CAPS_BYTES = 176
+
+internal fun canCarryUpgrade(recordLimit: Int, fragmentBody: Int): Boolean =
+  (recordLimit <= 0 || recordLimit >= MAX_CAPS_BYTES) &&
+    fragmentBody.toLong() * RecordCodec.MAX_FRAGMENTS - RecordCodec.TAG_BYTES >= MAX_CAPS_BYTES
 
 /**
  * One-round-trip handshake for the v4 protocol.
@@ -101,7 +134,27 @@ class ClientHandshake(
     return records
   }
 
-  fun complete(serverRecords: List<ByteArray>): ClientSession {
+  fun complete(serverRecords: List<ByteArray>): ClientSession = complete(serverRecords, upgradeRegistered = false)
+
+  @JvmSynthetic
+  internal fun completeRegistered(
+    serverRecords: List<ByteArray>,
+    profile: UpgradeProfile,
+  ): Pair<ClientSession, UpgradeAdmission?> {
+    val session = complete(serverRecords, upgradeRegistered = true)
+    val limit = session.capabilities.maxRecordBytes
+    val admission = if (session.capabilities.features and FEATURE_LINK_UPGRADE != 0) {
+      if (!canCarryUpgrade(limit, maxFragmentBody)) {
+        throw failure(TransportErrorCode.ERROR_MESSAGE_TOO_LARGE, "Accepted upgrade cannot carry CAPS")
+      }
+      HandshakeAdmission(profile, session.sessionId, session.keys, true, limit)
+    } else {
+      null
+    }
+    return session to admission
+  }
+
+  private fun complete(serverRecords: List<ByteArray>, upgradeRegistered: Boolean): ClientSession {
     val nonce = requireNotNull(clientNonce) { "Handshake was not started" }
     val firstRecord = serverRecords.firstOrNull()
       ?: throw failure(TransportErrorCode.ERROR_PROTOCOL_MISMATCH, "Empty reply")
@@ -127,6 +180,7 @@ class ClientHandshake(
     } catch (error: Throwable) {
       throw failure(TransportErrorCode.ERROR_PROTOCOL_MISMATCH, "Malformed HelloData.Server")
     }
+    val upgradeAccepted = upgradeRegistered && validateUpgradeReply(hello)
     if (hello.major != config.major) {
       throw failure(TransportErrorCode.ERROR_UNSUPPORTED_PROTOCOL, "Server major ${hello.major}")
     }
@@ -148,9 +202,22 @@ class ClientHandshake(
       sessionId = sessionId,
       keys = keys,
       serverHello = hello,
-      capabilities = CapabilityNegotiator.negotiate(capabilities, hello.capabilities),
+      capabilities = CapabilityNegotiator.negotiate(capabilities, hello.capabilities).let {
+        if (upgradeRegistered && !upgradeAccepted) it.copy(features = it.features and FEATURE_LINK_UPGRADE.inv())
+        else it
+      },
       offersPayload = hello.offersPayload,
     )
+  }
+
+  private fun validateUpgradeReply(hello: HelloData.Server): Boolean {
+    val offered = capabilities.features and FEATURE_LINK_UPGRADE != 0
+    val advertised = hello.capabilities.features and FEATURE_LINK_UPGRADE != 0
+    val accepted = hello.acceptedFeatures and FEATURE_LINK_UPGRADE != 0
+    if (accepted && (!offered || hello.major != 4 || hello.minor != 1)) {
+      throw failure(TransportErrorCode.ERROR_PROTOCOL_MISMATCH, "Contradictory upgrade acceptance")
+    }
+    return offered && advertised && accepted
   }
 
   private fun handshakeNonce(record: ByteArray): ByteArray {
@@ -180,7 +247,16 @@ class ServerHandshake(
     records: List<ByteArray>,
     offersFor: ((HelloData.Client) -> List<ByteArray>)? = null,
     listenerTicketFor: ((HelloData.Client, ByteArray) -> SessionTicketData?)? = null,
-  ): Pair<List<ByteArray>, ServerSession> {
+  ): Pair<List<ByteArray>, ServerSession> =
+    acceptRegistered(records, offersFor, listenerTicketFor, profile = null).let { it.records to it.session }
+
+  @JvmSynthetic
+  internal fun acceptRegistered(
+    records: List<ByteArray>,
+    offersFor: ((HelloData.Client) -> List<ByteArray>)?,
+    listenerTicketFor: ((HelloData.Client, ByteArray) -> SessionTicketData?)?,
+    profile: UpgradeProfile?,
+  ): ServerHandshakeFlight {
     val firstRecord = records.firstOrNull()
       ?: throw failure(TransportErrorCode.ERROR_PROTOCOL_MISMATCH, "Empty hello")
     val first = RecordCodec.parse(firstRecord, config)
@@ -223,11 +299,25 @@ class ServerHandshake(
       ?: throw failure(TransportErrorCode.ERROR_UNSUPPORTED_PROTOCOL, "No overlapping protocol minor")
     val serverNonce = randomBytes(SessionKeys.NONCE_BYTES)
     val sessionId = newSessionId()
+    val legacyAccess = profile == null || minor == 0
+    val replyCapabilities = if (profile != null) {
+      val features = capabilities.features and FEATURE_LINK_UPGRADE.inv()
+      val limit = CapabilityNegotiator.negotiate(capabilities, hello.capabilities).maxRecordBytes
+      val fragmentBody = minOf(maxFragmentBody, hello.maxRecordBytes)
+      val upgrade = if (minor == 1 && canCarryUpgrade(limit, fragmentBody)) {
+        hello.capabilities.features and FEATURE_LINK_UPGRADE
+      } else {
+        0
+      }
+      capabilities.copy(features = features or upgrade)
+    } else {
+      capabilities
+    }
     val reply = HelloData.Server(
-      config.major, minor, sessionId, serverNonce, capabilities,
+      config.major, minor, sessionId, serverNonce, replyCapabilities,
       offersFor?.invoke(hello) ?: offersForRequest(hello.requestPayload),
-      capabilities.features and hello.capabilities.features, keepaliveMillis, clock(),
-      listenerTicketFor?.invoke(hello, sessionId),
+      replyCapabilities.features and hello.capabilities.features, keepaliveMillis, clock(),
+      if (legacyAccess) listenerTicketFor?.invoke(hello, sessionId) else null,
     )
     val header = RecordCodec.Header(
       flags = RecordCodec.FLAG_ENCRYPTED or RecordCodec.FLAG_HELLO or RecordCodec.FLAG_RESPONSE,
@@ -250,11 +340,16 @@ class ServerHandshake(
         pairing.psk, first.header.keyId, clientNonce, serverNonce, sessionId, config.kdfDomain,
       ),
       clientHello = hello,
-      capabilities = CapabilityNegotiator.negotiate(capabilities, hello.capabilities),
+      capabilities = CapabilityNegotiator.negotiate(replyCapabilities, hello.capabilities),
       clientNonce = clientNonce,
       serverNonce = serverNonce,
     )
-    return replyRecords to session
+    val admission = if (profile != null && session.capabilities.features and FEATURE_LINK_UPGRADE != 0) {
+      HandshakeAdmission(profile, sessionId, session.keys, false, session.capabilities.maxRecordBytes)
+    } else {
+      null
+    }
+    return ServerHandshakeFlight(replyRecords, session, legacyAccess, admission)
   }
 
   private fun handshakeNonce(record: ByteArray): ByteArray {

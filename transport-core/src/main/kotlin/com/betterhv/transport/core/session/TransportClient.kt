@@ -2,6 +2,7 @@ package com.betterhv.transport.core.session
 
 import com.betterhv.transport.core.TransportConfig
 import com.betterhv.transport.core.TransportErrorCode
+import com.betterhv.transport.core.UpgradeProfile
 import com.betterhv.transport.core.codec.RecordCodec
 import com.betterhv.transport.core.crypto.SessionKeys
 import com.betterhv.transport.core.lan.TcpAttach
@@ -35,7 +36,18 @@ class TransportClient<F : Any>(
   private val keepaliveMillis: Long = PeerConnection.DEFAULT_KEEPALIVE_MILLIS,
   private val halfOpenMillis: Long = PeerConnection.DEFAULT_HALF_OPEN_MILLIS,
 ) {
+  private var runtime: UpgradeProfile? = null
+  private var runtimeConfig: TransportConfig? = null
+
+  @JvmSynthetic
+  internal fun installRuntime(profile: UpgradeProfile, config: TransportConfig) {
+    check(runtime == null)
+    runtime = profile
+    runtimeConfig = config
+  }
+
   suspend fun pair(link: RecordLink, code: String): PairingOutcome {
+    val config = runtimeConfig ?: this.config
     val srp = PairingInitiator(code, deviceId, deviceName, codec = codec, config = config)
     val flights = ControlFlights(link, codec, config)
     flights.sendPairing(srp.start(), response = false, messageId = 1)
@@ -57,10 +69,21 @@ class TransportClient<F : Any>(
     listenerTicket: SessionTicketData? = null,
     timeoutMillis: Long = CONTROL_TIMEOUT_MILLIS,
   ): ConnectedPeer<F> {
+    var pending: PeerConnection<F>? = null
     try {
+      val profile = runtime
+      val config = runtimeConfig ?: this.config
+      val fragmentBody = link.maxRecordBytes - RecordCodec.HELLO_HEADER_BYTES
+      val offered = capabilities.withDataPipes(enablePipes).let {
+        when {
+          profile == null -> it
+          canCarryUpgrade(it.maxRecordBytes, fragmentBody) -> it.copy(features = it.features or FEATURE_LINK_UPGRADE)
+          else -> it.copy(features = it.features and FEATURE_LINK_UPGRADE.inv())
+        }
+      }
       val engine = ClientHandshake(
-        peer.psk, deviceId, capabilities.withDataPipes(enablePipes), codec, requestPayload, listenerTicket,
-        link.maxRecordBytes - RecordCodec.HELLO_HEADER_BYTES, config = config,
+        peer.psk, deviceId, offered, codec, requestPayload, listenerTicket,
+        fragmentBody, config = config,
       )
       val flights = ControlFlights(link, codec, config)
       flights.send(engine.start())
@@ -69,15 +92,19 @@ class TransportClient<F : Any>(
           TransportErrorCode.ERROR_CONNECTION_TIMEOUT,
           "The peer did not answer the handshake",
         )
-      val established = engine.complete(reply)
+      val (established, admission) = if (profile == null) engine.complete(reply) to null
+      else engine.completeRegistered(reply, profile)
       val session = ProtocolSession(
         peer.deviceId, SessionKeys.sessionIdLong(established.sessionId), established.keys,
         established.capabilities, initiator = true, config,
       )
       val connection = routedConnection(session, scope, codec, commands, keepaliveMillis, halfOpenMillis)
+      pending = connection
+      connection.installUpgrade(admission)
       connection.attach(link, session.handshakeLinkCipher(link.maxRecordBytes))
       return ConnectedPeer(connection, established)
     } catch (error: Throwable) {
+      runCatching { pending?.close() }
       runCatching { link.close() }
       throw error
     }

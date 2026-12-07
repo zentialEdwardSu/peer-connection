@@ -31,6 +31,7 @@ internal class ControlFlights(
     while (true) {
       val record = current ?: next()
       current = null
+      rejectPreauthenticationUpgrade(record)
       if (!PairingRecords.isPairingRecord(record, config)) continue
       reassembler.add(record)?.let { return it }
     }
@@ -50,6 +51,7 @@ internal class ControlFlights(
     while (true) {
       val record = current ?: next()
       current = null
+      rejectPreauthenticationUpgrade(record)
       if (expectResponse && PairingRecords.isPairingRecord(record, config)) {
         val message = pairingReassembler.add(record) ?: continue
         val rejection = message.data as? PairingData.Result ?: throw protocolError()
@@ -74,6 +76,13 @@ internal class ControlFlights(
 
   suspend fun next(): ByteArray = link.receive()
     ?: throw TransportException(TransportErrorCode.ERROR_CONNECTION_REFUSED, "Control link closed")
+
+  private fun rejectPreauthenticationUpgrade(record: ByteArray) {
+    if (RecordCodec.hasUpgradeFlag(record)) {
+      runCatching { link.close() }
+      throw protocolError()
+    }
+  }
 
   private fun protocolError() =
     TransportException(TransportErrorCode.ERROR_PROTOCOL_MISMATCH, "Expected a handshake flight")

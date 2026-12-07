@@ -22,6 +22,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.DataInputStream
@@ -194,6 +195,14 @@ class TcpAttachListener(
     sessionActive = { id -> session(SessionKeys.sessionIdLong(id)) != null },
   )
   private val pendingHandshakes = Semaphore(MAX_PENDING_HANDSHAKES)
+  private var activationGate: (suspend (ProtocolSession) -> Boolean)? = null
+
+  @JvmSynthetic
+  internal fun installActivationGate(gate: suspend (ProtocolSession) -> Boolean) {
+    check(activationGate == null && server == null)
+    activationGate = gate
+  }
+
   private var server: ServerSocket? = null
   private var job: Job? = null
 
@@ -228,7 +237,10 @@ class TcpAttachListener(
           pendingHandshakes.release()
           throw error
         }
-        val handlerJob = launch(Dispatchers.IO) { handle(accepted) }
+        val handlerJob = launch(Dispatchers.IO) {
+          val gate = activationGate
+          if (gate == null) handle(accepted) else handleWithActivation(accepted, gate)
+        }
         handlerJob.invokeOnCompletion { pendingHandshakes.release() }
       }
     }.also { running -> running.invokeOnCompletion { runCatching { socket.close() } } }
@@ -236,47 +248,81 @@ class TcpAttachListener(
 
   private fun handle(socket: Socket) {
     try {
-      socket.soTimeout = TcpAttach.ATTACH_TIMEOUT_MILLIS
-      val preAuthInput = DataInputStream(
-        BufferedInputStream(socket.getInputStream(), UNAUTHENTICATED_BUFFER_BYTES),
-      )
-      preAuthInput.mark(config.tcpControlMagic.size)
-      if (preAuthInput.readUnsignedByte() == (config.tcpControlMagic[0].toInt() and 0xff)) {
-        val rest = ByteArray(config.tcpControlMagic.size - 1).also(preAuthInput::readFully)
-        val handler = onControl
-        if (handler == null ||
-          !rest.contentEquals(config.tcpControlMagic.copyOfRange(1, config.tcpControlMagic.size))) {
-          return socket.close()
-        }
-        TcpRecordLink.configure(socket)
-        socket.soTimeout = 0
-        val upgradedInput = DataInputStream(BufferedInputStream(preAuthInput, TcpRecordLink.BUFFER_BYTES))
-        handler(TcpRecordLink(socket, labelFor(socket), upgradedInput))
-        return
-      }
-      preAuthInput.reset()
-      val envelope = SessionTicketCodec.readEnvelope(preAuthInput)
-      val ticket = authenticator.authenticate(envelope, listenerDeviceId) ?: return socket.close()
-      val active = session(SessionKeys.sessionIdLong(ticket.sessionId)) ?: return socket.close()
-      if (active.peerDeviceId != ticket.peerDeviceId) return socket.close()
-      TcpRecordLink.configure(socket)
-      val salt = TransportCrypto.randomBytes(TcpAttach.SALT_BYTES)
-      socket.getOutputStream().apply {
-        write(salt)
-        flush()
-      }
-      socket.soTimeout = 0
-      val label = labelFor(socket)
-      val upgradedInput = DataInputStream(BufferedInputStream(preAuthInput, TcpRecordLink.BUFFER_BYTES))
-      val link = TcpRecordLink(socket, label, upgradedInput)
-      val salts = ticket.connectionNonce + salt
-      onLink(active, link, active.linkCipher(PeerConnection.LABEL_TCP, salts, link.maxRecordBytes))
+      readAttach(socket)?.let { handoff(socket, it) }
     } catch (cancelled: CancellationException) {
       runCatching { socket.close() }
       throw cancelled
     } catch (_: Throwable) {
       runCatching { socket.close() }
     }
+  }
+
+  private suspend fun handleWithActivation(socket: Socket, gate: suspend (ProtocolSession) -> Boolean) {
+    try {
+      val pending = readAttach(socket) ?: return
+      val ready = withTimeoutOrNull(TcpAttach.ATTACH_TIMEOUT_MILLIS.toLong()) { gate(pending.session) }
+      if (ready != true || session(pending.session.sessionId) !== pending.session) return socket.close()
+      handoff(socket, pending)
+    } catch (cancelled: CancellationException) {
+      runCatching { socket.close() }
+      throw cancelled
+    } catch (_: Throwable) {
+      runCatching { socket.close() }
+    }
+  }
+
+  private class PendingAttach(
+    val input: DataInputStream,
+    val session: ProtocolSession,
+    val ticket: SessionTicketData,
+  )
+
+  /** A null result means the socket was closed or handed off as a control link. */
+  private fun readAttach(socket: Socket): PendingAttach? {
+    socket.soTimeout = TcpAttach.ATTACH_TIMEOUT_MILLIS
+    val input = DataInputStream(BufferedInputStream(socket.getInputStream(), UNAUTHENTICATED_BUFFER_BYTES))
+    input.mark(config.tcpControlMagic.size)
+    if (input.readUnsignedByte() == (config.tcpControlMagic[0].toInt() and 0xff)) {
+      val rest = ByteArray(config.tcpControlMagic.size - 1).also(input::readFully)
+      val handler = onControl
+      if (handler == null || !rest.contentEquals(config.tcpControlMagic.copyOfRange(1, config.tcpControlMagic.size))) {
+        socket.close()
+      } else {
+        handler(recordLink(socket, input))
+      }
+      return null
+    }
+    input.reset()
+    val envelope = SessionTicketCodec.readEnvelope(input)
+    val ticket = authenticator.authenticate(envelope, listenerDeviceId)
+    val active = ticket?.let { session(SessionKeys.sessionIdLong(it.sessionId)) }
+    if (ticket == null || active == null || active.peerDeviceId != ticket.peerDeviceId) {
+      socket.close()
+      return null
+    }
+    return PendingAttach(input, active, ticket)
+  }
+
+  private fun handoff(socket: Socket, pending: PendingAttach) {
+    TcpRecordLink.configure(socket)
+    val salt = TransportCrypto.randomBytes(TcpAttach.SALT_BYTES)
+    socket.getOutputStream().apply {
+      write(salt)
+      flush()
+    }
+    val link = recordLink(socket, pending.input, configured = true)
+    val cipher = pending.session.linkCipher(
+      PeerConnection.LABEL_TCP, pending.ticket.connectionNonce + salt, link.maxRecordBytes,
+    )
+    onLink(pending.session, link, cipher)
+  }
+
+  private fun recordLink(socket: Socket, input: DataInputStream, configured: Boolean = false): TcpRecordLink {
+    if (!configured) TcpRecordLink.configure(socket)
+    socket.soTimeout = 0
+    val label = labelFor(socket)
+    val upgradedInput = DataInputStream(BufferedInputStream(input, TcpRecordLink.BUFFER_BYTES))
+    return TcpRecordLink(socket, label, upgradedInput)
   }
 
   @Synchronized

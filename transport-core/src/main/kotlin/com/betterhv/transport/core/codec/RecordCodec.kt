@@ -35,8 +35,10 @@ object RecordCodec {
    */
   const val FLAG_PAIRING = 1 shl 4
   const val FLAG_PIPE = 1 shl 5
+  const val FLAG_UPGRADE = 1 shl 6
+  internal const val UPGRADE_FLAGS = FLAG_ENCRYPTED or FLAG_UPGRADE
   private const val KNOWN_FLAGS =
-    FLAG_ENCRYPTED or FLAG_HELLO or FLAG_RESPONSE or FLAG_ACK_REQUESTED or FLAG_PAIRING or FLAG_PIPE
+    FLAG_ENCRYPTED or FLAG_HELLO or FLAG_RESPONSE or FLAG_ACK_REQUESTED or FLAG_PAIRING or FLAG_PIPE or FLAG_UPGRADE
 
   /** Routing fields shared by all fragments of one message. */
   data class Header(
@@ -203,6 +205,7 @@ object RecordCodec {
 
   private fun validFlags(flags: Int): Boolean {
     if (flags and KNOWN_FLAGS.inv() != 0) return false
+    if (flags and FLAG_UPGRADE != 0) return flags == UPGRADE_FLAGS
     val encrypted = flags and FLAG_ENCRYPTED != 0
     val pairing = flags and FLAG_PAIRING != 0
     if (flags and FLAG_PIPE != 0) {
@@ -211,6 +214,9 @@ object RecordCodec {
     if (encrypted == pairing) return false
     return !(pairing && flags and FLAG_HELLO != 0)
   }
+
+  internal fun hasUpgradeFlag(record: ByteArray): Boolean =
+    record.size > 3 && record[3].toInt() and FLAG_UPGRADE != 0
 
   private fun orderedFragments(records: List<ByteArray>, config: TransportConfig): List<Fragment> {
     if (records.isEmpty()) throw RecordException(TransportErrorCode.ERROR_INTERNAL, "No records")
