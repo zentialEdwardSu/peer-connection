@@ -6,6 +6,8 @@ import com.betterhv.transport.core.UpgradeProfile
 import com.betterhv.transport.core.codec.RecordCodec
 import com.betterhv.transport.core.crypto.SessionKeys
 import com.betterhv.transport.core.lan.TcpAttach
+import com.betterhv.transport.core.lan.TcpUpgradeEndpoint
+import com.betterhv.transport.core.lan.UpgradeTcpResolver
 import com.betterhv.transport.core.pairing.PairingException
 import com.betterhv.transport.core.pairing.PairingInitiator
 import com.betterhv.transport.core.pairing.PairingOutcome
@@ -38,6 +40,31 @@ class TransportClient<F : Any>(
 ) {
   private var runtime: UpgradeProfile? = null
   private var runtimeConfig: TransportConfig? = null
+  private var tcpUpgrade: ((PairingKey) -> TcpUpgradeEndpoint?)? = null
+  private var upgradeResolver: UpgradeTcpResolver? = null
+  private var revokeUpgrade: ((String) -> Unit)? = null
+
+  @JvmSynthetic
+  internal fun installTcpDriver(
+    driver: () -> TcpUpgradeDriver?,
+    clock: () -> Long,
+    wallClock: () -> Long,
+  ) {
+    check(runtime != null && tcpUpgrade == null)
+    val resolver = UpgradeTcpResolver(deviceId, codec, wallClock) { true }
+    upgradeResolver = resolver
+    tcpUpgrade = { peer ->
+      driver()?.let { current ->
+        TcpUpgradeEndpoint(resolver, current, PairingKey(peer.deviceId, peer.psk.copyOf()), clock)
+      }
+    }
+    revokeUpgrade = resolver::revoke
+  }
+
+  @JvmSynthetic
+  internal fun revokeUpgrade(peerId: String) {
+    revokeUpgrade?.invoke(peerId)
+  }
 
   @JvmSynthetic
   internal fun installRuntime(profile: UpgradeProfile, config: TransportConfig) {
@@ -100,8 +127,20 @@ class TransportClient<F : Any>(
       )
       val connection = routedConnection(session, scope, codec, commands, keepaliveMillis, halfOpenMillis)
       pending = connection
-      connection.installUpgrade(admission)
-      connection.attach(link, session.handshakeLinkCipher(link.maxRecordBytes))
+      val endpoint = tcpUpgrade?.invoke(peer)
+      if (admission != null && endpoint == null) upgradeResolver?.let(connection::registerUpgradeResolver)
+      if (connection.installUpgrade(admission, onProfileAccepted = {
+          upgradeResolver?.publishClient(connection)
+        }) && endpoint != null
+      ) connection.installTcpUpgrade(endpoint)
+      val medium = link.medium()
+      val attached = connection.attachIfOpen(
+        link, session.handshakeLinkCipher(link.maxRecordBytes), medium, medium.carrier(),
+      )
+      if (attached == null) {
+        throw ExchangeException(TransportErrorCode.ERROR_CONNECTION_REFUSED, "Session unavailable")
+      }
+      if (established.serverHello.minor == 0) upgradeResolver?.publishFallback(connection)
       return ConnectedPeer(connection, established)
     } catch (error: Throwable) {
       runCatching { pending?.close() }
@@ -126,7 +165,9 @@ class TransportClient<F : Any>(
             link.close()
             throw ExchangeException(TransportErrorCode.ERROR_CONNECTION_REFUSED, "Session closed")
           }
-          peer.connection.attach(link, cipher)
+          if (peer.connection.attachIfOpen(link, cipher) == null) {
+            throw ExchangeException(TransportErrorCode.ERROR_CONNECTION_REFUSED, "Session unavailable")
+          }
           Result.success(Unit)
         } catch (error: CancellationException) {
           throw error
@@ -156,8 +197,8 @@ class TransportClient<F : Any>(
         try {
           val (link, cipher) = dialTcp(peer.connection.session, pairingKey, endpoint, label, connectTimeoutMillis)
           if (peer.connection.isOpen && won.compareAndSet(false, true)) {
-            peer.connection.attach(link, cipher)
-            result.complete(true)
+            if (peer.connection.attachIfOpen(link, cipher) != null) result.complete(true)
+            else won.set(false)
           } else {
             link.close()
           }

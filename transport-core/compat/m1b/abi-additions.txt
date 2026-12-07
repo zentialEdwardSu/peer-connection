@@ -1,0 +1,407 @@
+class com.betterhv.transport.core.lan.TcpUpgradeEndpoint 17 java.lang.Object <>
+class com.betterhv.transport.core.lan.UpgradeTcpListener 17 java.lang.Object, java.lang.AutoCloseable <>
+class com.betterhv.transport.core.lan.UpgradeTcpResolver 17 java.lang.Object <>
+class com.betterhv.transport.core.lan.UpgradeTcpResolverKt 17 java.lang.Object <>
+class com.betterhv.transport.core.lan.UpgradeTcpSocket 17 java.lang.Object <>
+class com.betterhv.transport.core.session.CandidateExchange 17 java.lang.Object <>
+class com.betterhv.transport.core.session.LinkCarrier 16401 java.lang.Enum<com.betterhv.transport.core.session.LinkCarrier> <>
+class com.betterhv.transport.core.session.LinkMedium 16401 java.lang.Enum<com.betterhv.transport.core.session.LinkMedium> <>
+class com.betterhv.transport.core.session.LinkRoute 17 java.lang.Object <>
+class com.betterhv.transport.core.session.LinkRouteKt 17 java.lang.Object <>
+class com.betterhv.transport.core.session.LinkState 16401 java.lang.Enum<com.betterhv.transport.core.session.LinkState> <>
+class com.betterhv.transport.core.session.PhysicalBleLink 17 java.lang.Object, com.betterhv.transport.core.session.RecordLink <>
+class com.betterhv.transport.core.session.PlatformTcpDriver 17 java.lang.Object, com.betterhv.transport.core.session.TcpUpgradeDriver <>
+class com.betterhv.transport.core.session.PlatformUpgradeLease 17 java.lang.Object, java.lang.AutoCloseable <>
+class com.betterhv.transport.core.session.RemoteUpgradeEnded 17 java.lang.Exception <>
+class com.betterhv.transport.core.session.TcpUpgradeCoordinator 17 java.lang.Object <F:java.lang.Object>
+class com.betterhv.transport.core.session.TcpUpgradeCoordinatorKt 17 java.lang.Object <>
+class com.betterhv.transport.core.session.TcpUpgradeDriver 1537  <>
+class com.betterhv.transport.core.session.TcpUpgradeDriver$DefaultImpls 25 java.lang.Object <>
+class com.betterhv.transport.core.session.TcpUpgradeMode 16401 java.lang.Enum<com.betterhv.transport.core.session.TcpUpgradeMode> <>
+class com.betterhv.transport.core.session.TcpUpgradePlan 17 java.lang.Object <>
+class com.betterhv.transport.core.session.UpgradeConnectionState 16401 java.lang.Enum<com.betterhv.transport.core.session.UpgradeConnectionState> <>
+class com.betterhv.transport.core.session.UpgradeCredentials 17 java.lang.Object <>
+class com.betterhv.transport.core.session.UpgradeDialBinding 17 java.lang.Object <>
+class com.betterhv.transport.core.session.UpgradeListenBinding 17 java.lang.Object <>
+class com.betterhv.transport.core.session.UpgradeListener 16401 java.lang.Enum<com.betterhv.transport.core.session.UpgradeListener> <>
+class com.betterhv.transport.core.session.UpgradeNetworkImpact 17 java.lang.Object <>
+class com.betterhv.transport.core.spi.WirelessAttempt 17 java.lang.Object <>
+class com.betterhv.transport.core.spi.WirelessBinding 1537 java.lang.AutoCloseable <>
+class com.betterhv.transport.core.spi.WirelessBinding$DefaultImpls 25 java.lang.Object <>
+class com.betterhv.transport.core.spi.WirelessDriver 1537  <>
+class com.betterhv.transport.core.spi.WirelessDriverKt 17 java.lang.Object <>
+class com.betterhv.transport.core.spi.WirelessImpact 17 java.lang.Object <>
+ctor public com.betterhv.transport.core.lan.TcpUpgradeEndpoint(com.betterhv.transport.core.lan.UpgradeTcpResolver,com.betterhv.transport.core.session.TcpUpgradeDriver,com.betterhv.transport.core.session.PairingKey,kotlin.jvm.functions.Function0<java.lang.Long>) synthetic=false
+ctor public com.betterhv.transport.core.lan.UpgradeTcpListener(java.lang.String,com.betterhv.transport.core.wire.WireCodec<?>,com.betterhv.transport.core.session.PeerConnection<?>,com.betterhv.transport.core.session.PairingKey,com.betterhv.transport.core.session.UpgradeListenBinding,kotlin.jvm.functions.Function0<java.lang.Long>,kotlin.jvm.functions.Function0<java.lang.Boolean>) synthetic=false
+ctor public com.betterhv.transport.core.lan.UpgradeTcpResolver(java.lang.String,com.betterhv.transport.core.wire.WireCodec,kotlin.jvm.functions.Function0,kotlin.jvm.functions.Function1,int,kotlin.jvm.internal.DefaultConstructorMarker) synthetic=true
+ctor public com.betterhv.transport.core.lan.UpgradeTcpResolver(java.lang.String,com.betterhv.transport.core.wire.WireCodec<?>,kotlin.jvm.functions.Function0<java.lang.Long>,kotlin.jvm.functions.Function1<? super com.betterhv.transport.core.session.PairingKey, java.lang.Boolean>) synthetic=false
+ctor public com.betterhv.transport.core.lan.UpgradeTcpSocket(com.betterhv.transport.core.lan.TcpRecordLink,byte[]) synthetic=false
+ctor public com.betterhv.transport.core.session.CandidateExchange(com.betterhv.transport.core.session.RecordLink,com.betterhv.transport.core.session.LinkCipher,byte[],int,kotlin.jvm.functions.Function0<kotlin.Unit>) synthetic=false
+ctor public com.betterhv.transport.core.session.LinkRoute(long,long,java.lang.String,com.betterhv.transport.core.session.LinkMedium,com.betterhv.transport.core.session.LinkCarrier,java.lang.AutoCloseable) synthetic=false
+ctor public com.betterhv.transport.core.session.PhysicalBleLink(com.betterhv.transport.core.session.RecordLink) synthetic=false
+ctor public com.betterhv.transport.core.session.PlatformTcpDriver(com.betterhv.transport.core.spi.WirelessDriver) synthetic=false
+ctor public com.betterhv.transport.core.session.PlatformUpgradeLease(com.betterhv.transport.core.spi.WirelessBinding) synthetic=false
+ctor public com.betterhv.transport.core.session.RemoteUpgradeEnded(com.betterhv.transport.core.TransportErrorCode) synthetic=false
+ctor public com.betterhv.transport.core.session.TcpUpgradeCoordinator(com.betterhv.transport.core.session.PeerConnection<F>,com.betterhv.transport.core.session.UpgradeControl,com.betterhv.transport.core.lan.TcpUpgradeEndpoint) synthetic=false
+ctor public com.betterhv.transport.core.session.TcpUpgradePlan(com.betterhv.transport.core.session.TcpUpgradeMode,com.betterhv.transport.core.session.UpgradeListener,int,int,kotlin.jvm.internal.DefaultConstructorMarker) synthetic=true
+ctor public com.betterhv.transport.core.session.TcpUpgradePlan(com.betterhv.transport.core.session.TcpUpgradeMode,com.betterhv.transport.core.session.UpgradeListener,int) synthetic=false
+ctor public com.betterhv.transport.core.session.UpgradeCredentials(byte[],byte[]) synthetic=false
+ctor public com.betterhv.transport.core.session.UpgradeDialBinding(java.net.InetAddress,java.net.InetAddress,java.lang.AutoCloseable,kotlin.jvm.functions.Function0,int,int,kotlin.jvm.internal.DefaultConstructorMarker) synthetic=true
+ctor public com.betterhv.transport.core.session.UpgradeDialBinding(java.net.InetAddress,java.net.InetAddress,java.lang.AutoCloseable,kotlin.jvm.functions.Function0<? extends java.net.Socket>,int) synthetic=false
+ctor public com.betterhv.transport.core.session.UpgradeListenBinding(java.net.InetAddress,com.betterhv.transport.core.session.UpgradeCredentials,java.lang.AutoCloseable,kotlin.jvm.functions.Function0,int,kotlin.jvm.internal.DefaultConstructorMarker) synthetic=true
+ctor public com.betterhv.transport.core.session.UpgradeListenBinding(java.net.InetAddress,com.betterhv.transport.core.session.UpgradeCredentials,java.lang.AutoCloseable,kotlin.jvm.functions.Function0<? extends java.net.ServerSocket>) synthetic=false
+ctor public com.betterhv.transport.core.session.UpgradeNetworkImpact(boolean,boolean,boolean,kotlin.jvm.functions.Function0,int,kotlin.jvm.internal.DefaultConstructorMarker) synthetic=true
+ctor public com.betterhv.transport.core.session.UpgradeNetworkImpact(boolean,boolean,boolean,kotlin.jvm.functions.Function0<java.lang.Boolean>) synthetic=false
+ctor public com.betterhv.transport.core.spi.WirelessAttempt(long,java.lang.String,java.util.UUID,long,int,int,boolean,boolean,kotlin.jvm.functions.Function0<java.lang.Long>,kotlin.jvm.functions.Function0<kotlin.Unit>) synthetic=false
+ctor public com.betterhv.transport.core.spi.WirelessImpact(boolean,boolean,boolean,kotlin.jvm.functions.Function0,int,kotlin.jvm.internal.DefaultConstructorMarker) synthetic=true
+ctor public com.betterhv.transport.core.spi.WirelessImpact(boolean,boolean,boolean,kotlin.jvm.functions.Function0<java.lang.Boolean>) synthetic=false
+field public com.betterhv.transport.core.session.LinkRoute com.betterhv.transport.core.session.PeerConnection$AttachedLink.route
+field public static final com.betterhv.transport.core.session.LinkCarrier com.betterhv.transport.core.session.LinkCarrier.BLE_RECORD
+field public static final com.betterhv.transport.core.session.LinkCarrier com.betterhv.transport.core.session.LinkCarrier.OTHER_RECORD
+field public static final com.betterhv.transport.core.session.LinkCarrier com.betterhv.transport.core.session.LinkCarrier.QUIC
+field public static final com.betterhv.transport.core.session.LinkCarrier com.betterhv.transport.core.session.LinkCarrier.TCP_RECORD
+field public static final com.betterhv.transport.core.session.LinkMedium com.betterhv.transport.core.session.LinkMedium.BLE
+field public static final com.betterhv.transport.core.session.LinkMedium com.betterhv.transport.core.session.LinkMedium.LAN
+field public static final com.betterhv.transport.core.session.LinkMedium com.betterhv.transport.core.session.LinkMedium.OTHER
+field public static final com.betterhv.transport.core.session.LinkMedium com.betterhv.transport.core.session.LinkMedium.WFD
+field public static final com.betterhv.transport.core.session.LinkState com.betterhv.transport.core.session.LinkState.Attaching
+field public static final com.betterhv.transport.core.session.LinkState com.betterhv.transport.core.session.LinkState.Closed
+field public static final com.betterhv.transport.core.session.LinkState com.betterhv.transport.core.session.LinkState.Draining
+field public static final com.betterhv.transport.core.session.LinkState com.betterhv.transport.core.session.LinkState.Ready
+field public static final com.betterhv.transport.core.session.TcpUpgradeMode com.betterhv.transport.core.session.TcpUpgradeMode.AUTONOMOUS_GO
+field public static final com.betterhv.transport.core.session.TcpUpgradeMode com.betterhv.transport.core.session.TcpUpgradeMode.LAN
+field public static final com.betterhv.transport.core.session.TcpUpgradeMode com.betterhv.transport.core.session.TcpUpgradeMode.LEGACY_AP
+field public static final com.betterhv.transport.core.session.UpgradeConnectionState com.betterhv.transport.core.session.UpgradeConnectionState.Active
+field public static final com.betterhv.transport.core.session.UpgradeConnectionState com.betterhv.transport.core.session.UpgradeConnectionState.Armed
+field public static final com.betterhv.transport.core.session.UpgradeConnectionState com.betterhv.transport.core.session.UpgradeConnectionState.Closed
+field public static final com.betterhv.transport.core.session.UpgradeConnectionState com.betterhv.transport.core.session.UpgradeConnectionState.Suspended
+field public static final com.betterhv.transport.core.session.UpgradeListener com.betterhv.transport.core.session.UpgradeListener.INITIATOR
+field public static final com.betterhv.transport.core.session.UpgradeListener com.betterhv.transport.core.session.UpgradeListener.RESPONDER
+field public static final int com.betterhv.transport.core.session.TcpUpgradeCoordinator.ID_BYTES value=16
+field public static final int com.betterhv.transport.core.session.TcpUpgradeCoordinator.MAX_HISTORY value=256
+field public static final long com.betterhv.transport.core.session.TcpUpgradeCoordinator.PREPARATION_MILLIS value=30000
+field public static final long com.betterhv.transport.core.session.TcpUpgradeCoordinator.RETRY_MILLIS value=1000
+kotlin class com.betterhv.transport.core.spi.WirelessAttempt PUBLIC data=false value=false
+kotlin class com.betterhv.transport.core.spi.WirelessBinding PUBLIC data=false value=false
+kotlin class com.betterhv.transport.core.spi.WirelessDriver PUBLIC data=false value=false
+kotlin class com.betterhv.transport.core.spi.WirelessImpact PUBLIC data=false value=false
+kotlin com.betterhv.transport.core.spi.WirelessAttempt authorizeSideEffect PUBLIC <> (INSTANCE:null:com.betterhv.transport.core.spi.WirelessAttempt:false:false) : kotlin.Unit suspend=false
+kotlin com.betterhv.transport.core.spi.WirelessAttempt generation PUBLIC <> (INSTANCE:null:com.betterhv.transport.core.spi.WirelessAttempt:false:false) : kotlin.Long suspend=false
+kotlin com.betterhv.transport.core.spi.WirelessAttempt initiator PUBLIC <> (INSTANCE:null:com.betterhv.transport.core.spi.WirelessAttempt:false:false) : kotlin.Boolean suspend=false
+kotlin com.betterhv.transport.core.spi.WirelessAttempt listen PUBLIC <> (INSTANCE:null:com.betterhv.transport.core.spi.WirelessAttempt:false:false) : kotlin.Boolean suspend=false
+kotlin com.betterhv.transport.core.spi.WirelessAttempt localDriver PUBLIC <> (INSTANCE:null:com.betterhv.transport.core.spi.WirelessAttempt:false:false) : kotlin.Int suspend=false
+kotlin com.betterhv.transport.core.spi.WirelessAttempt peerDeviceId PUBLIC <> (INSTANCE:null:com.betterhv.transport.core.spi.WirelessAttempt:false:false) : kotlin.String suspend=false
+kotlin com.betterhv.transport.core.spi.WirelessAttempt remainingMillis PUBLIC <> (INSTANCE:null:com.betterhv.transport.core.spi.WirelessAttempt:false:false) : kotlin.Long suspend=false
+kotlin com.betterhv.transport.core.spi.WirelessAttempt sessionId PUBLIC <> (INSTANCE:null:com.betterhv.transport.core.spi.WirelessAttempt:false:false) : kotlin.Long suspend=false
+kotlin com.betterhv.transport.core.spi.WirelessAttempt upgradeId PUBLIC <> (INSTANCE:null:com.betterhv.transport.core.spi.WirelessAttempt:false:false) : java.util.UUID suspend=false
+kotlin com.betterhv.transport.core.spi.WirelessAttempt wireMode PUBLIC <> (INSTANCE:null:com.betterhv.transport.core.spi.WirelessAttempt:false:false) : kotlin.Int suspend=false
+kotlin com.betterhv.transport.core.spi.WirelessBinding interfaceIndex PUBLIC <> (INSTANCE:null:com.betterhv.transport.core.spi.WirelessBinding:false:false) : kotlin.Int suspend=false
+kotlin com.betterhv.transport.core.spi.WirelessBinding isLost PUBLIC <> (INSTANCE:null:com.betterhv.transport.core.spi.WirelessBinding:false:false) : kotlin.Boolean suspend=false
+kotlin com.betterhv.transport.core.spi.WirelessBinding localAddress PUBLIC <> (INSTANCE:null:com.betterhv.transport.core.spi.WirelessBinding:false:false) : java.net.InetAddress suspend=false
+kotlin com.betterhv.transport.core.spi.WirelessBinding lost PUBLIC <> (INSTANCE:null:com.betterhv.transport.core.spi.WirelessBinding:false:false) : kotlinx.coroutines.flow.Flow<kotlin.Unit> suspend=false
+kotlin com.betterhv.transport.core.spi.WirelessBinding newBoundListener PUBLIC <> (INSTANCE:null:com.betterhv.transport.core.spi.WirelessBinding:false:false) : java.net.ServerSocket suspend=false
+kotlin com.betterhv.transport.core.spi.WirelessBinding newBoundSocket PUBLIC <> (INSTANCE:null:com.betterhv.transport.core.spi.WirelessBinding:false:false) : java.net.Socket suspend=false
+kotlin com.betterhv.transport.core.spi.WirelessBinding passphrase PUBLIC <> (INSTANCE:null:com.betterhv.transport.core.spi.WirelessBinding:false:false) : kotlin.ByteArray? suspend=false
+kotlin com.betterhv.transport.core.spi.WirelessBinding ssid PUBLIC <> (INSTANCE:null:com.betterhv.transport.core.spi.WirelessBinding:false:false) : kotlin.ByteArray? suspend=false
+kotlin com.betterhv.transport.core.spi.WirelessDriver modes PUBLIC <> (INSTANCE:null:com.betterhv.transport.core.spi.WirelessDriver:false:false) : kotlin.Int suspend=false
+kotlin com.betterhv.transport.core.spi.WirelessDriver preflight PUBLIC <> (INSTANCE:null:com.betterhv.transport.core.spi.WirelessDriver:false:false, VALUE:attempt:com.betterhv.transport.core.spi.WirelessAttempt:false:false) : com.betterhv.transport.core.spi.WirelessImpact suspend=true
+kotlin com.betterhv.transport.core.spi.WirelessDriver prepare PUBLIC <> (INSTANCE:null:com.betterhv.transport.core.spi.WirelessDriver:false:false, VALUE:attempt:com.betterhv.transport.core.spi.WirelessAttempt:false:false, VALUE:remote:java.net.InetAddress?:false:false, VALUE:ssid:kotlin.ByteArray?:false:false, VALUE:passphrase:kotlin.ByteArray?:false:false) : com.betterhv.transport.core.spi.WirelessBinding suspend=true
+kotlin com.betterhv.transport.core.spi.WirelessImpact <init> PUBLIC <> (VALUE:mayInterrupt:kotlin.Boolean:false:false, VALUE:credentialsAvailableBeforeInterrupt:kotlin.Boolean:false:false, VALUE:authorized:kotlin.Boolean:false:false, VALUE:authorizationCurrent:() -> kotlin.Boolean:true:false) : com.betterhv.transport.core.spi.WirelessImpact suspend=false
+kotlin com.betterhv.transport.core.spi.WirelessImpact authorizationCurrent PUBLIC <> (INSTANCE:null:com.betterhv.transport.core.spi.WirelessImpact:false:false) : () -> kotlin.Boolean suspend=false
+kotlin com.betterhv.transport.core.spi.WirelessImpact authorized PUBLIC <> (INSTANCE:null:com.betterhv.transport.core.spi.WirelessImpact:false:false) : kotlin.Boolean suspend=false
+kotlin com.betterhv.transport.core.spi.WirelessImpact credentialsAvailableBeforeInterrupt PUBLIC <> (INSTANCE:null:com.betterhv.transport.core.spi.WirelessImpact:false:false) : kotlin.Boolean suspend=false
+kotlin com.betterhv.transport.core.spi.WirelessImpact mayInterrupt PUBLIC <> (INSTANCE:null:com.betterhv.transport.core.spi.WirelessImpact:false:false) : kotlin.Boolean suspend=false
+metadata com.betterhv.transport.core.lan.TcpUpgradeEndpoint 1 2.4.0
+metadata com.betterhv.transport.core.lan.UpgradeTcpListener 1 2.4.0
+metadata com.betterhv.transport.core.lan.UpgradeTcpResolver 1 2.4.0
+metadata com.betterhv.transport.core.lan.UpgradeTcpResolverKt 2 2.4.0
+metadata com.betterhv.transport.core.lan.UpgradeTcpSocket 1 2.4.0
+metadata com.betterhv.transport.core.session.CandidateExchange 1 2.4.0
+metadata com.betterhv.transport.core.session.LinkCarrier 1 2.4.0
+metadata com.betterhv.transport.core.session.LinkMedium 1 2.4.0
+metadata com.betterhv.transport.core.session.LinkRoute 1 2.4.0
+metadata com.betterhv.transport.core.session.LinkRouteKt 2 2.4.0
+metadata com.betterhv.transport.core.session.LinkState 1 2.4.0
+metadata com.betterhv.transport.core.session.PhysicalBleLink 1 2.4.0
+metadata com.betterhv.transport.core.session.PlatformTcpDriver 1 2.4.0
+metadata com.betterhv.transport.core.session.PlatformUpgradeLease 1 2.4.0
+metadata com.betterhv.transport.core.session.RemoteUpgradeEnded 1 2.4.0
+metadata com.betterhv.transport.core.session.TcpUpgradeCoordinator 1 2.4.0
+metadata com.betterhv.transport.core.session.TcpUpgradeCoordinatorKt 2 2.4.0
+metadata com.betterhv.transport.core.session.TcpUpgradeDriver 1 2.4.0
+metadata com.betterhv.transport.core.session.TcpUpgradeDriver$DefaultImpls 3 2.4.0
+metadata com.betterhv.transport.core.session.TcpUpgradeMode 1 2.4.0
+metadata com.betterhv.transport.core.session.TcpUpgradePlan 1 2.4.0
+metadata com.betterhv.transport.core.session.UpgradeConnectionState 1 2.4.0
+metadata com.betterhv.transport.core.session.UpgradeCredentials 1 2.4.0
+metadata com.betterhv.transport.core.session.UpgradeDialBinding 1 2.4.0
+metadata com.betterhv.transport.core.session.UpgradeListenBinding 1 2.4.0
+metadata com.betterhv.transport.core.session.UpgradeListener 1 2.4.0
+metadata com.betterhv.transport.core.session.UpgradeNetworkImpact 1 2.4.0
+metadata com.betterhv.transport.core.spi.WirelessAttempt 1 2.4.0
+metadata com.betterhv.transport.core.spi.WirelessBinding 1 2.4.0
+metadata com.betterhv.transport.core.spi.WirelessBinding$DefaultImpls 3 2.4.0
+metadata com.betterhv.transport.core.spi.WirelessDriver 1 2.4.0
+metadata com.betterhv.transport.core.spi.WirelessDriverKt 2 2.4.0
+metadata com.betterhv.transport.core.spi.WirelessImpact 1 2.4.0
+method public abstract boolean com.betterhv.transport.core.spi.WirelessBinding.isLost() default=false bridge=false synthetic=false
+method public abstract byte[] com.betterhv.transport.core.spi.WirelessBinding.getPassphrase() default=false bridge=false synthetic=false
+method public abstract byte[] com.betterhv.transport.core.spi.WirelessBinding.getSsid() default=false bridge=false synthetic=false
+method public abstract com.betterhv.transport.core.session.UpgradeNetworkImpact com.betterhv.transport.core.session.TcpUpgradeDriver.preflight(com.betterhv.transport.core.session.TcpUpgradePlan,boolean) default=false bridge=false synthetic=false
+method public abstract int com.betterhv.transport.core.session.TcpUpgradeDriver.getModes() default=false bridge=false synthetic=false
+method public abstract int com.betterhv.transport.core.spi.WirelessDriver.getModes() default=false bridge=false synthetic=false
+method public abstract java.lang.Object com.betterhv.transport.core.session.TcpUpgradeDriver.dialBinding(com.betterhv.transport.core.session.TcpUpgradePlan,byte[],com.betterhv.transport.core.session.UpgradeCredentials,kotlin.coroutines.Continuation<? super com.betterhv.transport.core.session.UpgradeDialBinding>) default=false bridge=false synthetic=false
+method public abstract java.lang.Object com.betterhv.transport.core.session.TcpUpgradeDriver.prepareListener(com.betterhv.transport.core.session.TcpUpgradePlan,kotlin.coroutines.Continuation<? super com.betterhv.transport.core.session.UpgradeListenBinding>) default=false bridge=false synthetic=false
+method public abstract java.lang.Object com.betterhv.transport.core.spi.WirelessDriver.preflight(com.betterhv.transport.core.spi.WirelessAttempt,kotlin.coroutines.Continuation<? super com.betterhv.transport.core.spi.WirelessImpact>) default=false bridge=false synthetic=false
+method public abstract java.lang.Object com.betterhv.transport.core.spi.WirelessDriver.prepare(com.betterhv.transport.core.spi.WirelessAttempt,java.net.InetAddress,byte[],byte[],kotlin.coroutines.Continuation<? super com.betterhv.transport.core.spi.WirelessBinding>) default=false bridge=false synthetic=false
+method public abstract java.net.InetAddress com.betterhv.transport.core.spi.WirelessBinding.getLocalAddress() default=false bridge=false synthetic=false
+method public abstract java.net.ServerSocket com.betterhv.transport.core.spi.WirelessBinding.newBoundListener() default=false bridge=false synthetic=false
+method public abstract java.net.Socket com.betterhv.transport.core.spi.WirelessBinding.newBoundSocket() default=false bridge=false synthetic=false
+method public abstract kotlinx.coroutines.flow.Flow<kotlin.Unit> com.betterhv.transport.core.spi.WirelessBinding.getLost() default=false bridge=false synthetic=false
+method public boolean com.betterhv.transport.core.session.LinkRoute.equals(java.lang.Object) default=false bridge=false synthetic=false
+method public boolean com.betterhv.transport.core.session.TcpUpgradePlan.equals(java.lang.Object) default=false bridge=false synthetic=false
+method public boolean com.betterhv.transport.core.session.UpgradeCredentials.equals(java.lang.Object) default=false bridge=false synthetic=false
+method public boolean com.betterhv.transport.core.session.UpgradeNetworkImpact.equals(java.lang.Object) default=false bridge=false synthetic=false
+method public com.betterhv.transport.core.session.RecordLink com.betterhv.transport.core.session.PlatformTcpDriver.candidateCarrier(com.betterhv.transport.core.session.RecordLink,byte[],byte[]) default=false bridge=true synthetic=false
+method public com.betterhv.transport.core.session.UpgradeNetworkImpact com.betterhv.transport.core.session.PlatformTcpDriver.preflight(com.betterhv.transport.core.session.TcpUpgradePlan,boolean) default=false bridge=false synthetic=false
+method public default com.betterhv.transport.core.session.RecordLink com.betterhv.transport.core.session.TcpUpgradeDriver.candidateCarrier(com.betterhv.transport.core.session.RecordLink,byte[],byte[]) default=true bridge=false synthetic=false
+method public default int com.betterhv.transport.core.spi.WirelessBinding.getInterfaceIndex() default=true bridge=false synthetic=false
+method public final boolean com.betterhv.transport.core.lan.UpgradeTcpResolver.isCurrent(com.betterhv.transport.core.session.PeerConnection<?>,com.betterhv.transport.core.session.PairingKey) default=false bridge=false synthetic=false
+method public final boolean com.betterhv.transport.core.session.PeerConnection.isLive$com_betterhv_peertransport_transport_core() default=false bridge=false synthetic=false
+method public final boolean com.betterhv.transport.core.session.PeerConnection.promoteCandidate$com_betterhv_peertransport_transport_core(com.betterhv.transport.core.session.PeerConnection<F>$AttachedLink,com.betterhv.transport.core.session.PeerConnection<F>$AttachedLink,long) default=false bridge=false synthetic=false
+method public final boolean com.betterhv.transport.core.session.PeerConnection.supportsUpgradeControl$com_betterhv_peertransport_transport_core(com.betterhv.transport.core.session.PeerConnection<F>$AttachedLink) default=false bridge=false synthetic=false
+method public final boolean com.betterhv.transport.core.session.PeerConnection$AttachedLink.hasPendingWrites$com_betterhv_peertransport_transport_core() default=false bridge=false synthetic=false
+method public final boolean com.betterhv.transport.core.session.PeerConnection$AttachedLink.tryControl$com_betterhv_peertransport_transport_core(com.betterhv.transport.core.session.OutboundItem<? extends F>) default=false bridge=false synthetic=false
+method public final boolean com.betterhv.transport.core.session.PipeMultiplexer.hasPipes(com.betterhv.transport.core.session.PeerConnection<F>$AttachedLink) default=false bridge=false synthetic=false
+method public final boolean com.betterhv.transport.core.session.PlatformUpgradeLease.isClosed() default=false bridge=false synthetic=false
+method public final boolean com.betterhv.transport.core.session.PlatformUpgradeLease.isLost() default=false bridge=false synthetic=false
+method public final boolean com.betterhv.transport.core.session.TcpUpgradeCoordinator.usesDriver(com.betterhv.transport.core.session.TcpUpgradeDriver) default=false bridge=false synthetic=false
+method public final boolean com.betterhv.transport.core.session.UpgradeListener.matches(com.betterhv.transport.core.session.ProtocolSession) default=false bridge=false synthetic=false
+method public final boolean com.betterhv.transport.core.session.UpgradeNetworkImpact.component1() default=false bridge=false synthetic=false
+method public final boolean com.betterhv.transport.core.session.UpgradeNetworkImpact.component2() default=false bridge=false synthetic=false
+method public final boolean com.betterhv.transport.core.session.UpgradeNetworkImpact.component3() default=false bridge=false synthetic=false
+method public final boolean com.betterhv.transport.core.session.UpgradeNetworkImpact.getAuthorized() default=false bridge=false synthetic=false
+method public final boolean com.betterhv.transport.core.session.UpgradeNetworkImpact.getCredentialsAvailableBeforeInterrupt() default=false bridge=false synthetic=false
+method public final boolean com.betterhv.transport.core.session.UpgradeNetworkImpact.getMayInterrupt() default=false bridge=false synthetic=false
+method public final boolean com.betterhv.transport.core.spi.WirelessAttempt.getInitiator() default=false bridge=false synthetic=false
+method public final boolean com.betterhv.transport.core.spi.WirelessAttempt.getListen() default=false bridge=false synthetic=false
+method public final boolean com.betterhv.transport.core.spi.WirelessImpact.getAuthorized() default=false bridge=false synthetic=false
+method public final boolean com.betterhv.transport.core.spi.WirelessImpact.getCredentialsAvailableBeforeInterrupt() default=false bridge=false synthetic=false
+method public final boolean com.betterhv.transport.core.spi.WirelessImpact.getMayInterrupt() default=false bridge=false synthetic=false
+method public final byte[] com.betterhv.transport.core.lan.UpgradeTcpSocket.getSalt() default=false bridge=false synthetic=false
+method public final byte[] com.betterhv.transport.core.session.UpgradeCredentials.component1() default=false bridge=false synthetic=false
+method public final byte[] com.betterhv.transport.core.session.UpgradeCredentials.component2() default=false bridge=false synthetic=false
+method public final byte[] com.betterhv.transport.core.session.UpgradeCredentials.getPassphrase() default=false bridge=false synthetic=false
+method public final byte[] com.betterhv.transport.core.session.UpgradeCredentials.getSsid() default=false bridge=false synthetic=false
+method public final com.betterhv.transport.core.lan.TcpRecordLink com.betterhv.transport.core.lan.UpgradeTcpSocket.getLink() default=false bridge=false synthetic=false
+method public final com.betterhv.transport.core.lan.UpgradeTcpListener com.betterhv.transport.core.lan.UpgradeTcpResolver.listener(com.betterhv.transport.core.session.PeerConnection<?>,com.betterhv.transport.core.session.PairingKey,com.betterhv.transport.core.session.UpgradeListenBinding,kotlin.jvm.functions.Function0<kotlin.Unit>) default=false bridge=false synthetic=false
+method public final com.betterhv.transport.core.lan.UpgradeTcpResolver com.betterhv.transport.core.lan.TcpUpgradeEndpoint.getResolver() default=false bridge=false synthetic=false
+method public final com.betterhv.transport.core.session.LinkCarrier com.betterhv.transport.core.session.LinkRoute.component5() default=false bridge=false synthetic=false
+method public final com.betterhv.transport.core.session.LinkCarrier com.betterhv.transport.core.session.LinkRoute.getCarrier() default=false bridge=false synthetic=false
+method public final com.betterhv.transport.core.session.LinkMedium com.betterhv.transport.core.session.LinkRoute.component4() default=false bridge=false synthetic=false
+method public final com.betterhv.transport.core.session.LinkMedium com.betterhv.transport.core.session.LinkRoute.getMedium() default=false bridge=false synthetic=false
+method public final com.betterhv.transport.core.session.LinkMedium com.betterhv.transport.core.session.TcpUpgradeMode.getMedium() default=false bridge=false synthetic=false
+method public final com.betterhv.transport.core.session.LinkRoute com.betterhv.transport.core.session.LinkRoute.copy(long,long,java.lang.String,com.betterhv.transport.core.session.LinkMedium,com.betterhv.transport.core.session.LinkCarrier,java.lang.AutoCloseable) default=false bridge=false synthetic=false
+method public final com.betterhv.transport.core.session.LinkRoute com.betterhv.transport.core.session.PeerConnection$AttachedLink.getRoute$com_betterhv_peertransport_transport_core() default=false bridge=false synthetic=false
+method public final com.betterhv.transport.core.session.LinkState com.betterhv.transport.core.session.PeerConnection$AttachedLink.getState$com_betterhv_peertransport_transport_core() default=false bridge=false synthetic=false
+method public final com.betterhv.transport.core.session.PairingKey com.betterhv.transport.core.lan.TcpUpgradeEndpoint.getPairing() default=false bridge=false synthetic=false
+method public final com.betterhv.transport.core.session.PeerConnection com.betterhv.transport.core.session.TransportServer.connectionForUpgrade$com_betterhv_peertransport_transport_core(java.lang.String) default=false bridge=false synthetic=true
+method public final com.betterhv.transport.core.session.TcpUpgradeCoordinator<F> com.betterhv.transport.core.session.PeerConnection.getUpgradeCoordinator$com_betterhv_peertransport_transport_core() default=false bridge=false synthetic=false
+method public final com.betterhv.transport.core.session.TcpUpgradeDriver com.betterhv.transport.core.lan.TcpUpgradeEndpoint.getDriver() default=false bridge=false synthetic=false
+method public final com.betterhv.transport.core.session.TcpUpgradeMode com.betterhv.transport.core.session.TcpUpgradePlan.component1() default=false bridge=false synthetic=false
+method public final com.betterhv.transport.core.session.TcpUpgradeMode com.betterhv.transport.core.session.TcpUpgradePlan.getMode() default=false bridge=false synthetic=false
+method public final com.betterhv.transport.core.session.TcpUpgradePlan com.betterhv.transport.core.session.TcpUpgradePlan.copy(com.betterhv.transport.core.session.TcpUpgradeMode,com.betterhv.transport.core.session.UpgradeListener,int) default=false bridge=false synthetic=false
+method public final com.betterhv.transport.core.session.UpgradeConnectionState com.betterhv.transport.core.session.PeerConnection.getUpgradeState$com_betterhv_peertransport_transport_core() default=false bridge=false synthetic=false
+method public final com.betterhv.transport.core.session.UpgradeCredentials com.betterhv.transport.core.session.UpgradeCredentials.copy(byte[],byte[]) default=false bridge=false synthetic=false
+method public final com.betterhv.transport.core.session.UpgradeCredentials com.betterhv.transport.core.session.UpgradeListenBinding.getCredentials() default=false bridge=false synthetic=false
+method public final com.betterhv.transport.core.session.UpgradeListener com.betterhv.transport.core.session.TcpUpgradePlan.component2() default=false bridge=false synthetic=false
+method public final com.betterhv.transport.core.session.UpgradeListener com.betterhv.transport.core.session.TcpUpgradePlan.getListener() default=false bridge=false synthetic=false
+method public final com.betterhv.transport.core.session.UpgradeNetworkImpact com.betterhv.transport.core.session.UpgradeNetworkImpact.copy(boolean,boolean,boolean,kotlin.jvm.functions.Function0<java.lang.Boolean>) default=false bridge=false synthetic=false
+method public final com.betterhv.transport.core.TransportErrorCode com.betterhv.transport.core.session.RemoteUpgradeEnded.getCode() default=false bridge=false synthetic=false
+method public final int com.betterhv.transport.core.lan.UpgradeTcpListener.getPort() default=false bridge=false synthetic=false
+method public final int com.betterhv.transport.core.session.PeerConnection.readyRouteCount$com_betterhv_peertransport_transport_core() default=false bridge=false synthetic=false
+method public final int com.betterhv.transport.core.session.TcpUpgradeCoordinator.getCapabilities() default=false bridge=false synthetic=false
+method public final int com.betterhv.transport.core.session.TcpUpgradeMode.getDialerBit() default=false bridge=false synthetic=false
+method public final int com.betterhv.transport.core.session.TcpUpgradeMode.getListenerBit() default=false bridge=false synthetic=false
+method public final int com.betterhv.transport.core.session.TcpUpgradeMode.getWire() default=false bridge=false synthetic=false
+method public final int com.betterhv.transport.core.session.TcpUpgradePlan.component3() default=false bridge=false synthetic=false
+method public final int com.betterhv.transport.core.session.TcpUpgradePlan.getLocalDriver() default=false bridge=false synthetic=false
+method public final int com.betterhv.transport.core.session.UpgradeDialBinding.getInterfaceIndex() default=false bridge=false synthetic=false
+method public final int com.betterhv.transport.core.session.UpgradeListener.getWire() default=false bridge=false synthetic=false
+method public final int com.betterhv.transport.core.spi.WirelessAttempt.getLocalDriver() default=false bridge=false synthetic=false
+method public final int com.betterhv.transport.core.spi.WirelessAttempt.getWireMode() default=false bridge=false synthetic=false
+method public final java.lang.AutoCloseable com.betterhv.transport.core.session.LinkRoute.component6() default=false bridge=false synthetic=false
+method public final java.lang.AutoCloseable com.betterhv.transport.core.session.LinkRoute.getInterfaceLease() default=false bridge=false synthetic=false
+method public final java.lang.AutoCloseable com.betterhv.transport.core.session.UpgradeDialBinding.getLease() default=false bridge=false synthetic=false
+method public final java.lang.AutoCloseable com.betterhv.transport.core.session.UpgradeListenBinding.getLease() default=false bridge=false synthetic=false
+method public final java.lang.Object com.betterhv.transport.core.lan.UpgradeTcpListener.accept(kotlin.jvm.functions.Function1<? super com.betterhv.transport.core.wire.SessionTicketData, java.lang.Boolean>,kotlin.coroutines.Continuation<? super com.betterhv.transport.core.lan.UpgradeTcpSocket>) default=false bridge=false synthetic=false
+method public final java.lang.Object com.betterhv.transport.core.lan.UpgradeTcpResolver.dial(com.betterhv.transport.core.session.PeerConnection<?>,com.betterhv.transport.core.session.PairingKey,com.betterhv.transport.core.session.UpgradeDialBinding,int,byte[],kotlin.jvm.functions.Function0<kotlin.Unit>,kotlin.coroutines.Continuation<? super com.betterhv.transport.core.lan.UpgradeTcpSocket>) default=false bridge=false synthetic=false
+method public final java.lang.Object com.betterhv.transport.core.session.CandidateExchange.commit(byte[],boolean,boolean,kotlin.coroutines.Continuation<? super kotlin.Pair<byte[], byte[]>>) default=false bridge=false synthetic=false
+method public final java.lang.Object com.betterhv.transport.core.session.PeerConnection$AttachedLink.enqueue$com_betterhv_peertransport_transport_core(com.betterhv.transport.core.session.OutboundItem<? extends F>,boolean,boolean,kotlin.coroutines.Continuation<? super kotlin.Unit>) default=false bridge=false synthetic=false
+method public final java.lang.Object com.betterhv.transport.core.session.PeerConnection$AttachedLink.enqueuePipe$com_betterhv_peertransport_transport_core(com.betterhv.transport.core.session.OutboundRecord,kotlinx.coroutines.CompletableDeferred<com.betterhv.transport.core.session.ExchangeException>,kotlin.coroutines.Continuation<? super kotlin.Unit>) default=false bridge=false synthetic=false
+method public final java.lang.Object com.betterhv.transport.core.session.PlatformTcpDriver.dial(com.betterhv.transport.core.spi.WirelessAttempt,byte[],com.betterhv.transport.core.session.UpgradeCredentials,kotlin.coroutines.Continuation<? super com.betterhv.transport.core.session.UpgradeDialBinding>) default=false bridge=false synthetic=false
+method public final java.lang.Object com.betterhv.transport.core.session.PlatformTcpDriver.inspect(com.betterhv.transport.core.spi.WirelessAttempt,kotlin.coroutines.Continuation<? super com.betterhv.transport.core.session.UpgradeNetworkImpact>) default=false bridge=false synthetic=false
+method public final java.lang.Object com.betterhv.transport.core.session.PlatformTcpDriver.listen(com.betterhv.transport.core.spi.WirelessAttempt,kotlin.coroutines.Continuation<? super com.betterhv.transport.core.session.UpgradeListenBinding>) default=false bridge=false synthetic=false
+method public final java.lang.Object com.betterhv.transport.core.session.TcpUpgradeCoordinator.receive(com.betterhv.transport.core.session.PeerConnection<F>$AttachedLink,byte[],kotlin.coroutines.Continuation<? super kotlin.Unit>) default=false bridge=false synthetic=false
+method public final java.lang.Object com.betterhv.transport.core.session.TcpUpgradeCoordinator.request(com.betterhv.transport.core.session.TcpUpgradePlan,com.betterhv.transport.core.session.LinkRoute,kotlin.coroutines.Continuation<? super com.betterhv.transport.core.session.LinkRoute>) default=false bridge=false synthetic=false
+method public final java.lang.Object com.betterhv.transport.core.TransportRuntime.beginWireless$com_betterhv_peertransport_transport_core(com.betterhv.transport.core.session.PeerConnection,int,boolean,int,kotlin.coroutines.Continuation) default=false bridge=false synthetic=true
+method public final java.lang.String com.betterhv.transport.core.session.LinkRoute.component3() default=false bridge=false synthetic=false
+method public final java.lang.String com.betterhv.transport.core.session.LinkRoute.getLinkLabel() default=false bridge=false synthetic=false
+method public final java.lang.String com.betterhv.transport.core.spi.WirelessAttempt.getPeerDeviceId() default=false bridge=false synthetic=false
+method public final java.net.InetAddress com.betterhv.transport.core.session.UpgradeDialBinding.getLocalAddress() default=false bridge=false synthetic=false
+method public final java.net.InetAddress com.betterhv.transport.core.session.UpgradeDialBinding.getRemoteAddress() default=false bridge=false synthetic=false
+method public final java.net.InetAddress com.betterhv.transport.core.session.UpgradeListenBinding.getAddress() default=false bridge=false synthetic=false
+method public final java.util.List<com.betterhv.transport.core.session.PeerConnection<F>$AttachedLink> com.betterhv.transport.core.session.PeerConnection.upgradeRoutes$com_betterhv_peertransport_transport_core() default=false bridge=false synthetic=false
+method public final java.util.UUID com.betterhv.transport.core.spi.WirelessAttempt.getUpgradeId() default=false bridge=false synthetic=false
+method public final kotlin.jvm.functions.Function0<java.lang.Boolean> com.betterhv.transport.core.session.UpgradeNetworkImpact.component4() default=false bridge=false synthetic=false
+method public final kotlin.jvm.functions.Function0<java.lang.Boolean> com.betterhv.transport.core.session.UpgradeNetworkImpact.getAuthorizationCurrent() default=false bridge=false synthetic=false
+method public final kotlin.jvm.functions.Function0<java.lang.Boolean> com.betterhv.transport.core.spi.WirelessImpact.getAuthorizationCurrent() default=false bridge=false synthetic=false
+method public final kotlin.jvm.functions.Function0<java.lang.Long> com.betterhv.transport.core.lan.TcpUpgradeEndpoint.getClock() default=false bridge=false synthetic=false
+method public final kotlin.jvm.functions.Function0<java.net.ServerSocket> com.betterhv.transport.core.session.UpgradeListenBinding.getNewListener() default=false bridge=false synthetic=false
+method public final kotlin.jvm.functions.Function0<java.net.Socket> com.betterhv.transport.core.session.UpgradeDialBinding.getNewSocket() default=false bridge=false synthetic=false
+method public final kotlin.jvm.functions.Function0<kotlin.Unit> com.betterhv.transport.core.session.PeerConnection.sealClose$com_betterhv_peertransport_transport_core() default=false bridge=false synthetic=false
+method public final kotlinx.coroutines.CompletableDeferred<kotlin.Unit> com.betterhv.transport.core.session.PeerConnection.queueUpgrade$com_betterhv_peertransport_transport_core(com.betterhv.transport.core.session.PeerConnection<F>$AttachedLink,byte[]) default=false bridge=false synthetic=false
+method public final kotlinx.coroutines.flow.Flow<kotlin.Unit> com.betterhv.transport.core.session.PlatformUpgradeLease.getLost() default=false bridge=false synthetic=false
+method public final kotlinx.coroutines.flow.MutableStateFlow<java.lang.Boolean> com.betterhv.transport.core.session.PlatformTcpDriver.getRevoked() default=false bridge=false synthetic=false
+method public final kotlinx.coroutines.Job com.betterhv.transport.core.session.PeerConnection.attach$com_betterhv_peertransport_transport_core(com.betterhv.transport.core.session.RecordLink,com.betterhv.transport.core.session.LinkCipher,com.betterhv.transport.core.session.LinkMedium,com.betterhv.transport.core.session.LinkCarrier) default=false bridge=false synthetic=false
+method public final kotlinx.coroutines.Job com.betterhv.transport.core.session.PeerConnection.attachIfOpen$com_betterhv_peertransport_transport_core(com.betterhv.transport.core.session.RecordLink,com.betterhv.transport.core.session.LinkCipher,com.betterhv.transport.core.session.LinkMedium,com.betterhv.transport.core.session.LinkCarrier) default=false bridge=false synthetic=false
+method public final long com.betterhv.transport.core.session.LinkRoute.component1() default=false bridge=false synthetic=false
+method public final long com.betterhv.transport.core.session.LinkRoute.component2() default=false bridge=false synthetic=false
+method public final long com.betterhv.transport.core.session.LinkRoute.getGeneration() default=false bridge=false synthetic=false
+method public final long com.betterhv.transport.core.session.LinkRoute.getInstanceId() default=false bridge=false synthetic=false
+method public final long com.betterhv.transport.core.spi.WirelessAttempt.getGeneration() default=false bridge=false synthetic=false
+method public final long com.betterhv.transport.core.spi.WirelessAttempt.getRemainingMillis() default=false bridge=false synthetic=false
+method public final long com.betterhv.transport.core.spi.WirelessAttempt.getSessionId() default=false bridge=false synthetic=false
+method public final synchronized boolean com.betterhv.transport.core.session.PeerConnection.armUpgrade$com_betterhv_peertransport_transport_core() default=false bridge=false synthetic=false
+method public final synchronized boolean com.betterhv.transport.core.session.PeerConnection.isUpgradeNonce$com_betterhv_peertransport_transport_core(byte[]) default=false bridge=false synthetic=false
+method public final synchronized boolean com.betterhv.transport.core.session.PeerConnection.registerUpgradeResolver$com_betterhv_peertransport_transport_core(com.betterhv.transport.core.lan.UpgradeTcpResolver) default=false bridge=false synthetic=false
+method public final synchronized byte[] com.betterhv.transport.core.session.UpgradeControl.start(com.betterhv.transport.core.session.LinkCipher,int) default=false bridge=false synthetic=false
+method public final synchronized com.betterhv.transport.core.session.PeerConnection<F>$AttachedLink com.betterhv.transport.core.session.PeerConnection.registerCandidate$com_betterhv_peertransport_transport_core(com.betterhv.transport.core.session.RecordLink,com.betterhv.transport.core.session.LinkCipher,long,com.betterhv.transport.core.session.LinkMedium,java.lang.AutoCloseable) default=false bridge=false synthetic=false
+method public final synchronized com.betterhv.transport.core.wire.SessionTicketData com.betterhv.transport.core.lan.TicketAuthenticator.authenticate$com_betterhv_peertransport_transport_core(byte[],java.lang.String,kotlin.jvm.functions.Function1<? super com.betterhv.transport.core.wire.SessionTicketData, java.lang.Boolean>) default=false bridge=false synthetic=false
+method public final synchronized int com.betterhv.transport.core.session.UpgradeControl.reassemblyLimit(com.betterhv.transport.core.session.LinkCipher,boolean) default=false bridge=false synthetic=false
+method public final synchronized int com.betterhv.transport.core.session.UpgradeControl.sharedLimit(com.betterhv.transport.core.session.LinkCipher) default=false bridge=false synthetic=false
+method public final synchronized java.lang.AutoCloseable com.betterhv.transport.core.TransportRuntime.installWireless$com_betterhv_peertransport_transport_core(com.betterhv.transport.core.spi.WirelessDriver) default=false bridge=false synthetic=true
+method public final synchronized kotlin.jvm.functions.Function0<kotlin.Unit> com.betterhv.transport.core.session.PeerConnection.disarmUpgrade$com_betterhv_peertransport_transport_core(long) default=false bridge=false synthetic=false
+method public final synchronized kotlin.Pair<byte[], byte[]> com.betterhv.transport.core.session.UpgradeControl.transcript() default=false bridge=false synthetic=false
+method public final synchronized long com.betterhv.transport.core.session.PeerConnection.nextUpgradeGeneration$com_betterhv_peertransport_transport_core() default=false bridge=false synthetic=false
+method public final synchronized void com.betterhv.transport.core.lan.UpgradeTcpResolver.register(com.betterhv.transport.core.session.PeerConnection<?>) default=false bridge=false synthetic=false
+method public final synchronized void com.betterhv.transport.core.lan.UpgradeTcpResolver.remove(com.betterhv.transport.core.session.PeerConnection<?>) default=false bridge=false synthetic=false
+method public final synchronized void com.betterhv.transport.core.session.PeerConnection.reserveUpgradeNonce$com_betterhv_peertransport_transport_core(byte[]) default=false bridge=false synthetic=false
+method public final synchronized void com.betterhv.transport.core.session.PeerConnection.retainUpgradeLease$com_betterhv_peertransport_transport_core(java.lang.AutoCloseable) default=false bridge=false synthetic=false
+method public final void com.betterhv.transport.core.lan.TcpAttachListener.installTicketGate$com_betterhv_peertransport_transport_core(kotlin.jvm.functions.Function1<? super com.betterhv.transport.core.wire.SessionTicketData, java.lang.Boolean>) default=false bridge=false synthetic=false
+method public final void com.betterhv.transport.core.lan.UpgradeTcpResolver.publishClient(com.betterhv.transport.core.session.PeerConnection<?>) default=false bridge=false synthetic=false
+method public final void com.betterhv.transport.core.lan.UpgradeTcpResolver.publishFallback(com.betterhv.transport.core.session.PeerConnection<?>) default=false bridge=false synthetic=false
+method public final void com.betterhv.transport.core.lan.UpgradeTcpResolver.revoke(java.lang.String) default=false bridge=false synthetic=false
+method public final void com.betterhv.transport.core.session.PeerConnection.abandonCandidate$com_betterhv_peertransport_transport_core(com.betterhv.transport.core.session.PeerConnection<F>$AttachedLink) default=false bridge=false synthetic=false
+method public final void com.betterhv.transport.core.session.PeerConnection.activatePromotedLink$com_betterhv_peertransport_transport_core(com.betterhv.transport.core.session.PeerConnection<F>$AttachedLink,com.betterhv.transport.core.session.PeerConnection<F>$AttachedLink) default=false bridge=false synthetic=false
+method public final void com.betterhv.transport.core.session.PeerConnection.drainIfIdle$com_betterhv_peertransport_transport_core(com.betterhv.transport.core.session.PeerConnection<F>$AttachedLink) default=false bridge=false synthetic=false
+method public final void com.betterhv.transport.core.session.PeerConnection.dropPlatformRoutes$com_betterhv_peertransport_transport_core() default=false bridge=false synthetic=false
+method public final void com.betterhv.transport.core.session.PeerConnection.installTcpUpgrade$com_betterhv_peertransport_transport_core(com.betterhv.transport.core.lan.TcpUpgradeEndpoint) default=false bridge=false synthetic=true
+method public final void com.betterhv.transport.core.session.PeerConnection.releaseLease$com_betterhv_peertransport_transport_core(java.lang.AutoCloseable) default=false bridge=false synthetic=false
+method public final void com.betterhv.transport.core.session.PeerConnection$AttachedLink.setRoute$com_betterhv_peertransport_transport_core(com.betterhv.transport.core.session.LinkRoute) default=false bridge=false synthetic=false
+method public final void com.betterhv.transport.core.session.PeerConnection$AttachedLink.setState$com_betterhv_peertransport_transport_core(com.betterhv.transport.core.session.LinkState) default=false bridge=false synthetic=false
+method public final void com.betterhv.transport.core.session.PlatformTcpDriver.checkRegistered() default=false bridge=false synthetic=false
+method public final void com.betterhv.transport.core.session.PlatformUpgradeLease.trackWatcher(kotlinx.coroutines.Job) default=false bridge=false synthetic=false
+method public final void com.betterhv.transport.core.session.TcpUpgradeCoordinator.checkDeadline() default=false bridge=false synthetic=false
+method public final void com.betterhv.transport.core.session.TcpUpgradeCoordinator.closed() default=false bridge=false synthetic=false
+method public final void com.betterhv.transport.core.session.TcpUpgradeCoordinator.explicitClose(java.lang.String) default=false bridge=false synthetic=false
+method public final void com.betterhv.transport.core.session.TcpUpgradeCoordinator.linkLost(com.betterhv.transport.core.session.PeerConnection<F>$AttachedLink) default=false bridge=false synthetic=false
+method public final void com.betterhv.transport.core.session.TcpUpgradeCoordinator.watchProvider() default=false bridge=false synthetic=false
+method public final void com.betterhv.transport.core.session.TransportClient.installTcpDriver$com_betterhv_peertransport_transport_core(kotlin.jvm.functions.Function0,kotlin.jvm.functions.Function0,kotlin.jvm.functions.Function0) default=false bridge=false synthetic=true
+method public final void com.betterhv.transport.core.session.TransportClient.revokeUpgrade$com_betterhv_peertransport_transport_core(java.lang.String) default=false bridge=false synthetic=true
+method public final void com.betterhv.transport.core.session.TransportServer.installTcpDriver$com_betterhv_peertransport_transport_core(kotlin.jvm.functions.Function0,kotlin.jvm.functions.Function0,kotlin.jvm.functions.Function0) default=false bridge=false synthetic=true
+method public final void com.betterhv.transport.core.session.TransportServer.revokeUpgrade$com_betterhv_peertransport_transport_core(java.lang.String) default=false bridge=false synthetic=true
+method public final void com.betterhv.transport.core.spi.WirelessAttempt.authorizeSideEffect() default=false bridge=false synthetic=false
+method public final void com.betterhv.transport.core.TransportRuntime.installTcpDriver$com_betterhv_peertransport_transport_core(com.betterhv.transport.core.session.TcpUpgradeDriver,kotlin.jvm.functions.Function0,kotlin.jvm.functions.Function0) default=false bridge=false synthetic=true
+method public int com.betterhv.transport.core.session.LinkRoute.hashCode() default=false bridge=false synthetic=false
+method public int com.betterhv.transport.core.session.PhysicalBleLink.getMaxRecordBytes() default=false bridge=false synthetic=false
+method public int com.betterhv.transport.core.session.PlatformTcpDriver.getModes() default=false bridge=false synthetic=false
+method public int com.betterhv.transport.core.session.TcpUpgradePlan.hashCode() default=false bridge=false synthetic=false
+method public int com.betterhv.transport.core.session.UpgradeCredentials.hashCode() default=false bridge=false synthetic=false
+method public int com.betterhv.transport.core.session.UpgradeNetworkImpact.hashCode() default=false bridge=false synthetic=false
+method public java.lang.Object com.betterhv.transport.core.session.PhysicalBleLink.receive(kotlin.coroutines.Continuation<? super byte[]>) default=false bridge=false synthetic=false
+method public java.lang.Object com.betterhv.transport.core.session.PhysicalBleLink.send(byte[],kotlin.coroutines.Continuation<? super kotlin.Unit>) default=false bridge=false synthetic=false
+method public java.lang.Object com.betterhv.transport.core.session.PlatformTcpDriver.dialBinding(com.betterhv.transport.core.session.TcpUpgradePlan,byte[],com.betterhv.transport.core.session.UpgradeCredentials,kotlin.coroutines.Continuation<? super com.betterhv.transport.core.session.UpgradeDialBinding>) default=false bridge=false synthetic=false
+method public java.lang.Object com.betterhv.transport.core.session.PlatformTcpDriver.prepareListener(com.betterhv.transport.core.session.TcpUpgradePlan,kotlin.coroutines.Continuation<? super com.betterhv.transport.core.session.UpgradeListenBinding>) default=false bridge=false synthetic=false
+method public java.lang.String com.betterhv.transport.core.session.LinkRoute.toString() default=false bridge=false synthetic=false
+method public java.lang.String com.betterhv.transport.core.session.PhysicalBleLink.getLabel() default=false bridge=false synthetic=false
+method public java.lang.String com.betterhv.transport.core.session.TcpUpgradePlan.toString() default=false bridge=false synthetic=false
+method public java.lang.String com.betterhv.transport.core.session.UpgradeCredentials.toString() default=false bridge=false synthetic=false
+method public java.lang.String com.betterhv.transport.core.session.UpgradeNetworkImpact.toString() default=false bridge=false synthetic=false
+method public static com.betterhv.transport.core.lan.UpgradeTcpListener com.betterhv.transport.core.lan.UpgradeTcpResolver.listener$default(com.betterhv.transport.core.lan.UpgradeTcpResolver,com.betterhv.transport.core.session.PeerConnection,com.betterhv.transport.core.session.PairingKey,com.betterhv.transport.core.session.UpgradeListenBinding,kotlin.jvm.functions.Function0,int,java.lang.Object) default=false bridge=false synthetic=true
+method public static com.betterhv.transport.core.session.LinkCarrier com.betterhv.transport.core.session.LinkCarrier.valueOf(java.lang.String) default=false bridge=false synthetic=false
+method public static com.betterhv.transport.core.session.LinkCarrier[] com.betterhv.transport.core.session.LinkCarrier.values() default=false bridge=false synthetic=false
+method public static com.betterhv.transport.core.session.LinkMedium com.betterhv.transport.core.session.LinkMedium.valueOf(java.lang.String) default=false bridge=false synthetic=false
+method public static com.betterhv.transport.core.session.LinkMedium[] com.betterhv.transport.core.session.LinkMedium.values() default=false bridge=false synthetic=false
+method public static com.betterhv.transport.core.session.LinkRoute com.betterhv.transport.core.session.LinkRoute.copy$default(com.betterhv.transport.core.session.LinkRoute,long,long,java.lang.String,com.betterhv.transport.core.session.LinkMedium,com.betterhv.transport.core.session.LinkCarrier,java.lang.AutoCloseable,int,java.lang.Object) default=false bridge=false synthetic=true
+method public static com.betterhv.transport.core.session.LinkState com.betterhv.transport.core.session.LinkState.valueOf(java.lang.String) default=false bridge=false synthetic=false
+method public static com.betterhv.transport.core.session.LinkState[] com.betterhv.transport.core.session.LinkState.values() default=false bridge=false synthetic=false
+method public static com.betterhv.transport.core.session.RecordLink com.betterhv.transport.core.session.TcpUpgradeDriver.access$candidateCarrier$jd(com.betterhv.transport.core.session.TcpUpgradeDriver,com.betterhv.transport.core.session.RecordLink,byte[],byte[]) default=false bridge=false synthetic=true
+method public static com.betterhv.transport.core.session.RecordLink com.betterhv.transport.core.session.TcpUpgradeDriver$DefaultImpls.candidateCarrier(com.betterhv.transport.core.session.TcpUpgradeDriver,com.betterhv.transport.core.session.RecordLink,byte[],byte[]) default=false bridge=false synthetic=false
+method public static com.betterhv.transport.core.session.TcpUpgradeMode com.betterhv.transport.core.session.TcpUpgradeMode.valueOf(java.lang.String) default=false bridge=false synthetic=false
+method public static com.betterhv.transport.core.session.TcpUpgradeMode[] com.betterhv.transport.core.session.TcpUpgradeMode.values() default=false bridge=false synthetic=false
+method public static com.betterhv.transport.core.session.TcpUpgradePlan com.betterhv.transport.core.session.TcpUpgradePlan.copy$default(com.betterhv.transport.core.session.TcpUpgradePlan,com.betterhv.transport.core.session.TcpUpgradeMode,com.betterhv.transport.core.session.UpgradeListener,int,int,java.lang.Object) default=false bridge=false synthetic=true
+method public static com.betterhv.transport.core.session.UpgradeConnectionState com.betterhv.transport.core.session.UpgradeConnectionState.valueOf(java.lang.String) default=false bridge=false synthetic=false
+method public static com.betterhv.transport.core.session.UpgradeConnectionState[] com.betterhv.transport.core.session.UpgradeConnectionState.values() default=false bridge=false synthetic=false
+method public static com.betterhv.transport.core.session.UpgradeCredentials com.betterhv.transport.core.session.UpgradeCredentials.copy$default(com.betterhv.transport.core.session.UpgradeCredentials,byte[],byte[],int,java.lang.Object) default=false bridge=false synthetic=true
+method public static com.betterhv.transport.core.session.UpgradeListener com.betterhv.transport.core.session.UpgradeListener.valueOf(java.lang.String) default=false bridge=false synthetic=false
+method public static com.betterhv.transport.core.session.UpgradeListener[] com.betterhv.transport.core.session.UpgradeListener.values() default=false bridge=false synthetic=false
+method public static com.betterhv.transport.core.session.UpgradeNetworkImpact com.betterhv.transport.core.session.UpgradeNetworkImpact.copy$default(com.betterhv.transport.core.session.UpgradeNetworkImpact,boolean,boolean,boolean,kotlin.jvm.functions.Function0,int,java.lang.Object) default=false bridge=false synthetic=true
+method public static final <F> com.betterhv.transport.core.session.PeerConnection<F> com.betterhv.transport.core.spi.WirelessDriverKt.wirelessPeer(com.betterhv.transport.core.session.TransportServer<F>,java.lang.String) default=false bridge=false synthetic=false
+method public static final boolean com.betterhv.transport.core.session.TcpUpgradeCoordinator.access$expired(com.betterhv.transport.core.session.TcpUpgradeCoordinator,com.betterhv.transport.core.session.TcpUpgradeCoordinator$Attempt) default=false bridge=false synthetic=true
+method public static final boolean com.betterhv.transport.core.session.TcpUpgradeCoordinatorKt.isTerminal(com.betterhv.transport.core.session.UpgradeOpcode) default=false bridge=false synthetic=false
+method public static final byte[] com.betterhv.transport.core.session.TcpUpgradeCoordinator.access$emit(com.betterhv.transport.core.session.TcpUpgradeCoordinator,com.betterhv.transport.core.session.TcpUpgradeCoordinator$Attempt,com.betterhv.transport.core.session.UpgradeMessage) default=false bridge=false synthetic=true
+method public static final byte[] com.betterhv.transport.core.session.TcpUpgradeCoordinatorKt.access$getTCP_BINDING_DOMAIN$p() default=false bridge=false synthetic=true
+method public static final byte[] com.betterhv.transport.core.session.TcpUpgradeCoordinatorKt.hash(byte[]) default=false bridge=false synthetic=false
+method public static final com.betterhv.transport.core.lan.TcpUpgradeEndpoint com.betterhv.transport.core.session.TcpUpgradeCoordinator.access$getEndpoint$p(com.betterhv.transport.core.session.TcpUpgradeCoordinator) default=false bridge=false synthetic=true
+method public static final com.betterhv.transport.core.session.LinkCarrier com.betterhv.transport.core.session.LinkRouteKt.carrier(com.betterhv.transport.core.session.LinkMedium) default=false bridge=false synthetic=false
+method public static final com.betterhv.transport.core.session.LinkMedium com.betterhv.transport.core.session.LinkRouteKt.medium(com.betterhv.transport.core.session.RecordLink) default=false bridge=false synthetic=false
+method public static final com.betterhv.transport.core.session.PeerConnection com.betterhv.transport.core.session.TcpUpgradeCoordinator.access$getConnection$p(com.betterhv.transport.core.session.TcpUpgradeCoordinator) default=false bridge=false synthetic=true
+method public static final com.betterhv.transport.core.session.PeerConnection$AttachedLink com.betterhv.transport.core.session.TcpUpgradeCoordinator.access$chooseControlRoute(com.betterhv.transport.core.session.TcpUpgradeCoordinator,com.betterhv.transport.core.session.TcpUpgradePlan,com.betterhv.transport.core.session.LinkRoute) default=false bridge=false synthetic=true
+method public static final com.betterhv.transport.core.session.PlatformTcpDriver com.betterhv.transport.core.session.TcpUpgradeCoordinator.access$getPlatform(com.betterhv.transport.core.session.TcpUpgradeCoordinator) default=false bridge=false synthetic=true
+method public static final com.betterhv.transport.core.session.RecordLink com.betterhv.transport.core.spi.WirelessDriverKt.bleControlLink(com.betterhv.transport.core.session.RecordLink) default=false bridge=false synthetic=false
+method public static final com.betterhv.transport.core.session.TcpUpgradeCoordinator$Attempt com.betterhv.transport.core.session.TcpUpgradeCoordinator.access$getActive$p(com.betterhv.transport.core.session.TcpUpgradeCoordinator) default=false bridge=false synthetic=true
+method public static final com.betterhv.transport.core.session.UpgradeControl com.betterhv.transport.core.session.TcpUpgradeCoordinator.access$getControl$p(com.betterhv.transport.core.session.TcpUpgradeCoordinator) default=false bridge=false synthetic=true
+method public static final com.betterhv.transport.core.session.UpgradeMessage com.betterhv.transport.core.session.TcpUpgradeCoordinatorKt.access$terminal(com.betterhv.transport.core.session.UpgradeOpcode,byte[],com.betterhv.transport.core.TransportErrorCode) default=false bridge=false synthetic=true
+method public static final com.betterhv.transport.core.session.UpgradeMessage com.betterhv.transport.core.session.TcpUpgradeCoordinatorKt.proof(com.betterhv.transport.core.session.UpgradeOpcode,byte[],int,byte[]) default=false bridge=false synthetic=false
+method public static final java.lang.AutoCloseable com.betterhv.transport.core.spi.WirelessDriverKt.registerWireless(com.betterhv.transport.core.TransportRuntime,com.betterhv.transport.core.spi.WirelessDriver) default=false bridge=false synthetic=false
+method public static final java.lang.Object com.betterhv.transport.core.lan.UpgradeTcpListener.access$handle(com.betterhv.transport.core.lan.UpgradeTcpListener,java.net.Socket,kotlin.jvm.functions.Function1,kotlin.coroutines.Continuation) default=false bridge=false synthetic=true
+method public static final java.lang.Object com.betterhv.transport.core.lan.UpgradeTcpResolverKt.access$upgradeIo(java.net.Socket,kotlin.jvm.functions.Function0,kotlin.coroutines.Continuation) default=false bridge=false synthetic=true
+method public static final java.lang.Object com.betterhv.transport.core.session.CandidateExchange.access$awaitCommit(com.betterhv.transport.core.session.CandidateExchange,byte[],com.betterhv.transport.core.session.UpgradeMessage,byte[],byte[],kotlin.coroutines.Continuation) default=false bridge=false synthetic=true
+method public static final java.lang.Object com.betterhv.transport.core.session.CandidateExchange.access$receive(com.betterhv.transport.core.session.CandidateExchange,kotlin.coroutines.Continuation) default=false bridge=false synthetic=true
+method public static final java.lang.Object com.betterhv.transport.core.session.CandidateExchange.access$send(com.betterhv.transport.core.session.CandidateExchange,com.betterhv.transport.core.session.UpgradeMessage,kotlin.coroutines.Continuation) default=false bridge=false synthetic=true
+method public static final java.lang.Object com.betterhv.transport.core.session.PeerConnection.access$sendDrainingReset(com.betterhv.transport.core.session.PeerConnection,com.betterhv.transport.core.session.PeerConnection$AttachedLink,int,kotlin.coroutines.Continuation) default=false bridge=false synthetic=true
+method public static final java.lang.Object com.betterhv.transport.core.session.PlatformTcpDriver.access$prepare(com.betterhv.transport.core.session.PlatformTcpDriver,com.betterhv.transport.core.spi.WirelessAttempt,java.net.InetAddress,com.betterhv.transport.core.session.UpgradeCredentials,kotlin.jvm.functions.Function1,kotlin.coroutines.Continuation) default=false bridge=false synthetic=true
+method public static final java.lang.Object com.betterhv.transport.core.session.TcpUpgradeCoordinator.access$permitted(com.betterhv.transport.core.session.TcpUpgradeCoordinator,com.betterhv.transport.core.session.TcpUpgradeCoordinator$Attempt,com.betterhv.transport.core.session.PlatformTcpDriver,boolean,kotlin.coroutines.Continuation) default=false bridge=false synthetic=true
+method public static final java.lang.Object com.betterhv.transport.core.session.TcpUpgradeCoordinator.access$runCandidate(com.betterhv.transport.core.session.TcpUpgradeCoordinator,com.betterhv.transport.core.session.TcpUpgradeCoordinator$Attempt,com.betterhv.transport.core.lan.UpgradeTcpSocket,kotlin.coroutines.Continuation) default=false bridge=false synthetic=true
+method public static final java.lang.Object com.betterhv.transport.core.spi.WirelessDriverKt.requestWireless(com.betterhv.transport.core.TransportRuntime,com.betterhv.transport.core.session.PeerConnection<?>,int,boolean,int,kotlin.coroutines.Continuation<? super kotlin.Unit>) default=false bridge=false synthetic=false
+method public static final java.lang.Void com.betterhv.transport.core.session.TcpUpgradeCoordinatorKt.failUpgrade(com.betterhv.transport.core.TransportErrorCode,java.lang.String) default=false bridge=false synthetic=false
+method public static final java.net.InetAddress com.betterhv.transport.core.lan.UpgradeTcpResolverKt.access$scopedAddress(java.net.InetAddress,int) default=false bridge=false synthetic=true
+method public static final java.net.ServerSocket com.betterhv.transport.core.lan.UpgradeTcpListener.access$getServer$p(com.betterhv.transport.core.lan.UpgradeTcpListener) default=false bridge=false synthetic=true
+method public static final java.util.List com.betterhv.transport.core.session.PeerConnection.access$readyLinks(com.betterhv.transport.core.session.PeerConnection) default=false bridge=false synthetic=true
+method public static final java.util.UUID com.betterhv.transport.core.session.TcpUpgradeCoordinatorKt.access$idKey(byte[]) default=false bridge=false synthetic=true
+method public static final void com.betterhv.transport.core.lan.UpgradeTcpResolverKt.access$checkSocketAddress(java.net.InetAddress,java.net.InetAddress) default=false bridge=false synthetic=true
+method public static final void com.betterhv.transport.core.session.PeerConnection.access$detach(com.betterhv.transport.core.session.PeerConnection,com.betterhv.transport.core.session.PeerConnection$AttachedLink,boolean) default=false bridge=false synthetic=true
+method public static final void com.betterhv.transport.core.session.PeerConnection$AttachedLink.access$endWrite(com.betterhv.transport.core.session.PeerConnection$AttachedLink) default=false bridge=false synthetic=true
+method public static final void com.betterhv.transport.core.session.PeerConnection$AttachedLink.access$undelivered(com.betterhv.transport.core.session.PeerConnection$AttachedLink,com.betterhv.transport.core.session.OutboundItem) default=false bridge=false synthetic=true
+method public static final void com.betterhv.transport.core.session.TcpUpgradeCoordinator.access$acknowledgeReady(com.betterhv.transport.core.session.TcpUpgradeCoordinator,com.betterhv.transport.core.session.TcpUpgradeCoordinator$Attempt,com.betterhv.transport.core.session.UpgradeMessage,byte[]) default=false bridge=false synthetic=true
+method public static final void com.betterhv.transport.core.session.TcpUpgradeCoordinator.access$checkDeadline(com.betterhv.transport.core.session.TcpUpgradeCoordinator,com.betterhv.transport.core.session.TcpUpgradeCoordinator$Attempt) default=false bridge=false synthetic=true
+method public static final void com.betterhv.transport.core.session.TcpUpgradeCoordinator.access$checkImpact(com.betterhv.transport.core.session.TcpUpgradeCoordinator,com.betterhv.transport.core.session.TcpUpgradePlan,boolean,com.betterhv.transport.core.session.PeerConnection$AttachedLink,boolean) default=false bridge=false synthetic=true
+method public static final void com.betterhv.transport.core.session.TcpUpgradeCoordinator.access$ensureCurrent(com.betterhv.transport.core.session.TcpUpgradeCoordinator,com.betterhv.transport.core.session.TcpUpgradeCoordinator$Attempt) default=false bridge=false synthetic=true
+method public static final void com.betterhv.transport.core.session.TcpUpgradeCoordinator.access$ownLease(com.betterhv.transport.core.session.TcpUpgradeCoordinator,com.betterhv.transport.core.session.TcpUpgradeCoordinator$Attempt,java.lang.AutoCloseable) default=false bridge=false synthetic=true
+method public static final void com.betterhv.transport.core.session.TcpUpgradeCoordinator.access$repeatFlight(com.betterhv.transport.core.session.TcpUpgradeCoordinator,com.betterhv.transport.core.session.TcpUpgradeCoordinator$Attempt,com.betterhv.transport.core.session.TcpUpgradeCoordinator$Stage,byte[]) default=false bridge=false synthetic=true
+method public static int com.betterhv.transport.core.spi.WirelessBinding.access$getInterfaceIndex$jd(com.betterhv.transport.core.spi.WirelessBinding) default=false bridge=false synthetic=true
+method public static int com.betterhv.transport.core.spi.WirelessBinding$DefaultImpls.getInterfaceIndex(com.betterhv.transport.core.spi.WirelessBinding) default=false bridge=false synthetic=false
+method public static java.lang.Object com.betterhv.transport.core.session.PeerConnection$AttachedLink.enqueue$com_betterhv_peertransport_transport_core$default(com.betterhv.transport.core.session.PeerConnection$AttachedLink,com.betterhv.transport.core.session.OutboundItem,boolean,boolean,kotlin.coroutines.Continuation,int,java.lang.Object) default=false bridge=false synthetic=true
+method public static java.lang.Object com.betterhv.transport.core.session.TcpUpgradeCoordinator.request$default(com.betterhv.transport.core.session.TcpUpgradeCoordinator,com.betterhv.transport.core.session.TcpUpgradePlan,com.betterhv.transport.core.session.LinkRoute,kotlin.coroutines.Continuation,int,java.lang.Object) default=false bridge=false synthetic=true
+method public static kotlin.enums.EnumEntries<com.betterhv.transport.core.session.LinkCarrier> com.betterhv.transport.core.session.LinkCarrier.getEntries() default=false bridge=false synthetic=false
+method public static kotlin.enums.EnumEntries<com.betterhv.transport.core.session.LinkMedium> com.betterhv.transport.core.session.LinkMedium.getEntries() default=false bridge=false synthetic=false
+method public static kotlin.enums.EnumEntries<com.betterhv.transport.core.session.LinkState> com.betterhv.transport.core.session.LinkState.getEntries() default=false bridge=false synthetic=false
+method public static kotlin.enums.EnumEntries<com.betterhv.transport.core.session.TcpUpgradeMode> com.betterhv.transport.core.session.TcpUpgradeMode.getEntries() default=false bridge=false synthetic=false
+method public static kotlin.enums.EnumEntries<com.betterhv.transport.core.session.UpgradeConnectionState> com.betterhv.transport.core.session.UpgradeConnectionState.getEntries() default=false bridge=false synthetic=false
+method public static kotlin.enums.EnumEntries<com.betterhv.transport.core.session.UpgradeListener> com.betterhv.transport.core.session.UpgradeListener.getEntries() default=false bridge=false synthetic=false
+method public static kotlinx.coroutines.Job com.betterhv.transport.core.session.PeerConnection.attachIfOpen$com_betterhv_peertransport_transport_core$default(com.betterhv.transport.core.session.PeerConnection,com.betterhv.transport.core.session.RecordLink,com.betterhv.transport.core.session.LinkCipher,com.betterhv.transport.core.session.LinkMedium,com.betterhv.transport.core.session.LinkCarrier,int,java.lang.Object) default=false bridge=false synthetic=true
+method public static void com.betterhv.transport.core.TransportRuntime.installTcpDriver$com_betterhv_peertransport_transport_core$default(com.betterhv.transport.core.TransportRuntime,com.betterhv.transport.core.session.TcpUpgradeDriver,kotlin.jvm.functions.Function0,kotlin.jvm.functions.Function0,int,java.lang.Object) default=false bridge=false synthetic=true
+method public void com.betterhv.transport.core.lan.UpgradeTcpListener.close() default=false bridge=false synthetic=false
+method public void com.betterhv.transport.core.session.PhysicalBleLink.close() default=false bridge=false synthetic=false
+method public void com.betterhv.transport.core.session.PlatformUpgradeLease.close() default=false bridge=false synthetic=false

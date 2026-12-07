@@ -14,26 +14,33 @@ internal class UpgradeControl(
   val log: (String) -> Unit = {},
 ) {
   private var started = false
+  private var localBytes: ByteArray? = null
+  private var localControlLimit = UpgradeCodecV1.MAX_BYTES
   private var remote: UpgradeMessage? = null
   private var remoteBytes: ByteArray? = null
   val capsReceived = CompletableDeferred<Unit>()
   private val proposals = UpgradeProposals(initiator)
 
   @Synchronized
-  fun start(cipher: LinkCipher): ByteArray? {
+  fun start(cipher: LinkCipher): ByteArray? = start(cipher, 0)
+
+  @Synchronized
+  fun start(cipher: LinkCipher, modes: Int): ByteArray? {
     if (started) return null
     val limit = receiveLimit(cipher)
     val caps = upgradeMessage(
       UpgradeOpcode.CAPS, ByteArray(16),
       UpgradeTag.SERVICE to profile.serviceId.encodeToByteArray(),
       UpgradeTag.CODEC to profile.codecId.encodeToByteArray(),
-      UpgradeTag.MODES to byteArrayOf(0),
-      UpgradeTag.CARRIERS to byteArrayOf(0),
-      UpgradeTag.AUTH to byteArrayOf(0),
+      UpgradeTag.MODES to byteArrayOf(modes.toByte()),
+      UpgradeTag.CARRIERS to byteArrayOf(if (modes == 0) 0 else 1),
+      UpgradeTag.AUTH to byteArrayOf(if (modes == 0) 0 else 1),
       UpgradeTag.GRACE to upgradeShort(profile.options.graceMillis.toInt()),
       UpgradeTag.MAX_CONTROL to upgradeShort(limit),
     )
     val bytes = UpgradeCodecV1.encode(caps, limit)
+    localBytes = bytes
+    localControlLimit = limit
     started = true
     return bytes
   }
@@ -41,13 +48,29 @@ internal class UpgradeControl(
   fun receiveLimit(cipher: LinkCipher): Int = minOf(UpgradeCodecV1.MAX_BYTES, cipher.maxFrameBytes, recordLimit)
 
   @Synchronized
+  fun sharedLimit(cipher: LinkCipher): Int =
+    minOf(receiveLimit(cipher), localControlLimit, remote?.number(UpgradeTag.MAX_CONTROL) ?: UpgradeCodecV1.MAX_BYTES)
+
+  @Synchronized
+  fun reassemblyLimit(cipher: LinkCipher, firstControl: Boolean): Int {
+    if (remote == null) return receiveLimit(cipher)
+    return maxOf(sharedLimit(cipher), if (firstControl) remoteBytes?.size ?: 0 else 0)
+  }
+
+  @Synchronized
   fun allowsTickets(): Boolean = remote?.let(::matchesProfile) == true
+
+  @Synchronized
+  fun transcript(): Pair<ByteArray, ByteArray>? {
+    if (!allowsTickets()) return null
+    return (localBytes ?: return null) to (remoteBytes ?: return null)
+  }
 
   @Synchronized
   fun receive(bytes: ByteArray, cipher: LinkCipher): ByteArray? {
     val limit = receiveLimit(cipher)
     val caps = remote
-    val sharedLimit = caps?.let { minOf(limit, it.number(UpgradeTag.MAX_CONTROL)) } ?: limit
+    val sharedLimit = sharedLimit(cipher)
     // A byte-identical CAPS replay still uses the initial local receive limit.
     val message = try {
       UpgradeCodecV1.readEnvelope(bytes, if (bytes.contentEquals(remoteBytes)) limit else sharedLimit)

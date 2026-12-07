@@ -21,3 +21,6 @@ dependencyResolutionManagement {
 
 rootProject.name = "peer-transport"
 include(":transport-core", ":transport-android", ":transport-windows")
+
+include(":wireless-spi-consumer")
+project(":wireless-spi-consumer").projectDir = file("transport-core/compat/m1b/consumer")

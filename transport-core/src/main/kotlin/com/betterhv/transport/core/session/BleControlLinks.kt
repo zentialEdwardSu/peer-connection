@@ -42,7 +42,7 @@ class BleControlLinks(
     )
     links[peer] = link
     try {
-      accept(link)
+      accept(PhysicalBleLink(link))
     } catch (error: Throwable) {
       link.close()
       throw error

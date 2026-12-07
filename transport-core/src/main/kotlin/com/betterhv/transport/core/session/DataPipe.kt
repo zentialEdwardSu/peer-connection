@@ -8,7 +8,6 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ClosedSendChannelException
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
@@ -77,6 +76,7 @@ internal class PipeMultiplexer<F : Any>(
       return
     }
     val pipe = synchronized(connection) { activePipes[id] }
+    if (pipe != null && pipe.link !== link) mismatch("Pipe frame on another link")
     if (pipe?.link === link) pipe.receive(frame)
   }
 
@@ -103,6 +103,7 @@ internal class PipeMultiplexer<F : Any>(
       throw RecordCodec.RecordException(TransportErrorCode.ERROR_PROTOCOL_MISMATCH, "Invalid pipe open id $id")
     }
     val rejection = when {
+      link.state == LinkState.Draining -> TransportErrorCode.ERROR_CONNECTION_REFUSED
       !hasHandler -> TransportErrorCode.ERROR_UNSUPPORTED_MODE
       activePipes.size >= maxStreams -> TransportErrorCode.ERROR_RESOURCE_EXHAUSTED
       else -> null
@@ -129,6 +130,9 @@ internal class PipeMultiplexer<F : Any>(
     val pipes = synchronized(connection) { activePipes.values.filter { it.link === link } }
     pipes.forEach { it.abort(cause) }
   }
+
+  fun hasPipes(link: PeerConnection<F>.AttachedLink): Boolean =
+    synchronized(connection) { activePipes.values.any { it.link === link } }
 
   fun closeAll(cause: ExchangeException) {
     val pipes = synchronized(connection) { activePipes.values.toList() }
@@ -281,10 +285,7 @@ internal class PipeMultiplexer<F : Any>(
 
     private suspend fun sendData(frame: PipeFrame) {
       try {
-        select<Unit> {
-          failure.onAwait { throw it }
-          link.outbound.onSend(pipeRecord(id, frame)) {}
-        }
+        link.enqueuePipe(pipeRecord(id, frame), failure)
       } catch (error: ClosedSendChannelException) {
         throw ExchangeException(TransportErrorCode.ERROR_CONNECTION_REFUSED, "Link $linkLabel closed", error)
       }
@@ -331,6 +332,7 @@ internal class PipeMultiplexer<F : Any>(
 
     private fun release() {
       synchronized(connection) { activePipes.remove(id, this) }
+      connection.drainIfIdle(link)
     }
   }
 

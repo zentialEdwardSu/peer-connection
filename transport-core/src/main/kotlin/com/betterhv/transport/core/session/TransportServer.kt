@@ -8,6 +8,8 @@ import com.betterhv.transport.core.codec.RecordCodec
 import com.betterhv.transport.core.crypto.SessionKeys
 import com.betterhv.transport.core.lan.LanAnnouncer
 import com.betterhv.transport.core.lan.TcpAttachListener
+import com.betterhv.transport.core.lan.TcpUpgradeEndpoint
+import com.betterhv.transport.core.lan.UpgradeTcpResolver
 import com.betterhv.transport.core.pairing.PairingException
 import com.betterhv.transport.core.pairing.PairingRecords
 import com.betterhv.transport.core.wire.PairingData
@@ -47,12 +49,43 @@ class TransportServer<F : Any>(
   private val halfOpenMillis: Long = PeerConnection.DEFAULT_HALF_OPEN_MILLIS,
 ) : AutoCloseable {
   private var runtime: UpgradeProfile? = null
+  private var tcpUpgrade: ((PairingKey) -> TcpUpgradeEndpoint?)? = null
+  private var revokeUpgrade: ((String) -> Unit)? = null
+
+  @JvmSynthetic
+  internal fun installTcpDriver(
+    driver: () -> TcpUpgradeDriver?,
+    clock: () -> Long,
+    wallClock: () -> Long,
+  ) {
+    check(runtime != null && tcpUpgrade == null)
+    val resolver = UpgradeTcpResolver(host.deviceId, codec, wallClock) { pairing ->
+      host.pairings().resolve(SessionKeys.keyId(pairing.psk, config.kdfDomain)) == pairing
+    }
+    tcpUpgrade = { peer ->
+      driver()?.let { current ->
+        TcpUpgradeEndpoint(resolver, current, PairingKey(peer.deviceId, peer.psk.copyOf()), clock)
+      }
+    }
+    revokeUpgrade = resolver::revoke
+  }
+
+  @JvmSynthetic
+  internal fun revokeUpgrade(peerId: String) {
+    revokeUpgrade?.invoke(peerId)
+  }
+
+  @JvmSynthetic
+  internal fun connectionForUpgrade(peerId: String): PeerConnection<F>? = connections[peerId]
 
   @JvmSynthetic
   internal fun installRuntime(profile: UpgradeProfile) {
     check(runtime == null)
     runtime = profile
     listener.installActivationGate(::awaitTicketActivation)
+    listener.installTicketGate { ticket ->
+      sessions[SessionKeys.sessionIdLong(ticket.sessionId)]?.connection?.isUpgradeNonce(ticket.connectionNonce) == false
+    }
   }
 
   private val scope = CoroutineScope(parentScope.coroutineContext + SupervisorJob(parentScope.coroutineContext[Job]))
@@ -130,8 +163,11 @@ class TransportServer<F : Any>(
         } else {
           keepaliveMillis.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
         }
+        val pairings = host.pairings()
+        var pairing: PairingKey? = null
         val engine = ServerHandshake(
-          host.pairings(), host.capabilities().withDataPipes(enablePipes), codec,
+          PairingKeyStore { id -> pairings.resolve(id).also { pairing = it } },
+          host.capabilities().withDataPipes(enablePipes), codec,
           replayGuard = replayGuard, maxFragmentBody = ProtocolSession.fragmentBody(link.maxRecordBytes),
           keepaliveMillis = advertisedKeepalive, clock = clock, config = config,
         )
@@ -147,7 +183,7 @@ class TransportServer<F : Any>(
         val prepared = prepareSession(flight)
         try {
           flights.send(flight.records)
-          activateSession(link, prepared)
+          activateSession(link, prepared, pairing)
         } catch (error: Throwable) {
           abortPrepared(prepared)
           throw error
@@ -200,7 +236,8 @@ class TransportServer<F : Any>(
     var order = 0L
 
     fun canResolveTicket(): Boolean =
-      connection.isOpen && (legacyAccess || admission != null && initialAttached && connection.allowsTickets())
+      connection.isLive() && connection.upgradeState != UpgradeConnectionState.Suspended &&
+        (legacyAccess || admission != null && initialAttached && connection.allowsTickets())
   }
 
   private class DeviceActivation(var live: Int = 0, var published: Long = 0)
@@ -223,6 +260,10 @@ class TransportServer<F : Any>(
       throw HandshakeException(TransportErrorCode.ERROR_INTERNAL, "Session id already in use")
     }
     deviceActivations.getOrPut(deviceId) { DeviceActivation() }.live++
+    if (!connection.isLive()) {
+      removeSession(session, connection)
+      throw HandshakeException(TransportErrorCode.ERROR_CONNECTION_REFUSED, "Session unavailable")
+    }
     return prepared
   }
 
@@ -251,33 +292,45 @@ class TransportServer<F : Any>(
     }
   }
 
-  @Synchronized
-  private fun activateSession(link: RecordLink, prepared: PreparedSession<F>) {
-    check(scope.coroutineContext[Job]?.isActive == true && prepared.connection.isOpen)
-    prepared.order = Math.incrementExact(activationOrder).also { activationOrder = it }
+  private fun activateSession(link: RecordLink, prepared: PreparedSession<F>, pairing: PairingKey?) {
+    check(prepared.connection.isLive())
+    synchronized(this) {
+      prepared.order = Math.incrementExact(activationOrder).also { activationOrder = it }
+    }
     val cipher = prepared.session.handshakeLinkCipher(link.maxRecordBytes)
-    prepared.connection.installUpgrade(prepared.admission, log = host::log) { publishSession(prepared) }
-    prepared.connection.attach(link, cipher)
+    val installed = prepared.connection.installUpgrade(prepared.admission, log = host::log) {
+      publishSession(prepared)
+    }
+    if (installed && pairing != null) tcpUpgrade?.invoke(pairing)?.let { prepared.connection.installTcpUpgrade(it) }
+    val medium = link.medium()
+    check(prepared.connection.attachIfOpen(link, cipher, medium, medium.carrier()) != null)
     prepared.initialAttached = true
     if (prepared.legacyAccess) publishSession(prepared)
     prepared.activated.complete(prepared.connection.isOpen)
     controls.remove(link)
   }
 
-  @Synchronized
   private fun publishSession(prepared: PreparedSession<F>) {
-    if (sessions[prepared.session.sessionId] !== prepared || !prepared.connection.isOpen) return
-    val device = deviceActivations.getValue(prepared.deviceId)
-    if (prepared.order < device.published) {
-      prepared.connection.close()
-      return
+    val (published, finishClose) = synchronized(this) {
+      if (sessions[prepared.session.sessionId] !== prepared || !prepared.connection.isLive()) return
+      val device = deviceActivations.getValue(prepared.deviceId)
+      if (prepared.order < device.published) {
+        false to prepared.connection.sealClose()
+      } else {
+        val finish = connections[prepared.deviceId]?.sealClose()
+        device.published = prepared.order
+        connections[prepared.deviceId] = prepared.connection
+        true to finish
+      }
     }
-    device.published = prepared.order
-    connections.put(prepared.deviceId, prepared.connection)?.close()
+    finishClose?.invoke()
+    if (!published) return
     prepared.connection.scope.launch {
       prepared.connection.links.collect { links ->
-        // Runtime sessions report terminal removal in removeSession, even if the observer sees the empty link set.
-        if (runtime != null && links.isEmpty()) return@collect
+        if (runtime != null && links.isEmpty()) {
+          if (prepared.connection.upgradeState == UpgradeConnectionState.Suspended) publishConnected()
+          return@collect
+        }
         publishConnected()
         if (connections[prepared.deviceId] === prepared.connection) {
           host.onSessionChanged(prepared.deviceId, links)

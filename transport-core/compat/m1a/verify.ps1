@@ -2,7 +2,9 @@ param(
   [Parameter(Mandatory = $true)][string]$BaselineJar,
   [Parameter(Mandatory = $true)][string]$CandidateJar,
   [Parameter(Mandatory = $true)][string]$OutputDirectory,
-  [string]$FrozenFixture
+  [string]$FrozenFixture,
+  [string]$CheckpointJar,
+  [string]$AdditionalAbi
 )
 
 $ErrorActionPreference = 'Stop'
@@ -61,10 +63,26 @@ $new = Run-Fixture $CandidateJar $frozen AbiSurfaceKt 'abi-candidate.txt' @($Can
 $diff = Compare-Object -CaseSensitive ($old | Sort-Object -CaseSensitive) ($new | Sort-Object -CaseSensitive)
 $removed = @($diff | Where-Object SideIndicator -eq '<=' | Select-Object -ExpandProperty InputObject)
 $added = @($diff | Where-Object SideIndicator -eq '=>' | Select-Object -ExpandProperty InputObject)
-$removed | Set-Content -LiteralPath (Join-Path $output 'abi-removed.txt') -Encoding UTF8
-$added | Set-Content -LiteralPath (Join-Path $output 'abi-added.txt') -Encoding UTF8
+[System.IO.File]::WriteAllLines((Join-Path $output 'abi-removed.txt'), [string[]]$removed)
+[System.IO.File]::WriteAllLines((Join-Path $output 'abi-added.txt'), [string[]]$added)
 if ($removed.Count -gt 0) { $removed; throw "A6 missing or changed ABI entries: $($removed.Count)" }
 $allowed = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'abi-additions.txt')
+if ($CheckpointJar -or $AdditionalAbi) {
+  if (!$CheckpointJar -or !$AdditionalAbi) { throw 'Checkpoint verification needs both inputs' }
+  $checkpoint = (Resolve-Path -LiteralPath $CheckpointJar).Path
+  $checkpointSurface = Run-Fixture $checkpoint $frozen AbiSurfaceKt 'abi-checkpoint.txt' @($checkpoint)
+  $orderedCheckpoint = $checkpointSurface | Sort-Object -CaseSensitive
+  $checkpointDiff = Compare-Object -CaseSensitive $orderedCheckpoint ($new | Sort-Object -CaseSensitive)
+  $checkpointRemoved = @($checkpointDiff | Where-Object SideIndicator -eq '<=')
+  if ($checkpointRemoved.Count) { $checkpointRemoved; throw 'Checkpoint ABI entries changed' }
+  $checkpointAdded = @($checkpointDiff | Where-Object SideIndicator -eq '=>' | Select-Object -ExpandProperty InputObject)
+  $extra = @(Get-Content -LiteralPath $AdditionalAbi)
+  if (Compare-Object -CaseSensitive ($extra | Sort-Object -CaseSensitive) ($checkpointAdded | Sort-Object -CaseSensitive)) {
+    throw 'Checkpoint ABI additions differ from the exact signature allowlist'
+  }
+  $allowed = @($allowed) + $extra
+  "Checkpoint ABI PASS entries=$($checkpointSurface.Count), removed=0, added=$($checkpointAdded.Count)"
+}
 $unexpected = Compare-Object -CaseSensitive ($allowed | Sort-Object -CaseSensitive) ($added | Sort-Object -CaseSensitive)
 if ($unexpected) { $unexpected; throw 'A6 ABI additions differ from the exact signature allowlist' }
 $javaSurface = @{ Javac = $javac; Classpath = "$CandidateJar;$dependencies"; Directory = Join-Path $output 'java-surface' }

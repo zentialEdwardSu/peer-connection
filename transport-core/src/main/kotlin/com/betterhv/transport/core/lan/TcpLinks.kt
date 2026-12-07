@@ -195,12 +195,18 @@ class TcpAttachListener(
     sessionActive = { id -> session(SessionKeys.sessionIdLong(id)) != null },
   )
   private val pendingHandshakes = Semaphore(MAX_PENDING_HANDSHAKES)
+  private var ticketGate: (SessionTicketData) -> Boolean = { true }
   private var activationGate: (suspend (ProtocolSession) -> Boolean)? = null
 
   @JvmSynthetic
   internal fun installActivationGate(gate: suspend (ProtocolSession) -> Boolean) {
     check(activationGate == null && server == null)
     activationGate = gate
+  }
+
+  internal fun installTicketGate(gate: (SessionTicketData) -> Boolean) {
+    check(server == null)
+    ticketGate = gate
   }
 
   private var server: ServerSocket? = null
@@ -261,7 +267,9 @@ class TcpAttachListener(
     try {
       val pending = readAttach(socket) ?: return
       val ready = withTimeoutOrNull(TcpAttach.ATTACH_TIMEOUT_MILLIS.toLong()) { gate(pending.session) }
-      if (ready != true || session(pending.session.sessionId) !== pending.session) return socket.close()
+      if (ready != true || session(pending.session.sessionId) !== pending.session || !ticketGate(pending.ticket)) {
+        return socket.close()
+      }
       handoff(socket, pending)
     } catch (cancelled: CancellationException) {
       runCatching { socket.close() }
@@ -294,7 +302,9 @@ class TcpAttachListener(
     }
     input.reset()
     val envelope = SessionTicketCodec.readEnvelope(input)
-    val ticket = authenticator.authenticate(envelope, listenerDeviceId)
+    val ticket = authenticator.authenticate(envelope, listenerDeviceId) {
+      it.listenerPort == socket.localPort && ticketGate(it)
+    }
     val active = ticket?.let { session(SessionKeys.sessionIdLong(it.sessionId)) }
     if (ticket == null || active == null || active.peerDeviceId != ticket.peerDeviceId) {
       socket.close()

@@ -31,7 +31,15 @@ class TicketAuthenticator(
   }
 
   @Synchronized
-  fun authenticate(envelope: ByteArray, listenerDeviceId: String): SessionTicketData? {
+  fun authenticate(envelope: ByteArray, listenerDeviceId: String): SessionTicketData? =
+    authenticate(envelope, listenerDeviceId) { true }
+
+  @Synchronized
+  internal fun authenticate(
+    envelope: ByteArray,
+    listenerDeviceId: String,
+    claim: (SessionTicketData) -> Boolean,
+  ): SessionTicketData? {
     val keyId = SessionTicketCodec.keyId(envelope) ?: return null
     val pairing = pairings.resolve(keyId) ?: return null
     val ticket = runCatching { SessionTicketCodec.open(pairing.psk, envelope, codec, config) }.getOrNull()
@@ -43,7 +51,8 @@ class TicketAuthenticator(
     val nonce = ticket.connectionNonce
     if (nonce.size != NONCE_BYTES) return null
     val key = nonce.joinToString("") { "%02x".format(it) }
-    if (usedNonces.put(key, clock()) != null) return null
+    if (usedNonces[key] != null || !claim(ticket)) return null
+    usedNonces[key] = clock()
     return ticket
   }
 
