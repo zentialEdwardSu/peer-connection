@@ -50,28 +50,13 @@ class DefaultBinaryEndToEndTest {
     override fun encode(value: String) = BinaryFrame(tag, value.encodeToByteArray())
     override fun decode(frame: BinaryFrame): String = frame.payload.decodeToString()
   }
-  private val streamFrames = object : StreamFrameAdapter<BinaryFrame> {
-    override fun dataFrame(offset: Long, bytes: ByteArray): BinaryFrame =
-      BinaryFrame(201, ByteBuffer.allocate(8 + bytes.size).putLong(offset).put(bytes).array())
-
-    override fun completeFrame(totalBytes: Long, sha256: ByteArray): BinaryFrame = BinaryFrame(202, sha256)
-
-    override fun extractData(frame: BinaryFrame): StreamChunk? =
-      if (frame.tag == 201) {
-        StreamChunk(ByteBuffer.wrap(frame.payload).long, frame.payload.copyOfRange(8, frame.payload.size))
-      } else {
-        null
-      }
-
-    override fun isComplete(frame: BinaryFrame): Boolean = frame.tag == 202
-  }
   private val download = object : Command<BinaryFrame, Unit, ByteArray> {
     override val openingTag = 200
 
     override suspend fun call(exchange: Exchange<BinaryFrame>, request: Unit): ByteArray {
       exchange.send(BinaryFrame(openingTag))
       val sink = MemoryByteSink(bytes.size)
-      exchange.receiveStream(sink, streamFrames, source.length, source.sha256)
+      exchange.receiveStream(sink, binaryStreamFrames, source.length, source.sha256)
       return sink.bytes
     }
 
@@ -81,7 +66,7 @@ class DefaultBinaryEndToEndTest {
       handler: suspend (Unit) -> ByteArray,
     ) {
       handler(Unit)
-      exchange.sendStream(source, streamFrames)
+      exchange.sendStream(source, binaryStreamFrames)
     }
   }
 
@@ -247,4 +232,20 @@ class DefaultBinaryEndToEndTest {
   @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
   private fun CompletableDeferred<PairingOutcome>.getCompletedSafely(): PairingOutcome? =
     if (isCompleted) getCompleted() else null
+}
+
+internal val binaryStreamFrames = object : StreamFrameAdapter<BinaryFrame> {
+  override fun dataFrame(offset: Long, bytes: ByteArray): BinaryFrame =
+    BinaryFrame(201, ByteBuffer.allocate(8 + bytes.size).putLong(offset).put(bytes).array())
+
+  override fun completeFrame(totalBytes: Long, sha256: ByteArray): BinaryFrame = BinaryFrame(202, sha256)
+
+  override fun extractData(frame: BinaryFrame): StreamChunk? =
+    if (frame.tag == 201) {
+      StreamChunk(ByteBuffer.wrap(frame.payload).long, frame.payload.copyOfRange(8, frame.payload.size))
+    } else {
+      null
+    }
+
+  override fun isComplete(frame: BinaryFrame): Boolean = frame.tag == 202
 }

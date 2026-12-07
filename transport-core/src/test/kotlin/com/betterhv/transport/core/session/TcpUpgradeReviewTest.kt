@@ -332,6 +332,8 @@ class TcpUpgradeReviewTest {
         val actual = withTimeout(5000) { result.await() }
         if (offset < 0) {
           assertTrue(actual.isSuccess)
+          // The proposer can consume the ACK before the responder publishes its route.
+          awaitUpgrade { peers.server.upgradeRoutes().singleOrNull()?.route?.generation == 1L }
           mono.set(60_000)
           peers.client.tcpUpgrade().checkDeadline()
           assertEquals(1, ping(peers.client))

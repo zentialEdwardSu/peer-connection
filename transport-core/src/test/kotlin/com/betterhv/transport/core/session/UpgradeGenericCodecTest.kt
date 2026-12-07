@@ -5,6 +5,8 @@ import com.betterhv.transport.core.TransportErrorCode
 import com.betterhv.transport.core.TransportRuntime
 import com.betterhv.transport.core.codec.RecordCodec
 import com.betterhv.transport.core.crypto.SessionKeys
+import com.betterhv.transport.core.spi.DEFAULT_QUIC_ALPN
+import com.betterhv.transport.core.spi.QuicTlsResult
 import com.betterhv.transport.core.wire.DefaultBinaryWireCodec
 import com.betterhv.transport.core.wire.DiscoveryData
 import com.betterhv.transport.core.wire.HelloData
@@ -38,11 +40,20 @@ class UpgradeGenericCodecTest {
     second.await()
   }
 
+  @Test
+  fun sameContractsThroughRuntimeFactoriesWithNativeStreamLayout() = runBlocking {
+    val first = async { exercise(NumberCodec(), 7, "s1", "number", quic = true) }
+    val second = async { exercise(TextCodec(), "温度", "s2", "text", quic = true) }
+    first.await()
+    second.await()
+  }
+
   private suspend fun <F : Any, V : Any> CoroutineScope.exercise(
     codec: TestCodec<F, V>,
     value: V,
     service: String,
     encoding: String,
+    quic: Boolean = false,
   ) {
     val registry = CommandRegistry<F>()
     val request = codec.baseTag + 1
@@ -99,6 +110,19 @@ class UpgradeGenericCodecTest {
           assertArrayEquals(byteArrayOf(9, 8), pipe.read())
           assertNull(pipe.read())
         }
+        if (quic) {
+          val other = checkNotNull(server.connectionForUpgrade("reader"))
+          attachFake(peer.connection, other, service, encoding)
+          withTimeout(3000) { server.connected.first { it["reader"]?.size == 3 } }
+          assertEquals(value, peer.call(command, value))
+          peer.openPipe("echo").use { pipe ->
+            assertEquals("quic", pipe.linkLabel)
+            pipe.write(byteArrayOf(9, 8))
+            pipe.closeWrite()
+            assertArrayEquals(byteArrayOf(9, 8), pipe.read())
+            assertNull(pipe.read())
+          }
+        }
         for ((otherService, otherEncoding) in listOf("bad" to encoding, service to "bad")) {
           val mismatched = TransportRuntime(config, otherService, otherEncoding)
           val wrong = mismatched.newClient(this, codec, "reader", "Reader", enablePipes = true)
@@ -109,12 +133,39 @@ class UpgradeGenericCodecTest {
             assertEquals(false, rejected.connection.allowsTickets())
             assertTrue(wrong.attachTcp(rejected, pairing, listOf(endpoint)).single().isFailure)
             assertEquals(value, rejected.call(command, value))
-            assertEquals(2, server.connected.value["reader"]?.size)
+            assertEquals(if (quic) 3 else 2, server.connected.value["reader"]?.size)
           }
           assertEquals(value, peer.call(command, value))
         }
       }
     }
+  }
+
+  private suspend fun <F : Any> CoroutineScope.attachFake(
+    client: PeerConnection<F>,
+    server: PeerConnection<F>,
+    service: String,
+    codec: String,
+  ) {
+    val clientPin = ByteArray(32) { 8 }
+    val serverPin = ByteArray(32) { 9 }
+    val flights = fakeQuicFlights(false, ByteArray(16) { 44 }, clientPin, serverPin, service, codec)
+    fun create(peer: PeerConnection<F>, serverSide: Boolean): Pair<FakeMultiplexedLink, QuicAuthorization> {
+      val generation = peer.nextUpgradeGeneration()
+      check(peer.armUpgrade())
+      val route = peer.nextQuicRoute(generation, "quic", LinkMedium.LAN, null)
+      val transcript = QuicAttachTranscript.freeze(peer.session, DEFAULT_QUIC_ALPN, flights)
+      val result = QuicTlsResult(DEFAULT_QUIC_ALPN, if (serverSide) clientPin else serverPin, true, false, false)
+      val link = FakeMultiplexedLink(route, !serverSide, result)
+      return link to QuicAuthorization(transcript, generation, !serverSide, !serverSide) { 3000 }
+    }
+    val (left, leftGrant) = create(client, false)
+    val (right, rightGrant) = create(server, true)
+    left.peer = right
+    right.peer = left
+    val attach = async { client.attachQuic(left, leftGrant) }
+    server.attachQuic(right, rightGrant)
+    attach.await()
   }
 }
 

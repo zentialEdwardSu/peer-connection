@@ -7,7 +7,9 @@ import com.betterhv.transport.core.session.TcpUpgradeMode
 import com.betterhv.transport.core.session.TcpUpgradePlan
 import com.betterhv.transport.core.session.UpgradeListener
 import com.betterhv.transport.core.session.failUpgrade
+import com.betterhv.transport.core.spi.QuicEngineProvider
 import com.betterhv.transport.core.spi.WirelessDriver
+import com.betterhv.transport.core.spi.validQuicAlpn
 import com.betterhv.transport.core.session.TransportClient
 import com.betterhv.transport.core.session.TransportHost
 import com.betterhv.transport.core.session.TransportServer
@@ -34,6 +36,25 @@ class TransportRuntime(
   )
   private val profile = UpgradeProfile.create(serviceId, codecId, options)
   @Volatile private var tcpDriver: TcpUpgradeDriver? = null
+
+  private var quicRegistration: Pair<QuicEngineProvider, String>? = null
+
+  @Synchronized
+  @JvmSynthetic
+  internal fun installQuic(provider: QuicEngineProvider, alpn: String): AutoCloseable {
+    require(validQuicAlpn(alpn)) { "Invalid QUIC ALPN" }
+    if (quicRegistration != null) failUpgrade(TransportErrorCode.ERROR_BUSY, "QUIC provider already registered")
+    val registration = provider to alpn
+    quicRegistration = registration
+    return AutoCloseable {
+      synchronized(this) {
+        if (quicRegistration === registration) quicRegistration = null
+      }
+    }
+  }
+
+  @Synchronized
+  internal fun quicProvider(): Pair<QuicEngineProvider, String>? = quicRegistration
 
   @Synchronized
   @JvmSynthetic

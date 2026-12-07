@@ -1,5 +1,6 @@
 package com.betterhv.transport.core.session
 
+import com.betterhv.transport.core.TransportCrypto
 import com.betterhv.transport.core.TransportErrorCode
 import com.betterhv.transport.core.codec.RecordCodec
 import com.betterhv.transport.core.lan.TcpUpgradeEndpoint
@@ -15,6 +16,8 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ClosedSendChannelException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -46,29 +49,49 @@ fun interface ExchangeResponder<F : Any> {
  * exchange is bound to the link it was opened on; if that link closes the exchange fails and the
  * caller retries on another link, which keeps every exchange strictly ordered.
  */
-class Exchange<F : Any> internal constructor(
+class Exchange<F : Any> private constructor(
   val id: Int,
   private val owner: PeerConnection<F>,
-  internal val link: PeerConnection<F>.AttachedLink,
+  internal val recordLink: PeerConnection<F>.AttachedLink?,
+  private val quic: QuicExchange<F>?,
 ) : AutoCloseable {
-  private val inbound = Channel<F>(INBOUND_CAPACITY)
+  internal constructor(id: Int, owner: PeerConnection<F>, link: PeerConnection<F>.AttachedLink) :
+    this(id, owner, link, null)
 
-  val linkLabel: String get() = link.link.label
+  internal constructor(id: Int, owner: PeerConnection<F>, quic: QuicExchange<F>) :
+    this(id, owner, null, quic)
+
+  internal val link: PeerConnection<F>.AttachedLink get() = checkNotNull(recordLink)
+  private class RecordDelivery<F>(val frame: F, val retained: AutoCloseable?) : AutoCloseable {
+    override fun close() { retained?.close() }
+  }
+
+  private val inbound = if (quic == null) {
+    Channel<RecordDelivery<F>>(INBOUND_CAPACITY, onUndeliveredElement = RecordDelivery<F>::close)
+  } else null
+
+  private val recordClosed = CompletableDeferred<ExchangeException>()
+
+  val linkLabel: String get() = quic?.label ?: link.link.label
 
   /** Largest `StreamData.data` chunk that fits one message on this exchange's link. */
-  val maxChunkBytes: Int get() = (link.cipher.maxFrameBytes - CHUNK_OVERHEAD).coerceIn(MIN_CHUNK, MAX_CHUNK)
+  val maxChunkBytes: Int
+    get() = quic?.maxChunkBytes ?: if (owner.mixedBudget()) streamChunkLimit(owner.recordFrameLimit(link))
+    else (link.cipher.maxFrameBytes - CHUNK_OVERHEAD).coerceIn(MIN_CHUNK, MAX_CHUNK)
 
   suspend fun send(frame: F) {
+    if (quic != null) return quic.send(frame)
     try {
-      link.enqueue(OutboundItem.Frame(id, frame))
+      owner.queueRecordFrame(link, id, frame, this, false, recordClosed)
     } catch (error: ClosedSendChannelException) {
       throw ExchangeException(TransportErrorCode.ERROR_CONNECTION_REFUSED, "Link ${link.link.label} closed", error)
     }
   }
 
   internal suspend fun sendControl(frame: F) {
+    if (quic != null) return quic.send(frame)
     try {
-      link.enqueue(OutboundItem.Frame(id, frame), control = true)
+      owner.queueRecordFrame(link, id, frame, this, true, recordClosed)
     } catch (error: ClosedSendChannelException) {
       throw ExchangeException(TransportErrorCode.ERROR_CONNECTION_REFUSED, "Link ${link.link.label} closed", error)
     }
@@ -76,16 +99,20 @@ class Exchange<F : Any> internal constructor(
 
   /** Next frame of this exchange; a peer protocol error or stream reset is thrown. */
   suspend fun receive(timeoutMillis: Long = DEFAULT_TIMEOUT_MILLIS): F {
-    val result = withTimeoutOrNull(timeoutMillis) { inbound.receiveCatching() }
+    val frame = quic?.receive(timeoutMillis) ?: receiveRecord(timeoutMillis)
+    val error = owner.codec.extractError(frame) ?: owner.codec.extractReset(frame)
+    if (error != null) throw ExchangeException(error.code, error.message)
+    return frame
+  }
+
+  private suspend fun receiveRecord(timeoutMillis: Long): F {
+    val result = withTimeoutOrNull(timeoutMillis) { checkNotNull(inbound).receiveCatching() }
       ?: throw ExchangeException(TransportErrorCode.ERROR_STALLED, "No reply within $timeoutMillis ms")
-    val frame = result.getOrNull() ?: throw ExchangeException(
+    return result.getOrNull()?.use { it.frame } ?: throw ExchangeException(
       TransportErrorCode.ERROR_CONNECTION_REFUSED,
       "Link ${link.link.label} closed",
       result.exceptionOrNull(),
     )
-    val error = owner.codec.extractError(frame) ?: owner.codec.extractReset(frame)
-    if (error != null) throw ExchangeException(error.code, error.message)
-    return frame
   }
 
   /** Sends one frame and waits for the next one. */
@@ -102,16 +129,44 @@ class Exchange<F : Any> internal constructor(
     }
   }
 
-  internal suspend fun deliver(frame: F) {
-    runCatching { inbound.send(frame) }
+  internal suspend fun deliver(frame: F) = deliver(frame, 0)
+
+  internal suspend fun deliver(frame: F, bytes: Int) {
+    val retained = try {
+      owner.awaitRecordFrame(false, bytes, this, recordClosed)
+    } catch (error: ExchangeException) {
+      abort(error)
+      owner.release(this)
+      return
+    }
+    val delivery = RecordDelivery(frame, retained)
+    try {
+      checkNotNull(inbound).send(delivery)
+    } catch (error: Throwable) {
+      delivery.close()
+      if (error !is ClosedSendChannelException) throw error
+    }
+  }
+
+  private fun closeInbound(cause: Throwable?) {
+    val input = checkNotNull(inbound)
+    val error = ExchangeException(TransportErrorCode.ERROR_CONNECTION_REFUSED, "Record exchange closed", cause)
+    recordClosed.complete(error)
+    input.close(cause)
+    if (owner.mixedBudget()) while (true) (input.tryReceive().getOrNull() ?: break).close()
   }
 
   internal fun abort(cause: Throwable?) {
-    inbound.close(cause)
+    if (quic != null) {
+      quic.abort(cause ?: ExchangeException(TransportErrorCode.ERROR_CONNECTION_REFUSED, "Link closed"))
+    } else {
+      closeInbound(cause)
+    }
   }
 
   override fun close() {
-    inbound.close()
+    if (quic != null) return quic.close()
+    closeInbound(null)
     owner.release(this)
   }
 
@@ -186,6 +241,19 @@ class PeerConnection<F : Any>(
   @Volatile internal var upgradeState = UpgradeConnectionState.Active
     private set
 
+  private val quicBudget = QuicBudget(session.capabilities.maxStreams, session.capabilities.maxInflightBytes)
+  private val quicLinks = MutableStateFlow<List<QuicSessionLink<F>>>(emptyList())
+  private class QuicAdmission<F : Any>(val candidate: QuicSessionLink<F>, val grant: QuicAuthorization) {
+    var consumed = false
+  }
+
+  private var quicAdmission: QuicAdmission<F>? = null
+  private var revokedQuicGeneration: Long? = null
+  private val quicAttempts = mutableSetOf<List<Byte>>()
+  private val quicLocal = ConcurrentHashMap<Exchange<F>, QuicSessionLink<F>>()
+  private val quicRemote = ConcurrentHashMap<Exchange<F>, QuicSessionLink<F>>()
+  private val recordSlots = ConcurrentHashMap<Exchange<F>, AutoCloseable>()
+  private val quicPipeHandler = resolvePipeHandler
   private val pipes = PipeMultiplexer(this, resolvePipeHandler)
   private var upgrade: UpgradeControl? = null
   private var upgradeResolver: com.betterhv.transport.core.lan.UpgradeTcpResolver? = null
@@ -244,7 +312,7 @@ class PeerConnection<F : Any>(
     if (upgradeState == UpgradeConnectionState.Suspended) {
       throw ExchangeException(TransportErrorCode.ERROR_CONNECTION_REFUSED, "Session suspended")
     }
-    return pipes.openPipe(name, label)
+    return pickQuic(label)?.openPipe(name) ?: pipes.openPipe(name, label)
   }
 
   inner class AttachedLink internal constructor(val link: RecordLink, val cipher: LinkCipher) {
@@ -278,15 +346,60 @@ class PeerConnection<F : Any>(
       (if (control) controlOutbound else outbound).send(CountedWrite(item, ::endWrite))
     }
 
-    internal suspend fun enqueuePipe(item: OutboundRecord, failure: CompletableDeferred<ExchangeException>) {
-      if (!beginWrite()) throw ClosedSendChannelException("Link closed")
-      val pending = CountedWrite(item, ::endWrite)
-      select<Unit> {
-        failure.onAwait {
-          pending.finish()
-          throw it
+    internal suspend fun enqueueRetainedRecord(
+      item: OutboundRecord,
+      control: Boolean,
+      retained: AutoCloseable,
+      readyOnly: Boolean = false,
+      failure: CompletableDeferred<ExchangeException>? = null,
+    ) {
+      if (!beginWrite(readyOnly)) {
+        retained.close()
+        throw ClosedSendChannelException("Link closed")
+      }
+      val pending = CountedWrite<F>(item) {
+        retained.close()
+        endWrite()
+      }
+      val queue = if (control) controlOutbound else outbound
+      if (failure == null) {
+        queue.send(pending)
+      } else {
+        // Register the queue first so its undelivered handler owns cancellation of a waiting send.
+        select<Unit> {
+          queue.onSend(pending) {}
+          failure.onAwait {
+            pending.finish()
+            throw it
+          }
         }
-        outbound.onSend(pending) {}
+      }
+    }
+
+    internal suspend fun enqueuePipe(item: OutboundRecord, failure: CompletableDeferred<ExchangeException>) =
+      enqueuePipe(item, failure, null)
+
+    internal suspend fun enqueuePipe(
+      item: OutboundRecord,
+      failure: CompletableDeferred<ExchangeException>,
+      retained: AutoCloseable?,
+    ) {
+      if (!beginWrite()) {
+        retained?.close()
+        throw ClosedSendChannelException("Link closed")
+      }
+      val pending = CountedWrite(item) {
+        retained?.close()
+        endWrite()
+      }
+      try {
+        select<Unit> {
+          failure.onAwait { throw it }
+          outbound.onSend(pending) {}
+        }
+      } catch (error: Exception) {
+        pending.finish()
+        throw error
       }
     }
 
@@ -381,7 +494,14 @@ class PeerConnection<F : Any>(
       .thenBy { it.route.instanceId })
 
   private fun publishRoutes() {
-    labels.value = readyLinks().map { it.link.label }
+    if (closed) {
+      labels.value = emptyList()
+      return
+    }
+    labels.value = (readyLinks().map { it.route } + readyQuic().map { it.route })
+      .sortedWith(compareByDescending<LinkRoute> { it.generation }.thenBy { rank(it.linkLabel) }
+        .thenBy { it.instanceId })
+      .map { it.linkLabel }
   }
 
   @Synchronized
@@ -392,7 +512,7 @@ class PeerConnection<F : Any>(
 
   @Synchronized
   internal fun armUpgrade(): Boolean {
-    if (closed || readyLinks().isEmpty()) return false
+    if (closed || !hasReadyRoute()) return false
     upgradeState = UpgradeConnectionState.Armed
     return true
   }
@@ -400,9 +520,12 @@ class PeerConnection<F : Any>(
   @Synchronized
   internal fun disarmUpgrade(generation: Long): (() -> Unit)? {
     if (closed || this.generation != generation) return null
-    if (readyLinks().isNotEmpty() && job.isActive) {
+    revokedQuicGeneration = generation
+    val revoked = quicAdmission?.candidate
+    quicAdmission = null
+    if (hasReadyRoute() && job.isActive) {
       upgradeState = UpgradeConnectionState.Active
-      return null
+      return revoked?.let { { loseQuic(it, ExchangeException(TransportErrorCode.ERROR_CANCELLED, "Grant revoked")) } }
     }
     val entries = markClosed()
     return { finishClose(entries) }
@@ -448,10 +571,11 @@ class PeerConnection<F : Any>(
   internal fun abandonCandidate(entry: AttachedLink) = detach(entry)
 
   internal fun dropPlatformRoutes() {
+    quicLinks.value.filter { it.route.interfaceLease is PlatformUpgradeLease }.forEach { loseQuic(it, null) }
     attached.value.filter { it.route.interfaceLease is PlatformUpgradeLease }.forEach { detach(it) }
   }
 
-  internal fun readyRouteCount(): Int = readyLinks().size
+  internal fun readyRouteCount(): Int = readyLinks().size + readyQuic().size
 
   internal fun upgradeRoutes(): List<AttachedLink> = readyLinks()
 
@@ -463,16 +587,27 @@ class PeerConnection<F : Any>(
   internal fun supportsUpgradeControl(entry: AttachedLink): Boolean =
     entry in attached.value && entry.state == LinkState.Ready && upgradeCoordinator != null
 
-  fun hasLink(label: String): Boolean = pickLink(label) != null
+  fun hasLink(label: String): Boolean = pickQuic(label) != null || pickLink(label) != null
 
   /** Suspends until the session closed for any reason. */
   suspend fun awaitClosed() = closedSignal.await()
 
   /** Milliseconds since any link last received a record; [Long.MAX_VALUE] without links. */
-  fun idleMillis(): Long = attached.value.minOfOrNull { clock() - it.lastInbound } ?: Long.MAX_VALUE
+  fun idleMillis(): Long = minOf(
+    attached.value.minOfOrNull { clock() - it.lastInbound } ?: Long.MAX_VALUE,
+    readyQuic().minOfOrNull { (System.nanoTime() - it.lastInbound) / NANOS_PER_MILLI } ?: Long.MAX_VALUE,
+  )
 
   /** Tries attached links in preference order within [timeoutMillis]. */
   suspend fun probe(timeoutMillis: Long): Boolean = withTimeoutOrNull(timeoutMillis) {
+    val candidate = pickQuic(null)
+    if (candidate != null) {
+      val quicTimeout = if (readyLinks().isEmpty()) timeoutMillis else (timeoutMillis / 2).coerceAtLeast(1)
+      if (candidate.probe(quicTimeout)) return@withTimeoutOrNull true
+      if (readyLinks().isNotEmpty()) loseQuic(candidate, ExchangeException(
+        TransportErrorCode.ERROR_STALLED, "QUIC path probe failed",
+      ))
+    }
     val candidates = readyLinks()
     val started = System.nanoTime()
     for ((index, entry) in candidates.withIndex()) {
@@ -502,6 +637,7 @@ class PeerConnection<F : Any>(
 
   /** Drops every link with [label], e.g. when the Wi-Fi network changed. */
   fun closeLink(label: String) {
+    quicLinks.value.filter { it.route.linkLabel == label }.forEach { loseQuic(it, null) }
     upgradeCoordinator?.explicitClose(label)
     attached.value.filter { it.link.label == label }.forEach {
       it.reason = it.reason ?: "closed locally"
@@ -510,7 +646,8 @@ class PeerConnection<F : Any>(
   }
 
   /** Opens an exchange on [label] when given, otherwise on the fastest link. */
-  fun open(label: String? = null): Exchange<F> {
+  fun open(label: String? = null): Exchange<F> = synchronized(this) {
+    pickQuic(label)?.let { return openQuic(it) }
     val entry = pickLink(label) ?: throw ExchangeException(
       TransportErrorCode.ERROR_CONNECTION_REFUSED,
       if (label == null) "No link is up" else "Link $label is not up",
@@ -522,17 +659,31 @@ class PeerConnection<F : Any>(
     if (!isAttached(entry) || entry.state != LinkState.Ready) {
       throw ExchangeException(TransportErrorCode.ERROR_CONNECTION_REFUSED, "Link ${entry.link.label} is not up")
     }
-    val id = nextId.getAndAdd(2)
-    Exchange(id, this, entry).also { local[id] = it }
+    val id = allocateExchangeId()
+    val slot = reserveRecordStream()
+    Exchange(id, this, entry).also {
+      if (slot != null) recordSlots[it] = slot
+      local[id] = it
+    }
   }
 
   /** Sends a stream-0 notification on the fastest link; false when no link is up. */
   suspend fun notify(frame: F): Boolean {
+    pickQuic(null)?.let { return it.notify(frame) }
     val entry = pickLink(null) ?: return false
     return try {
-      entry.enqueue(OutboundItem.Frame(0, frame), readyOnly = true)
+      if (mixedBudget()) {
+        val payload = codec.encodeFrame(frame)
+        if (payload.size > recordFrameLimit(entry)) return false
+        val retained = quicBudget.buffer(true, recordCharge(entry, payload.size), entry, "record")
+        entry.enqueueRetainedRecord(OutboundRecord(0, payload), false, retained, readyOnly = true)
+      } else {
+        entry.enqueue(OutboundItem.Frame(0, frame), readyOnly = true)
+      }
       true
     } catch (_: ClosedSendChannelException) {
+      false
+    } catch (_: ExchangeException) {
       false
     }
   }
@@ -540,8 +691,255 @@ class PeerConnection<F : Any>(
   internal fun release(exchange: Exchange<F>) {
     local.remove(exchange.id, exchange)
     remote.remove(exchange.id, exchange)
+    recordSlots.remove(exchange)?.close()
     drainIfIdle(exchange.link)
   }
+
+  private fun allocateExchangeId(): Int {
+    val id = nextId.get()
+    if (id <= 0) quicFailure(TransportErrorCode.ERROR_RESOURCE_EXHAUSTED, "Exchange IDs exhausted")
+    nextId.set(if (id > Int.MAX_VALUE - 2) 0 else id + 2)
+    return id
+  }
+
+  private fun readyQuic(): List<QuicSessionLink<F>> = quicLinks.value.filter { it.state == LinkState.Ready }
+
+  private fun hasReadyRoute(): Boolean = readyLinks().isNotEmpty() || readyQuic().isNotEmpty()
+
+  private fun pickQuic(label: String?): QuicSessionLink<F>? {
+    val record = pickLink(label)
+    val quic = readyQuic().filter { label == null || it.route.linkLabel == label }
+      .maxByOrNull { it.route.generation } ?: return null
+    return quic.takeIf { record == null || quic.route.generation >= record.route.generation }
+  }
+
+  @Synchronized
+  internal fun nextQuicRoute(
+    generation: Long,
+    label: String,
+    medium: LinkMedium,
+    lease: AutoCloseable?,
+  ): LinkRoute {
+    if (!isLive() || this.generation != generation) quicAuthenticationFailed()
+    routeOrder = Math.incrementExact(routeOrder)
+    return LinkRoute(routeOrder, generation, label, medium, LinkCarrier.QUIC, lease)
+  }
+
+  /** Called with the frozen flights and one-shot grant from the authenticated upgrade control path. */
+  internal suspend fun attachQuic(
+    link: MultiplexedLink,
+    grant: QuicAuthorization,
+    original: AttachedLink? = null,
+    random: (Int) -> ByteArray = TransportCrypto::randomBytes,
+  ) {
+    val candidate = QuicSessionLink(this, link, grant, quicBudget, quicPipeHandler)
+    val admission = QuicAdmission(candidate, grant)
+    var installed = false
+    try {
+      synchronized(this) {
+        if (!isLive() || session.capabilities.features and FEATURE_LINK_UPGRADE == 0 ||
+          grant.transcript.session !== session || link.route.generation != generation ||
+          grant.generation != generation || revokedQuicGeneration == generation ||
+          link.route.carrier != LinkCarrier.QUIC ||
+          upgradeState !in setOf(UpgradeConnectionState.Armed, UpgradeConnectionState.Suspended)
+        ) quicAuthenticationFailed()
+        if (quicLinks.value.any { it.route.instanceId == link.route.instanceId || it.state == LinkState.Attaching } ||
+          quicAttempts.size >= 256 || !quicAttempts.add(grant.transcript.id.toList())
+        ) quicAuthenticationFailed()
+        grant.claim()
+        retainUpgradeLease(link.route.interfaceLease)
+        quicAdmission = admission
+        quicLinks.value = quicLinks.value + candidate
+        installed = true
+      }
+      candidate.attach(random) { consume ->
+        synchronized(this) {
+          checkQuicCurrent(admission)
+          if (consume) {
+            grant.consume()
+            admission.consumed = true
+          }
+        }
+      }
+      synchronized(this) {
+        checkQuicCurrent(admission)
+        if (!admission.consumed) quicAuthenticationFailed()
+        quicAdmission = null
+        candidate.publish()
+        if (original != null && isAttached(original)) original.state = LinkState.Draining
+        upgradeState = UpgradeConnectionState.Active
+        publishRoutes()
+      }
+      original?.let(::drainIfIdle)
+    } catch (error: Throwable) {
+      if (installed) loseQuic(candidate, error) else candidate.close(error)
+      throw error
+    }
+  }
+
+  /** The connection monitor guards the admission through consumption, revocation and publication. */
+  private fun checkQuicCurrent(admission: QuicAdmission<F>) {
+    if (!isLive() || quicAdmission !== admission || admission.grant.generation != generation ||
+      admission.grant.timeoutMillis() <= 0 ||
+      upgradeState !in setOf(UpgradeConnectionState.Armed, UpgradeConnectionState.Suspended)
+    ) quicAuthenticationFailed()
+  }
+
+  internal fun loseQuic(candidate: QuicSessionLink<F>, error: Throwable?) {
+    synchronized(this) {
+      if (candidate !in quicLinks.value) return
+      quicLinks.value = quicLinks.value - candidate
+      if (quicAdmission?.candidate === candidate) quicAdmission = null
+      if (!hasReadyRoute() && upgradeState == UpgradeConnectionState.Armed) {
+        upgradeState = UpgradeConnectionState.Suspended
+      }
+      publishRoutes()
+    }
+    val lost = ExchangeException(TransportErrorCode.ERROR_CONNECTION_REFUSED, "QUIC link closed", error)
+    val affected = (quicLocal.entries + quicRemote.entries).filter { it.value === candidate }
+    affected.forEach { it.key.abort(lost) }
+    candidate.close(error)
+    releaseLease(candidate.route.interfaceLease)
+    runCatching { onLinkClosed(candidate.route.linkLabel, error?.message ?: "QUIC link closed") }
+    closeIfEmpty()
+  }
+
+  private fun openQuic(link: QuicSessionLink<F>): Exchange<F> {
+    val id = allocateExchangeId()
+    val reserved = quicBudget.stream()
+    lateinit var exchange: Exchange<F>
+    val backend = QuicExchange(link, id, reserved, link.scope) { quicLocal.remove(exchange, link) }
+    exchange = Exchange(id, this, backend)
+    quicLocal[exchange] = link
+    backend.startReading()
+    return exchange
+  }
+
+  internal suspend fun serveQuic(
+    link: QuicSessionLink<F>,
+    id: Int,
+    stream: TransportStream,
+    reader: QuicReader,
+    reserved: AutoCloseable,
+  ) {
+    lateinit var exchange: Exchange<F>
+    val backend = QuicExchange(link, id, reserved, link.scope, stream, reader) {
+      remote.remove(id, exchange)
+      quicRemote.remove(exchange, link)
+    }
+    exchange = Exchange(id, this, backend)
+    synchronized(this) {
+      if (link !in quicLinks.value || link.state != LinkState.Ready) {
+        quicFailure(TransportErrorCode.ERROR_CONNECTION_REFUSED, "QUIC link unavailable")
+      }
+      if (remote.putIfAbsent(id, exchange) != null) quicMismatch("Active exchange ID conflict")
+      quicRemote[exchange] = link
+      backend.startReading()
+    }
+    try {
+      val first = backend.first() ?: return
+      serveExchange(exchange, first, responder)
+    } catch (error: Throwable) {
+      backend.abort(error)
+      throw error
+    } finally {
+      exchange.close()
+      backend.awaitClosed()
+    }
+  }
+
+  internal suspend fun deliverQuicNotification(frame: F) {
+    try {
+      onNotification(frame)
+    } catch (cancelled: CancellationException) {
+      throw cancelled
+    } catch (_: Exception) {
+      // The application callback does not own the control stream.
+    }
+  }
+
+  internal fun quicUsage(): Pair<Int, Long> = quicBudget.usage()
+
+  internal fun quicControlUsage(): Long = quicBudget.controlUsage()
+
+  internal fun quicIdentifyingCount(): Int = quicLinks.value.sumOf { it.identifyingCount() }
+
+  internal fun quicStreamCount(): Int = quicLinks.value.sumOf { it.streamCount() }
+
+  internal fun mixedBudget(): Boolean = session.capabilities.features and FEATURE_LINK_UPGRADE != 0
+
+  internal fun reserveRecordPipe(outbound: Boolean, size: Int, flow: Any): AutoCloseable? =
+    if (mixedBudget()) quicBudget.buffer(outbound, size, flow, "record") else null
+
+  internal suspend fun awaitRecordPipe(
+    size: Int, flow: Any, failure: CompletableDeferred<ExchangeException>,
+  ): AutoCloseable? = if (mixedBudget()) quicBudget.awaitBuffer(true, size, flow, "record", failure) else null
+
+  private fun recordCharge(link: AttachedLink, payloadSize: Int): Int {
+    val fragments = ((payloadSize.toLong() + 16) / link.cipher.maxFragmentBody) + 1
+    return (2L * payloadSize + 16 + 64 * fragments).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+  }
+
+  internal fun recordFrameLimit(link: AttachedLink): Int {
+    var low = 0
+    var high = minOf(link.cipher.maxFrameBytes, quicBudget.flowLimit(true))
+    while (low < high) {
+      val size = low + (high - low + 1) / 2
+      if (recordCharge(link, size) <= quicBudget.flowLimit(true)) low = size else high = size - 1
+    }
+    return low
+  }
+
+  internal suspend fun awaitRecordFrame(
+    outbound: Boolean, bytes: Int, flow: Any, failure: CompletableDeferred<ExchangeException>,
+  ): AutoCloseable? = if (mixedBudget()) quicBudget.awaitBuffer(outbound, bytes, flow, "record", failure) else null
+
+  internal suspend fun queueRecordFrame(
+    link: AttachedLink, id: Int, frame: F, flow: Any, control: Boolean, failure: CompletableDeferred<ExchangeException>,
+  ) {
+    if (!mixedBudget()) {
+      link.enqueue(OutboundItem.Frame(id, frame), control)
+      return
+    }
+    val frameLimit = recordFrameLimit(link)
+    if (recordCharge(link, frameLimit) > quicBudget.flowLimit(true)) {
+      quicFailure(TransportErrorCode.ERROR_RESOURCE_EXHAUSTED, "No Record frame budget")
+    }
+    // The codec has no sizing call. Admit one legal frame before encoding, then keep its actual charge.
+    val retained = quicBudget.awaitReservation(true, recordCharge(link, frameLimit), flow, "record", failure)
+    val item = try {
+      currentCoroutineContext().ensureActive()
+      if (failure.isCompleted) throw failure.await()
+      val payload = codec.encodeFrame(frame)
+      if (payload.size > link.cipher.maxFrameBytes) {
+        quicFailure(TransportErrorCode.ERROR_MESSAGE_TOO_LARGE, "Record frame exceeds link capacity")
+      }
+      if (payload.size > frameLimit) {
+        quicFailure(TransportErrorCode.ERROR_RESOURCE_EXHAUSTED, "Record frame exceeds stream budget")
+      }
+      currentCoroutineContext().ensureActive()
+      if (failure.isCompleted) throw failure.await()
+      retained.shrinkTo(recordCharge(link, payload.size))
+      OutboundRecord(id, payload)
+    } catch (error: Throwable) {
+      retained.close()
+      throw error
+    }
+    link.enqueueRetainedRecord(item, control, retained, failure = failure)
+  }
+
+  internal fun recordPipeLimit(outbound: Boolean, legacy: Int): Int {
+    if (!mixedBudget()) return legacy
+    val limit = quicBudget.flowLimit(outbound)
+    return minOf(legacy, ((limit - 64) / 4).coerceAtLeast(1))
+  }
+
+  internal fun budgetPeaks(): Map<String, Long> = quicBudget.peaks()
+
+  internal fun budgetLayers(): Map<String, Long> = quicBudget.layerBytes()
+
+  internal fun reserveRecordStream(): AutoCloseable? =
+    if (session.capabilities.features and FEATURE_LINK_UPGRADE == 0) null else quicBudget.stream()
 
   internal fun pickLink(label: String?): AttachedLink? =
     readyLinks().firstOrNull { label == null || it.link.label == label }
@@ -574,18 +972,21 @@ class PeerConnection<F : Any>(
     try {
       while (true) {
         val queued = nextOutbound(entry) ?: break
-        val item = if (queued is CountedWrite) queued.item else queued
-        val outbound = when (item) {
-          is OutboundItem.Frame -> OutboundRecord(item.streamId, codec.encodeFrame(item.frame))
-          is OutboundRecord -> item
-          is UpgradeWrite -> OutboundRecord(0, item.bytes, RecordCodec.UPGRADE_FLAGS)
-          is CountedWrite -> error("Nested write")
+        try {
+          val item = if (queued is CountedWrite) queued.item else queued
+          val outbound = when (item) {
+            is OutboundItem.Frame -> OutboundRecord(item.streamId, codec.encodeFrame(item.frame))
+            is OutboundRecord -> item
+            is UpgradeWrite -> OutboundRecord(0, item.bytes, RecordCodec.UPGRADE_FLAGS)
+            is CountedWrite -> error("Nested write")
+          }
+          val records = entry.cipher.seal(outbound.streamId, outbound.payload, outbound.flags)
+          for (record in records) entry.link.send(record)
+          entry.lastOutbound = clock()
+          if (item is UpgradeWrite) item.written.complete(Unit)
+        } finally {
+          (queued as? CountedWrite)?.finish()
         }
-        val records = entry.cipher.seal(outbound.streamId, outbound.payload, outbound.flags)
-        for (record in records) entry.link.send(record)
-        entry.lastOutbound = clock()
-        if (item is UpgradeWrite) item.written.complete(Unit)
-        (queued as? CountedWrite)?.finish()
       }
     } catch (cancelled: CancellationException) {
       throw cancelled
@@ -678,17 +1079,18 @@ class PeerConnection<F : Any>(
     val mine = (id % 2 == 1) == session.initiator
     if (mine) {
       val exchange = local[id]
-      if (exchange != null && exchange.link !== entry) mismatch("Reply on another link")
-      exchange?.deliver(frame)
+      if (exchange != null && exchange.recordLink !== entry) mismatch("Reply on another link")
+      exchange?.deliver(frame, inbound.plaintext.size)
       return
     }
     remote[id]?.let {
-      if (it.link !== entry) mismatch("Exchange on another link")
-      it.deliver(frame)
+      if (it.recordLink !== entry) mismatch("Exchange on another link")
+      it.deliver(frame, inbound.plaintext.size)
       return
     }
     var existing: Exchange<F>? = null
     var draining = false
+    var exhausted = false
     val exchange = synchronized(this) {
       val current = remote[id]
       if (current != null) {
@@ -701,38 +1103,53 @@ class PeerConnection<F : Any>(
         null
       } else {
         entry.highestRemoteId = id
+        val slot = try {
+          reserveRecordStream()
+        } catch (_: ExchangeException) {
+          exhausted = true
+          return@synchronized null
+        }
         val created = Exchange(id, this, entry)
         val raced = remote.putIfAbsent(id, created)
         if (raced != null) {
+          slot?.close()
           existing = raced
           null
         } else {
+          if (slot != null) recordSlots[created] = slot
           created
         }
       }
     }
     if (existing != null) {
-      if (existing.link !== entry) mismatch("Exchange on another link")
-      existing.deliver(frame)
+      if (existing.recordLink !== entry) mismatch("Exchange on another link")
+      existing.deliver(frame, inbound.plaintext.size)
       return
     }
     if (draining) {
       sendDrainingReset(entry, id)
       return
     }
+    if (exhausted) {
+      val reset = codec.resetFrame(TransportErrorCode.ERROR_RESOURCE_EXHAUSTED, "Session stream quota exhausted")
+      entry.enqueue(OutboundItem.Frame(id, reset), control = true)
+      return
+    }
     if (exchange == null) return
-    scope.launch {
-      try {
-        responder.serve(exchange, frame)
-      } catch (cancelled: CancellationException) {
-        throw cancelled
-      } catch (error: ExchangeException) {
-        exchange.fail(error.code, error.message ?: "Exchange failed")
-      } catch (error: Throwable) {
-        exchange.fail(TransportErrorCode.ERROR_INTERNAL, error.message ?: "Exchange failed")
-      } finally {
-        exchange.close()
-      }
+    scope.launch { serveExchange(exchange, frame, responder) }
+  }
+
+  private suspend fun serveExchange(exchange: Exchange<F>, first: F, handler: ExchangeResponder<F>) {
+    try {
+      handler.serve(exchange, first)
+    } catch (cancelled: CancellationException) {
+      throw cancelled
+    } catch (error: ExchangeException) {
+      exchange.fail(error.code, error.message ?: "Exchange failed")
+    } catch (error: Throwable) {
+      exchange.fail(TransportErrorCode.ERROR_INTERNAL, error.message ?: "Exchange failed")
+    } finally {
+      exchange.close()
     }
   }
 
@@ -743,8 +1160,8 @@ class PeerConnection<F : Any>(
 
   internal fun drainIfIdle(entry: AttachedLink) {
     synchronized(this) {
-      if (entry.state != LinkState.Draining || entry.hasPendingWrites() ||
-        local.values.any { it.link === entry } || remote.values.any { it.link === entry } || pipes.hasPipes(entry)
+      if (entry.state != LinkState.Draining || entry.hasPendingWrites() || pipes.hasPipes(entry) ||
+        local.values.any { it.recordLink === entry } || remote.values.any { it.recordLink === entry }
       ) return
       entry.state = LinkState.Closed
     }
@@ -757,23 +1174,23 @@ class PeerConnection<F : Any>(
     val remaining = synchronized(this) {
       if (entry !in attached.value) return
       if (failedProbe) {
-        if (entry.state != LinkState.Ready || readyLinks().none { it !== entry }) return
+        if (entry.state != LinkState.Ready || readyRouteCount() <= 1) return
         entry.reason = entry.reason ?: "probe failed"
       }
       entry.state = LinkState.Closed
       attached.value = attached.value - entry
-      val empty = readyLinks().isEmpty()
+      val empty = !hasReadyRoute()
       if (empty && upgradeState == UpgradeConnectionState.Armed) upgradeState = UpgradeConnectionState.Suspended
       publishRoutes()
       empty
     }
-    entry.controlOutbound.close()
-    entry.outbound.close()
+    entry.controlOutbound.cancel()
+    entry.outbound.cancel()
     runCatching { entry.link.close() }
     runCatching { onLinkClosed(entry.link.label, entry.reason ?: "unknown") }
     val lost = ExchangeException(TransportErrorCode.ERROR_CONNECTION_REFUSED, "Link ${entry.link.label} closed")
     pipes.onLinkDetached(entry, lost)
-    (local.values + remote.values).filter { it.link === entry }.forEach {
+    (local.values + remote.values).filter { it.recordLink === entry }.forEach {
       it.abort(lost)
       release(it)
     }
@@ -796,7 +1213,7 @@ class PeerConnection<F : Any>(
 
   private fun closeIfEmpty() {
     val entries = synchronized(this) {
-      if (closed || readyLinks().isNotEmpty() || upgradeState == UpgradeConnectionState.Suspended) return
+      if (closed || hasReadyRoute() || upgradeState == UpgradeConnectionState.Suspended) return
       markClosed()
     }
     finishClose(entries)
@@ -847,10 +1264,11 @@ class PeerConnection<F : Any>(
     upgradeResolver?.remove(this)
     upgradeCoordinator?.closed()
     pipes.closeAll(lost)
+    quicLinks.value.toList().forEach { loseQuic(it, lost) }
     entries.forEach { entry ->
       entry.state = LinkState.Closed
-      entry.controlOutbound.close()
-      entry.outbound.close()
+      entry.controlOutbound.cancel()
+      entry.outbound.cancel()
       runCatching { entry.link.close() }
       entry.done.children.forEach { it.cancel() }
       entry.done.complete()
@@ -859,6 +1277,8 @@ class PeerConnection<F : Any>(
     (local.values + remote.values).forEach { it.abort(lost) }
     local.clear()
     remote.clear()
+    recordSlots.values.forEach { it.close() }
+    recordSlots.clear()
     scope.cancel()
     closedSignal.complete(Unit)
     onClosed(this)

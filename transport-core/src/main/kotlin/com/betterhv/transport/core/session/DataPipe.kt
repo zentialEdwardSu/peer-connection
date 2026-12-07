@@ -47,7 +47,7 @@ internal class PipeMultiplexer<F : Any>(
     require(PipeCodec.validName(name)) { "Invalid pipe name" }
     val pipe = registerLocal(name, label)
     return try {
-      pipe.sendControl(PipeFrame.Open(name, initialWindow))
+      pipe.sendControl(PipeFrame.Open(name, pipe.receiveWindow))
       withTimeoutOrNull(timeoutMillis) { pipe.accepted.await() }
         ?: throw ExchangeException(TransportErrorCode.ERROR_STALLED, "Pipe $name was not accepted")
       pipe.ensureActive()
@@ -61,12 +61,15 @@ internal class PipeMultiplexer<F : Any>(
   private fun registerLocal(name: String, label: String?): Pipe = synchronized(connection) {
     val link = connection.pickLink(label)
       ?: throw ExchangeException(TransportErrorCode.ERROR_CONNECTION_REFUSED, "No link is up for pipe $name")
+    if (link.state != LinkState.Ready) {
+      throw ExchangeException(TransportErrorCode.ERROR_CONNECTION_REFUSED, "Link draining")
+    }
     if (activePipes.size >= maxStreams || nextId <= 0) {
       throw ExchangeException(TransportErrorCode.ERROR_RESOURCE_EXHAUSTED, "Cannot open another pipe")
     }
     val id = nextId
     nextId += 2
-    Pipe(id, name, link).also { activePipes[id] = it }
+    Pipe(id, name, link, reserved = connection.reserveRecordStream()).also { activePipes[id] = it }
   }
 
   fun onFrame(link: PeerConnection<F>.AttachedLink, id: Int, plaintext: ByteArray) {
@@ -88,7 +91,7 @@ internal class PipeMultiplexer<F : Any>(
       connection.sendPipeControl(link, pipeRecord(id, PipeFrame.Reset(error.code)))
       return
     }
-    pipe.sendControl(PipeFrame.Accept(initialWindow))
+    pipe.sendControl(PipeFrame.Accept(pipe.receiveWindow))
     connection.scope.launch { runHandler(pipe, checkNotNull(handler)) }
   }
 
@@ -109,7 +112,7 @@ internal class PipeMultiplexer<F : Any>(
       else -> null
     }
     if (rejection != null) throw ExchangeException(rejection, "Cannot accept pipe ${frame.name}")
-    Pipe(id, frame.name, link, frame.initialWindow).also { activePipes[id] = it }
+    Pipe(id, frame.name, link, frame.initialWindow, connection.reserveRecordStream()).also { activePipes[id] = it }
   }
 
   private suspend fun runHandler(pipe: Pipe, handler: suspend (DataPipe) -> Unit) {
@@ -147,19 +150,22 @@ internal class PipeMultiplexer<F : Any>(
     override val name: String,
     val link: PeerConnection<F>.AttachedLink,
     sendWindow: Int = 0,
+    private val reserved: AutoCloseable? = null,
   ) : DataPipe {
     override val linkLabel: String get() = link.link.label
     val accepted = CompletableDeferred<Unit>()
+    val receiveWindow = connection.recordPipeLimit(false, initialWindow)
+    private val budgetFlow = Any()
 
     private val lock = Any()
     private val writeMutex = Mutex()
-    private val inbound = Channel<ByteArray>(Channel.UNLIMITED)
+    private val inbound = Channel<QuicChunk>(Channel.UNLIMITED, onUndeliveredElement = QuicChunk::close)
     private val failure = CompletableDeferred<ExchangeException>()
     private val maxChunkBytes = (link.cipher.maxFrameBytes - PipeCodec.DATA_HEADER_BYTES).coerceAtLeast(1)
     private var sendWindowLimit = sendWindow
     private var availableSendWindow = sendWindow
     private var creditChanged = CompletableDeferred<Unit>()
-    private var remainingRecvCredit = initialWindow
+    private var remainingRecvCredit = receiveWindow
     private var consumedSinceWindow = 0
     private var remoteEof = false
     private var localWriteClosed = false
@@ -197,8 +203,15 @@ internal class PipeMultiplexer<F : Any>(
     private fun buffer(bytes: ByteArray): Boolean = synchronized(lock) {
       if (remoteEof || sendWindowLimit == 0 || bytes.size > remainingRecvCredit) return false
       if (terminated != null) return false
+      val charge = try {
+        connection.reserveRecordPipe(false, bytes.size, budgetFlow)
+      } catch (_: ExchangeException) {
+        return false
+      }
       remainingRecvCredit -= bytes.size
-      inbound.trySend(bytes).isSuccess
+      val result = inbound.trySend(QuicChunk(bytes, charge))
+      if (result.isFailure) charge?.close()
+      result.isSuccess
     }
 
     private fun addCredit(delta: Int): Boolean = synchronized(lock) {
@@ -230,17 +243,20 @@ internal class PipeMultiplexer<F : Any>(
         reset(TransportErrorCode.ERROR_CANCELLED)
         throw cancelled
       }
-      ensureActive()
-      result.exceptionOrNull()?.let { throw it }
-      val chunk = result.getOrNull() ?: return null
-      val delta = consumed(chunk.size)
-      if (delta > 0) sendControl(PipeFrame.Window(delta))
-      return chunk
+      val chunk = result.getOrNull()
+      return chunk.use {
+        ensureActive()
+        result.exceptionOrNull()?.let { throw it }
+        if (chunk == null) return@use null
+        val delta = consumed(chunk.bytes.size)
+        if (delta > 0) sendControl(PipeFrame.Window(delta))
+        chunk.bytes
+      }
     }
 
     private fun consumed(size: Int): Int = synchronized(lock) {
       consumedSinceWindow += size
-      val threshold = (initialWindow / 2).coerceAtLeast(1)
+      val threshold = (receiveWindow / 2).coerceAtLeast(1)
       if (remoteEof || terminated != null || consumedSinceWindow < threshold) return 0
       val delta = consumedSinceWindow
       consumedSinceWindow = 0
@@ -252,7 +268,7 @@ internal class PipeMultiplexer<F : Any>(
       while (true) {
         val waiter = synchronized(lock) {
           terminated?.let { throw it }
-          val size = minOf(remaining, availableSendWindow, maxChunkBytes)
+          val size = minOf(remaining, availableSendWindow, connection.recordPipeLimit(true, maxChunkBytes))
           if (size > 0) {
             availableSendWindow -= size
             return size
@@ -269,12 +285,25 @@ internal class PipeMultiplexer<F : Any>(
         var offset = 0
         while (offset < bytes.size) {
           val size = nextChunkSize(bytes.size - offset)
-          sendData(PipeFrame.Data(bytes.copyOfRange(offset, offset + size)))
+          sendChunk(bytes, offset, size)
           offset += size
         }
       } catch (cancelled: CancellationException) {
         reset(TransportErrorCode.ERROR_CANCELLED)
         throw cancelled
+      } catch (error: ExchangeException) {
+        reset(error.code)
+        throw error
+      }
+    }
+
+    private suspend fun sendChunk(bytes: ByteArray, offset: Int, size: Int) {
+      val retained = connection.awaitRecordPipe(3 * size + 64, budgetFlow, failure)
+      try {
+        sendData(PipeFrame.Data(bytes.copyOfRange(offset, offset + size)), retained)
+      } catch (error: Throwable) {
+        retained?.close()
+        throw error
       }
     }
 
@@ -283,9 +312,9 @@ internal class PipeMultiplexer<F : Any>(
       if (localWriteClosed) throw ExchangeException(TransportErrorCode.ERROR_STREAM_RESET, "Pipe $name is write-closed")
     }
 
-    private suspend fun sendData(frame: PipeFrame) {
+    private suspend fun sendData(frame: PipeFrame, retained: AutoCloseable? = null) {
       try {
-        link.enqueuePipe(pipeRecord(id, frame), failure)
+        link.enqueuePipe(pipeRecord(id, frame), failure, retained)
       } catch (error: ClosedSendChannelException) {
         throw ExchangeException(TransportErrorCode.ERROR_CONNECTION_REFUSED, "Link $linkLabel closed", error)
       }
@@ -317,6 +346,7 @@ internal class PipeMultiplexer<F : Any>(
         if (terminated != null || (localWriteClosed && remoteEof)) return false
         terminated = cause
         inbound.close(cause)
+        while (true) (inbound.tryReceive().getOrNull() ?: break).close()
         accepted.completeExceptionally(cause)
         failure.complete(cause)
         creditChanged.complete(Unit)
@@ -331,7 +361,8 @@ internal class PipeMultiplexer<F : Any>(
     }
 
     private fun release() {
-      synchronized(connection) { activePipes.remove(id, this) }
+      val removed = synchronized(connection) { activePipes.remove(id, this) }
+      if (removed) reserved?.close()
       connection.drainIfIdle(link)
     }
   }
