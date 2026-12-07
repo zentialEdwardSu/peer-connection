@@ -7,6 +7,7 @@ import com.betterhv.transport.core.codec.RecordCodec
 import com.betterhv.transport.core.pairing.PairingRecords
 import com.betterhv.transport.core.wire.PairingData
 import com.betterhv.transport.core.wire.PairingMessage
+import com.betterhv.transport.core.wire.TransportCapabilities
 import com.betterhv.transport.core.wire.WireCodec
 
 internal class ControlFlights(
@@ -83,12 +84,24 @@ internal fun <F : Any> routedConnection(
   scope: kotlinx.coroutines.CoroutineScope,
   codec: WireCodec<F>,
   registry: CommandRegistry<F>,
+  keepaliveMillis: Long = PeerConnection.DEFAULT_KEEPALIVE_MILLIS,
+  halfOpenMillis: Long = PeerConnection.DEFAULT_HALF_OPEN_MILLIS,
   onClosed: (PeerConnection<F>) -> Unit = {},
 ): PeerConnection<F> {
   lateinit var connection: PeerConnection<F>
-  val router = CommandRouter(codec, registry) {
+  fun context(): PeerContext =
     PeerContext(session.peerDeviceId, session.sessionId, connection.links, connection.scope)
-  }
-  connection = PeerConnection(session, scope, codec, router, router::onNotification, onClosed)
+  val router = CommandRouter(codec, registry, ::context)
+  connection = PeerConnection(
+    session, scope, codec, router, router::onNotification, onClosed,
+    keepaliveMillis = keepaliveMillis,
+    halfOpenMillis = halfOpenMillis,
+    resolvePipeHandler = { name ->
+      registry.pipes[name]?.let { handler -> { pipe: DataPipe -> handler(context(), pipe) } }
+    },
+  )
   return connection
 }
+
+internal fun TransportCapabilities.withDataPipes(enabled: Boolean): TransportCapabilities =
+  copy(features = if (enabled) features or FEATURE_DATA_PIPE else features and FEATURE_DATA_PIPE.inv())

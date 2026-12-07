@@ -1,6 +1,7 @@
 package com.betterhv.transport.core.session
 
 import com.betterhv.transport.core.TransportErrorCode
+import com.betterhv.transport.core.codec.RecordCodec
 import com.betterhv.transport.core.wire.WireCodec
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -16,6 +17,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
@@ -52,7 +54,15 @@ class Exchange<F : Any> internal constructor(
 
   suspend fun send(frame: F) {
     try {
-      link.outbound.send(id to frame)
+      link.outbound.send(OutboundItem.Frame(id, frame))
+    } catch (error: ClosedSendChannelException) {
+      throw ExchangeException(TransportErrorCode.ERROR_CONNECTION_REFUSED, "Link ${link.link.label} closed", error)
+    }
+  }
+
+  internal suspend fun sendControl(frame: F) {
+    try {
+      link.controlOutbound.send(OutboundItem.Frame(id, frame))
     } catch (error: ClosedSendChannelException) {
       throw ExchangeException(TransportErrorCode.ERROR_CONNECTION_REFUSED, "Link ${link.link.label} closed", error)
     }
@@ -108,6 +118,16 @@ class Exchange<F : Any> internal constructor(
   }
 }
 
+internal sealed interface OutboundItem<out F> {
+  data class Frame<F>(val streamId: Int, val frame: F) : OutboundItem<F>
+}
+
+internal data class OutboundRecord(
+  val streamId: Int,
+  val payload: ByteArray,
+  val flags: Int = RecordCodec.FLAG_ENCRYPTED,
+) : OutboundItem<Nothing>
+
 /**
  * All links of one authenticated session: the BLE control link and any number of TCP links
  * (LAN or Wi-Fi Direct). Each link has its own reader and writer coroutine, so a slow BLE
@@ -124,7 +144,8 @@ class PeerConnection<F : Any>(
   private val onLinkClosed: (label: String, reason: String) -> Unit = { _, _ -> },
   private val keepaliveMillis: Long = DEFAULT_KEEPALIVE_MILLIS,
   private val halfOpenMillis: Long = DEFAULT_HALF_OPEN_MILLIS,
-  private val clock: () -> Long = System::currentTimeMillis,
+  private val clock: () -> Long = { System.nanoTime() / NANOS_PER_MILLI },
+  resolvePipeHandler: (String) -> (suspend (DataPipe) -> Unit)? = { null },
 ) : AutoCloseable {
   private val job = SupervisorJob(parentScope.coroutineContext[Job])
   internal val scope = CoroutineScope(parentScope.coroutineContext + job + Dispatchers.IO)
@@ -136,6 +157,8 @@ class PeerConnection<F : Any>(
   @Volatile private var closed = false
   private val closedSignal = kotlinx.coroutines.CompletableDeferred<Unit>()
 
+  private val pipes = PipeMultiplexer(this, resolvePipeHandler)
+
   val peerDeviceId: String get() = session.peerDeviceId
 
   /** Labels of the links that are currently up, fastest first. */
@@ -143,8 +166,13 @@ class PeerConnection<F : Any>(
 
   val isOpen: Boolean get() = !closed
 
+  val supportsPipes: Boolean get() = session.capabilities.features and FEATURE_DATA_PIPE != 0
+
+  suspend fun openPipe(name: String, label: String? = null): DataPipe = pipes.openPipe(name, label)
+
   inner class AttachedLink internal constructor(val link: RecordLink, val cipher: LinkCipher) {
-    internal val outbound = Channel<Pair<Int, F>>(OUTBOUND_CAPACITY)
+    internal val controlOutbound = Channel<OutboundItem<F>>(CONTROL_CAPACITY)
+    internal val outbound = Channel<OutboundItem<F>>(OUTBOUND_CAPACITY)
     @Volatile internal var lastInbound = clock()
     @Volatile internal var lastOutbound = clock()
     @Volatile internal var reason: String? = null
@@ -181,15 +209,37 @@ class PeerConnection<F : Any>(
   /** Milliseconds since any link last received a record; [Long.MAX_VALUE] without links. */
   fun idleMillis(): Long = attached.value.minOfOrNull { clock() - it.lastInbound } ?: Long.MAX_VALUE
 
-  /**
-   * One ping round trip on the fastest link. A device that slept may still hold a session whose
-   * radio links are dead; this finds out in [timeoutMillis] instead of during a transfer.
-   */
-  suspend fun probe(timeoutMillis: Long): Boolean = runCatching {
-    open().use { exchange ->
-      codec.isPing(exchange.request(codec.pingFrame(clock()), timeoutMillis))
+  /** Tries attached links in preference order within [timeoutMillis]. */
+  suspend fun probe(timeoutMillis: Long): Boolean = withTimeoutOrNull(timeoutMillis) {
+    val candidates = attached.value
+    val started = System.nanoTime()
+    for ((index, entry) in candidates.withIndex()) {
+      if (!isAttached(entry)) continue
+      val elapsed = (System.nanoTime() - started) / NANOS_PER_MILLI
+      val remaining = (timeoutMillis - elapsed).coerceAtLeast(1)
+      val attempt = (remaining / (candidates.size - index)).coerceAtLeast(1)
+      if (probeOn(entry, attempt) && isAttached(entry)) return@withTimeoutOrNull true
+      if (attached.value.any { it !== entry }) {
+        entry.reason = entry.reason ?: "probe failed"
+        detach(entry)
+      }
     }
-  }.getOrElse { if (it is CancellationException) throw it else false }
+    false
+  } ?: false
+
+  private suspend fun probeOn(entry: AttachedLink, timeoutMillis: Long): Boolean =
+    withTimeoutOrNull(timeoutMillis) {
+      try {
+        openOn(entry).use { exchange ->
+          exchange.sendControl(codec.pingFrame(clock()))
+          codec.isPing(exchange.receive(timeoutMillis))
+        }
+      } catch (cancelled: CancellationException) {
+        throw cancelled
+      } catch (_: Exception) {
+        false
+      }
+    } ?: false
 
   /** Drops every link with [label], e.g. when the Wi-Fi network changed. */
   fun closeLink(label: String) {
@@ -201,19 +251,26 @@ class PeerConnection<F : Any>(
 
   /** Opens an exchange on [label] when given, otherwise on the fastest link. */
   fun open(label: String? = null): Exchange<F> {
-    val entry = pick(label) ?: throw ExchangeException(
+    val entry = pickLink(label) ?: throw ExchangeException(
       TransportErrorCode.ERROR_CONNECTION_REFUSED,
       if (label == null) "No link is up" else "Link $label is not up",
     )
+    return openOn(entry)
+  }
+
+  private fun openOn(entry: AttachedLink): Exchange<F> = synchronized(this) {
+    if (!isAttached(entry)) {
+      throw ExchangeException(TransportErrorCode.ERROR_CONNECTION_REFUSED, "Link ${entry.link.label} is not up")
+    }
     val id = nextId.getAndAdd(2)
-    return Exchange(id, this, entry).also { local[id] = it }
+    Exchange(id, this, entry).also { local[id] = it }
   }
 
   /** Sends a stream-0 notification on the fastest link; false when no link is up. */
   suspend fun notify(frame: F): Boolean {
-    val entry = pick(null) ?: return false
+    val entry = pickLink(null) ?: return false
     return try {
-      entry.outbound.send(0 to frame)
+      entry.outbound.send(OutboundItem.Frame(0, frame))
       true
     } catch (_: ClosedSendChannelException) {
       false
@@ -225,13 +282,34 @@ class PeerConnection<F : Any>(
     remote.remove(exchange.id, exchange)
   }
 
-  private fun pick(label: String?): AttachedLink? =
+  internal fun pickLink(label: String?): AttachedLink? =
     attached.value.firstOrNull { label == null || it.link.label == label }
+
+  internal fun isAttached(entry: AttachedLink): Boolean = entry in attached.value
+
+  internal fun sendPipeControl(entry: AttachedLink, record: OutboundRecord) {
+    if (entry.controlOutbound.trySend(record).isFailure && isAttached(entry)) {
+      entry.reason = entry.reason ?: "control queue unavailable"
+      detach(entry)
+    }
+  }
+
+  private suspend fun nextOutbound(entry: AttachedLink): OutboundItem<F>? =
+    entry.controlOutbound.tryReceive().getOrNull() ?: select {
+      entry.controlOutbound.onReceiveCatching { it.getOrNull() ?: entry.outbound.receiveCatching().getOrNull() }
+      entry.outbound.onReceiveCatching { it.getOrNull() ?: entry.controlOutbound.receiveCatching().getOrNull() }
+    }
 
   private suspend fun writeLoop(entry: AttachedLink) {
     try {
-      for ((streamId, frame) in entry.outbound) {
-        for (record in entry.cipher.seal(streamId, codec.encodeFrame(frame))) entry.link.send(record)
+      while (true) {
+        val item = nextOutbound(entry) ?: break
+        val outbound = when (item) {
+          is OutboundItem.Frame -> OutboundRecord(item.streamId, codec.encodeFrame(item.frame))
+          is OutboundRecord -> item
+        }
+        val records = entry.cipher.seal(outbound.streamId, outbound.payload, outbound.flags)
+        for (record in records) entry.link.send(record)
         entry.lastOutbound = clock()
       }
     } catch (cancelled: CancellationException) {
@@ -251,9 +329,9 @@ class PeerConnection<F : Any>(
           entry.reason = entry.reason ?: "peer closed"
           null
         } ?: break
+        val inbound = entry.cipher.openRecord(record) ?: continue
         entry.lastInbound = clock()
-        val inbound = entry.cipher.open(record) ?: continue
-        dispatch(entry, inbound)
+        dispatchRecord(entry, inbound)
       }
     } catch (cancelled: CancellationException) {
       throw cancelled
@@ -265,7 +343,18 @@ class PeerConnection<F : Any>(
     }
   }
 
-  private suspend fun dispatch(entry: AttachedLink, inbound: InboundBytes) {
+  private suspend fun dispatchRecord(entry: AttachedLink, inbound: InboundRecord) {
+    if (!inbound.isPipe) {
+      dispatch(entry, inbound)
+    } else {
+      if (!supportsPipes) {
+        throw RecordCodec.RecordException(TransportErrorCode.ERROR_PROTOCOL_MISMATCH, "Unexpected pipe record")
+      }
+      pipes.onFrame(entry, inbound.streamId, inbound.plaintext)
+    }
+  }
+
+  private suspend fun dispatch(entry: AttachedLink, inbound: InboundRecord) {
     val id = inbound.streamId
     val frame = codec.decodeFrame(inbound.plaintext)
     if (id == 0) {
@@ -336,13 +425,24 @@ class PeerConnection<F : Any>(
       labels.value = attached.value.map { it.link.label }
       attached.value
     }
+    entry.controlOutbound.close()
     entry.outbound.close()
     runCatching { entry.link.close() }
     runCatching { onLinkClosed(entry.link.label, entry.reason ?: "unknown") }
     val lost = ExchangeException(TransportErrorCode.ERROR_CONNECTION_REFUSED, "Link ${entry.link.label} closed")
+    pipes.onLinkDetached(entry, lost)
     (local.values + remote.values).filter { it.link === entry }.forEach { it.abort(lost) }
     entry.done.complete()
-    if (remaining.isEmpty()) synchronized(this) { if (attached.value.isEmpty()) close() }
+    if (remaining.isEmpty()) closeIfEmpty()
+  }
+
+  private fun closeIfEmpty() {
+    val shouldClose = synchronized(this) {
+      if (closed || attached.value.isNotEmpty()) return
+      closed = true
+      true
+    }
+    if (shouldClose) finishClose(emptyList())
   }
 
   private suspend fun keepalive() {
@@ -356,8 +456,8 @@ class PeerConnection<F : Any>(
           runCatching { entry.link.close() }
           detach(entry)
         } else if (now - entry.lastOutbound >= keepaliveMillis) {
-          entry.lastOutbound = now
-          entry.outbound.trySend(0 to codec.pingFrame(now))
+          val ping = OutboundItem.Frame(0, codec.pingFrame(now))
+          if (entry.controlOutbound.trySend(ping).isSuccess) entry.lastOutbound = now
         }
       }
     }
@@ -372,8 +472,14 @@ class PeerConnection<F : Any>(
         labels.value = emptyList()
       }
     }
+    finishClose(entries)
+  }
+
+  private fun finishClose(entries: List<AttachedLink>) {
     val lost = ExchangeException(TransportErrorCode.ERROR_CONNECTION_REFUSED, "Session closed")
+    pipes.closeAll(lost)
     entries.forEach { entry ->
+      entry.controlOutbound.close()
       entry.outbound.close()
       runCatching { entry.link.close() }
       entry.done.complete()
@@ -389,6 +495,8 @@ class PeerConnection<F : Any>(
   companion object {
     const val DEFAULT_KEEPALIVE_MILLIS = 8_000L
     const val DEFAULT_HALF_OPEN_MILLIS = 25_000L
+    private const val NANOS_PER_MILLI = 1_000_000L
+    private const val CONTROL_CAPACITY = 32
     private const val OUTBOUND_CAPACITY = 32
     private const val MIN_TICK_MILLIS = 50L
 

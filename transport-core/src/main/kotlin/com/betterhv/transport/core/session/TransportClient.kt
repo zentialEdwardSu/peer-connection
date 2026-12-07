@@ -31,6 +31,9 @@ class TransportClient<F : Any>(
   private val deviceName: String,
   val config: TransportConfig = TransportConfig.DEFAULT,
   val commands: CommandRegistry<F> = CommandRegistry(),
+  private val enablePipes: Boolean = false,
+  private val keepaliveMillis: Long = PeerConnection.DEFAULT_KEEPALIVE_MILLIS,
+  private val halfOpenMillis: Long = PeerConnection.DEFAULT_HALF_OPEN_MILLIS,
 ) {
   suspend fun pair(link: RecordLink, code: String): PairingOutcome {
     val srp = PairingInitiator(code, deviceId, deviceName, codec = codec, config = config)
@@ -56,7 +59,7 @@ class TransportClient<F : Any>(
   ): ConnectedPeer<F> {
     try {
       val engine = ClientHandshake(
-        peer.psk, deviceId, capabilities, codec, requestPayload, listenerTicket,
+        peer.psk, deviceId, capabilities.withDataPipes(enablePipes), codec, requestPayload, listenerTicket,
         link.maxRecordBytes - RecordCodec.HELLO_HEADER_BYTES, config = config,
       )
       val flights = ControlFlights(link, codec, config)
@@ -71,7 +74,7 @@ class TransportClient<F : Any>(
         peer.deviceId, SessionKeys.sessionIdLong(established.sessionId), established.keys,
         established.capabilities, initiator = true, config,
       )
-      val connection = routedConnection(session, scope, codec, commands)
+      val connection = routedConnection(session, scope, codec, commands, keepaliveMillis, halfOpenMillis)
       connection.attach(link, session.handshakeLinkCipher(link.maxRecordBytes))
       return ConnectedPeer(connection, established)
     } catch (error: Throwable) {
@@ -177,6 +180,8 @@ class ConnectedPeer<F : Any>(val connection: PeerConnection<F>, val handshake: C
 
   suspend fun <T> notify(notification: Notification<F, T>, value: T): Boolean =
     connection.notify(notification.encode(value))
+
+  suspend fun openPipe(name: String, label: String? = null): DataPipe = connection.openPipe(name, label)
 
   override fun close() = connection.close()
 }

@@ -29,6 +29,13 @@ class CommandRegistry<F : Any> {
   internal val commands = ConcurrentHashMap<Int, suspend (PeerContext, Exchange<F>, F) -> Unit>()
   internal val notifications = ConcurrentHashMap<Int, suspend (PeerContext, F) -> Unit>()
 
+  internal val pipes = ConcurrentHashMap<String, suspend (PeerContext, DataPipe) -> Unit>()
+
+  fun handlePipe(name: String, handler: suspend (PeerContext, DataPipe) -> Unit) {
+    require(PipeCodec.validName(name)) { "Invalid pipe name" }
+    require(pipes.putIfAbsent(name, handler) == null) { "Pipe $name is already registered" }
+  }
+
   fun <Q, R> register(command: Command<F, Q, R>, handler: suspend (PeerContext, Q) -> R) {
     val previous = commands.putIfAbsent(command.openingTag) { peer, exchange, first ->
       command.serve(exchange, first) { handler(peer, it) }

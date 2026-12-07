@@ -1,8 +1,10 @@
 package com.betterhv.transport.core.session
 
+import com.betterhv.transport.core.bench.FakeLink
+import com.betterhv.transport.core.crypto.SessionKeys
 import com.betterhv.transport.core.wire.BinaryFrame
 import com.betterhv.transport.core.wire.DefaultBinaryWireCodec
-import com.betterhv.transport.core.crypto.SessionKeys
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -11,8 +13,10 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicLong
 
 class PeerConnectionTest {
   private val psk = ByteArray(SessionKeys.KEY_BYTES) { (it * 7 + 3).toByte() }
@@ -102,6 +106,65 @@ class PeerConnectionTest {
       clientConn.close()
       serverConn.close()
       scope.cancel()
+    }
+  }
+
+  @Test
+  fun unauthenticatedFragmentDoesNotExtendHalfOpenDeadline() = runBlocking {
+    val clock = AtomicLong()
+    val receiver = ProtocolSession("client", sessionId, keys, negotiated, initiator = false)
+    val sender = ProtocolSession("server", sessionId, keys, negotiated, initiator = true)
+    val waitingForNext = CompletableDeferred<Unit>()
+    val releaseFragment = CompletableDeferred<Unit>()
+    val fragment = sender.handshakeLinkCipher(128).seal(0, ByteArray(200)).first()
+    fragment[fragment.lastIndex] = (fragment.last() + 1).toByte()
+    val backing = ChannelRecordLink(PeerConnection.LABEL_BLE, 128, {})
+    val link = object : RecordLink by backing {
+      private var started = false
+
+      override suspend fun receive(): ByteArray? {
+        if (!started) {
+          started = true
+          releaseFragment.await()
+          return fragment
+        }
+        waitingForNext.complete(Unit)
+        return backing.receive()
+      }
+    }
+    val connection = PeerConnection(
+      receiver, this, DefaultBinaryWireCodec, { _, _ -> },
+      keepaliveMillis = 100, halfOpenMillis = 1_000, clock = clock::get,
+    )
+    connection.use {
+      val detached = connection.attach(link, receiver.handshakeLinkCipher(link.maxRecordBytes))
+      clock.set(900)
+      releaseFragment.complete(Unit)
+      withTimeout(2_000) { waitingForNext.await() }
+      assertEquals(900L, connection.idleMillis())
+      clock.set(1_000)
+      withTimeout(2_000) { detached.join() }
+      connection.awaitClosed()
+    }
+  }
+
+  @Test
+  fun probeDetachesDeadPreferredLinkAndUsesHealthySecondaryLink() = runBlocking {
+    val clientSession = ProtocolSession("server", sessionId, keys, negotiated, initiator = true)
+    val serverSession = ProtocolSession("client", sessionId, keys, negotiated, initiator = false)
+    val (clientBle, serverBle) = FakeLink.duplex()
+    val deadLan = ChannelRecordLink(PeerConnection.LABEL_LAN, 512, {})
+    routedConnection(serverSession, this, DefaultBinaryWireCodec, CommandRegistry()).use { server ->
+      routedConnection(clientSession, this, DefaultBinaryWireCodec, CommandRegistry()).use { client ->
+        server.attach(serverBle, serverSession.handshakeLinkCipher(serverBle.maxRecordBytes))
+        client.attach(clientBle, clientSession.handshakeLinkCipher(clientBle.maxRecordBytes))
+        val salt = ByteArray(32) { 5 }
+        client.attach(deadLan, clientSession.linkCipher(PeerConnection.LABEL_TCP, salt, deadLan.maxRecordBytes))
+        assertEquals(listOf(PeerConnection.LABEL_LAN, PeerConnection.LABEL_BLE), client.links.value)
+        assertTrue(client.probe(1_000))
+        assertEquals(listOf(PeerConnection.LABEL_BLE), client.links.value)
+        assertTrue(client.isOpen)
+      }
     }
   }
 }

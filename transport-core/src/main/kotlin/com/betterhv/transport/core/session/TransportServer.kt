@@ -40,6 +40,9 @@ class TransportServer<F : Any>(
   },
   clockSkewMillis: Long = 120_000L,
   private val clock: () -> Long = System::currentTimeMillis,
+  private val enablePipes: Boolean = false,
+  private val keepaliveMillis: Long = PeerConnection.DEFAULT_KEEPALIVE_MILLIS,
+  private val halfOpenMillis: Long = PeerConnection.DEFAULT_HALF_OPEN_MILLIS,
 ) : AutoCloseable {
   private val scope = CoroutineScope(parentScope.coroutineContext + SupervisorJob(parentScope.coroutineContext[Job]))
   private val pairingMutex = Mutex()
@@ -104,10 +107,15 @@ class TransportServer<F : Any>(
         val records = withTimeoutOrNull(TransportClient.CONTROL_TIMEOUT_MILLIS) {
           flights.receiveHello(first, expectResponse = false)
         } ?: return
+        val advertisedKeepalive = if (keepaliveMillis == PeerConnection.DEFAULT_KEEPALIVE_MILLIS) {
+          DEFAULT_HELLO_KEEPALIVE_MILLIS
+        } else {
+          keepaliveMillis.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
+        }
         val engine = ServerHandshake(
-          host.pairings(), host.capabilities(), codec,
+          host.pairings(), host.capabilities().withDataPipes(enablePipes), codec,
           replayGuard = replayGuard, maxFragmentBody = ProtocolSession.fragmentBody(link.maxRecordBytes),
-          clock = clock, config = config,
+          keepaliveMillis = advertisedKeepalive, clock = clock, config = config,
         )
         val (reply, established) = try {
           engine.accept(records, host::helloPayload, host::listenerTicket)
@@ -174,7 +182,7 @@ class TransportServer<F : Any>(
       deviceId, SessionKeys.sessionIdLong(established.sessionId), established.keys, established.capabilities,
       initiator = false, config,
     )
-    val connection = routedConnection(session, scope, codec, host.commands) { closed ->
+    val connection = routedConnection(session, scope, codec, host.commands, keepaliveMillis, halfOpenMillis) { closed ->
       sessions.remove(session.sessionId, closed)
       if (connections.remove(deviceId, closed)) {
         publishConnected()
@@ -211,6 +219,12 @@ class TransportServer<F : Any>(
     mutableConnected.value = connections.mapValues { it.value.links.value }
   }
 
+  suspend fun openPipe(peerDeviceId: String, name: String, label: String? = null): DataPipe {
+    val connection = connections[peerDeviceId]
+      ?: throw ExchangeException(TransportErrorCode.ERROR_CONNECTION_REFUSED, "Peer $peerDeviceId is not connected")
+    return connection.openPipe(name, label)
+  }
+
   suspend fun <T> notifyPeer(deviceId: String, notification: Notification<F, T>, value: T): Boolean =
     connections[deviceId]?.notify(notification.encode(value)) ?: false
 
@@ -225,5 +239,9 @@ class TransportServer<F : Any>(
     controls.forEach { it.close() }
     connections.values.forEach { it.close() }
     scope.cancel()
+  }
+
+  private companion object {
+    const val DEFAULT_HELLO_KEEPALIVE_MILLIS = 5_000
   }
 }

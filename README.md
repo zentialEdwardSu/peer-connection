@@ -29,6 +29,26 @@ registry.register(echo) { _, message -> message }
 `sendStream` and `receiveStream` use the application's `StreamFrameAdapter<F>` for data and
 completion frames. A command can send its own opening frame when its protocol requires one.
 
+## Data pipes
+
+Set `enablePipes = true` on both `TransportClient` and `TransportServer` to negotiate data pipes.
+Register a named handler in the receiving peer's command registry:
+
+```kotlin
+commands.handlePipe("echo") { _, pipe ->
+  while (true) {
+    val chunk = pipe.read() ?: break
+    pipe.write(chunk)
+  }
+}
+```
+
+Open a pipe with `peer.openPipe("echo")` or `server.openPipe(peerId, "echo")`. A pipe is a
+full-duplex byte stream bound to one link within the long-lived `PeerConnection`. By default
+it uses the fastest attached link. Pass a link label to select a specific link. Use
+`closeWrite()` to send EOF while continuing to read. If its link drops, the pipe fails and
+the connection can still open a new pipe on a surviving link.
+
 ## Matching an existing wire format
 
 Supply the same `TransportConfig` and a matching `WireCodec<F>` to both sides. The codec owns

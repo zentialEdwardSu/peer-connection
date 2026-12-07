@@ -7,6 +7,8 @@ import com.betterhv.transport.core.codec.RecordCodec
 
 data class InboundBytes(val streamId: Int, val plaintext: ByteArray)
 
+internal data class InboundRecord(val streamId: Int, val plaintext: ByteArray, val isPipe: Boolean)
+
 /**
  * Record protection for one physical link of a session.
  *
@@ -34,10 +36,14 @@ class LinkCipher internal constructor(
   val maxFrameBytes: Int =
     minOf(RecordCodec.MAX_MESSAGE_BYTES, maxFragmentBody * RecordCodec.MAX_FRAGMENTS - RecordCodec.TAG_BYTES)
 
+  fun seal(streamId: Int, plaintext: ByteArray): List<ByteArray> =
+    seal(streamId, plaintext, RecordCodec.FLAG_ENCRYPTED)
+
   @Synchronized
-  fun seal(streamId: Int, plaintext: ByteArray): List<ByteArray> {
+  internal fun seal(streamId: Int, plaintext: ByteArray, flags: Int): List<ByteArray> {
+    check(nextMessageId < Int.MAX_VALUE) { "Link message counter exhausted" }
     val header = RecordCodec.Header(
-      flags = RecordCodec.FLAG_ENCRYPTED,
+      flags = flags,
       keyId = 0,
       sessionId = sessionId,
       streamId = streamId,
@@ -47,8 +53,10 @@ class LinkCipher internal constructor(
   }
 
   /** Consumes one record; returns the frame once its last fragment arrived. */
+  fun open(record: ByteArray): InboundBytes? = openRecord(record)?.let { InboundBytes(it.streamId, it.plaintext) }
+
   @Synchronized
-  fun open(record: ByteArray): InboundBytes? {
+  internal fun openRecord(record: ByteArray): InboundRecord? {
     val fragment = RecordCodec.parse(record, config)
     val header = fragment.header
     if (!header.isEncrypted || header.isHello) {
@@ -56,6 +64,9 @@ class LinkCipher internal constructor(
         TransportErrorCode.ERROR_PROTOCOL_MISMATCH,
         "Handshake record on an established link",
       )
+    }
+    if (header.isPipe && header.streamId <= 0) {
+      throw RecordCodec.RecordException(TransportErrorCode.ERROR_PROTOCOL_MISMATCH, "Invalid pipe stream id")
     }
     if (header.sessionId != sessionId) {
       throw RecordCodec.RecordException(TransportErrorCode.ERROR_PROTOCOL_MISMATCH, "Record for another session")
@@ -88,6 +99,6 @@ class LinkCipher internal constructor(
     pending.clear()
     val plaintext = RecordCodec.open(receiveKey, records, config)
     window.accept(header.messageId)
-    return InboundBytes(header.streamId, plaintext)
+    return InboundRecord(header.streamId, plaintext, header.isPipe)
   }
 }

@@ -34,8 +34,9 @@ object RecordCodec {
    * it is the one record type without [FLAG_ENCRYPTED].
    */
   const val FLAG_PAIRING = 1 shl 4
+  const val FLAG_PIPE = 1 shl 5
   private const val KNOWN_FLAGS =
-    FLAG_ENCRYPTED or FLAG_HELLO or FLAG_RESPONSE or FLAG_ACK_REQUESTED or FLAG_PAIRING
+    FLAG_ENCRYPTED or FLAG_HELLO or FLAG_RESPONSE or FLAG_ACK_REQUESTED or FLAG_PAIRING or FLAG_PIPE
 
   /** Routing fields shared by all fragments of one message. */
   data class Header(
@@ -48,6 +49,7 @@ object RecordCodec {
     val isHello: Boolean get() = flags and FLAG_HELLO != 0
     val isResponse: Boolean get() = flags and FLAG_RESPONSE != 0
     val isPairing: Boolean get() = flags and FLAG_PAIRING != 0
+    val isPipe: Boolean get() = flags and FLAG_PIPE != 0
     val isEncrypted: Boolean get() = flags and FLAG_ENCRYPTED != 0
 
     init {
@@ -203,6 +205,9 @@ object RecordCodec {
     if (flags and KNOWN_FLAGS.inv() != 0) return false
     val encrypted = flags and FLAG_ENCRYPTED != 0
     val pairing = flags and FLAG_PAIRING != 0
+    if (flags and FLAG_PIPE != 0) {
+      return encrypted && flags and (FLAG_HELLO or FLAG_RESPONSE or FLAG_PAIRING) == 0
+    }
     if (encrypted == pairing) return false
     return !(pairing && flags and FLAG_HELLO != 0)
   }
