@@ -18,6 +18,8 @@ Applications can pass an OS key protector to `PeerRuntime::open_protected`. Wind
 | `native/windows`, `platform/windows` | MSVC DLL and Rust driver for Windows Wi-Fi Direct, BLE peripheral, interface binding, and DPAPI |
 | `platform/android`, `bindings/android` | Rust JNI bridge and standalone Android library for Wi-Fi preparation, network-bound sockets, BLE, Keystore, and the Kotlin SDK |
 | `bindings/c` | Rust shared library, public C header, and compiled consumer test |
+| `crates/peer-ipc`, `apps/peer-connectiond`, `apps/peerctl` | Authenticated local IPC, single-owner local daemon, and CLI/diagnostics (`probe`, `status`, `discover`, `invite`, `pair`, `connect`, `direct`, `pipe`, `disconnect`, `unpair`, `diagnostics`) |
+| `tests/v5` | Software E2E, fault injection, resumable transfer, and multi-process daemon/CLI harnesses |
 
 Pass ordered wireless proposals to `PeerRuntime::prepare_wireless`. A driver checks feasibility before the runtime applies policy. The driver authorizes the selected OS action once for the live request and generation. A returned scoped runtime uses the leased interface for discovery, TCP, and QUIC. Lease loss ends the affected hosts and sessions. Use `on_lease` for an externally owned lease. On Windows the application supplies verified Wi-Fi roles for the chosen adapter. Kindle-specific drivers are deferred.
 
@@ -33,6 +35,10 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo test --workspace --no-default-features --locked
+cargo build --locked -p peer-connectiond -p peerctl
+python tests/v5/processes.py --bin-dir target/debug
+cargo build --locked --no-default-features -p peer-connectiond -p peerctl
+python tests/v5/processes.py --bin-dir target/debug --tcp-only
 ```
 
 Build the Windows x64 DLL and run its CTest suite in PowerShell with MSVC and CMake installed:

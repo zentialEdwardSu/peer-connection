@@ -1,0 +1,20 @@
+[package]
+name = "peerctl"
+version = "0.1.0"
+edition.workspace = true
+
+[features]
+default = ["quic"]
+quic = ["peer-connectiond/quic"]
+
+[dependencies]
+peer-connectiond = { path = "../peer-connectiond", default-features = false }
+peer-ipc = { path = "../../crates/peer-ipc" }
+serde_json = "1"
+serde = "1"
+zeroize = "1"
+tokio = { version = "1", features = ["macros", "rt"] }
+
+[lints]
+workspace = true
+

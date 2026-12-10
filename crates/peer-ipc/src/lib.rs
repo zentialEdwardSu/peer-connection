@@ -1,0 +1,410 @@
+//! Versioned, mutually authenticated local daemon requests.
+//!
+//! Each connection carries exactly one request and one response. The transport,
+//! wire version and authentication keys are independent of the peer protocol.
+
+#![forbid(unsafe_code)]
+
+mod storage;
+mod wire;
+
+use std::{
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use ring::hmac;
+use tokio::{
+    net,
+    sync::{OwnedSemaphorePermit, Semaphore},
+    time::{Instant, timeout_at},
+};
+
+#[cfg(unix)]
+type Listener = net::UnixListener;
+#[cfg(unix)]
+type Stream = net::UnixStream;
+#[cfg(unix)]
+type Address = PathBuf;
+
+#[cfg(windows)]
+type Listener = net::TcpListener;
+#[cfg(windows)]
+type Stream = net::TcpStream;
+#[cfg(windows)]
+type Address = std::net::SocketAddrV4;
+
+/// IPC protocol version, independent from the remote peer protocol.
+pub const VERSION: u16 = 1;
+
+/// Largest request or response body, in bytes.
+pub const MAX_BODY: usize = 1024 * 1024;
+
+/// Largest number of authenticated operations that can run concurrently.
+pub const MAX_ACTIVE: usize = 32;
+
+const MAX_PENDING: usize = 16;
+
+const REQUEST_BUDGET: Duration = Duration::from_secs(5);
+const OPERATION_BUDGET: Duration = Duration::from_secs(120);
+const REPLY_BUDGET: Duration = Duration::from_secs(5);
+
+/// An independent credential domain.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum Role {
+    /// Query state and discovery information.
+    Read = 1,
+    /// Manage sessions, trust, and daemon lifecycle.
+    Manage = 2,
+    /// Run application data operations.
+    Data = 3,
+}
+
+impl Role {
+    const ALL: [Self; 3] = [Self::Read, Self::Manage, Self::Data];
+
+    const fn filename(self) -> &'static str {
+        match self {
+            Self::Read => "read.credential",
+            Self::Manage => "manage.credential",
+            Self::Data => "data.credential",
+        }
+    }
+
+    const fn index(self) -> usize {
+        self as usize - 1
+    }
+}
+
+/// The operation selected by an IPC request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum Command {
+    /// Check that the daemon is reachable.
+    Probe = 1,
+    /// Inspect daemon and peer state.
+    Status = 2,
+    /// Inspect discovered peers.
+    Discover = 3,
+    /// Inspect diagnostic counters.
+    Diagnostics = 4,
+    /// Create a pairing invitation.
+    Invite = 5,
+    /// Pair using an invitation.
+    Pair = 6,
+    /// Establish a connection.
+    Connect = 7,
+    /// Select a direct connection.
+    Direct = 8,
+    /// Close a connection.
+    Disconnect = 9,
+    /// Revoke a pairing.
+    Unpair = 10,
+    /// Stop the daemon.
+    Shutdown = 11,
+    /// Exchange application data.
+    Pipe = 12,
+}
+
+impl Command {
+    /// The only credential domain authorized for this command.
+    #[must_use]
+    pub const fn role(self) -> Role {
+        match self {
+            Self::Probe | Self::Status | Self::Discover | Self::Diagnostics => Role::Read,
+            Self::Invite
+            | Self::Pair
+            | Self::Connect
+            | Self::Direct
+            | Self::Disconnect
+            | Self::Unpair
+            | Self::Shutdown => Role::Manage,
+            Self::Pipe => Role::Data,
+        }
+    }
+}
+
+/// The daemon's response to an authenticated operation.
+#[derive(Clone, Eq, PartialEq)]
+pub enum Response {
+    /// Successful response body.
+    Ok(Vec<u8>),
+    /// Application-level error, encoded as UTF-8.
+    Error(String),
+}
+
+/// Single-instance IPC server with bounded concurrent admission.
+pub struct Server {
+    listener: Listener,
+    keys: Arc<[hmac::Key; 3]>,
+    admission: Arc<Semaphore>,
+    operations: Arc<Semaphore>,
+    _storage: storage::ServerStorage,
+}
+
+impl Server {
+    /// Bind a local endpoint and publish fresh credentials under the state directory.
+    ///
+    /// Call this while entered into a Tokio runtime with I/O enabled.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the endpoint, private storage, or instance lock cannot be secured.
+    pub fn bind(state_dir: &Path) -> io::Result<Self> {
+        let storage = storage::ServerStorage::new(state_dir)?;
+        #[cfg(windows)]
+        let (listener, port) = {
+            let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+            let port = listener.local_addr()?.port();
+            listener.set_nonblocking(true)?;
+            (Listener::from_std(listener)?, port)
+        };
+        #[cfg(unix)]
+        let (listener, storage) = {
+            let mut storage = storage;
+            let listener = Listener::bind(storage.socket())?;
+            storage.restrict_socket()?;
+            (listener, storage)
+        };
+
+        let keys = Role::ALL.map(|role| {
+            storage.publish(
+                role,
+                #[cfg(windows)]
+                port,
+            )
+        });
+        let [read, manage, data] = keys;
+        Ok(Self {
+            listener,
+            keys: Arc::new([read?, manage?, data?]),
+            admission: Arc::new(Semaphore::new(MAX_PENDING)),
+            operations: Arc::new(Semaphore::new(MAX_ACTIVE)),
+            _storage: storage,
+        })
+    }
+
+    /// Accept a connection once an admission slot is available.
+    ///
+    /// Drive each returned connection in its own task so remaining slots can be used.
+    ///
+    /// # Errors
+    ///
+    /// Returns a transport error if the underlying listener fails to accept.
+    pub async fn accept(&self) -> io::Result<Pending> {
+        let permit = self
+            .admission
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(io::Error::other)?;
+        let (stream, _) = self.listener.accept().await?;
+        Ok(Pending {
+            stream,
+            keys: self.keys.clone(),
+            deadline: Instant::now() + REQUEST_BUDGET,
+            _admission: permit,
+            operations: self.operations.clone(),
+        })
+    }
+}
+
+/// Accepted connection awaiting authentication and one request.
+pub struct Pending {
+    stream: Stream,
+    keys: Arc<[hmac::Key; 3]>,
+    deadline: Instant,
+    _admission: OwnedSemaphorePermit,
+    operations: Arc<Semaphore>,
+}
+
+impl Pending {
+    /// Authenticate both endpoints and decode one request within its absolute deadline.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error on rejected authentication, malformed input, timeout or disconnect.
+    pub async fn request(mut self) -> io::Result<Request> {
+        configure_stream(&self.stream)?;
+        let (role, transcript, command, body) = timed(
+            self.deadline,
+            wire::read_request(&mut self.stream, &self.keys),
+        )
+        .await?;
+        let permit = self.operations.try_acquire_owned().map_err(|_| {
+            io::Error::new(io::ErrorKind::WouldBlock, "IPC operation limit reached")
+        })?;
+        Ok(Request {
+            command,
+            body,
+            stream: self.stream,
+            keys: self.keys,
+            role,
+            transcript,
+            _permit: permit,
+        })
+    }
+}
+
+/// Authenticated operation and its single-use response sender.
+pub struct Request {
+    /// Operation authorized by the credential.
+    pub command: Command,
+    /// Bounded operation payload.
+    pub body: Vec<u8>,
+    stream: Stream,
+    keys: Arc<[hmac::Key; 3]>,
+    role: Role,
+    transcript: wire::Transcript,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Request {
+    /// Send the authenticated response and close the connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on an oversized response, timeout or transport failure.
+    pub async fn reply(mut self, response: Response) -> io::Result<()> {
+        let (status, body) = match response {
+            Response::Ok(body) => (0, body),
+            Response::Error(message) => (1, message.into_bytes()),
+        };
+        timed(
+            Instant::now() + REPLY_BUDGET,
+            wire::write_frame(
+                &mut self.stream,
+                &self.keys[self.role.index()],
+                &self.transcript,
+                b"response",
+                status,
+                &body,
+            ),
+        )
+        .await
+    }
+}
+
+/// Local endpoint client restricted to one credential domain.
+pub struct Client {
+    address: Address,
+    key: hmac::Key,
+    role: Role,
+}
+
+impl Client {
+    /// Load only the selected role credential from a daemon state directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the role credential cannot be found or safely loaded.
+    pub fn from_state_dir(state_dir: &Path, role: Role) -> io::Result<Self> {
+        Self::from_credential_file(
+            &state_dir.join(storage::DIRECTORY).join(role.filename()),
+            role,
+        )
+    }
+
+    /// Locate the credential file for one domain within a daemon state directory.
+    #[must_use]
+    pub fn credential_path(state_dir: &Path, role: Role) -> PathBuf {
+        state_dir.join(storage::DIRECTORY).join(role.filename())
+    }
+
+    /// Load a selected role from an explicit role credential file.
+    ///
+    /// On Unix the socket must be in the same directory as the credential.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the credential is insecure or malformed.
+    pub fn from_credential_file(path: &Path, role: Role) -> io::Result<Self> {
+        let (address, key) = storage::load(path)?;
+        Ok(Self { address, key, role })
+    }
+
+    /// Execute one operation with the selected domain.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on domain mismatch, malformed messages, authentication failure,
+    /// a timeout, or transport failure.
+    pub async fn call(&self, command: Command, body: &[u8]) -> io::Result<Response> {
+        if command.role() != self.role {
+            return Err(wire::denied());
+        }
+        if body.len() > MAX_BODY {
+            return Err(wire::invalid("IPC request exceeds the body limit"));
+        }
+        let deadline = Instant::now() + REQUEST_BUDGET;
+        let (mut stream, transcript) = timed(deadline, async {
+            #[cfg(unix)]
+            let mut stream = Stream::connect(&self.address).await?;
+            #[cfg(windows)]
+            let mut stream = Stream::connect(self.address).await?;
+            configure_stream(&stream)?;
+            let transcript =
+                wire::send_request(&mut stream, &self.key, self.role, command, body).await?;
+            Ok((stream, transcript))
+        })
+        .await?;
+        timed(
+            Instant::now() + OPERATION_BUDGET,
+            wire::read_response(&mut stream, &self.key, &transcript),
+        )
+        .await
+    }
+}
+
+/// Create a new current-user-only file without overwriting an existing entry.
+///
+/// File access is restricted at creation.
+///
+/// # Errors
+///
+/// Returns an error if the parent cannot be secured or the file cannot be created privately.
+pub fn write_private_new(path: &Path, data: &[u8]) -> io::Result<()> {
+    storage::write_private_new(path, data)
+}
+
+#[cfg(unix)]
+fn configure_stream(stream: &Stream) -> io::Result<()> {
+    if stream.peer_cred()?.uid() != rustix::process::geteuid().as_raw() {
+        return Err(wire::denied());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn configure_stream(stream: &Stream) -> io::Result<()> {
+    stream.set_nodelay(true)
+}
+
+async fn timed<T>(deadline: Instant, work: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+    let expired = || io::Error::new(io::ErrorKind::TimedOut, "IPC deadline elapsed");
+    if Instant::now() >= deadline {
+        return Err(expired());
+    }
+    let result = timeout_at(deadline, work).await.map_err(|_| expired())?;
+    if Instant::now() >= deadline {
+        return Err(expired());
+    }
+    result
+}
+
+/// Create or verify a directory whose children inherit current-user-only access.
+///
+/// The parent directory must exist.
+///
+/// # Errors
+///
+/// Returns an error if the path cannot be created or verified as private.
+pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    storage::ensure_private_dir(path)
+}
+
+#[cfg(test)]
+mod tests;

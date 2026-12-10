@@ -1,0 +1,24 @@
+[package]
+name = "peer-testkit"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[features]
+default = ["quic"]
+quic = ["peer-runtime/quic", "dep:peer-quic"]
+
+[dependencies]
+peer-quic = { path = "../../crates/peer-quic", optional = true }
+
+[dev-dependencies]
+peer-core = { path = "../../crates/peer-core" }
+peer-platform = { path = "../../crates/peer-platform" }
+peer-runtime = { path = "../../crates/peer-runtime", default-features = false }
+sha2 = "0.10"
+socket2 = "0.6"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true

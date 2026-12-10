@@ -49,6 +49,18 @@ impl ConnectedPeer {
         self.link
     }
 
+    /// Returns whether new pipes currently have a live QUIC path, including
+    /// QUIC attached to a TCP control session.
+    #[must_use]
+    pub fn has_quic_path(&self) -> bool {
+        #[cfg(feature = "quic")]
+        {
+            self.is_live() && !*self.stop.borrow() && self.paths.preferred().is_some()
+        }
+        #[cfg(not(feature = "quic"))]
+        false
+    }
+
     /// Returns the authenticated public identity of the remote device.
     #[must_use]
     pub fn peer_id(&self) -> PeerId {

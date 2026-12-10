@@ -34,6 +34,14 @@ jobs:
         run: cargo clippy --offline --workspace --no-default-features --all-targets --locked -- -D warnings
       - name: Test without default features
         run: cargo test --offline --workspace --no-default-features --locked
+      - name: Exercise two daemons and peerctl with QUIC
+        run: |
+          cargo build --offline --locked -p peer-connectiond -p peerctl
+          python tests/v5/processes.py --bin-dir target/debug
+      - name: Exercise the TCP-only daemons and peerctl
+        run: |
+          cargo build --offline --locked --no-default-features -p peer-connectiond -p peerctl
+          python tests/v5/processes.py --bin-dir target/debug --tcp-only
       - name: Build and run the C consumer
         shell: bash
         run: |
