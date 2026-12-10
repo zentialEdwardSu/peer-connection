@@ -4,6 +4,9 @@
 
 use std::fmt;
 
+mod discovery;
+pub use discovery::{Discovery, DiscoveryError};
+
 const PREFIX_LEN: usize = 4;
 const HEADER_LEN: usize = 16;
 const VERSION: u8 = 5;
@@ -13,7 +16,7 @@ pub const MAX_FRAME_LEN: usize = 16 * 1024;
 /// Maximum number of payload bytes in a frame.
 pub const MAX_PAYLOAD_LEN: usize = MAX_FRAME_LEN - HEADER_LEN;
 
-/// Message types understood by the WP0 codec.
+/// Mandatory V5 frame discriminants.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum MessageType {
@@ -21,15 +24,110 @@ pub enum MessageType {
     Ping = 0x01,
     /// Reply to a `Ping`.
     Pong = 0x02,
+    /// Start an application request.
+    Call = 0x03,
+    /// Complete a call.
+    Reply = 0x04,
+    /// Deliver an unsolicited application message.
+    Notify = 0x05,
+    /// Request a named duplex pipe.
+    PipeOpen = 0x10,
+    /// Grant initial flow credit in both directions.
+    PipeAccept = 0x11,
+    /// Decline a pending pipe.
+    PipeReject = 0x12,
+    /// Transfer bytes on an admitted pipe.
+    PipeData = 0x13,
+    /// Return consumed receive credit.
+    PipeCredit = 0x14,
+    /// Close the sender’s half of a pipe.
+    PipeFin = 0x15,
+    /// Abort a pipe in both directions.
+    PipeReset = 0x16,
+    /// One flight on a dedicated pairing connection.
+    Pair = 0x20,
+    /// Report a request or connection error.
+    Error = 0x21,
+    /// Query carrier upgrade support.
+    Upgrade = 0x22,
+}
+
+impl TryFrom<u8> for MessageType {
+    type Error = FrameError;
+
+    fn try_from(value: u8) -> Result<Self, FrameError> {
+        match value {
+            0x01 => Ok(Self::Ping),
+            0x02 => Ok(Self::Pong),
+            0x03 => Ok(Self::Call),
+            0x04 => Ok(Self::Reply),
+            0x05 => Ok(Self::Notify),
+            0x10 => Ok(Self::PipeOpen),
+            0x11 => Ok(Self::PipeAccept),
+            0x12 => Ok(Self::PipeReject),
+            0x13 => Ok(Self::PipeData),
+            0x14 => Ok(Self::PipeCredit),
+            0x15 => Ok(Self::PipeFin),
+            0x16 => Ok(Self::PipeReset),
+            0x20 => Ok(Self::Pair),
+            0x21 => Ok(Self::Error),
+            0x22 => Ok(Self::Upgrade),
+            kind => Err(FrameError::UnknownMessageType(kind)),
+        }
+    }
+}
+
+impl MessageType {
+    fn validate_header(self, id: u64, size: usize) -> Result<(), FrameError> {
+        let valid_id = match self {
+            Self::Pair | Self::Notify => id == 0,
+            Self::Ping | Self::Pong | Self::Error => true,
+            _ => id != 0,
+        };
+        let valid_size = match self {
+            Self::PipeAccept | Self::PipeFin => size == 0,
+            Self::PipeCredit => size == 4,
+            Self::PipeOpen => (1..=128).contains(&size),
+            Self::PipeData => size > 0,
+            Self::PipeReject | Self::PipeReset | Self::Error => (2..=258).contains(&size),
+            Self::Pair => matches!(size, 1 | 33 | 65 | 66),
+            Self::Upgrade => size == 1,
+            _ => true,
+        };
+        if valid_id && valid_size {
+            Ok(())
+        } else {
+            Err(FrameError::InvalidFields(self))
+        }
+    }
+
+    fn validate_body(self, body: &[u8]) -> Result<(), FrameError> {
+        let valid = match self {
+            Self::PipeOpen => std::str::from_utf8(body).is_ok(),
+            Self::PipeCredit => body != [0; 4],
+            Self::PipeReject | Self::PipeReset | Self::Error => {
+                body[..2] != [0, 0] && std::str::from_utf8(&body[2..]).is_ok()
+            }
+            Self::Pair => matches!(
+                (body[0], body.len()),
+                (1 | 2, 65) | (3 | 4, 66) | (5 | 6, 33) | (7 | 8, 1)
+            ),
+            Self::Upgrade => matches!(body, [0 | 1]),
+            _ => true,
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err(FrameError::InvalidFields(self))
+        }
+    }
 }
 
 /// A decoded V5 frame with a bounded payload.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Frame {
-    /// The message type.
-    pub message_type: MessageType,
-    /// The request identifier echoed by a reply.
-    pub request_id: u64,
+    message_type: MessageType,
+    request_id: u64,
     payload: Vec<u8>,
 }
 
@@ -38,7 +136,8 @@ impl Frame {
     ///
     /// # Errors
     ///
-    /// Returns [`FrameError::PayloadTooLarge`] if the payload exceeds [`MAX_PAYLOAD_LEN`].
+    /// Returns an error if the payload exceeds [`MAX_PAYLOAD_LEN`] or its
+    /// encoding or identifier is invalid for the given message type.
     pub fn new(
         message_type: MessageType,
         request_id: u64,
@@ -47,6 +146,8 @@ impl Frame {
         if payload.len() > MAX_PAYLOAD_LEN {
             return Err(FrameError::PayloadTooLarge(payload.len()));
         }
+        message_type.validate_header(request_id, payload.len())?;
+        message_type.validate_body(&payload)?;
         Ok(Self {
             message_type,
             request_id,
@@ -54,10 +155,28 @@ impl Frame {
         })
     }
 
-    /// Borrows the opaque payload bytes.
+    /// Returns the validated message type.
+    #[must_use]
+    pub const fn message_type(&self) -> MessageType {
+        self.message_type
+    }
+
+    /// Returns the request or pipe identifier from the header.
+    #[must_use]
+    pub const fn request_id(&self) -> u64 {
+        self.request_id
+    }
+
+    /// Borrows the payload bytes.
     #[must_use]
     pub fn payload(&self) -> &[u8] {
         &self.payload
+    }
+
+    /// Takes ownership of the payload bytes.
+    #[must_use]
+    pub fn into_payload(self) -> Vec<u8> {
+        self.payload
     }
 
     /// Encodes this frame with a big-endian length prefix.
@@ -93,6 +212,8 @@ pub enum FrameError {
     NonzeroReserved(u16),
     /// The mandatory message type is unrecognized.
     UnknownMessageType(u8),
+    /// A known message has an invalid ID, payload length or payload encoding.
+    InvalidFields(MessageType),
     /// EOF arrived partway through a frame.
     TruncatedFrame,
 }
@@ -109,6 +230,7 @@ impl fmt::Display for FrameError {
             Self::NonzeroReserved(bits) => write!(f, "nonzero reserved bits {bits:#06x}"),
             Self::UnknownMessageType(kind) => write!(f, "unknown message type {kind:#04x}"),
             Self::TruncatedFrame => f.write_str("EOF within a frame"),
+            Self::InvalidFields(kind) => write!(f, "invalid fields for {kind:?}"),
         }
     }
 }
@@ -216,16 +338,13 @@ impl Decoder {
                     if reserved != 0 {
                         return Err(FrameError::NonzeroReserved(reserved));
                     }
-                    let message_type = match self.bytes[7] {
-                        0x01 => MessageType::Ping,
-                        0x02 => MessageType::Pong,
-                        kind => return Err(FrameError::UnknownMessageType(kind)),
-                    };
+                    let message_type = MessageType::try_from(self.bytes[7])?;
                     let request_id = u64::from_be_bytes(
                         self.bytes[8..HEADER_LEN]
                             .try_into()
                             .expect("eight-byte request ID"),
                     );
+                    message_type.validate_header(request_id, frame_len - HEADER_LEN)?;
                     self.state = DecodeState::Payload {
                         frame_len,
                         message_type,
@@ -240,6 +359,7 @@ impl Decoder {
                     if !self.fill_to(frame_len, input) {
                         return Ok(None);
                     }
+                    message_type.validate_body(&self.bytes[HEADER_LEN..frame_len])?;
                     let frame = Frame {
                         message_type,
                         request_id,

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/peer-proto", "crates/peer-core"]
+members = ["crates/peer-*"]
 resolver = "3"
 
 [workspace.package]

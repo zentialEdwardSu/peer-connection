@@ -135,3 +135,105 @@ fn enforces_payload_bounds() {
         Err(FrameError::PayloadTooLarge(oversized))
     );
 }
+
+// Independent fixtures for every WP1 type. The length and ID are constructed
+// here from the protocol table, without consulting the production encoder.
+#[test]
+fn wp1_wire_fixtures() {
+    use MessageType::{
+        Call, Error, Notify, Pair, PipeAccept, PipeCredit, PipeData, PipeFin, PipeOpen, PipeReject,
+        PipeReset, Reply, Upgrade,
+    };
+    for (kind, byte, id, payload) in [
+        (Call, 3, 1_u64, &[42][..]),
+        (Reply, 4, 1, &[43]),
+        (Notify, 5, 0, &[10]),
+        (PipeOpen, 16, 3, b"echo"),
+        (PipeAccept, 17, 3, &[]),
+        (PipeReject, 18, 3, &[0, 1]),
+        (PipeData, 19, 3, b"a"),
+        (PipeCredit, 20, 3, &[0, 0, 0, 1]),
+        (PipeFin, 21, 3, &[]),
+        (PipeReset, 22, 3, &[0, 2, b'x']),
+        (Pair, 32, 0, &[7]),
+        (Error, 33, 1, &[0, 1]),
+        (Upgrade, 34, 1, &[0]),
+    ] {
+        let mut wire = vec![
+            0,
+            0,
+            0,
+            u8::try_from(12 + payload.len()).unwrap(),
+            5,
+            0,
+            0,
+            byte,
+        ];
+        wire.extend_from_slice(&id.to_be_bytes());
+        wire.extend_from_slice(payload);
+        let frame = Frame::new(kind, id, payload.to_vec()).unwrap();
+        assert_eq!(frame.encode(), wire);
+        assert_eq!(Decoder::new().decode(&mut wire.as_slice()), Ok(Some(frame)));
+    }
+}
+
+#[test]
+fn typed_fields_are_checked_on_both_paths() {
+    use MessageType::{Error, Notify, Pair, PipeCredit, PipeData, PipeFin, PipeOpen, Upgrade};
+    for (kind, id, payload) in [
+        (Notify, 3, &[][..]),
+        (PipeCredit, 1, &[0; 4]),
+        (PipeCredit, 1, &[1]),
+        (PipeData, 1, &[]),
+        (PipeFin, 1, &[1]),
+        (PipeOpen, 0, b"x"),
+        (PipeOpen, 1, &[0xff]),
+        (Pair, 0, &[1]),
+        (Error, 1, &[0, 0]),
+        (Error, 1, &[0, 1, 0xff]),
+        (Upgrade, 1, &[2]),
+    ] {
+        let error = FrameError::InvalidFields(kind);
+        assert_eq!(Frame::new(kind, id, payload.to_vec()), Err(error));
+        let mut wire = Frame::new(MessageType::Ping, id, payload.to_vec())
+            .unwrap()
+            .encode();
+        wire[7] = kind as u8;
+        let mut decoder = Decoder::new();
+        assert_eq!(decoder.decode(&mut wire.as_slice()), Err(error));
+        assert_eq!(decoder.finish(), Err(error));
+    }
+}
+
+#[test]
+fn discovery_exact_datagram_vectors() {
+    let nonce = std::array::from_fn(|i| u8::try_from(i).unwrap());
+    for (kind, port, packet) in [
+        (1, [0, 0], Discovery::Probe { nonce }),
+        (
+            2,
+            [0x12, 0x34],
+            Discovery::Announce {
+                nonce,
+                port: std::num::NonZeroU16::new(0x1234).unwrap(),
+            },
+        ),
+    ] {
+        let mut bytes = vec![0x50, 0x43, 0x44, 0x35, kind, 0, port[0], port[1]];
+        bytes.extend(0..16);
+        assert_eq!(bytes, packet.encode());
+        assert_eq!(Discovery::decode(&bytes), Ok(packet));
+        for end in 0..Discovery::LEN {
+            assert!(Discovery::decode(&bytes[..end]).is_err());
+        }
+        bytes.push(0);
+        assert!(Discovery::decode(&bytes).is_err());
+        bytes.pop();
+        bytes[5] = 1;
+        assert!(Discovery::decode(&bytes).is_err());
+        bytes[5] = 0;
+        bytes[6] = u8::from(kind == 1);
+        bytes[7] = 0;
+        assert!(Discovery::decode(&bytes).is_err());
+    }
+}

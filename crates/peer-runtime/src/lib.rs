@@ -1,0 +1,111 @@
+//! Tokio SDK for authenticated V5 TCP sessions and LAN discovery.
+
+mod discovery;
+mod session;
+mod transfer;
+mod transport;
+
+use std::{io, sync::Mutex};
+
+pub use discovery::Candidate;
+pub use peer_core::{StreamCheckpoint, TransferId};
+pub use peer_security::PeerId;
+pub use session::{ConnectedPeer, Event, IncomingCall, IncomingPipe, Pipe, PipeReader, PipeWriter};
+pub use transfer::ResumableFile;
+pub use transport::{Client, Host, Invitation, PeerRuntime};
+
+/// An SDK operation failed.
+#[derive(Debug)]
+pub enum Error {
+    /// The socket or filesystem reported an I/O error.
+    Io(io::Error),
+    /// The frame codec rejected a frame.
+    Frame(peer_proto::FrameError),
+    /// Pairing, identity persistence, or authentication failed.
+    Security(peer_security::Error),
+    /// The state machine rejected a local command or a peer message.
+    Session(peer_core::SessionError),
+    /// The operation exceeded its deadline.
+    Timeout,
+    /// A pairing invitation is unavailable, expired, or already used.
+    InvitationUnavailable,
+    /// The named peer is absent from the pin store.
+    UntrustedPeer,
+    /// A session closed before the operation completed.
+    Disconnected,
+    /// The peer rejected a call or a pipe.
+    Rejected {
+        /// The peer-supplied reason code.
+        code: u16,
+        /// The peer-supplied message.
+        message: String,
+    },
+    /// An invalid transport or pairing message was received.
+    Protocol(&'static str),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "I/O: {e}"),
+            Self::Frame(e) => write!(f, "frame: {e}"),
+            Self::Security(e) => write!(f, "security: {e}"),
+            Self::Session(e) => write!(f, "session: {e}"),
+            Self::Timeout => f.write_str("operation timed out"),
+            Self::InvitationUnavailable => f.write_str("pairing invitation unavailable"),
+            Self::UntrustedPeer => f.write_str("peer is not pinned"),
+            Self::Disconnected => f.write_str("session disconnected"),
+            Self::Rejected { code, message } => {
+                write!(f, "peer rejected the operation ({code}): {message}")
+            }
+            Self::Protocol(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            Self::Frame(e) => Some(e),
+            Self::Security(e) => Some(e),
+            Self::Session(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl From<peer_proto::FrameError> for Error {
+    fn from(e: peer_proto::FrameError) -> Self {
+        Self::Frame(e)
+    }
+}
+
+impl From<peer_security::Error> for Error {
+    fn from(e: peer_security::Error) -> Self {
+        Self::Security(e)
+    }
+}
+
+impl From<peer_core::SessionError> for Error {
+    fn from(e: peer_core::SessionError) -> Self {
+        Self::Session(e)
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn random(bytes: &mut [u8]) -> Result<(), Error> {
+    getrandom::fill(bytes)
+        .map_err(|_| io::Error::other("operating-system randomness unavailable").into())
+}
