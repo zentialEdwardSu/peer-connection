@@ -21,6 +21,9 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::{Candidate, ConnectedPeer, Error, PeerId, discovery, lock, random, session};
 
+#[cfg(feature = "quic")]
+pub(crate) mod multipath;
+
 const NORMAL: &[u8; 5] = b"PCV5\x00";
 const PAIR: &[u8; 5] = b"PCV5\x01";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -34,6 +37,8 @@ struct State {
     pins: PinStore,
     admissions: AsyncMutex<Admissions>,
     epoch: watch::Sender<u64>,
+    #[cfg(feature = "quic")]
+    grants: Mutex<crate::attach::AttachRegistry<std::sync::Weak<multipath::Paths>>>,
 }
 
 #[derive(Default)]
@@ -63,6 +68,8 @@ impl PeerRuntime {
             pins: PinStore::open(&directory.join("pins"))?,
             admissions: AsyncMutex::default(),
             epoch,
+            #[cfg(feature = "quic")]
+            grants: Mutex::default(),
         })))
     }
 
@@ -92,6 +99,31 @@ impl PeerRuntime {
     ///
     /// Returns a socket error if the address cannot be bound.
     pub async fn host(&self, address: SocketAddr) -> Result<Host, Error> {
+        self.bind_host(
+            address,
+            #[cfg(feature = "quic")]
+            false,
+        )
+        .await
+    }
+
+    /// Binds a host supporting TCP pairing, pinned TCP and QUIC sessions.
+    ///
+    /// Uses the same address and port for TCP and UDP.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if either socket cannot be bound or configured.
+    #[cfg(feature = "quic")]
+    pub async fn host_quic(&self, address: SocketAddr) -> Result<Host, Error> {
+        self.bind_host(address, true).await
+    }
+
+    async fn bind_host(
+        &self,
+        address: SocketAddr,
+        #[cfg(feature = "quic")] with_quic: bool,
+    ) -> Result<Host, Error> {
         let listener = TcpListener::bind(address).await?;
         let address = listener.local_addr()?;
         let (incoming, accepted) = mpsc::channel(INCOMING_SESSIONS);
@@ -99,9 +131,39 @@ impl PeerRuntime {
         let pairing = Arc::new(Mutex::new(Invitations::default()));
         let tasks = self.clone();
         let invitations = pairing.clone();
-        tokio::spawn(async move { serve(tasks, listener, incoming, invitations, stop).await });
+        #[cfg(feature = "quic")]
+        let quic_addr = if with_quic {
+            let config = peer_quic::ServerTls::new(&self.0.identity, &self.0.pins)?;
+            let socket = std::net::UdpSocket::bind(address)?;
+            let endpoint =
+                peer_quic::Endpoint::new(socket, Some(config), peer_quic::Config::default())?;
+            let address = endpoint.local_addr()?;
+            tokio::spawn(multipath::serve(
+                self.clone(),
+                endpoint,
+                incoming.clone(),
+                stop.clone(),
+            ));
+            Some(address)
+        } else {
+            None
+        };
+        tokio::spawn(async move {
+            serve(
+                tasks,
+                listener,
+                incoming,
+                invitations,
+                stop,
+                #[cfg(feature = "quic")]
+                quic_addr,
+            )
+            .await;
+        });
         Ok(Host {
             address,
+            #[cfg(feature = "quic")]
+            quic_addr,
             pairing,
             accepted,
             shutdown,
@@ -133,6 +195,8 @@ impl PeerRuntime {
                         !cancellation.is_closed()
                     }
                 });
+                #[cfg(feature = "quic")]
+                lock(&runtime.0.grants).revoke(peer);
             }
             Ok(result?)
         })
@@ -253,6 +317,8 @@ impl Invitations {
 /// Listens for normal pinned sessions and explicitly authorized pairing.
 pub struct Host {
     address: SocketAddr,
+    #[cfg(feature = "quic")]
+    quic_addr: Option<SocketAddr>,
     pairing: Arc<Mutex<Invitations>>,
     accepted: mpsc::Receiver<ConnectedPeer>,
     shutdown: watch::Sender<bool>,
@@ -264,6 +330,13 @@ impl Host {
     #[must_use]
     pub fn local_addr(&self) -> SocketAddr {
         self.address
+    }
+
+    /// Returns the bound UDP address for direct QUIC and attachment, if enabled.
+    #[cfg(feature = "quic")]
+    #[must_use]
+    pub fn quic_addr(&self) -> Option<SocketAddr> {
+        self.quic_addr
     }
 
     /// Opens a two-minute, single-attempt invitation. An in-flight invitation
@@ -392,6 +465,20 @@ impl Client {
         }
     }
 
+    /// Opens a direct QUIC session with the selected, already pinned peer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on timeout, trust failure, or a transport error.
+    #[cfg(feature = "quic")]
+    pub async fn connect_quic(
+        &self,
+        endpoint: SocketAddr,
+        peer: PeerId,
+    ) -> Result<ConnectedPeer, Error> {
+        multipath::connect_direct(&self.runtime, endpoint, peer).await
+    }
+
     /// Uses an out-of-band invitation code to perform offline pairing, persist
     /// mutually authenticated pins, and open the first session.
     ///
@@ -436,7 +523,17 @@ impl Client {
         if ready_frame() != ready {
             return Err(Error::Protocol("expected authenticated server readiness"));
         }
-        Ok(session::spawn(peer, Role::Client, tls, cancellation))
+        Ok(session::spawn_with(
+            peer,
+            Role::Client,
+            tls,
+            cancellation,
+            #[cfg(feature = "quic")]
+            multipath::PathSetup::Client {
+                runtime: runtime.clone(),
+                address: endpoint,
+            },
+        ))
     }
 
     async fn connect_pairing(
@@ -478,7 +575,17 @@ impl Client {
                 None,
             )
             .await?;
-        Ok(session::spawn(peer, Role::Client, tls, cancellation))
+        Ok(session::spawn_with(
+            peer,
+            Role::Client,
+            tls,
+            cancellation,
+            #[cfg(feature = "quic")]
+            multipath::PathSetup::Client {
+                runtime: runtime.clone(),
+                address: endpoint,
+            },
+        ))
     }
 }
 
@@ -494,6 +601,7 @@ async fn serve(
     incoming: mpsc::Sender<ConnectedPeer>,
     pairing: Arc<Mutex<Invitations>>,
     mut stop: watch::Receiver<bool>,
+    #[cfg(feature = "quic")] quic_addr: Option<SocketAddr>,
 ) {
     let handshakes = Arc::new(Semaphore::new(HANDSHAKES));
     loop {
@@ -522,7 +630,7 @@ async fn serve(
                 biased;
                 _ = stop.changed() => return,
                 _ = revoked.changed() => return,
-                result = timeout_at(deadline, accept(&runtime, epoch, socket, &pairing, deadline)) => result,
+                result = timeout_at(deadline, accept(&runtime, epoch, socket, &pairing, deadline, #[cfg(feature = "quic")] quic_addr)) => result,
             };
             drop(slot);
             if let Ok(Ok(connected)) = result {
@@ -538,18 +646,37 @@ async fn accept(
     mut socket: TcpStream,
     pairing: &Arc<Mutex<Invitations>>,
     deadline: Instant,
+    #[cfg(feature = "quic")] quic_addr: Option<SocketAddr>,
 ) -> Result<ConnectedPeer, Error> {
     socket.set_nodelay(true)?;
     let mut mode = [0; 5];
     socket.read_exact(&mut mode).await?;
     match &mode {
-        NORMAL => accept_pinned(runtime, epoch, socket).await,
+        NORMAL => {
+            accept_pinned(
+                runtime,
+                epoch,
+                socket,
+                #[cfg(feature = "quic")]
+                quic_addr,
+            )
+            .await
+        }
         PAIR => {
             let invite = lock(pairing).take()?;
             let deadline = deadline.min(invite.expires);
             timeout_at(
                 deadline,
-                accept_pairing(runtime, epoch, socket, pairing.clone(), invite, deadline),
+                accept_pairing(
+                    runtime,
+                    epoch,
+                    socket,
+                    pairing.clone(),
+                    invite,
+                    deadline,
+                    #[cfg(feature = "quic")]
+                    quic_addr,
+                ),
             )
             .await
             .map_err(|_| Error::Timeout)?
@@ -562,6 +689,7 @@ async fn accept_pinned(
     runtime: &PeerRuntime,
     epoch: u64,
     socket: TcpStream,
+    #[cfg(feature = "quic")] quic_addr: Option<SocketAddr>,
 ) -> Result<ConnectedPeer, Error> {
     let config = peer_security::server_config(&runtime.0.identity, &runtime.0.pins)?;
     let mut tls = TlsAcceptor::from(config).accept(socket).await?;
@@ -569,7 +697,14 @@ async fn accept_pinned(
     let cancellation = runtime.admit(epoch, peer).await?;
     tls.write_all(&ready_frame()).await?;
     tls.flush().await?;
-    Ok(session::spawn(peer, Role::Server, tls, cancellation))
+    Ok(session::spawn_with(
+        peer,
+        Role::Server,
+        tls,
+        cancellation,
+        #[cfg(feature = "quic")]
+        multipath::PathSetup::server(runtime, quic_addr),
+    ))
 }
 
 async fn accept_pairing(
@@ -579,6 +714,7 @@ async fn accept_pairing(
     invites: Arc<Mutex<Invitations>>,
     invite: Invitation,
     deadline: Instant,
+    #[cfg(feature = "quic")] quic_addr: Option<SocketAddr>,
 ) -> Result<ConnectedPeer, Error> {
     let local = runtime.peer_id();
     let expires = invite.expires;
@@ -605,7 +741,14 @@ async fn accept_pairing(
         )
         .await?;
     send_pair(&mut tls, 8, &[]).await?;
-    Ok(session::spawn(peer, Role::Server, tls, cancellation))
+    Ok(session::spawn_with(
+        peer,
+        Role::Server,
+        tls,
+        cancellation,
+        #[cfg(feature = "quic")]
+        multipath::PathSetup::server(runtime, quic_addr),
+    ))
 }
 
 async fn pair_client(pairing: Pairing, socket: &mut TcpStream) -> Result<PendingPin, Error> {

@@ -3,9 +3,14 @@ name = "peer-runtime"
 version = "0.1.0"
 edition.workspace = true
 
+[features]
+default = ["quic"]
+quic = ["dep:peer-quic"]
+
 [dependencies]
 getrandom = "0.3"
 tempfile = "3"
+peer-quic = { path = "../peer-quic", optional = true }
 peer-core = { path = "../peer-core" }
 peer-proto = { path = "../peer-proto" }
 peer-security = { path = "../peer-security" }

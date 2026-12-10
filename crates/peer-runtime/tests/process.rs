@@ -18,6 +18,10 @@ type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + 
 const LIMIT: Duration = Duration::from_secs(45);
 const ZERO_PORT: &str = "127.0.0.1:0";
 
+#[cfg(feature = "quic")]
+#[path = "process/quic.rs"]
+mod quic;
+
 struct Worker(Child);
 
 impl Drop for Worker {
@@ -40,8 +44,18 @@ fn worker(directory: &Path, phase: &str, role: &str) -> Result<Worker> {
 
 #[test]
 fn pair_restart_transfer_and_revoke() -> Result {
+    run_phases(&["wrong-code", "enroll", "transfer"])
+}
+
+#[cfg(feature = "quic")]
+#[test]
+fn quic_upgrade_direct_fallback_and_revoke() -> Result {
+    run_phases(&["quic"])
+}
+
+fn run_phases(phases: &[&str]) -> Result {
     let directory = tempdir()?;
-    for phase in ["wrong-code", "enroll", "transfer"] {
+    for &phase in phases {
         let mut host = worker(directory.path(), phase, "host")?;
         let mut client = worker(directory.path(), phase, "client")?;
         let deadline = Instant::now() + LIMIT + Duration::from_secs(5);
@@ -92,6 +106,14 @@ fn endpoint() -> Result {
         .build()?
         .block_on(async {
             timeout(LIMIT, async {
+                #[cfg(feature = "quic")]
+                if phase == "quic" {
+                    return if role == "host" {
+                        quic::host(&runtime, &directory).await
+                    } else {
+                        quic::client(&runtime, &directory).await
+                    };
+                }
                 if role == "host" {
                     host(&runtime, &directory, &phase).await
                 } else {

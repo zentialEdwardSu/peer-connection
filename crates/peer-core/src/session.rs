@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use peer_proto::{Frame, FrameError, MAX_PAYLOAD_LEN, MessageType};
+use peer_proto::{Frame, FrameError, MAX_PAYLOAD_LEN, MessageType, Upgrade};
 
 /// Network on which a carrier runs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -894,15 +894,18 @@ impl Core {
     }
 
     fn receive_upgrade(&mut self, id: u64, payload: &[u8]) -> Result<Option<Action>, SessionError> {
-        match (id, payload) {
-            (0, _) => Err(SessionError::Protocol("upgrade ID must be nonzero")),
-            (_, [0]) => {
+        if self.link_route().carrier != Carrier::Tcp {
+            return Err(SessionError::Protocol("upgrade frame outside TCP control"));
+        }
+        match Upgrade::decode(payload)? {
+            Upgrade::Request => {
                 self.enqueue(MessageType::Upgrade, id, vec![1])?;
                 Ok(None)
             }
-            // WP1 does not originate an upgrade request.
-            (_, [1]) => Err(SessionError::Protocol("unsolicited upgrade response")),
-            _ => Err(SessionError::Protocol("invalid upgrade message")),
+            // A runtime that originates an upgrade handles its response before core dispatch.
+            Upgrade::Unavailable | Upgrade::Grant { .. } => {
+                Err(SessionError::Protocol("unsolicited upgrade response"))
+            }
         }
     }
 

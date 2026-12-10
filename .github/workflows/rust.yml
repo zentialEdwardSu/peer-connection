@@ -27,5 +27,9 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Check TCP-only SDK
+        run: cargo clippy -p peer-runtime --no-default-features --all-targets --locked -- -D warnings
       - name: Run tests
         run: cargo test --workspace --locked
+      - name: Run TCP-only SDK tests
+        run: cargo test -p peer-runtime --no-default-features --locked

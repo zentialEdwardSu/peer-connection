@@ -11,6 +11,8 @@ use tokio::{
     sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
 };
 
+#[cfg(feature = "quic")]
+use crate::transport::multipath::{PathSetup, Paths};
 use crate::{Error, PeerId};
 
 const APPLICATION_QUEUE: usize = 64;
@@ -26,6 +28,8 @@ type Requests = mpsc::Sender<Request>;
 #[derive(Clone)]
 pub struct ConnectedPeer {
     peer: PeerId,
+    #[cfg(feature = "quic")]
+    paths: Arc<Paths>,
     requests: Requests,
     events: Arc<Mutex<mpsc::Receiver<Event>>>,
     closed: watch::Receiver<bool>,
@@ -73,10 +77,58 @@ impl ConnectedPeer {
     /// Returns an error if admission fails or the peer rejects the pipe.
     pub async fn open_pipe(&self, name: &str) -> Result<Pipe, Error> {
         check_payload(name.len())?;
+        if !self.is_live() || *self.stop.borrow() {
+            return Err(Error::Disconnected);
+        }
+        #[cfg(feature = "quic")]
+        if let Some(connection) = self.paths.preferred() {
+            // Once native open has been attempted, creation may have reached the peer.
+            // Return that outcome instead of replaying the open over TCP.
+            let signals = self.paths.signals().ok_or(Error::Disconnected)?;
+            let stream = signals.run(connection.open_pipe(name)).await?;
+            return Ok(Pipe::native(stream, signals));
+        }
+        #[cfg(feature = "quic")]
+        if self.paths.direct() {
+            return Err(Error::Disconnected);
+        }
         request(&self.requests, |answer| {
             Request::Open(name.to_owned(), answer)
         })
         .await
+    }
+
+    /// Attaches a QUIC path to this client-side, authenticated TCP session.
+    ///
+    /// Existing pipes stay on TCP. New pipes use QUIC while that path is live.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the remote host does not offer QUIC, authentication
+    /// or attachment fails, the deadline elapses, or the session has closed.
+    #[cfg(feature = "quic")]
+    pub async fn attach_quic(&self) -> Result<(), Error> {
+        let endpoint = self.paths.upgrade_endpoint()?;
+        let mut revoked = self.revoked.clone();
+        let mut shutdown = self.stop.subscribe();
+        let mut closed = self.closed.clone();
+        tokio::select! {
+            biased;
+            () = cancellation(&mut revoked) => Err(Error::Disconnected),
+            () = cancellation(&mut shutdown) => Err(Error::Disconnected),
+            () = cancellation(&mut closed) => Err(Error::Disconnected),
+            result = async {
+                let _attempt = self.paths.attempt.lock().await;
+                if self.paths.preferred().is_some() {
+                    return Ok(());
+                }
+                let grant = tokio::time::timeout(
+                    crate::attach::ATTACH_TTL,
+                    request(&self.requests, Request::Upgrade),
+                ).await.map_err(|_| Error::Timeout)??;
+                self.paths.connect_attachment(endpoint, grant).await
+            } => result,
+        }
     }
 
     /// Waits for an incoming notification, call, or pipe request.
@@ -174,11 +226,27 @@ impl IncomingCall {
 /// A named duplex pipe offered by the remote peer.
 pub struct IncomingPipe {
     name: String,
-    requests: Requests,
-    guard: Guard,
+    offer: Offer,
+}
+
+enum Offer {
+    Tcp {
+        requests: Requests,
+        guard: Guard,
+    },
+    #[cfg(feature = "quic")]
+    Quic(peer_quic::PendingPipe, SessionSignals),
 }
 
 impl IncomingPipe {
+    #[cfg(feature = "quic")]
+    pub(crate) fn native(pending: peer_quic::PendingPipe, signals: SessionSignals) -> Self {
+        Self {
+            name: pending.name().to_owned(),
+            offer: Offer::Quic(pending, signals),
+        }
+    }
+
     /// Returns the requested pipe name.
     #[must_use]
     pub fn name(&self) -> &str {
@@ -191,13 +259,22 @@ impl IncomingPipe {
     ///
     /// Returns an error if the pipe or connection has closed, or the
     /// acceptance cannot be queued.
-    pub async fn accept(mut self) -> Result<Pipe, Error> {
-        let pipe = request(&self.requests, |answer| {
-            Request::Accept(self.guard.id, answer)
-        })
-        .await?;
-        self.guard.active = false;
-        Ok(pipe)
+    pub async fn accept(self) -> Result<Pipe, Error> {
+        match self.offer {
+            Offer::Tcp {
+                requests,
+                mut guard,
+            } => {
+                let pipe = request(&requests, |answer| Request::Accept(guard.id, answer)).await?;
+                guard.active = false;
+                Ok(pipe)
+            }
+            #[cfg(feature = "quic")]
+            Offer::Quic(pending, signals) => {
+                let stream = signals.run(pending.accept()).await?;
+                Ok(Pipe::native(stream, signals))
+            }
+        }
     }
 
     /// Rejects the offered pipe.
@@ -205,19 +282,28 @@ impl IncomingPipe {
     /// # Errors
     ///
     /// Returns an error if the rejection cannot be queued or the session closed.
-    pub async fn reject(mut self, code: u16, message: String) -> Result<(), Error> {
+    pub async fn reject(self, code: u16, message: String) -> Result<(), Error> {
         check_payload(message.len())?;
-        submit(
-            &self.requests,
-            Command::Reject {
-                id: self.guard.id,
-                code,
-                message,
-            },
-        )
-        .await?;
-        self.guard.active = false;
-        Ok(())
+        match self.offer {
+            Offer::Tcp {
+                requests,
+                mut guard,
+            } => {
+                submit(
+                    &requests,
+                    Command::Reject {
+                        id: guard.id,
+                        code,
+                        message,
+                    },
+                )
+                .await?;
+                guard.active = false;
+                Ok(())
+            }
+            #[cfg(feature = "quic")]
+            Offer::Quic(pending, signals) => signals.run(pending.reject(code, &message)).await,
+        }
     }
 }
 
@@ -228,6 +314,25 @@ pub struct Pipe {
 }
 
 impl Pipe {
+    #[cfg(feature = "quic")]
+    fn native(stream: peer_quic::Stream, signals: SessionSignals) -> Self {
+        let (recv, send) = stream.into_parts();
+        Self {
+            reader: PipeReader(Reader::Quic(recv, signals.clone())),
+            writer: PipeWriter(Writer::Quic(send, signals)),
+        }
+    }
+
+    /// Returns the carrier on which this pipe was opened.
+    #[must_use]
+    pub fn carrier(&self) -> Carrier {
+        match self.reader.0 {
+            Reader::Tcp(_) => Carrier::Tcp,
+            #[cfg(feature = "quic")]
+            Reader::Quic(..) => Carrier::Quic,
+        }
+    }
+
     /// Splits the pipe for concurrent reading and writing.
     #[must_use]
     pub fn split(self) -> (PipeReader, PipeWriter) {
@@ -263,7 +368,15 @@ impl Pipe {
 }
 
 /// The receiving half of a pipe.
-pub struct PipeReader {
+pub struct PipeReader(Reader);
+
+enum Reader {
+    Tcp(TcpReader),
+    #[cfg(feature = "quic")]
+    Quic(peer_quic::RecvStream, SessionSignals),
+}
+
+struct TcpReader {
     guard: Arc<Guard>,
     requests: Requests,
     chunks: mpsc::UnboundedReceiver<PipeMessage>,
@@ -280,6 +393,21 @@ impl PipeReader {
     ///
     /// Returns an error on reset, flow-control failure, or disconnection.
     pub async fn read_chunk(&mut self) -> Result<Option<Vec<u8>>, Error> {
+        match &mut self.0 {
+            Reader::Tcp(reader) => reader.read_chunk().await,
+            #[cfg(feature = "quic")]
+            Reader::Quic(stream, signals) => {
+                let mut bytes = vec![0; MAX_PAYLOAD_LEN];
+                let count = signals.run(stream.read(&mut bytes)).await?;
+                bytes.truncate(count);
+                Ok((count != 0).then_some(bytes))
+            }
+        }
+    }
+}
+
+impl TcpReader {
+    async fn read_chunk(&mut self) -> Result<Option<Vec<u8>>, Error> {
         let mut revoked = self.revoked.clone();
         let mut shutdown = self.shutdown.clone();
         tokio::select! {
@@ -328,7 +456,15 @@ impl PipeReader {
 }
 
 /// The sending half of a pipe.
-pub struct PipeWriter {
+pub struct PipeWriter(Writer);
+
+enum Writer {
+    Tcp(TcpWriter),
+    #[cfg(feature = "quic")]
+    Quic(peer_quic::SendStream, SessionSignals),
+}
+
+struct TcpWriter {
     guard: Arc<Guard>,
     requests: Requests,
 }
@@ -341,7 +477,30 @@ impl PipeWriter {
     /// # Errors
     ///
     /// Returns an error on reset, a closed write half, or disconnection.
-    pub async fn write_all(&mut self, mut bytes: &[u8]) -> Result<(), Error> {
+    pub async fn write_all(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        match &mut self.0 {
+            Writer::Tcp(writer) => writer.write_all(bytes).await,
+            #[cfg(feature = "quic")]
+            Writer::Quic(stream, signals) => signals.run(stream.write_all(bytes)).await,
+        }
+    }
+
+    /// Sends FIN after queued data and keeps the read half open.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if FIN cannot be queued or the session closed.
+    pub async fn finish(&mut self) -> Result<(), Error> {
+        match &mut self.0 {
+            Writer::Tcp(writer) => writer.finish().await,
+            #[cfg(feature = "quic")]
+            Writer::Quic(stream, signals) => signals.run(stream.shutdown()).await,
+        }
+    }
+}
+
+impl TcpWriter {
+    async fn write_all(&mut self, mut bytes: &[u8]) -> Result<(), Error> {
         let id = self.guard.id;
         while !bytes.is_empty() {
             let chunk = bytes[..bytes.len().min(MAX_PAYLOAD_LEN)].to_vec();
@@ -352,12 +511,7 @@ impl PipeWriter {
         Ok(())
     }
 
-    /// Sends FIN after queued data and keeps the read half open.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if FIN cannot be queued or the session closed.
-    pub async fn finish(&mut self) -> Result<(), Error> {
+    async fn finish(&mut self) -> Result<(), Error> {
         submit(&self.requests, Command::Fin(self.guard.id)).await
     }
 }
@@ -380,6 +534,8 @@ enum Request {
     Accept(u64, Answer<Pipe>),
     Write(u64, Vec<u8>, Answer<usize>),
     Consume(u64, u32),
+    #[cfg(feature = "quic")]
+    Upgrade(Answer<peer_proto::Upgrade>),
 }
 
 async fn request<T>(
@@ -452,13 +608,40 @@ struct Actor {
     drops: VecDeque<(u64, DropKind)>,
     direct: VecDeque<Frame>,
     pipe_budget: Arc<Semaphore>,
+    #[cfg(feature = "quic")]
+    paths: Arc<Paths>,
+    #[cfg(feature = "quic")]
+    upgrade: Option<(u64, Answer<peer_proto::Upgrade>)>,
+    #[cfg(feature = "quic")]
+    upgrade_id: u64,
 }
 
+#[cfg(test)]
 pub(crate) fn spawn<T>(
     peer: PeerId,
     role: Role,
     stream: T,
     revoked: watch::Receiver<bool>,
+) -> ConnectedPeer
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    spawn_with(
+        peer,
+        role,
+        stream,
+        revoked,
+        #[cfg(feature = "quic")]
+        PathSetup::TcpOnly,
+    )
+}
+
+pub(crate) fn spawn_with<T>(
+    peer: PeerId,
+    role: Role,
+    stream: T,
+    revoked: watch::Receiver<bool>,
+    #[cfg(feature = "quic")] setup: PathSetup,
 ) -> ConnectedPeer
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -469,10 +652,29 @@ where
     let (closed, closure) = watch::channel(false);
     let (stop, shutdown) = watch::channel(false);
     let revocation = revoked.clone();
+    #[cfg(feature = "quic")]
+    let paths = Paths::new(
+        setup,
+        peer,
+        &events,
+        SessionLifetime {
+            requests: requests.downgrade(),
+            closed: closure.clone(),
+            revoked: revoked.clone(),
+            shutdown: shutdown.clone(),
+        },
+    );
+    let carrier = Carrier::Tcp;
+    #[cfg(feature = "quic")]
+    let carrier = if paths.direct() {
+        Carrier::Quic
+    } else {
+        carrier
+    };
     let actor = Actor {
         core: Core::new(Route {
             medium: Medium::Lan,
-            carrier: Carrier::Tcp,
+            carrier,
             role,
         }),
         clock: Instant::now(),
@@ -487,7 +689,15 @@ where
         drops: VecDeque::new(),
         direct: VecDeque::new(),
         pipe_budget: Arc::new(Semaphore::new(BUFFERED_PIPE_BYTES)),
+        #[cfg(feature = "quic")]
+        paths: paths.clone(),
+        #[cfg(feature = "quic")]
+        upgrade: None,
+        #[cfg(feature = "quic")]
+        upgrade_id: 0,
     };
+    #[cfg(feature = "quic")]
+    let actor_paths = paths.clone();
     tokio::spawn(async move {
         {
             let (read, write) = tokio::io::split(stream);
@@ -500,9 +710,13 @@ where
             }
         }
         closed.send_replace(true);
+        #[cfg(feature = "quic")]
+        actor_paths.close();
     });
     ConnectedPeer {
         peer,
+        #[cfg(feature = "quic")]
+        paths,
         requests,
         events: Arc::new(Mutex::new(event_queue)),
         closed: closure,
@@ -511,14 +725,69 @@ where
     }
 }
 
-async fn stopped(mut revoked: watch::Receiver<bool>, mut shutdown: watch::Receiver<bool>) {
+pub(crate) async fn stopped(
+    mut revoked: watch::Receiver<bool>,
+    mut shutdown: watch::Receiver<bool>,
+) {
     tokio::select! {
         () = cancellation(&mut revoked) => (),
         () = cancellation(&mut shutdown) => (),
     }
 }
 
-async fn cancellation(receiver: &mut watch::Receiver<bool>) {
+#[cfg(feature = "quic")]
+#[derive(Clone)]
+pub(crate) struct SessionLifetime {
+    requests: mpsc::WeakSender<Request>,
+    pub(crate) revoked: watch::Receiver<bool>,
+    pub(crate) shutdown: watch::Receiver<bool>,
+    pub(crate) closed: watch::Receiver<bool>,
+}
+
+#[cfg(feature = "quic")]
+impl SessionLifetime {
+    pub(crate) fn live(&self) -> bool {
+        !*self.revoked.borrow() && !*self.shutdown.borrow() && !*self.closed.borrow()
+    }
+
+    pub(crate) fn retain(&self) -> Option<SessionSignals> {
+        Some(SessionSignals {
+            lifetime: self.clone(),
+            _requests: self.requests.upgrade()?,
+        })
+    }
+}
+
+#[cfg(feature = "quic")]
+#[derive(Clone)]
+pub(crate) struct SessionSignals {
+    lifetime: SessionLifetime,
+    _requests: Requests,
+}
+
+#[cfg(feature = "quic")]
+impl SessionSignals {
+    async fn run<T, E: Into<Error>>(
+        &self,
+        operation: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, Error> {
+        let mut closed = self.lifetime.closed.clone();
+        tokio::select! {
+            biased;
+            () = stopped(self.lifetime.revoked.clone(), self.lifetime.shutdown.clone()) => Err(Error::Disconnected),
+            () = cancellation(&mut closed) => Err(Error::Disconnected),
+            result = operation => {
+                if self.lifetime.live() {
+                    result.map_err(Into::into)
+                } else {
+                    Err(Error::Disconnected)
+                }
+            }
+        }
+    }
+}
+
+pub(crate) async fn cancellation(receiver: &mut watch::Receiver<bool>) {
     if receiver.wait_for(|flag| *flag).await.is_err() {
         // A pipe can outlive the original connection handle.
         std::future::pending::<()>().await;
@@ -627,6 +896,24 @@ impl Actor {
     }
 
     fn deliver_frame(&mut self, frame: Frame) -> Result<(), Error> {
+        #[cfg(feature = "quic")]
+        {
+            use peer_proto::MessageType::{
+                self, Call, Error as ErrorFrame, Notify, Ping, Pong, Reply,
+            };
+            if self.paths.direct()
+                && !matches!(
+                    frame.message_type(),
+                    Ping | Pong | Call | Reply | Notify | ErrorFrame
+                )
+            {
+                return Err(crate::Error::Protocol("unexpected frame on QUIC control"));
+            }
+            if frame.message_type() == MessageType::Upgrade {
+                self.deliver_upgrade(&frame)?;
+                return Ok(());
+            }
+        }
         let actions = self
             .core
             .handle(peer_core::Event::FrameReceived(frame), self.clock.elapsed())?;
@@ -639,12 +926,54 @@ impl Actor {
         Ok(())
     }
 
+    #[cfg(feature = "quic")]
+    fn deliver_upgrade(&mut self, frame: &Frame) -> Result<(), Error> {
+        use peer_proto::Upgrade;
+        match Upgrade::decode(frame.payload())? {
+            Upgrade::Request => {
+                let response = self.paths.issue_grant().unwrap_or(Upgrade::Unavailable);
+                self.direct
+                    .push_back(response.into_frame(frame.request_id())?);
+            }
+            response => {
+                if self
+                    .upgrade
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == frame.request_id())
+                    && let Some((_, answer)) = self.upgrade.take()
+                {
+                    let _ = answer.send(Ok(response));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn command(&mut self, command: Command) -> Result<Option<u64>, Error> {
         Ok(self.core.submit(command, self.clock.elapsed())?)
     }
 
     fn handle(&mut self, request: Request) {
         match request {
+            #[cfg(feature = "quic")]
+            Request::Upgrade(answer) => {
+                if answer.is_closed() {
+                    return;
+                }
+                self.upgrade_id = self.upgrade_id.wrapping_add(1).max(1);
+                match peer_proto::Upgrade::Request.into_frame(self.upgrade_id) {
+                    Ok(frame) if self.direct.len() < INBOUND_QUEUE => {
+                        self.upgrade = Some((self.upgrade_id, answer));
+                        self.direct.push_back(frame);
+                    }
+                    Ok(_) => {
+                        let _ = answer.send(Err(Error::Protocol("upgrade queue is full")));
+                    }
+                    Err(err) => {
+                        let _ = answer.send(Err(err.into()));
+                    }
+                }
+            }
             Request::Submit(command, answer) => {
                 let fin = match command {
                     Command::Fin(id) => Some(id),
@@ -761,7 +1090,7 @@ impl Actor {
             },
         );
         Ok(Pipe {
-            reader: PipeReader {
+            reader: PipeReader(Reader::Tcp(TcpReader {
                 guard: guard.clone(),
                 requests: requests.clone(),
                 chunks: read,
@@ -769,8 +1098,8 @@ impl Actor {
                 ended: false,
                 revoked: self.revoked.clone(),
                 shutdown: self.stop.subscribe(),
-            },
-            writer: PipeWriter { guard, requests },
+            })),
+            writer: PipeWriter(Writer::Tcp(TcpWriter { guard, requests })),
         })
     }
 
@@ -883,8 +1212,10 @@ impl Actor {
                 let requests = self.requests.upgrade().ok_or(Error::Disconnected)?;
                 let pipe = IncomingPipe {
                     name,
-                    requests,
-                    guard: self.guard(id, DropKind::Offer),
+                    offer: Offer::Tcp {
+                        requests,
+                        guard: self.guard(id, DropKind::Offer),
+                    },
                 };
                 let _ = self.events.try_send(Event::Pipe(pipe));
             }
@@ -981,6 +1312,14 @@ mod tests {
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
+    fn buffered_messages(pipe: &Pipe) -> usize {
+        match &pipe.reader.0 {
+            Reader::Tcp(reader) => reader.chunks.len(),
+            #[cfg(feature = "quic")]
+            Reader::Quic(..) => panic!("expected loopback TCP pipe"),
+        }
+    }
+
     fn loopback() -> (ConnectedPeer, ConnectedPeer) {
         let (first, second) = duplex(4096);
         let (_, first_revoked) = watch::channel(false);
@@ -1041,7 +1380,7 @@ mod tests {
                 client.finish().await.unwrap();
                 server.write_all(b"response").await.unwrap();
                 server.finish().await.unwrap();
-                while client.reader.chunks.len() < 2 || server.reader.chunks.len() < 2 {
+                while buffered_messages(&client) < 2 || buffered_messages(&server) < 2 {
                     tokio::task::yield_now().await;
                 }
                 assert_eq!(client.read_chunk().await.unwrap().unwrap(), b"response");
@@ -1093,7 +1432,7 @@ mod tests {
             let mut local = local.unwrap();
             let mut remote = remote.unwrap();
             remote.write_all(b"queued bytes").await.unwrap();
-            while local.reader.chunks.is_empty() {
+            while buffered_messages(&local) == 0 {
                 tokio::task::yield_now().await;
             }
             cancel.send_replace(true);

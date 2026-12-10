@@ -237,3 +237,129 @@ fn discovery_exact_datagram_vectors() {
         assert!(Discovery::decode(&bytes).is_err());
     }
 }
+
+const ATTACHED_CONTROL: [u8; 57] = [
+    0x02, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+    0x0f, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26,
+    0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36,
+    0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f,
+];
+
+fn attachment_fixture() -> QuicAttachment {
+    QuicAttachment {
+        session_id: std::array::from_fn(|i| u8::try_from(i).unwrap()),
+        generation: 0x1122_3344_5566_7788,
+        attach_token: std::array::from_fn(|i| u8::try_from(i + 0x20).unwrap()),
+    }
+}
+
+#[test]
+fn quic_preface_vectors_reject_truncation_and_trailing_bytes() {
+    for (expected, vector) in [
+        (QuicStream::Control, &[0x01][..]),
+        (QuicStream::Attach(attachment_fixture()), &ATTACHED_CONTROL),
+        (QuicStream::Pipe, &[0x03]),
+    ] {
+        assert_eq!(expected.encode().unwrap(), vector);
+        assert_eq!(QuicStream::encoded_len(vector[0]), Ok(vector.len()));
+        assert_eq!(QuicStream::decode(vector), Ok(expected));
+        for end in 0..vector.len() {
+            assert_eq!(
+                QuicStream::decode(&vector[..end]),
+                Err(QuicStreamError::InvalidLength)
+            );
+        }
+        assert_eq!(
+            QuicStream::decode(&[vector, &[0]].concat()),
+            Err(QuicStreamError::InvalidLength)
+        );
+    }
+    assert_eq!(
+        QuicStream::decode(&[0xff]),
+        Err(QuicStreamError::UnknownKind(0xff))
+    );
+    let mut invalid = ATTACHED_CONTROL;
+    invalid[17..25].fill(0);
+    assert_eq!(
+        QuicStream::decode(&invalid),
+        Err(QuicStreamError::InvalidAttachment)
+    );
+    let mut attachment = attachment_fixture();
+    attachment.generation = 0;
+    assert_eq!(
+        QuicStream::Attach(attachment).encode(),
+        Err(QuicStreamError::InvalidAttachment)
+    );
+}
+
+#[test]
+fn quic_upgrade_grant_has_a_fixed_wire_layout() {
+    let mut vector = vec![
+        0x00, 0x00, 0x00, 0x4c, 0x05, 0x00, 0x00, 0x22, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+        0x08, 0x02, 0x01, 0x12, 0x34, 0x00, 0x00, 0x27, 0x10,
+    ];
+    vector.extend_from_slice(&ATTACHED_CONTROL[1..]);
+    let grant = Upgrade::Grant {
+        udp_port: 0x1234,
+        ttl_ms: 10_000,
+        attachment: attachment_fixture(),
+    };
+    let frame = grant.into_frame(REQUEST_ID).unwrap();
+    assert_eq!(frame.encode(), vector);
+    assert_eq!(Upgrade::decode(&vector[16..]), Ok(grant));
+    assert_eq!(
+        Decoder::new().decode(&mut vector.as_slice()),
+        Ok(Some(frame))
+    );
+
+    // Header offsets followed by port, lifetime, and generation field ranges.
+    for (range, replacement) in [
+        (8..16, &[0; 8][..]),
+        (16..17, &[3]),
+        (17..18, &[0]),
+        (18..20, &[0; 2]),
+        (20..24, &[0; 4]),
+        (20..24, &[0, 0, 0x27, 0x11]),
+        (40..48, &[0; 8]),
+    ] {
+        let mut invalid = vector.clone();
+        invalid[range].copy_from_slice(replacement);
+        let error = FrameError::InvalidFields(MessageType::Upgrade);
+        assert_eq!(Decoder::new().decode(&mut invalid.as_slice()), Err(error));
+        let id = u64::from_be_bytes(invalid[8..16].try_into().unwrap());
+        assert_eq!(
+            Frame::new(MessageType::Upgrade, id, invalid[16..].to_vec()),
+            Err(error)
+        );
+    }
+    for end in 0..64 {
+        assert!(Upgrade::decode(&vector[16..16 + end]).is_err());
+    }
+    let mut short_grant = vector.clone();
+    short_grant[3] -= 1;
+    let mut input = short_grant.as_slice();
+    assert_eq!(
+        Decoder::new().decode(&mut input),
+        Err(FrameError::InvalidFields(MessageType::Upgrade))
+    );
+    assert_eq!(input, &short_grant[HEADER_LEN..]);
+    vector.push(0);
+    assert!(Upgrade::decode(&vector[16..]).is_err());
+}
+
+#[test]
+fn debug_output_hides_attachment_token() {
+    let attachment = attachment_fixture();
+    let grant = Upgrade::Grant {
+        udp_port: 1,
+        ttl_ms: 1,
+        attachment,
+    };
+    let token = format!("{:?}", attachment.attach_token);
+    assert!(!format!("{:?}", QuicStream::Attach(attachment)).contains(&token));
+    assert!(!format!("{grant:?}").contains(&token));
+    assert!(
+        !format!("{:?}", grant.into_frame(1).unwrap())
+            .contains(token.strip_prefix('[').unwrap().strip_suffix(']').unwrap())
+    );
+}

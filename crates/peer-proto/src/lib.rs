@@ -5,7 +5,9 @@
 use std::fmt;
 
 mod discovery;
+mod quic;
 pub use discovery::{Discovery, DiscoveryError};
+pub use quic::{MAX_UPGRADE_TTL_MS, QuicAttachment, QuicStream, QuicStreamError, Upgrade};
 
 const PREFIX_LEN: usize = 4;
 const HEADER_LEN: usize = 16;
@@ -48,7 +50,7 @@ pub enum MessageType {
     Pair = 0x20,
     /// Report a request or connection error.
     Error = 0x21,
-    /// Query carrier upgrade support.
+    /// Negotiate attaching a QUIC connection to a TCP session.
     Upgrade = 0x22,
 }
 
@@ -91,7 +93,7 @@ impl MessageType {
             Self::PipeData => size > 0,
             Self::PipeReject | Self::PipeReset | Self::Error => (2..=258).contains(&size),
             Self::Pair => matches!(size, 1 | 33 | 65 | 66),
-            Self::Upgrade => size == 1,
+            Self::Upgrade => Upgrade::valid_payload_len(size),
             _ => true,
         };
         if valid_id && valid_size {
@@ -112,7 +114,7 @@ impl MessageType {
                 (body[0], body.len()),
                 (1 | 2, 65) | (3 | 4, 66) | (5 | 6, 33) | (7 | 8, 1)
             ),
-            Self::Upgrade => matches!(body, [0 | 1]),
+            Self::Upgrade => Upgrade::decode(body).is_ok(),
             _ => true,
         };
         if valid {
@@ -124,11 +126,25 @@ impl MessageType {
 }
 
 /// A decoded V5 frame with a bounded payload.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct Frame {
     message_type: MessageType,
     request_id: u64,
     payload: Vec<u8>,
+}
+
+impl fmt::Debug for Frame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut frame = f.debug_struct("Frame");
+        frame
+            .field("message_type", &self.message_type)
+            .field("request_id", &self.request_id);
+        if self.message_type == MessageType::Upgrade {
+            frame.finish_non_exhaustive()
+        } else {
+            frame.field("payload", &self.payload).finish()
+        }
+    }
 }
 
 impl Frame {

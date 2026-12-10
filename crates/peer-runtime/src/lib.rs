@@ -1,5 +1,7 @@
-//! Tokio SDK for authenticated V5 TCP sessions and LAN discovery.
+//! Tokio SDK for authenticated V5 sessions and LAN discovery.
 
+#[cfg(feature = "quic")]
+mod attach;
 mod discovery;
 mod session;
 mod transfer;
@@ -8,7 +10,7 @@ mod transport;
 use std::{io, sync::Mutex};
 
 pub use discovery::Candidate;
-pub use peer_core::{StreamCheckpoint, TransferId};
+pub use peer_core::{Carrier, StreamCheckpoint, TransferId};
 pub use peer_security::PeerId;
 pub use session::{ConnectedPeer, Event, IncomingCall, IncomingPipe, Pipe, PipeReader, PipeWriter};
 pub use transfer::ResumableFile;
@@ -19,6 +21,9 @@ pub use transport::{Client, Host, Invitation, PeerRuntime};
 pub enum Error {
     /// The socket or filesystem reported an I/O error.
     Io(io::Error),
+    /// A QUIC transport operation failed.
+    #[cfg(feature = "quic")]
+    Quic(peer_quic::Error),
     /// The frame codec rejected a frame.
     Frame(peer_proto::FrameError),
     /// Pairing, identity persistence, or authentication failed.
@@ -48,6 +53,8 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Io(e) => write!(f, "I/O: {e}"),
+            #[cfg(feature = "quic")]
+            Self::Quic(e) => write!(f, "QUIC: {e}"),
             Self::Frame(e) => write!(f, "frame: {e}"),
             Self::Security(e) => write!(f, "security: {e}"),
             Self::Session(e) => write!(f, "session: {e}"),
@@ -67,6 +74,8 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(e) => Some(e),
+            #[cfg(feature = "quic")]
+            Self::Quic(e) => Some(e),
             Self::Frame(e) => Some(e),
             Self::Security(e) => Some(e),
             Self::Session(e) => Some(e),
@@ -108,4 +117,16 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 fn random(bytes: &mut [u8]) -> Result<(), Error> {
     getrandom::fill(bytes)
         .map_err(|_| io::Error::other("operating-system randomness unavailable").into())
+}
+
+#[cfg(feature = "quic")]
+impl From<peer_quic::Error> for Error {
+    fn from(error: peer_quic::Error) -> Self {
+        match error {
+            peer_quic::Error::Rejected { code, message } => Self::Rejected { code, message },
+            peer_quic::Error::Timeout => Self::Timeout,
+            peer_quic::Error::Closed => Self::Disconnected,
+            error => Self::Quic(error),
+        }
+    }
 }
