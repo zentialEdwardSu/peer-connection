@@ -120,5 +120,5 @@ pub struct DirectRequest {
     pub wifi: bool,
 }
 
-/// Private ext4 state directory for the Kindle deployment profile.
-pub const KINDLE_STATE_DIR: &str = "/var/local/peer-connection";
+/// Private persistent state directory for the Kindle deployment profile.
+pub const KINDLE_STATE_DIR: &str = "/pdata/peer-connection";

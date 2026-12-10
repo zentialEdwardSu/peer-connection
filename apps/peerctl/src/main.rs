@@ -65,6 +65,26 @@ fn state_directory(
     )
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn kindle_profile_uses_persistent_state_and_accepts_explicit_paths() {
+    let mut profile = ["--profile", "kindle", "probe"].into_iter().map(Into::into);
+    assert_eq!(
+        state_directory(&mut profile).unwrap(),
+        PathBuf::from("/pdata/peer-connection")
+    );
+    assert_eq!(profile.next().unwrap(), "probe");
+
+    let mut explicit = ["--state-dir", "/tmp/custom-state", "probe"]
+        .into_iter()
+        .map(Into::into);
+    assert_eq!(
+        state_directory(&mut explicit).unwrap(),
+        PathBuf::from("/tmp/custom-state")
+    );
+    assert_eq!(explicit.next().unwrap(), "probe");
+}
+
 impl Invocation {
     fn parse() -> Result<Self, &'static str> {
         let mut args = env::args_os().skip(1);

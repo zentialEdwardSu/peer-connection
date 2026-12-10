@@ -1,6 +1,6 @@
 # Build the Kindle Scribe binaries
 
-The build targets the Kindle Scribe 5.20.3 baseline in [MIGRATION_MEMO.md](../MIGRATION_MEMO.md), with an ARMv7 hard-float userspace on Linux 4.9.77. Both executables link statically against musl, so they require no glibc symbols or dynamic loader on the device.
+The build targets the Kindle Scribe 5.20.3 with an ARMv7 hard-float userspace on Linux 4.9.77. Both executables link statically against musl, so they require no glibc symbols or dynamic loader on the device.
 
 ## Build
 
@@ -34,4 +34,4 @@ qemu-arm -cpu cortex-a7 "$bin/peerctl" --help
 qemu-arm -cpu cortex-a7 "$bin/peer-connectiond" --help
 ```
 
-QEMU user-mode uses the build host's kernel. Linux 4.9 behavior and Kindle platform integration require the WP6 device tests.
+QEMU user-mode uses the build host's kernel. For physical Linux 4.9.77 results and WP7 deployment, see the [Scribe hardware record](kindle-wifi.md) and [Kindle package instructions](../packaging/kindle/).

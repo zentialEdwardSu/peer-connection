@@ -168,6 +168,49 @@ fn public_directory_and_files_are_rejected_and_private_creation_never_clobbers()
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn private_state_requires_a_trusted_ancestor_and_mode_0700() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = fixture();
+    let parent = fixture.path().canonicalize().unwrap().join("persistent");
+    fs::create_dir(&parent).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o2775)).unwrap();
+    let state = parent.join("state");
+    assert_eq!(
+        ensure_private_dir(&state).unwrap_err().kind(),
+        ErrorKind::PermissionDenied
+    );
+    assert!(!state.exists());
+
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+    ensure_private_dir(&state).unwrap();
+    let server = Server::bind(&state).unwrap();
+    assert_eq!(
+        fs::metadata(&state).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert!(Client::from_state_dir(&state, Role::Read).is_ok());
+
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o2775)).unwrap();
+    assert_eq!(
+        Client::from_state_dir(&state, Role::Read)
+            .err()
+            .unwrap()
+            .kind(),
+        ErrorKind::PermissionDenied
+    );
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        ensure_private_dir(&state).unwrap_err().kind(),
+        ErrorKind::PermissionDenied
+    );
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    drop(server);
+}
+
 #[tokio::test]
 async fn oversized_unknown_truncated_and_tampered_frames_are_rejected() {
     let state = fixture();

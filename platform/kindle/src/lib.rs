@@ -69,7 +69,9 @@ impl Default for KindleWifiProbe {
 pub struct KindleBluetoothProbe {
     /// The stock ACE Bluetooth shared library is readable.
     pub ace_library_present: bool,
-    /// Inspection of the library identified the required GATT client exports.
+    /// Whether static inspection found every expected GATT client function export.
+    /// `None` indicates that the library could not be inspected by this probe.
+    /// This check does not verify the vendor ABI or GATT operation.
     pub ace_gatt_exports: Option<bool>,
     /// The stock Bluetooth service answered a read-only request.
     pub btfd_reachable: bool,

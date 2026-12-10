@@ -91,8 +91,7 @@ struct Options {
 const USAGE: &str = "usage: peer-connectiond [--profile default|kindle] [--state-dir DIR] [--tcp-listen IP:PORT] [--discovery-listen IP:PORT] [--tcp-only]";
 
 impl Options {
-    fn parse() -> Result<Self, &'static str> {
-        let mut args = env::args_os().skip(1);
+    fn parse(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<Self, &'static str> {
         let mut profile = platform::Profile::Default;
         let mut state_dir = None;
         let mut tcp: SocketAddr = "127.0.0.1:0".parse().expect("default TCP address");
@@ -149,6 +148,21 @@ impl Options {
             tcp_only,
         })
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn kindle_profile_uses_persistent_state_unless_overridden() {
+    let options = Options::parse(["--profile", "kindle"].into_iter().map(Into::into)).unwrap();
+    assert_eq!(options.state_dir, PathBuf::from("/pdata/peer-connection"));
+
+    let options = Options::parse(
+        ["--profile", "kindle", "--state-dir", "/tmp/custom-state"]
+            .into_iter()
+            .map(Into::into),
+    )
+    .unwrap();
+    assert_eq!(options.state_dir, PathBuf::from("/tmp/custom-state"));
 }
 
 fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T, Failure> {
@@ -605,7 +619,7 @@ fn main() -> std::process::ExitCode {
         println!("{USAGE}");
         return std::process::ExitCode::SUCCESS;
     }
-    let result = match Options::parse() {
+    let result = match Options::parse(env::args_os().skip(1)) {
         Ok(options) => {
             let mut builder = tokio::runtime::Builder::new_current_thread();
             builder.enable_all();

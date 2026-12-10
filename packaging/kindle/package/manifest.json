@@ -1,0 +1,10 @@
+{
+  "manifest_version": 2,
+  "id": "peer-connection",
+  "name": "Peer Connection",
+  "author": "Peer Connection contributors",
+  "description": "Peer Connection daemon and command line client for Kindle Scribe.",
+  "version": [0, 1, 0],
+  "dependencies": [],
+  "supported_platforms": ["kindlehf"]
+}
