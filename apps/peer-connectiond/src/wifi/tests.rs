@@ -86,7 +86,7 @@ async fn radio_offer_is_peer_scoped_and_installs_only_after_key_proof() {
             preparing: Mutex::default(),
         };
         assert!(matches!(
-            wifi.begin([0; 32], WifiRole::SoftAp),
+            wifi.begin([0; 32], WifiRole::SoftAp).await,
             Err(Failure::Rejected)
         ));
         let mut host = local
@@ -96,7 +96,18 @@ async fn radio_offer_is_peer_scoped_and_installs_only_after_key_proof() {
         let addr = host.local_addr();
         let id = local.peer_id();
         let quic = cfg!(feature = "quic").then_some(addr);
-        let app = Arc::new(App::new(local, addr, addr, quic, &state_dir, wifi).unwrap());
+        let app = Arc::new(
+            App::new(
+                local,
+                addr,
+                addr,
+                quic,
+                &state_dir,
+                wifi,
+                crate::platform::Platform::start(crate::platform::Profile::Default),
+            )
+            .unwrap(),
+        );
         let invitation = host.open_invitation().unwrap();
         let initial = remote.client().pair(addr, invitation.code()).await.unwrap();
         let first = host.accept().await.unwrap();

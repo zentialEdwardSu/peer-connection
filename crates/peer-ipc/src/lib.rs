@@ -154,6 +154,18 @@ impl Server {
     ///
     /// Returns an error if the endpoint, private storage, or instance lock cannot be secured.
     pub fn bind(state_dir: &Path) -> io::Result<Self> {
+        Self::bind_with_limits(state_dir, MAX_PENDING, MAX_ACTIVE)
+    }
+
+    /// Binds an owner-only listener with four pending handshakes and four active requests.
+    ///
+    /// # Errors
+    /// Returns filesystem, credential provisioning, or listener binding errors.
+    pub fn bind_compact(state_dir: &Path) -> io::Result<Self> {
+        Self::bind_with_limits(state_dir, 4, 4)
+    }
+
+    fn bind_with_limits(state_dir: &Path, pending: usize, active: usize) -> io::Result<Self> {
         let storage = storage::ServerStorage::new(state_dir)?;
         #[cfg(windows)]
         let (listener, port) = {
@@ -181,8 +193,8 @@ impl Server {
         Ok(Self {
             listener,
             keys: Arc::new([read?, manage?, data?]),
-            admission: Arc::new(Semaphore::new(MAX_PENDING)),
-            operations: Arc::new(Semaphore::new(MAX_ACTIVE)),
+            admission: Arc::new(Semaphore::new(pending)),
+            operations: Arc::new(Semaphore::new(active)),
             _storage: storage,
         })
     }

@@ -1,4 +1,4 @@
-//! Optional authenticated SoftAP/station negotiation for verified Windows adapters.
+//! Optional authenticated SoftAP/station negotiation for dedicated radio adapters.
 //! The host opts into both an adapter role and a specific pinned remote identity.
 use peer_platform::{
     AttemptScope, ConnectionPolicy, WifiRole, WirelessAttempt, WirelessDriver, WirelessPlan,
@@ -52,8 +52,8 @@ impl Drop for Operation<'_> {
 }
 
 impl State {
-    pub(crate) fn from_env() -> io::Result<Self> {
-        let (driver, allowed) = configured_driver()?;
+    pub(crate) fn from_env(state_dir: &std::path::Path) -> io::Result<Self> {
+        let (driver, allowed) = configured_driver(state_dir)?;
         Ok(Self {
             driver,
             allowed,
@@ -66,13 +66,43 @@ impl State {
         self.driver.is_some()
     }
 
-    fn begin(&self, peer: PeerId, role: WifiRole) -> Result<Operation<'_>, Failure> {
-        let driver = self.driver.as_ref().ok_or(Failure::Unsupported)?;
+    pub(crate) async fn available(&self) -> bool {
+        let Some(driver) = self.driver.clone() else {
+            return false;
+        };
+        tokio::task::spawn_blocking(move || {
+            driver
+                .capabilities()
+                .roles
+                .iter()
+                .any(|role| matches!(role, WifiRole::LegacySta | WifiRole::SoftAp))
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    async fn begin(&self, peer: PeerId, role: WifiRole) -> Result<Operation<'_>, Failure> {
+        let operation = self.reserve(peer)?;
+        let driver = Arc::clone(self.driver.as_ref().ok_or(Failure::Unsupported)?);
+        operation
+            .run(async move {
+                let capabilities = tokio::task::spawn_blocking(move || driver.capabilities())
+                    .await
+                    .map_err(|_| Failure::Transport)?;
+                if capabilities.roles.contains(&role) {
+                    Ok(())
+                } else {
+                    Err(Failure::Unsupported)
+                }
+            })
+            .await?;
+        Ok(operation)
+    }
+
+    fn reserve(&self, peer: PeerId) -> Result<Operation<'_>, Failure> {
+        self.driver.as_ref().ok_or(Failure::Unsupported)?;
         if self.allowed != Some(peer) {
             return Err(Failure::Rejected);
-        }
-        if !driver.capabilities().roles.contains(&role) {
-            return Err(Failure::Unsupported);
         }
         let mut slot = self.preparing.lock().unwrap();
         if slot.is_some() {
@@ -116,8 +146,8 @@ impl State {
 
 type Configuration = (Option<Arc<dyn WirelessDriver>>, Option<PeerId>);
 
-#[cfg(not(windows))]
-fn configured_driver() -> io::Result<Configuration> {
+#[cfg(not(any(windows, target_os = "linux")))]
+fn configured_driver(_state_dir: &std::path::Path) -> io::Result<Configuration> {
     if std::env::vars_os().any(|(k, _)| k.to_string_lossy().starts_with("PEER_WFD_")) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -127,8 +157,51 @@ fn configured_driver() -> io::Result<Configuration> {
     Ok((None, None))
 }
 
+#[cfg(target_os = "linux")]
+fn configured_driver(state_dir: &std::path::Path) -> io::Result<Configuration> {
+    use peer_platform_linux::{LinuxDriver, LinuxOptions};
+
+    if std::env::vars_os().any(|(key, _)| key.to_string_lossy().starts_with("PEER_WFD_")) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Windows radio adapter unavailable",
+        ));
+    }
+
+    let keys = [
+        "PEER_LINUX_WIFI_INTERFACE",
+        "PEER_LINUX_WIFI_CONTROL",
+        "PEER_LINUX_WIFI_ALLOW_PEER",
+    ];
+    if keys.iter().all(|key| std::env::var_os(key).is_none()) {
+        return Ok((None, None));
+    }
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "incomplete or invalid Linux secondary radio policy",
+        )
+    };
+    let interface = std::env::var(keys[0]).map_err(|_| invalid())?;
+    let endpoint = std::env::var_os(keys[1]).ok_or_else(invalid)?;
+    let peer = std::env::var(keys[2])
+        .map_err(|_| invalid())?
+        .parse::<peer_connectiond::PeerId>()
+        .map_err(|_| invalid())?
+        .0;
+    let mut options = LinuxOptions::new(
+        interface,
+        endpoint,
+        state_dir.canonicalize()?.join("wireless"),
+    );
+    options.allow_mutation = true;
+    let driver = LinuxDriver::new(options)?;
+    driver.recover()?;
+    Ok((Some(Arc::new(driver)), Some(peer)))
+}
+
 #[cfg(windows)]
-fn configured_driver() -> io::Result<Configuration> {
+fn configured_driver(_state_dir: &std::path::Path) -> io::Result<Configuration> {
     use peer_platform_windows::{WindowsPlatform, WirelessPolicy};
     struct Consent(WifiRole);
     impl WirelessPolicy for Consent {
@@ -246,7 +319,7 @@ impl Operation<'_> {
 
 pub(crate) async fn direct(app: &Arc<App>, session: &ConnectedPeer) -> Result<(), Failure> {
     let id = session.peer_id();
-    let op = app.wifi.begin(id, WifiRole::LegacySta)?;
+    let op = app.wifi.begin(id, WifiRole::LegacySta).await?;
     op.run(async {
         let bytes = Zeroizing::new(
             session
@@ -266,6 +339,11 @@ pub(crate) async fn direct(app: &Arc<App>, session: &ConnectedPeer) -> Result<()
             || !(8..=63).contains(&offer.password.len())
         {
             return Err(Failure::Rejected);
+        }
+        // A link-local scope belongs to the sender's host. The wireless
+        // runtime will apply the index of the acquiring local interface.
+        if let SocketAddr::V6(address) = &mut offer.address {
+            address.set_scope_id(0);
         }
         let mut plan = WirelessPlan::new(WifiRole::LegacySta);
         plan.remote = Some(offer.address.ip());
@@ -292,7 +370,7 @@ pub(crate) async fn call(app: &Arc<App>, session: &ConnectedPeer, call: Incoming
         let _ = call.fail(1, "unknown service".into()).await;
         return;
     }
-    let Ok(op) = app.wifi.begin(id, WifiRole::SoftAp) else {
+    let Ok(op) = app.wifi.begin(id, WifiRole::SoftAp).await else {
         let _ = call.fail(2, "radio unavailable".into()).await;
         return;
     };

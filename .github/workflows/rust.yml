@@ -38,10 +38,16 @@ jobs:
         run: |
           cargo build --offline --locked -p peer-connectiond -p peerctl
           python tests/v5/processes.py --bin-dir target/debug
+      - name: Exercise compact QUIC and Linux probes
+        if: runner.os == 'Linux'
+        run: python tests/v5/processes.py --bin-dir target/debug --profile-kindle
       - name: Exercise the TCP-only daemons and peerctl
         run: |
           cargo build --offline --locked --no-default-features -p peer-connectiond -p peerctl
           python tests/v5/processes.py --bin-dir target/debug --tcp-only
+      - name: Exercise compact TCP-only
+        if: runner.os == 'Linux'
+        run: python tests/v5/processes.py --bin-dir target/debug --tcp-only --profile-kindle
       - name: Build and run the C consumer
         shell: bash
         run: |

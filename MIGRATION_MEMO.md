@@ -5,7 +5,7 @@
 > **执行工程师 (Implementer Subagent)**: `gpt-6.2-sol`（由 `gpt-6.2-astra` 在会话 `01a25b3c-7a09-71f0-a9ab-7b440699a4d8` 内以 subagent 拉起执行，PM 监督并独立验收）  
 > **开发分支**: `feat/rs`（基于 `main` @ `e08d877` 切出）  
 > **参考 RFC**: [peer-connection-rust-kindle-architecture.md](file:///D:/peer-connection/peer-connection-rust-kindle-architecture.md)  
-> **核心策略**: **Clean-Slate V5 激进重构 · 不需要向后兼容**；**因暂无 Kindle 实机，Linux (Kindle) 专属适配任务全部挂起**，本轮集中完成全部非 Linux (Kindle) 重写与验证任务。  
+> **核心策略**: **Clean-Slate V5 激进重构 · 不需要向后兼容**；非 Linux/Kindle 任务（WP0–WP4）已全部收官，现已接入 Kindle Scribe 实机（`192.168.124.20`，FW `5.20.3`），正式解除 Linux (Kindle) 挂起并推进 **WP5 → WP7**。  
 > **工具链**: Rust nightly + Edition 2024 + Resolver 3（`rust-toolchain.toml` 锁定本机 `nightly` commit `3839a756d1176bb00e7013adf66e7319e3a2e0e4`；初始生产代码 `#![feature]` 白名单为空）  
 > **最后更新**: 2026-12-10  
 
@@ -21,7 +21,19 @@
 | **WP2** | **原生 Rust QUIC 多流引擎 (`crates/peer-quic` + `peer-runtime` QUIC 升级与多路径集成)** | Astra → Sol(subagent) | ✅ **Done** | `quinn 0.11.11` + 共享 Ed25519 RPK mTLS（ALPN `peer-connection/5`，禁 resumption/0-RTT）、外部绑定 `UdpSocket` 注入、Control/Pipe 原生流与有界准入、32B 随机 `attach_token` 原子消费、4×4MiB 并发慢读隔离、UDP 黑洞回退 TCP、三路径同步撤销；PM 复验 `fmt`/`clippy -D warnings`/`test` (53/53) + TCP-only (10/10) 全绿 |
 | **WP3** | **平台抽象 + Windows & Android 适配器 + 窄 C ABI + 旧 Kotlin 树彻底清理** | Astra → Sol(subagent) | ✅ **Done** | `crates/peer-platform`（`forbid(unsafe_code)`）、`native/windows/`（MSVC 编译 + CTest 3/3）、`platform/windows/`（15/15，含真实 DLL/DPAPI/LUID 绑定）、`bindings/c/`（`pc_v5_*` 窄 C ABI + 真实 C 消费者 1/1）、`platform/android/` + `bindings/android/`（19/19 Kotlin 单测 + `-Xcheck:jni` + arm64-v8a/x86_64 双架构 Debug/Release AAR）；彻底删除旧 `transport-core`/`transport-android`/`transport-windows`/`compat`/旧根 Gradle；PM 复验 `fmt`/`clippy`/`test` (79/79) + `--no-default-features` (75/75) 全绿 |
 | **WP4** | **本地 IPC、Daemon、CLI 与全量 V5 软件集成/故障注入测试** | Astra → Sol(subagent) + PM | ✅ **Done** | `crates/peer-ipc`（`forbid(unsafe_code)`，Windows `127.0.0.1` 私有文件随机 token + Unix 私有 UDS，7/7 单测）、`apps/peer-connectiond` + `apps/peerctl`（完整 `probe/status/discover/invite/pair/connect/direct/pipe/disconnect/unpair/diagnostics/shutdown` + 脱敏日志）、`tests/v5`（`peer-testkit` 5/5 并发/断链续传/零泄漏故障测试 + `processes.py` 双守护进程+`peerctl` 端到端验收）；PM 复验 `fmt`/`clippy`（默认与 `--no-default-features` 零警告）、`cargo test`（默认与 `--no-default-features` 共 80 个测试套件 / 194 次通过、0 失败）、QUIC 与 TCP-only 两套 `tests/v5/processes.py` 全绿 |
-| **HOLD** | **Linux / Kindle 实机适配 (`platform/linux` 完整网络、`platform/kindle`、KS2/KS1 探测、`kindlebt`、LIPC、电源管理、`packaging/kindle/`)** | — | ⏸ Suspended | **暂无 Kindle 实机，按用户指示暂时挂起**；已在 `peer-platform` 预留清晰 trait 边界，后续有实机即可无缝接入 |
+| **WP5** | **Linux & Kindle 平台适配 Crate + ARMv7 交叉编译管线 (`platform/linux` + `platform/kindle` + `peer-connectiond`/`peerctl` 集成)** | Astra → Sol(subagent) | ✅ **Done** | `platform/linux`（`BoundInterface`/`SO_BINDTODEVICE`/`wpa_ctrl`/崩溃恢复 journal，14 项 Linux 专项单测）、`platform/kindle`（LIPC `wifid`/`powerd`/`btfd`、`CLOCK_BOOTTIME` 电源守卫、`libace_bt` 探测）、`crates/peer-quic/src/plain_udp.rs`（Linux 4.9 单数据报 QUIC 路径）、`--profile kindle` 低内存配置；Windows (99/95) + WSL Linux (113/109) 双配置全绿零警告；Zig 0.15.2 编出静态 `armv7-unknown-linux-musleabihf`（QUIC: `peer-connectiond` 4.48 MB / `peerctl` 690 KB；TCP-only: 3.14 MB / 691 KB）并通过 QEMU Cortex-A7 双进程验收；PM 复验全绿且 4 份 ELF SHA-256 一致 |
+| **WP6** | **Kindle Scribe 5.20.3 真机部署 + Windows↔KS 跨机端到端实测 + 无损 P2P/BLE 硬件探测** | PM (SSH) + Astra/Sol | 🔄 In Progress | 真机运行 `peer-connectiond`/`peerctl`、UDS IPC 鉴权、Windows↔KS 真实 Wi-Fi UDP 发现/SPAKE2 配对/重启互认/TCP&QUIC 多 Pipe/大文件 SHA-256 续传、RSS/吞吐/体积基线、无损 P2P 虚拟接口与 `libace_bt` 实测 |
+| **WP7** | **Kindle 发布包 (`packaging/kindle/`)、硬件验证矩阵文档与最终收口** | Astra → Sol(subagent) + PM | ⏳ Pending | 可逆安装/启停/卸载脚本与 KPM 包结构、`docs/kindle-wifi.md` 真机实测矩阵、全仓门禁复验 |
+
+### 1.1 Kindle Scribe 真机只读探针实测基线（2026-12-10，`192.168.124.20`）
+- **机型与固件**：`Hardware: Kindle Scribe`，固件 **`Kindle 5.20.3`**
+- **内核与 CPU**：`Linux kindle 4.9.77-lab126 #1 SMP PREEMPT armv7l GNU/Linux`（**Linux 4.9.77**）；双核 ARMv7，支持 `neon`/`vfpv4`/`idiva`/`aes`/`pmull`/`sha1`/`sha2`/`crc32`
+- **内存与存储**：`MemTotal 987.5 MiB`（`MemAvailable ~342 MiB`）；`/var/local` 为 ext4（`/dev/mmcblk0p9`，rw，847.7 MiB 可用，非 MTP `/mnt/us`），适合 `/var/local/peer-connection` (`0700`) 私有存储与 UDS IPC
+- **ABI 与 libc**：`/lib/ld-linux-armhf.so.3`（ELF `EF_ARM_ABI_FLOAT_HARD`）+ **`glibc 2.35`** -> 确认 hard-float（`armv7-unknown-linux-musleabihf` 静态 ELF 或 `armv7-unknown-linux-gnueabihf` 限 `GLIBC <= 2.35`）
+- **网络与 SSH 红线**：`SSH` 运行在 **`wlan0`**（`192.168.124.20/24`，5GHz 信道 44，`iptables INPUT policy ACCEPT`）；**自动化测试严禁断开 `wlan0`**
+- **无线驱动与 P2P**：MediaTek CONNAC `wlan_drv_gen4m`；`iw list` 明确声明支持 `managed / AP / P2P-client / P2P-GO` 且并发组合 `#{ managed } <= 3, #{ P2P-client, P2P-GO } <= 1, total <= 3, #channels <= 2`；原厂 `wpa_supplicant v2.11`（`/var/run/wpa_supplicant/wlan0`）**未编入** `p2p_find`/`p2p_group_add`；LIPC `com.lab126.wifid` 可用
+- **电源管理**：`powerd -f` + LIPC `com.lab126.powerd`（`state`/`status`/`deferSuspend`/`abortSuspend`/`preventScreenSaver` + `lipc-wait-event -m com.lab126.powerd`）
+- **蓝牙栈**：Amazon `ace_bt` + `btmanagerd`（非 BlueZ），`/usr/lib/libace_bt.so.1.0` 导出 `aceBt_bleRegisterGattClient`/`aceBt_bleConnect`/`aceBt_bleReadDescriptor`/`aceBt_bleWriteDescriptor` 等符号 + LIPC `com.lab126.btfd`
 
 ---
 
@@ -78,7 +90,7 @@ D:\peer-connection\ (branch: feat/rs)
 | ADR-V5-05 | Sans-IO 与安全性 | ✅ Accepted | `peer-proto` / `peer-core` 强制 `#![forbid(unsafe_code)]`，单所有者事件+虚拟时钟；`peer-runtime` 跑 Tokio |
 | ADR-V5-06 | Rust Nightly 纪律 | ✅ Accepted | `edition = "2024"`, `resolver = "3"`, 初始生产 `#![feature]` 为空 |
 | ADR-V5-07 | 宿主 FFI 与双端策略 | ✅ Accepted | 窄 C ABI + 薄 JNI；Windows 复用 `native/windows/` 内部 `pt_wfd_*`/`nl_*` DLL 与 CTest；Android 精简 Kotlin 无线/GATT/Keystore 胶水 |
-| ADR-V5-08 | Linux (Kindle) 适配范围 | ⏸ Suspended | 暂无 Kindle 实机，挂起 `platform/kindle`、硬件探针、`kindlebt`、LIPC 与 KPM 打包；架构层通过 `peer-platform` 保持清洁扩展点 |
+| ADR-V5-08 | Linux (Kindle) 适配范围与 ABI | ✅ Active (KS 5.20.3) | 已采集 KS 实机探针：Linux 4.9.77、armv7l hard-float (`ld-linux-armhf.so.3`)、glibc 2.35、`/var/local` ext4、CONNAC `wlan_drv_gen4m`、LIPC `wifid`/`powerd`/`btfd`、`libace_bt.so.1.0`；推进 WP5→WP7 |
 | ADR-V5-09 | 协作编排方式 | ✅ Accepted | PM 仅通过 `codex queue --thread 01a25b3c-7a09-71f0-a9ab-7b440699a4d8` 与 `gpt-6.2-astra` 协作，由 `gpt-6.2-astra` 在该会话内以 subagent 拉起 `gpt-6.2-sol` 执行并评审 |
 
 ---
@@ -91,3 +103,4 @@ D:\peer-connection\ (branch: feat/rs)
 - **2026-12-10 · WP2 Signed Off**：Astra 编排 3 个 `gpt-6.2-sol` subagent 完成 `crates/peer-quic`、`peer-proto/src/quic.rs` 与 `peer-runtime` 多路径升级集成（临界区原子化令牌消费与挂载预留，4×4MiB 慢读反压、并发双兑换、跨 PeerId 令牌拒绝、真实 UDP 黑洞回退 TCP、三路径同步撤销）；PM 独立复验 `fmt`/`clippy -D warnings`/`test --locked`（53/53 通过）及 `--no-default-features`（10/10 通过）。现启动 **WP3**。
 - **2026-12-10 · WP3 Signed Off**：Astra 编排 3 个 `gpt-6.2-sol` subagent 完成 `crates/peer-platform`、`native/windows/`、`platform/windows/`、`bindings/c/`、`platform/android/`、`bindings/android/` 并彻底清理旧 Kotlin 树；修复了 Windows BLE 专用写入线程、租约独立于 driver 存活、Android 迟到回调清槽及关闭 Pipe 唤醒并发送 RESET 等关键问题；验证涵盖 MSVC CTest (3/3)、真实 C 消费者链接 DLL (1/1)、Android Kotlin 单测 (19/19)、`-Xcheck:jni` 与双架构 Release/Debug AAR 打包；PM 独立复验 `fmt`/`clippy -D warnings`/`test --locked`（79/79 通过）及 `--no-default-features`（75/75 通过）。现启动最后一个非 Linux/Kindle 工作包 **WP4**。
 - **2026-12-10 · WP4 Signed Off（全部非 Linux/Kindle 重写任务收官）**：Astra 编排 3 个 `gpt-6.2-sol` subagent 完成 `crates/peer-ipc`、`apps/peer-connectiond`、`apps/peerctl`、`tests/v5`（`peer-testkit` + `processes.py`）及 CI 扩展（收尾审查末尾 Codex 触发 ChatGPT 用量上限 `usage_limit_exceeded`）。PM 接手完成收尾文档/忽略规则整理（`README.md`、`.gitignore`）并全量独立复验：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`（默认与 `--no-default-features` 均零警告）、`cargo test --workspace --locked`（默认与 `--no-default-features` 零失败）、以及 QUIC 与 `--tcp-only` 两套双 `peer-connectiond` + `peerctl` 真进程端到端验收全部通过；`peer-proto`/`peer-core`/`peer-platform`/`peer-ipc` 均维持 `#![forbid(unsafe_code)]`。当前仅剩 **Linux (Kindle) 专属适配任务**按计划挂起待实机到位后恢复。
+- **2026-12-10 · WP5 Signed Off（Linux & Kindle 适配与 ARMv7 交叉构建）**：接入 Kindle Scribe 5.20.3 真机完成只读硬件探针后解除挂起；Astra 编排 3 个 `gpt-6.2-sol` subagent 完成 `platform/linux`、`platform/kindle`、`plain_udp.rs` 旧内核 QUIC 路径、`--profile kindle` 低内存配置与 `scripts/build-kindle.sh`；Windows (99/95)、WSL Linux (113/109) 与 QEMU Cortex-A7 双进程验收全绿，PM 复验主机门禁与 4 份静态 ARMv7 ELF SHA-256 一致。现由 PM 部署至 KS 5.20.3 真机执行 **WP6**。

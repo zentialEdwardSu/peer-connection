@@ -17,13 +17,34 @@ Applications can pass an OS key protector to `PeerRuntime::open_protected`. Wind
 | `crates/peer-platform` | Wi-Fi capabilities and policy, request authorization, lease-bound TCP and UDP sockets, BLE events, and key protection |
 | `native/windows`, `platform/windows` | MSVC DLL and Rust driver for Windows Wi-Fi Direct, BLE peripheral, interface binding, and DPAPI |
 | `platform/android`, `bindings/android` | Rust JNI bridge and standalone Android library for Wi-Fi preparation, network-bound sockets, BLE, Keystore, and the Kotlin SDK |
+| `platform/linux`, `platform/kindle` | Scoped Linux sockets, supplicant control, restore journal, Kindle LIPC, power and ACE probes |
 | `bindings/c` | Rust shared library, public C header, and compiled consumer test |
 | `crates/peer-ipc`, `apps/peer-connectiond`, `apps/peerctl` | Authenticated local IPC, single-owner local daemon, and CLI/diagnostics (`probe`, `status`, `discover`, `invite`, `pair`, `connect`, `direct`, `pipe`, `disconnect`, `unpair`, `diagnostics`) |
 | `tests/v5` | Software E2E, fault injection, resumable transfer, and multi-process daemon/CLI harnesses |
 
-Pass ordered wireless proposals to `PeerRuntime::prepare_wireless`. A driver checks feasibility before the runtime applies policy. The driver authorizes the selected OS action once for the live request and generation. A returned scoped runtime uses the leased interface for discovery, TCP, and QUIC. Lease loss ends the affected hosts and sessions. Use `on_lease` for an externally owned lease. On Windows the application supplies verified Wi-Fi roles for the chosen adapter. Kindle-specific drivers are deferred.
+Pass ordered wireless proposals to `PeerRuntime::prepare_wireless`. A driver checks feasibility before the runtime applies policy. The driver authorizes the selected OS action once for the live request and generation. A returned scoped runtime uses the leased interface for discovery, TCP, and QUIC. Lease loss ends the affected hosts and sessions. Use `on_lease` for an externally owned lease. On Windows the application supplies verified Wi-Fi roles for the chosen adapter.
 
 The C API uses runtime-scoped handles and caller-assigned request IDs. Poll for completions, dispose event buffers, and release handles according to the ownership contract in [peer_connection.h](bindings/c/include/peer_connection.h).
+
+## Linux and Kindle
+
+On the Scribe, keep the private daemon state on ext4. The Kindle profile defaults to `/var/local/peer-connection`. A custom `--state-dir DIR` overrides that path. With the default loopback listen address the following commands are usable offline. To serve a LAN peer, specify the device's current unicast address with `--tcp-listen IP:PORT`.
+
+```sh
+peer-connectiond --profile kindle
+# In a second shell
+peerctl --profile kindle probe
+peerctl --profile kindle status
+peerctl --profile kindle diagnostics
+```
+
+All three reports include interface indices and scoped addresses on Linux, current and peak RSS in KiB, and Kindle observations. Since a firmware service can be absent or busy, the report distinguishes detected hardware, successful probes, and verified operations. Power protection is requested for active data exchange and expires on a suspend-aware clock. A present ACE library alone does not establish GATT support.
+
+The compact profile uses one Tokio event-loop thread, at most four Tokio blocking threads, two incoming handshakes per carrier, two remote peer identities, four concurrent business pipe operations, and a 16-entry diagnostic history. Its IPC listener admits four handshakes and four active requests. QUIC uses four pipes per connection and 16 KiB stream windows. On Linux kernels older than 4.18, or in the compact profile, Quinn uses single UDP datagrams without GSO or ECN socket options. The RFC goals of 24 MiB idle and 64 MiB active RSS require measurement on the Scribe.
+
+The Linux station adapter is opt-in. Configure `PEER_LINUX_WIFI_INTERFACE`, `PEER_LINUX_WIFI_CONTROL` (absolute per-interface socket path), and `PEER_LINUX_WIFI_ALLOW_PEER` (pinned peer ID) together for a dedicated secondary radio. It requires an isolated supplicant with configuration persistence and key logging disabled, and an external source of static or DHCP addresses. Its private recovery journal lives at `<state-dir>/wireless`. To use the existing LAN without changing Wi-Fi configuration, open a `peer_platform_linux::BoundInterface` for the assigned source address and interface. Stock Kindle `wlan0` is reserved for the existing network and SSH. Use the current LAN for WP6 deployment. Verification of native P2P, ACE GATT, suspend behavior, and on-device RSS belongs to the hardware run.
+
+See [ARMv7 build and ELF verification](docs/kindle-build.md) for the two release executables.
 
 ## Build and test
 

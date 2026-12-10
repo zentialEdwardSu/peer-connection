@@ -84,7 +84,7 @@ impl App {
             let app = Arc::clone(self);
             tokio::spawn(async move {
                 let _permit = permit;
-                let result = timeout(PIPE_TIMEOUT, echo(offer))
+                let result = timeout(PIPE_TIMEOUT, echo(offer, &app.platform))
                     .await
                     .unwrap_or(Err(Failure::Timeout));
                 app.note(Operation::Pipe, crate::outcome(&result));
@@ -113,6 +113,7 @@ impl App {
         timeout(PIPE_TIMEOUT, async {
             let pipe = session.peer.open_pipe(PIPE_SERVICE).await?;
             let carrier = pipe.carrier();
+            let _power = self.platform.transfer(!data.is_empty(), PIPE_TIMEOUT).await;
             let result = exchange(pipe, data).await;
             let operation = match carrier {
                 Carrier::Tcp => Operation::PipeTcp,
@@ -127,14 +128,18 @@ impl App {
     }
 }
 
-async fn echo(offer: IncomingPipe) -> Result<(), Failure> {
+async fn echo(offer: IncomingPipe, platform: &crate::platform::Platform) -> Result<(), Failure> {
     if offer.name() != PIPE_SERVICE {
         offer.reject(1, "pipe name is not allowed".into()).await?;
         return Err(Failure::Unsupported);
     }
     let mut pipe = offer.accept().await?;
+    let mut _power = None;
     let mut count = 0;
     while let Some(chunk) = pipe.read_chunk().await? {
+        if count == 0 && !chunk.is_empty() {
+            _power = platform.transfer(true, PIPE_TIMEOUT).await;
+        }
         count += chunk.len();
         if count > PIPE_LIMIT {
             return Err(Failure::Capacity);

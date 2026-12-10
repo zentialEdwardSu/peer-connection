@@ -5,7 +5,7 @@ use std::{
 };
 
 use peer_proto::{QuicAttachment, Upgrade};
-use peer_quic::{Config, Connection, Endpoint, PendingConnection, Preface, Stream};
+use peer_quic::{Connection, Endpoint, PendingConnection, Preface, Stream};
 use tokio::{
     io::AsyncReadExt,
     sync::{Mutex as AsyncMutex, mpsc, watch},
@@ -13,7 +13,7 @@ use tokio::{
     time::timeout,
 };
 
-use super::{HANDSHAKE_TIMEOUT, HANDSHAKES, PeerRuntime};
+use super::{HANDSHAKE_TIMEOUT, PeerRuntime};
 use crate::{
     ConnectedPeer, Error, Event, IncomingPipe, PeerId, lock, random,
     session::{self, cancellation, stopped},
@@ -389,7 +389,7 @@ async fn connect(
     let config = peer_quic::ClientTls::new(&runtime.0.identity, &runtime.0.pins, peer)?;
     let address = runtime.1.destination(address)?;
     let socket = runtime.1.udp(local).await?;
-    let endpoint = Endpoint::new(socket, None, Config::default())?;
+    let endpoint = runtime.quic_endpoint(socket, None)?;
     Ok(endpoint.connect(address, config, preface).await?)
 }
 
@@ -427,7 +427,7 @@ pub(super) async fn serve(
         return;
     };
     let mut workers = JoinSet::new();
-    for _ in 0..HANDSHAKES {
+    for _ in 0..runtime.handshake_slots() {
         let runtime = runtime.clone();
         let endpoint = endpoint.clone();
         let incoming = incoming.clone();

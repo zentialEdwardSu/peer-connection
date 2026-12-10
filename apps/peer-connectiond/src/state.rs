@@ -17,11 +17,14 @@ use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use crate::Failure;
 
 const LIMIT: usize = 256;
-const DIAGNOSTIC_LIMIT: usize = 64;
+fn diagnostic_limit(profile: crate::platform::Profile) -> usize {
+    if profile.compact() { 16 } else { 64 }
+}
 const ROUTES_SIZE_LIMIT: u64 = 128 * 1024;
 
 pub(crate) struct App {
     pub(crate) runtime: PeerRuntime,
+    pub(crate) platform: crate::platform::Platform,
     pub(crate) wifi: crate::wifi::State,
     pub(crate) tcp: SocketAddr,
     pub(crate) discovery: SocketAddr,
@@ -126,23 +129,26 @@ impl App {
         quic: Option<SocketAddr>,
         directory: &Path,
         wifi: crate::wifi::State,
+        platform: crate::platform::Platform,
     ) -> io::Result<Self> {
         let store = directory.join("endpoints.json");
         let mut endpoints = read_endpoints(&store)?;
         endpoints.retain(|id, endpoint| runtime.is_pinned(id.0) && valid_endpoint(*endpoint));
+        let profile = platform.profile;
         Ok(Self {
+            platform,
             runtime,
             wifi,
             tcp,
             discovery,
             quic,
             mutations: AsyncMutex::new(()),
-            pipes: Arc::new(Semaphore::new(32)),
+            pipes: Arc::new(Semaphore::new(if profile.compact() { 4 } else { 32 })),
             store,
             state: Mutex::new(State {
                 endpoints,
                 sessions: BTreeMap::new(),
-                events: VecDeque::with_capacity(DIAGNOSTIC_LIMIT),
+                events: VecDeque::with_capacity(diagnostic_limit(profile)),
                 event_sequence: 0,
                 generation: 0,
                 shutting_down: false,
@@ -156,7 +162,7 @@ impl App {
 
     pub(crate) fn note(&self, operation: Operation, outcome: Outcome) {
         let mut state = self.lock();
-        if state.events.len() == DIAGNOSTIC_LIMIT {
+        if state.events.len() == diagnostic_limit(self.platform.profile) {
             state.events.pop_front();
         }
         state.event_sequence += 1;
@@ -229,7 +235,12 @@ impl App {
             peer.close();
             return Err(Failure::Disconnected);
         }
-        if state.sessions.len() == LIMIT && !state.sessions.contains_key(&id) {
+        let session_limit = if self.platform.profile.compact() {
+            2
+        } else {
+            LIMIT
+        };
+        if state.sessions.len() >= session_limit && !state.sessions.contains_key(&id) {
             peer.close();
             return Err(Failure::Capacity);
         }

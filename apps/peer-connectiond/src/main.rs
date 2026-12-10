@@ -1,5 +1,6 @@
 //! Local owner of authenticated peer sessions and persistent trust.
 
+mod platform;
 mod session;
 mod state;
 mod wifi;
@@ -80,23 +81,32 @@ fn outcome<T>(result: &Result<T, Failure>) -> Outcome {
 }
 
 struct Options {
+    profile: platform::Profile,
     state_dir: PathBuf,
     tcp: SocketAddr,
     discovery: SocketAddr,
     tcp_only: bool,
 }
 
-const USAGE: &str = "usage: peer-connectiond --state-dir DIR [--tcp-listen IP:PORT] [--discovery-listen IP:PORT] [--tcp-only]";
+const USAGE: &str = "usage: peer-connectiond [--profile default|kindle] [--state-dir DIR] [--tcp-listen IP:PORT] [--discovery-listen IP:PORT] [--tcp-only]";
 
 impl Options {
     fn parse() -> Result<Self, &'static str> {
         let mut args = env::args_os().skip(1);
+        let mut profile = platform::Profile::Default;
         let mut state_dir = None;
         let mut tcp: SocketAddr = "127.0.0.1:0".parse().expect("default TCP address");
         let mut discovery = None;
         let mut tcp_only = false;
         while let Some(flag) = args.next() {
             match flag.to_str() {
+                Some("--profile") => {
+                    profile = match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+                        Some("kindle") => platform::Profile::Kindle,
+                        Some("default") => platform::Profile::Default,
+                        _ => return Err(USAGE),
+                    }
+                }
                 Some("--state-dir") => state_dir = Some(args.next().ok_or(USAGE)?.into()),
                 Some("--tcp-listen") => {
                     tcp = args
@@ -119,7 +129,13 @@ impl Options {
             return Err("TCP listen address must be a specific unicast address");
         }
         Ok(Self {
-            state_dir: state_dir.ok_or(USAGE)?,
+            profile,
+            state_dir: state_dir
+                .or_else(|| {
+                    (cfg!(target_os = "linux") && profile.compact())
+                        .then(|| peer_connectiond::KINDLE_STATE_DIR.into())
+                })
+                .ok_or(USAGE)?,
             tcp,
             discovery: discovery.unwrap_or_else(|| {
                 if tcp.is_ipv4() && !tcp.ip().is_loopback() {
@@ -145,6 +161,7 @@ fn response<T: Serialize>(data: &T) -> Result<Vec<u8>, Failure> {
 
 #[derive(Serialize)]
 struct Probe {
+    platform: serde_json::Value,
     tcp: bool,
     quic: bool,
     wireless_direct: bool,
@@ -164,6 +181,7 @@ struct DirectResponse {
 
 #[derive(Serialize)]
 struct Status {
+    platform: serde_json::Value,
     peer_id: PeerId,
     tcp: SocketAddr,
     discovery: SocketAddr,
@@ -184,6 +202,7 @@ struct DiscoveryResponse {
 
 #[derive(Serialize)]
 struct Diagnostics {
+    platform: serde_json::Value,
     events: Vec<state::Diagnostic>,
 }
 
@@ -312,14 +331,16 @@ async fn dispatch(
         Command::Probe => {
             no_body(body)?;
             response(&Probe {
+                platform: app.platform.report().await,
                 tcp: true,
                 quic: app.quic.is_some(),
-                wireless_direct: app.wifi.supported(),
+                wireless_direct: app.wifi.available().await,
             })
         }
         Command::Status => {
             no_body(body)?;
             response(&Status {
+                platform: app.platform.report().await,
                 peer_id: PeerId(app.runtime.peer_id()),
                 tcp: app.tcp,
                 discovery: app.discovery,
@@ -394,6 +415,7 @@ async fn dispatch(
         Command::Diagnostics => {
             no_body(body)?;
             response(&Diagnostics {
+                platform: app.platform.report().await,
                 events: app.diagnostics(),
             })
         }
@@ -478,27 +500,28 @@ fn submit_request(
 
 async fn run(options: Options) -> Result<(), &'static str> {
     ensure_private_dir(&options.state_dir).map_err(|_| "cannot secure state directory")?;
+    let server = if options.profile.compact() {
+        Server::bind_compact(&options.state_dir)
+    } else {
+        Server::bind(&options.state_dir)
+    }
+    .map_err(|_| "cannot bind private IPC socket")?;
     let directory = options.state_dir.join("runtime");
     ensure_private_dir(&directory).map_err(|_| "cannot secure runtime directory")?;
-    let runtime =
-        PeerRuntime::open(&directory).map_err(|_| "cannot open peer identity and pins")?;
-    let mut host = bind_host(&runtime, &options).await?;
-    let bound_discovery = host
-        .enable_discovery(options.discovery)
-        .await
-        .map_err(|_| "unable to bind discovery listener")?;
-    let discovery = if bound_discovery.ip().is_unspecified() {
-        let mut public = host.local_addr();
-        public.set_port(bound_discovery.port());
-        public
+    let runtime = if options.profile.compact() {
+        PeerRuntime::open_compact(&directory)
     } else {
-        bound_discovery
-    };
+        PeerRuntime::open(&directory)
+    }
+    .map_err(|_| "cannot open peer identity and pins")?;
+    let mut host = bind_host(&runtime, &options).await?;
+    let discovery = bind_discovery(&mut host, options.discovery).await?;
     #[cfg(feature = "quic")]
     let quic = host.quic_addr();
     #[cfg(not(feature = "quic"))]
     let quic = None;
-    let wifi = wifi::State::from_env().map_err(|_| "cannot open wireless configuration")?;
+    let wifi = wifi::State::from_env(&options.state_dir)
+        .map_err(|_| "cannot open wireless configuration")?;
     let app = Arc::new(
         App::new(
             runtime,
@@ -507,13 +530,20 @@ async fn run(options: Options) -> Result<(), &'static str> {
             quic,
             &directory,
             wifi,
+            platform::Platform::start(options.profile),
         )
         .map_err(|_| "cannot open daemon state")?,
     );
-    let server = Server::bind(&options.state_dir).map_err(|_| "cannot bind private IPC socket")?;
     let (stop, mut stopping) = watch::channel(false);
     let mut clients = JoinSet::new();
     let mut requests = JoinSet::new();
+    // Completed tasks retain their result until joined. Bound both sets even
+    // while the IPC listener has a continuous backlog of ready clients.
+    let task_limit = if options.profile.compact() {
+        4
+    } else {
+        peer_ipc::MAX_ACTIVE
+    };
     let signal = stop_signal();
     tokio::pin!(signal);
     let result = loop {
@@ -521,24 +551,24 @@ async fn run(options: Options) -> Result<(), &'static str> {
             biased;
             () = &mut signal => break Ok(()),
             _ = stopping.changed() => break Ok(()),
+            job = clients.join_next(), if !clients.is_empty() && requests.len() < task_limit => match job {
+                Some(Ok(Ok(request))) => Work::Handle(request),
+                _ => Work::Finished,
+            },
+            _ = requests.join_next(), if !requests.is_empty() => Work::Finished,
             accepted = host.accept() => {
                 let Some(peer) = accepted else { break Err("peer listener closed"); };
                 let result = app.start_session(peer, false, false);
                 app.note(Operation::Accept, outcome(&result));
                 Work::Finished
             }
-            pending = server.accept() => match pending {
+            pending = server.accept(), if clients.len() < task_limit => match pending {
                 Ok(pending) => {
                     clients.spawn(async move { pending.request().await });
                     Work::Finished
                 }
                 Err(_) => Work::ListenerFailed,
             },
-            job = clients.join_next(), if !clients.is_empty() => match job {
-                Some(Ok(Ok(request))) => Work::Handle(request),
-                _ => Work::Finished,
-            },
-            _ = requests.join_next(), if !requests.is_empty() => Work::Finished,
         };
         match work {
             Work::Finished => {}
@@ -567,8 +597,7 @@ async fn run(options: Options) -> Result<(), &'static str> {
     result
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> std::process::ExitCode {
+fn main() -> std::process::ExitCode {
     if env::args_os()
         .nth(1)
         .is_some_and(|arg| arg == "--help" || arg == "-h")
@@ -577,7 +606,17 @@ async fn main() -> std::process::ExitCode {
         return std::process::ExitCode::SUCCESS;
     }
     let result = match Options::parse() {
-        Ok(options) => run(options).await,
+        Ok(options) => {
+            let mut builder = tokio::runtime::Builder::new_current_thread();
+            builder.enable_all();
+            if options.profile.compact() {
+                builder.max_blocking_threads(4);
+            }
+            builder
+                .build()
+                .map_err(|_| "cannot start Tokio runtime")
+                .and_then(|runtime| runtime.block_on(run(options)))
+        }
         Err(error) => Err(error),
     };
     match result {
@@ -586,5 +625,19 @@ async fn main() -> std::process::ExitCode {
             eprintln!("peer-connectiond: {error}");
             std::process::ExitCode::FAILURE
         }
+    }
+}
+
+async fn bind_discovery(host: &mut Host, address: SocketAddr) -> Result<SocketAddr, &'static str> {
+    let bound = host
+        .enable_discovery(address)
+        .await
+        .map_err(|_| "unable to bind discovery listener")?;
+    if bound.ip().is_unspecified() {
+        let mut public = host.local_addr();
+        public.set_port(bound.port());
+        Ok(public)
+    } else {
+        Ok(bound)
     }
 }

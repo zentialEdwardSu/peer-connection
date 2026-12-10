@@ -14,7 +14,7 @@ use peer_ipc::{Client, Command, Response, write_private_new};
 use serde_json::json;
 use zeroize::Zeroizing;
 
-const USAGE: &str = "usage: peerctl --state-dir DIR COMMAND
+const USAGE: &str = "usage: peerctl (--state-dir DIR | --profile kindle) COMMAND
   probe | status | discover [IP:PORT] | diagnostics | shutdown
   invite --output NEW_FILE
   pair IP:PORT | pair --invite FILE    (reads the short code from stdin)
@@ -48,13 +48,27 @@ struct Invocation {
     invitation: Option<PathBuf>,
 }
 
+fn state_directory(
+    args: &mut impl Iterator<Item = std::ffi::OsString>,
+) -> Result<PathBuf, &'static str> {
+    Ok(
+        match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+            Some("--state-dir") => args.next().ok_or(USAGE)?.into(),
+            Some("--profile")
+                if cfg!(target_os = "linux")
+                    && args.next().as_deref() == Some("kindle".as_ref()) =>
+            {
+                PathBuf::from(peer_connectiond::KINDLE_STATE_DIR)
+            }
+            _ => return Err(USAGE),
+        },
+    )
+}
+
 impl Invocation {
     fn parse() -> Result<Self, &'static str> {
         let mut args = env::args_os().skip(1);
-        if args.next().as_deref() != Some("--state-dir".as_ref()) {
-            return Err(USAGE);
-        }
-        let state_dir = args.next().ok_or(USAGE)?.into();
+        let state_dir = state_directory(&mut args)?;
         let subcommand = args.next().ok_or(USAGE)?;
         let rest: Vec<_> = args.collect();
         let mut invitation = None;

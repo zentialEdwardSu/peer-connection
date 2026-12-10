@@ -1,5 +1,6 @@
 //! Authenticated V5 Control and Pipe streams on Quinn UDP endpoints.
 
+mod plain_udp;
 mod stream;
 
 use std::{
@@ -190,6 +191,32 @@ impl Endpoint {
         server: Option<ServerTls>,
         config: Config,
     ) -> Result<Self, Error> {
+        Self::build(socket, server, config, false)
+    }
+
+    /// Uses four pipes, 16 KiB stream windows and plain UDP without ancillary options.
+    ///
+    /// # Errors
+    /// Returns an error if the socket or TLS endpoint cannot be initialized.
+    pub fn compact(socket: UdpSocket, server: Option<ServerTls>) -> Result<Self, Error> {
+        Self::build(
+            socket,
+            server,
+            Config {
+                max_pipes: 4,
+                stream_window: 16 * 1024,
+                ..Config::default()
+            },
+            true,
+        )
+    }
+
+    fn build(
+        socket: UdpSocket,
+        server: Option<ServerTls>,
+        config: Config,
+        compact: bool,
+    ) -> Result<Self, Error> {
         if !(1..=MAX_PIPES).contains(&config.max_pipes)
             || !(MIN_WINDOW..=MAX_WINDOW).contains(&config.stream_window)
             || config.admission_timeout.is_zero()
@@ -210,16 +237,28 @@ impl Endpoint {
                     quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
                 server.transport_config(Arc::new(config.transport(1)));
                 server.migration(false);
+                if compact {
+                    server
+                        .max_incoming(4)
+                        .incoming_buffer_size(16 * 1024)
+                        .incoming_buffer_size_total(64 * 1024);
+                }
                 Ok(server)
             })
             .transpose()?;
         tokio::runtime::Handle::try_current().map_err(io::Error::other)?;
-        let inner = quinn::Endpoint::new(
-            quinn::EndpointConfig::default(),
-            server,
-            socket,
-            Arc::new(quinn::TokioRuntime),
-        )?;
+        let runtime = Arc::new(quinn::TokioRuntime);
+        let mut endpoint = quinn::EndpointConfig::default();
+        let inner = if compact || plain_udp::legacy_kernel() {
+            endpoint
+                .max_udp_payload_size(1232)
+                .map_err(|_| Error::Config)?;
+            socket.set_nonblocking(true)?;
+            let udp = plain_udp::PlainUdp(tokio::net::UdpSocket::from_std(socket)?);
+            quinn::Endpoint::new_with_abstract_socket(endpoint, server, Arc::new(udp), runtime)?
+        } else {
+            quinn::Endpoint::new(endpoint, server, socket, runtime)?
+        };
         Ok(Self { inner, config })
     }
 

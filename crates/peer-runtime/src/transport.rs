@@ -34,6 +34,7 @@ const HANDSHAKES: usize = 32;
 const INCOMING_SESSIONS: usize = 32;
 
 struct State {
+    compact: bool,
     identity: Identity,
     pins: PinStore,
     admissions: AsyncMutex<Admissions>,
@@ -61,7 +62,33 @@ impl PeerRuntime {
     ///
     /// Returns an error if identity or pin state cannot be opened.
     pub fn open(directory: impl AsRef<Path>) -> Result<Self, Error> {
-        Self::open_with(directory.as_ref(), Identity::load_or_generate)
+        Self::open_with(directory.as_ref(), false, Identity::load_or_generate)
+    }
+
+    /// Opens a device with bounded embedded-host handshake and QUIC budgets.
+    ///
+    /// # Errors
+    /// Returns an error if the identity or pin store cannot be opened.
+    pub fn open_compact(directory: impl AsRef<Path>) -> Result<Self, Error> {
+        Self::open_with(directory.as_ref(), true, Identity::load_or_generate)
+    }
+
+    fn handshake_slots(&self) -> usize {
+        if self.0.compact { 2 } else { HANDSHAKES }
+    }
+
+    #[cfg(feature = "quic")]
+    fn quic_endpoint(
+        &self,
+        socket: std::net::UdpSocket,
+        tls: Option<peer_quic::ServerTls>,
+    ) -> Result<peer_quic::Endpoint, Error> {
+        let result = if self.0.compact {
+            peer_quic::Endpoint::compact(socket, tls)
+        } else {
+            peer_quic::Endpoint::new(socket, tls, peer_quic::Config::default())
+        };
+        Ok(result?)
     }
 
     /// Opens a device with an OS-wrapped persistent identity.
@@ -72,19 +99,21 @@ impl PeerRuntime {
         directory: impl AsRef<Path>,
         protection: &dyn peer_platform::KeyProtection,
     ) -> Result<Self, Error> {
-        Self::open_with(directory.as_ref(), |path| {
+        Self::open_with(directory.as_ref(), false, |path| {
             Identity::load_or_generate_protected(path, protection)
         })
     }
 
     fn open_with(
         directory: &Path,
+        compact: bool,
         load_identity: impl FnOnce(&Path) -> Result<Identity, peer_security::Error>,
     ) -> Result<Self, Error> {
         private_directory(directory)?;
         let (epoch, _) = watch::channel(0);
         Ok(Self(
             Arc::new(State {
+                compact,
                 identity: load_identity(&directory.join("identity"))?,
                 pins: PinStore::open(&directory.join("pins"))?,
                 admissions: AsyncMutex::default(),
@@ -160,7 +189,8 @@ impl PeerRuntime {
     ) -> Result<Host, Error> {
         let listener = self.1.listen(address).await?;
         let address = listener.local_addr()?;
-        let (incoming, accepted) = mpsc::channel(INCOMING_SESSIONS);
+        let (incoming, accepted) =
+            mpsc::channel(if self.0.compact { 4 } else { INCOMING_SESSIONS });
         let (shutdown, stop) = watch::channel(false);
         self.1.watch(&shutdown);
         let pairing = Arc::new(Mutex::new(Invitations::default()));
@@ -170,8 +200,7 @@ impl PeerRuntime {
         let quic_addr = if with_quic {
             let config = peer_quic::ServerTls::new(&self.0.identity, &self.0.pins)?;
             let socket = self.1.udp(address).await?;
-            let endpoint =
-                peer_quic::Endpoint::new(socket, Some(config), peer_quic::Config::default())?;
+            let endpoint = self.quic_endpoint(socket, Some(config))?;
             let address = endpoint.local_addr()?;
             tokio::spawn(multipath::serve(
                 self.clone(),
@@ -652,7 +681,7 @@ async fn serve(
     mut stop: watch::Receiver<bool>,
     #[cfg(feature = "quic")] quic_addr: Option<SocketAddr>,
 ) {
-    let handshakes = Arc::new(Semaphore::new(HANDSHAKES));
+    let handshakes = Arc::new(Semaphore::new(runtime.handshake_slots()));
     loop {
         let accepted = tokio::select! {
             biased;

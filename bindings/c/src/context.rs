@@ -376,7 +376,7 @@ mod tests {
     #[test]
     fn bounds_pending_and_ready_requests_and_reuses_polled_ids() {
         let directory = tempfile::tempdir().unwrap();
-        let runtime = Runtime::new(directory.path().to_str().unwrap()).unwrap();
+        let runtime = Runtime::new(directory.path().join("state").to_str().unwrap()).unwrap();
         let limit = REQUEST_LIMIT as u64;
         for id in 1..=limit {
             assert_eq!(runtime.submit(id, None, pending()), Ok(()));
@@ -423,7 +423,7 @@ mod tests {
     #[test]
     fn worker_panics_become_correlated_events_and_workers_continue() {
         let directory = tempfile::tempdir().unwrap();
-        let runtime = Runtime::new(directory.path().to_str().unwrap()).unwrap();
+        let runtime = Runtime::new(directory.path().join("state").to_str().unwrap()).unwrap();
         assert_eq!(
             runtime.submit(5, None, async {
                 panic!("worker panic test");

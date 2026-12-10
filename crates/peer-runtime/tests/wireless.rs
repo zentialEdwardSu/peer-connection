@@ -202,7 +202,7 @@ impl WirelessDriver for DelayedDriver {
 #[tokio::test]
 async fn cancelled_os_preparation_releases_late_lease() {
     let directory = tempfile::tempdir().unwrap();
-    let runtime = PeerRuntime::open(directory.path()).unwrap();
+    let runtime = PeerRuntime::open(directory.path().join("state")).unwrap();
     let lease = Arc::new(Lease::default());
     let (signal, started) = tokio::sync::oneshot::channel();
     let (resume, receiver) = std::sync::mpsc::channel();

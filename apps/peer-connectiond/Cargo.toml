@@ -22,3 +22,7 @@ workspace = true
 
 [target.'cfg(windows)'.dependencies]
 peer-platform-windows = { path = "../../platform/windows" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+peer-platform-linux = { path = "../../platform/linux" }
+peer-platform-kindle = { path = "../../platform/kindle" }

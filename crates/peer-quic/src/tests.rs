@@ -36,6 +36,10 @@ fn endpoint(server: Option<ServerTls>, config: Config) -> Endpoint {
 }
 
 fn setup(config: Config, wrong_server: bool) -> Pair {
+    setup_with(|tls| endpoint(tls, config), wrong_server)
+}
+
+fn setup_with(endpoint: impl Fn(Option<ServerTls>) -> Endpoint, wrong_server: bool) -> Pair {
     let dir = tempfile::tempdir().unwrap();
     let a = identity(dir.path(), "a");
     let b = identity(dir.path(), "b");
@@ -43,11 +47,10 @@ fn setup(config: Config, wrong_server: bool) -> Pair {
     let (trust_b, trust_a) = pair(&a, &b);
     let server = if wrong_server { &c } else { &b };
     Pair {
-        client: endpoint(None, config),
-        server: endpoint(
-            Some(ServerTls(pending_server_config(server, &trust_a).unwrap())),
-            config,
-        ),
+        client: endpoint(None),
+        server: endpoint(Some(ServerTls(
+            pending_server_config(server, &trust_a).unwrap(),
+        ))),
         client_tls: ClientTls {
             config: pending_client_config(&a, &trust_b).unwrap(),
             expected: b.peer_id(),
@@ -139,6 +142,31 @@ async fn real_udp_control_and_bidirectional_pipes_isolate_a_slow_reader() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn compact_ipv6_transfers_over_a_prebound_socket() {
+    let peers = setup_with(
+        |tls| {
+            let socket = UdpSocket::bind("[::1]:0").unwrap();
+            let bound = socket.local_addr().unwrap();
+            let endpoint = Endpoint::compact(socket, tls).unwrap();
+            assert_eq!(bound, endpoint.local_addr().unwrap());
+            endpoint
+        },
+        false,
+    );
+    let (a, b) = peers.admit(Preface::Direct).await;
+    let (mut outgoing, mut incoming) = open(&a, &b, "data").await;
+    outgoing.write_all(b"compact").await.unwrap();
+    outgoing.shutdown().await.unwrap();
+    let mut bytes = Vec::new();
+    incoming.read_to_end(&mut bytes).await.unwrap();
+    assert_eq!(bytes, b"compact");
+    incoming.write_all(b"ack").await.unwrap();
+    let mut ack = [0; 3];
+    outgoing.read_exact(&mut ack).await.unwrap();
+    assert_eq!(&ack, b"ack");
 }
 
 #[tokio::test]

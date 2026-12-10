@@ -25,7 +25,8 @@ def until(check, timeout=25):
 
 
 class Device:
-    def __init__(self, directory, binaries):
+    def __init__(self, directory, binaries, kindle):
+        self.kindle = kindle
         self.directory = directory
         self.binaries = binaries
         self.process = None
@@ -56,7 +57,7 @@ class Device:
         with log.open("wb") as stream:
             self.process = subprocess.Popen(
                 [self.binaries / "peer-connectiond", "--state-dir", self.directory,
-                 "--tcp-listen", tcp, "--discovery-listen", "127.0.0.1:0"],
+                 *(["--profile", "kindle"] if self.kindle else []), "--tcp-listen", tcp, "--discovery-listen", "127.0.0.1:0"],
                 stdout=stream, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
             )
 
@@ -118,16 +119,23 @@ def active(device, identity):
     return any(item["peer_id"] == identity for item in device.command("status")["sessions"])
 
 
-def run(binaries, tcp_only):
+def run(binaries, tcp_only, kindle):
     with tempfile.TemporaryDirectory(prefix="pcv5-") as tmp, contextlib.ExitStack() as cleanup:
         root = Path(tmp)
-        alice, bob = [Device(root / name, binaries) for name in ("a", "b")]
+        alice, bob = [Device(root / name, binaries, kindle) for name in ("a", "b")]
         for device in (alice, bob):
             cleanup.callback(device.cleanup)
         a = alice.start()
         b = bob.start()
         a_id, b_id = a["peer_id"], b["peer_id"]
         assert a_id != b_id
+        for command in ("probe", "status", "diagnostics"):
+            platform = alice.command(command)["platform"]
+            assert platform["profile"] == ("kindle" if kindle else "default")
+            if platform["os"] == "linux":
+                assert platform["memory_kib"]["rss"] > 0
+                assert any(i["loopback"] for i in platform["hardware"]["interfaces"])
+                assert platform["hardware"]["kindle"]["wifi"]["wlan0_protected"]
         assert bool(alice.command("probe")["quic"]) != tcp_only
         assert not a["sessions"] and not b["sessions"]
         tokens = unauthenticated(alice) + unauthenticated(bob)
@@ -187,6 +195,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, required=True)
     parser.add_argument("--tcp-only", action="store_true")
+    parser.add_argument("--profile-kindle", action="store_true")
     args = parser.parse_args()
-    run(args.bin_dir.resolve(), args.tcp_only)
+    run(args.bin_dir.resolve(), args.tcp_only, args.profile_kindle)
     print("Two-daemon peerctl acceptance passed.")

@@ -558,6 +558,8 @@ version = "0.1.0"
 dependencies = [
  "peer-ipc",
  "peer-platform",
+ "peer-platform-kindle",
+ "peer-platform-linux",
  "peer-platform-windows",
  "peer-runtime",
  "serde",
@@ -606,6 +608,27 @@ dependencies = [
  "peer-runtime",
  "socket2",
  "tokio",
+ "zeroize",
+]
+
+[[package]]
+name = "peer-platform-kindle"
+version = "0.1.0"
+dependencies = [
+ "peer-platform",
+ "peer-platform-linux",
+ "rustix",
+ "serde",
+]
+
+[[package]]
+name = "peer-platform-linux"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "peer-platform",
+ "socket2",
+ "tempfile",
  "zeroize",
 ]
 
