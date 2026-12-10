@@ -6,6 +6,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use peer_platform::KeyProtection;
 use ring::{
     rand::SystemRandom,
     signature::{Ed25519KeyPair, KeyPair},
@@ -21,6 +22,8 @@ use crate::{AuthenticatedPin, Error, PeerId, peer_id_from_spki};
 
 pub(crate) const ED25519_SPKI_PREFIX: &[u8] = b"\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00";
 const IDENTITY_MAX: u64 = 128;
+const PROTECTED_IDENTITY_MAX: u64 = 4096;
+const PROTECTED_IDENTITY_MAGIC: &[u8] = b"PC-ED25519-WRAPPED\x01";
 const PIN_MAGIC: &[u8] = b"PC-PINS\x01";
 const PIN_LIMIT: usize = 16_384;
 
@@ -41,20 +44,54 @@ impl Identity {
     /// Returns an error for invalid PKCS#8, unsafe Unix file permissions, I/O failures, or failed
     /// entropy collection.
     pub fn load_or_generate(path: &Path) -> Result<Self, Error> {
-        match Self::load(path) {
+        Self::load_or_generate_inner(path, None)
+    }
+
+    /// Open or atomically create an Ed25519 identity wrapped using platform key protection.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an existing file is unwrapped, malformed, or cannot be decrypted,
+    /// if the platform rejects wrapping the key, or if persistence fails.
+    pub fn load_or_generate_protected(
+        path: &Path,
+        protection: &dyn KeyProtection,
+    ) -> Result<Self, Error> {
+        Self::load_or_generate_inner(path, Some(protection))
+    }
+
+    fn load_or_generate_inner(
+        path: &Path,
+        protection: Option<&dyn KeyProtection>,
+    ) -> Result<Self, Error> {
+        match Self::load(path, protection) {
             Ok(identity) => Ok(identity),
             Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
                     .map_err(|_| Error::Random)?;
                 let bytes = Zeroizing::new(key.as_ref().to_vec());
-                let file = write_temp(path, &bytes)?;
+                let protected;
+                let content = if let Some(protection) = protection {
+                    let wrapped = protection.protect(&bytes)?;
+                    if wrapped.is_empty()
+                        || (wrapped.len() + PROTECTED_IDENTITY_MAGIC.len()) as u64
+                            > PROTECTED_IDENTITY_MAX
+                    {
+                        return Err(Error::InvalidIdentity);
+                    }
+                    protected = [PROTECTED_IDENTITY_MAGIC, &wrapped].concat();
+                    protected.as_slice()
+                } else {
+                    bytes.as_slice()
+                };
+                let file = write_temp(path, content)?;
                 match file.persist_noclobber(path) {
                     Ok(_) => {
                         sync_parent(path)?;
-                        Self::load(path)
+                        Self::load(path, protection)
                     }
                     Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
-                        Self::load(path)
+                        Self::load(path, protection)
                     }
                     Err(error) => Err(error.error.into()),
                 }
@@ -63,10 +100,15 @@ impl Identity {
         }
     }
 
-    fn load(path: &Path) -> Result<Self, Error> {
+    fn load(path: &Path, protection: Option<&dyn KeyProtection>) -> Result<Self, Error> {
         let file = File::open(path)?;
         let metadata = file.metadata()?;
-        if !metadata.is_file() || metadata.len() > IDENTITY_MAX {
+        let limit = if protection.is_some() {
+            PROTECTED_IDENTITY_MAX
+        } else {
+            IDENTITY_MAX
+        };
+        if !metadata.is_file() || metadata.len() > limit {
             return Err(Error::InvalidIdentity);
         }
         #[cfg(unix)]
@@ -77,11 +119,26 @@ impl Identity {
             }
         }
         let mut bytes = Zeroizing::new(Vec::with_capacity(
-            usize::try_from(IDENTITY_MAX + 1).expect("identity bound"),
+            usize::try_from(metadata.len()).expect("identity bound"),
         ));
-        file.take(IDENTITY_MAX + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > IDENTITY_MAX {
+        file.take(limit + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > limit {
             return Err(Error::InvalidIdentity);
+        }
+        if let Some(protection) = protection {
+            let wrapped = bytes
+                .strip_prefix(PROTECTED_IDENTITY_MAGIC)
+                .filter(|content| !content.is_empty())
+                .ok_or(Error::InvalidIdentity)?;
+            let plaintext = Zeroizing::new(
+                protection
+                    .unprotect(wrapped)
+                    .map_err(|_| Error::InvalidIdentity)?,
+            );
+            if plaintext.len() as u64 > IDENTITY_MAX {
+                return Err(Error::InvalidIdentity);
+            }
+            return Self::from_pkcs8(&plaintext);
         }
         Self::from_pkcs8(&bytes)
     }
@@ -300,5 +357,53 @@ mod tests {
             Err(Error::InvalidIdentity)
         ));
         assert_eq!(fs::read(path).unwrap(), b"invalid");
+    }
+
+    #[test]
+    fn wrapped_identity_reloads_and_rejects_plaintext_or_a_different_wrapper() {
+        struct Protector(u8);
+        impl KeyProtection for Protector {
+            fn protect(&self, bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+                let mut output = vec![self.0];
+                output.extend(bytes.iter().map(|byte| byte ^ self.0));
+                Ok(output)
+            }
+            fn unprotect(&self, bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+                let body = bytes.strip_prefix(&[self.0]).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "wrong test protector",
+                    )
+                })?;
+                Ok(body.iter().map(|byte| byte ^ self.0).collect())
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("identity");
+        let protector = Protector(71);
+        let first = Identity::load_or_generate_protected(&path, &protector).unwrap();
+        let encoded = fs::read(&path).unwrap();
+        assert!(encoded.starts_with(PROTECTED_IDENTITY_MAGIC));
+        assert_eq!(
+            Identity::load_or_generate_protected(&path, &protector)
+                .unwrap()
+                .peer_id(),
+            first.peer_id(),
+        );
+        assert!(matches!(
+            Identity::load_or_generate_protected(&path, &Protector(72)),
+            Err(Error::InvalidIdentity),
+        ));
+        assert!(Identity::load_or_generate(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), encoded);
+
+        let plaintext = directory.path().join("plaintext");
+        Identity::load_or_generate(&plaintext).unwrap();
+        let previous = fs::read(&plaintext).unwrap();
+        assert!(matches!(
+            Identity::load_or_generate_protected(&plaintext, &protector),
+            Err(Error::InvalidIdentity),
+        ));
+        assert_eq!(fs::read(plaintext).unwrap(), previous);
     }
 }

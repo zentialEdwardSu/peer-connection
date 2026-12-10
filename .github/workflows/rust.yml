@@ -1,12 +1,8 @@
-name: Rust
-
+﻿name: Rust
 on: [push, pull_request]
 
 permissions:
   contents: read
-
-env:
-  CARGO_NET_OFFLINE: "true"
 
 jobs:
   check:
@@ -20,16 +16,53 @@ jobs:
       - name: Install nightly toolchain
         run: rustup toolchain install nightly --profile minimal --component rustfmt --component clippy
       - name: Fetch locked dependencies
-        env:
-          CARGO_NET_OFFLINE: "false"
         run: cargo fetch --locked
       - name: Check formatting
         run: cargo fmt --all -- --check
+      - name: Build Windows native DLL and run CTest
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./native/windows/build-native.ps1 -RunTests
+          "PEER_WINDOWS_DLL_TEST=$((Resolve-Path 'target/native/win32-x86-64/notelink_windows.dll').Path)" >> $env:GITHUB_ENV
+          "PEER_WINDOWS_WFD_FAKE_TEST=$((Resolve-Path 'target/native-msvc/Release/wfd_fake_native.dll').Path)" >> $env:GITHUB_ENV
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Check TCP-only SDK
-        run: cargo clippy -p peer-runtime --no-default-features --all-targets --locked -- -D warnings
+        run: cargo clippy --offline --workspace --all-targets --locked -- -D warnings
       - name: Run tests
-        run: cargo test --workspace --locked
-      - name: Run TCP-only SDK tests
-        run: cargo test -p peer-runtime --no-default-features --locked
+        run: cargo test --offline --workspace --locked
+      - name: Check without default features
+        run: cargo clippy --offline --workspace --no-default-features --all-targets --locked -- -D warnings
+      - name: Test without default features
+        run: cargo test --offline --workspace --no-default-features --locked
+      - name: Build and run the C consumer
+        shell: bash
+        run: |
+          cargo build --offline -p peer-connection-c --locked
+          cmake -S bindings/c/tests -B target/c-consumer "-DPEER_CARGO_OUTPUT=${{ github.workspace }}/target/debug"
+          cmake --build target/c-consumer --config Debug
+          ctest --test-dir target/c-consumer -C Debug --output-on-failure
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: Install SDK and NDK
+        run: sdkmanager 'platforms;android-37.0' 'build-tools;36.0.0' 'ndk;30.0.16248370'
+      - name: Install Android Rust tools
+        run: |
+          rustup target add aarch64-linux-android x86_64-linux-android
+          cargo install cargo-ndk --version 4.1.2 --locked
+      - name: Test Kotlin and build the Android archive
+        working-directory: bindings/android
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/30.0.16248370"
+          bash gradlew --no-daemon testDebugUnitTest hostJniSmoke assembleRelease
+          aar=$(find build/outputs/aar -name '*-release.aar' -print -quit)
+          for abi in arm64-v8a x86_64; do
+            unzip -Z1 "$aar" | grep -Fx "jni/$abi/libpeer_platform_android.so"
+          done

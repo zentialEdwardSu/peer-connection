@@ -1,0 +1,772 @@
+use std::{
+    collections::HashMap,
+    io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, UdpSocket},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, SyncSender},
+    },
+    time::{Duration, Instant},
+};
+
+use jni::{
+    JNIEnv, JavaVM,
+    objects::{GlobalRef, JByteArray, JObject, JValue},
+};
+use peer_platform::{
+    BleDriver, BleEvent, BleRole, KeyProtection, LeaseLoss, Socket, WifiCapabilities,
+    WifiCredentials, WifiRole, WirelessAttempt, WirelessDriver, WirelessImpact, WirelessLease,
+    WirelessPlan,
+};
+
+use crate::sockets;
+
+pub(crate) type Request = (u64, u64);
+const POLL: Duration = Duration::from_millis(50);
+
+/// Android implementation of the V5 wireless, BLE and key-protection contracts.
+pub struct AndroidPlatform {
+    vm: JavaVM,
+    java: GlobalRef,
+    handle: i64,
+    wifi: WifiCapabilities,
+    approval: Mutex<HashMap<Request, SyncSender<bool>>>,
+    pending: Mutex<HashMap<Request, Pending>>,
+    active: Arc<Mutex<HashMap<Request, LeaseLoss>>>,
+    ble: Arc<BleQueue>,
+    ble_operations: Mutex<()>,
+    closed: AtomicBool,
+}
+
+struct Pending {
+    attempt: WirelessAttempt,
+    result: SyncSender<io::Result<LeaseInfo>>,
+    role: WifiRole,
+}
+
+impl Pending {
+    fn ready(&self, result: io::Result<LeaseInfo>) -> bool {
+        if self.attempt.check().is_err() || !self.attempt.was_authorized() {
+            return false;
+        }
+        let result = result.and_then(|info| {
+            if self.role == WifiRole::LegacySta && info.network == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "Android station has no Network handle",
+                ));
+            }
+            Ok(info)
+        });
+        self.result.try_send(result).is_ok()
+    }
+}
+
+#[derive(Default)]
+struct BleState {
+    generation: u64,
+    active: bool,
+    events: std::collections::VecDeque<BleEvent>,
+}
+
+#[derive(Default)]
+struct BleQueue {
+    state: Mutex<BleState>,
+    changed: Condvar,
+}
+
+pub(crate) struct LeaseInfo {
+    pub addr: IpAddr,
+    pub interface: u32,
+    pub network: u64,
+    pub ssid: Option<Vec<u8>>,
+    pub password: Option<zeroize::Zeroizing<Vec<u8>>>,
+}
+
+struct AndroidLease {
+    platform: Arc<AndroidPlatform>,
+    role: WifiRole,
+    request: Request,
+    info: LeaseInfo,
+    loss: LeaseLoss,
+    closed: AtomicBool,
+}
+
+pub(crate) fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
+    value
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub(crate) fn message(error: impl std::fmt::Display) -> io::Error {
+    io::Error::other(error.to_string())
+}
+
+pub(crate) fn invalid(what: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, what)
+}
+
+pub(crate) fn address(bytes: &[u8]) -> io::Result<IpAddr> {
+    match bytes.len() {
+        4 => Ok(Ipv4Addr::from(<[u8; 4]>::try_from(bytes).expect("length checked")).into()),
+        16 => Ok(Ipv6Addr::from(<[u8; 16]>::try_from(bytes).expect("length checked")).into()),
+        _ => Err(invalid("IP address must have 4 or 16 bytes")),
+    }
+}
+
+fn ip_bytes(addr: IpAddr) -> Vec<u8> {
+    match addr {
+        IpAddr::V4(ip) => ip.octets().to_vec(),
+        IpAddr::V6(ip) => ip.octets().to_vec(),
+    }
+}
+
+fn role_id(role: WifiRole) -> io::Result<i32> {
+    match role {
+        WifiRole::P2pGo => Ok(0),
+        WifiRole::LegacySta => Ok(1),
+        _ => Err(invalid("unsupported Android Wi-Fi role")),
+    }
+}
+
+fn wait_for<T>(rx: &Receiver<T>, check: impl Fn() -> io::Result<()>) -> io::Result<T> {
+    loop {
+        check()?;
+        match rx.recv_timeout(POLL) {
+            Ok(value) => {
+                check()?;
+                return Ok(value);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(message("Android callback closed"));
+            }
+        }
+    }
+}
+
+impl AndroidPlatform {
+    pub(crate) fn new(vm: JavaVM, java: GlobalRef, handle: i64, flags: i32) -> Self {
+        let roles = [(1, WifiRole::P2pGo), (2, WifiRole::LegacySta)]
+            .into_iter()
+            .filter_map(|(flag, role)| (flags & flag != 0).then_some(role))
+            .collect();
+        Self {
+            vm,
+            java,
+            handle,
+            wifi: WifiCapabilities {
+                roles,
+                ..WifiCapabilities::default()
+            },
+            approval: Mutex::default(),
+            pending: Mutex::default(),
+            active: Arc::default(),
+            ble: Arc::default(),
+            ble_operations: Mutex::default(),
+            closed: AtomicBool::default(),
+        }
+    }
+
+    fn java<T>(
+        &self,
+        operation: impl FnOnce(&mut JNIEnv<'_>, &JObject<'static>) -> jni::errors::Result<T>,
+    ) -> io::Result<T> {
+        let mut env = self.vm.attach_current_thread().map_err(message)?;
+        let result = operation(&mut env, self.java.as_obj());
+        if matches!(result, Err(jni::errors::Error::JavaException)) {
+            let _ = env.exception_clear();
+        }
+        result.map_err(message)
+    }
+
+    pub(crate) fn close(&self) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        lock(&self.approval).clear();
+        for (_, pending) in lock(&self.pending).drain() {
+            pending.attempt.cancel();
+        }
+        for (_, loss) in lock(&self.active).drain() {
+            loss.mark_lost();
+        }
+        self.clear_ble();
+        let _ = self.java(|env, java| env.call_method(java, "close", "()V", &[])?.v());
+    }
+
+    fn open(&self) -> io::Result<()> {
+        if self.closed.load(Ordering::Acquire) {
+            Err(message("Android platform closed"))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn check_plan(&self, plan: &WirelessPlan) -> io::Result<()> {
+        self.open()?;
+        if !self.wifi.roles.contains(&plan.role) || plan.band.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "unverified Android Wi-Fi role or band",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn approved(&self, request: Request, allowed: bool) {
+        if let Some(tx) = lock(&self.approval).get(&request) {
+            let _ = tx.try_send(allowed);
+        }
+    }
+
+    pub(crate) fn authorize(&self, request: Request) -> bool {
+        lock(&self.pending)
+            .get(&request)
+            .is_some_and(|item| item.attempt.authorize_side_effect().is_ok())
+    }
+
+    pub(crate) fn wireless_ready(&self, request: Request, result: io::Result<LeaseInfo>) -> bool {
+        lock(&self.pending)
+            .get(&request)
+            .is_some_and(|item| item.ready(result))
+    }
+
+    pub(crate) fn wireless_failed(&self, request: Request, reason: i32) {
+        let kind = match reason {
+            0 => io::ErrorKind::WouldBlock,
+            1 => io::ErrorKind::ConnectionRefused,
+            2 => io::ErrorKind::TimedOut,
+            3 => io::ErrorKind::AddrNotAvailable,
+            4 => io::ErrorKind::PermissionDenied,
+            5 => io::ErrorKind::Unsupported,
+            _ => io::ErrorKind::Other,
+        };
+        if let Some(item) = lock(&self.pending).get(&request) {
+            let _ = item
+                .result
+                .try_send(Err(io::Error::new(kind, "Android Wi-Fi setup failed")));
+        }
+    }
+
+    pub(crate) fn wireless_lost(&self, request: Request) {
+        if let Some(loss) = lock(&self.active).get(&request) {
+            loss.mark_lost();
+        }
+    }
+
+    fn cancel(&self, request: Request) -> io::Result<()> {
+        self.java(|env, java| {
+            env.call_method(java, "cancelWireless", "(JJ)V", &request_values(request))?
+                .v()
+        })
+    }
+
+    fn prepare_lease(
+        self: &Arc<Self>,
+        attempt: &WirelessAttempt,
+        plan: &WirelessPlan,
+    ) -> io::Result<Arc<AndroidLease>> {
+        self.check_plan(plan)?;
+        attempt.check()?;
+        if plan.role == WifiRole::LegacySta
+            && (plan.remote.is_none() || plan.ssid.is_none() || plan.passphrase.is_none())
+        {
+            return Err(invalid(
+                "Android station requires remote address, SSID and passphrase",
+            ));
+        }
+        let role = role_id(plan.role)?;
+        let request = (attempt.request_id(), attempt.generation());
+        let loss = LeaseLoss::default();
+        let (result, rx) = mpsc::sync_channel(1);
+        {
+            let mut pending = lock(&self.pending);
+            let mut active = lock(&self.active);
+            if active.contains_key(&request) {
+                return Err(invalid("duplicate Android wireless request"));
+            }
+            active.insert(request, loss.clone());
+            pending.insert(
+                request,
+                Pending {
+                    attempt: attempt.clone(),
+                    result,
+                    role: plan.role,
+                },
+            );
+        }
+        let millis = i64::try_from(
+            attempt
+                .deadline()
+                .saturating_duration_since(Instant::now())
+                .as_millis(),
+        )
+        .unwrap_or(i64::MAX);
+        let begin = self.java(|env, java| {
+            let ip = optional_array(env, plan.remote.map(ip_bytes).as_deref())?;
+            let ssid = optional_array(env, plan.ssid.as_deref())?;
+            let password = optional_array(env, plan.passphrase.as_deref())?;
+            env.call_method(
+                java,
+                "requestWireless",
+                "(JJJIJ[B[B[B)V",
+                &[
+                    JValue::Long(self.handle),
+                    request_values(request)[0],
+                    request_values(request)[1],
+                    JValue::Int(role),
+                    JValue::Long(millis),
+                    JValue::Object(&ip),
+                    JValue::Object(&ssid),
+                    JValue::Object(&password),
+                ],
+            )?
+            .v()
+        });
+        let result = begin.and_then(|()| {
+            wait_for(&rx, || {
+                self.open()?;
+                attempt.check()
+            })?
+        });
+        lock(&self.pending).remove(&request);
+        match result {
+            Ok(info) if !loss.is_lost() => Ok(Arc::new(AndroidLease {
+                platform: Arc::clone(self),
+                role: plan.role,
+                request,
+                info,
+                loss,
+                closed: AtomicBool::default(),
+            })),
+            result => {
+                lock(&self.active).remove(&request);
+                let _ = self.cancel(request);
+                result.and(Err(message(
+                    "Android wireless lease lost during preparation",
+                )))
+            }
+        }
+    }
+
+    fn approval(&self, plan: &WirelessPlan, attempt: &WirelessAttempt) -> io::Result<bool> {
+        let role = role_id(plan.role)?;
+        let request = (attempt.request_id(), attempt.generation());
+        let (sender, rx) = mpsc::sync_channel(1);
+        {
+            let mut approval = lock(&self.approval);
+            if approval.contains_key(&request) {
+                return Err(invalid("duplicate Android consent request"));
+            }
+            approval.insert(request, sender);
+        }
+        let begin = self.java(|env, java| {
+            env.call_method(
+                java,
+                "requestApproval",
+                "(JJJI)V",
+                &[
+                    JValue::Long(self.handle),
+                    request_values(request)[0],
+                    request_values(request)[1],
+                    JValue::Int(role),
+                ],
+            )?
+            .v()
+        });
+        let result = begin.and_then(|()| {
+            wait_for(&rx, || {
+                self.open()?;
+                attempt.check()
+            })
+        });
+        lock(&self.approval).remove(&request);
+        if result.is_err() {
+            let _ = self.cancel(request);
+        }
+        result
+    }
+
+    fn clear_ble(&self) {
+        let mut state = lock(&self.ble.state);
+        state.active = false;
+        state.events.clear();
+        self.ble.changed.notify_all();
+    }
+
+    pub(crate) fn ble_event(&self, generation: u64, event: Option<BleEvent>) {
+        let mut state = lock(&self.ble.state);
+        if !state.active || state.generation != generation {
+            return;
+        }
+        if let Some(event) = event {
+            const LIMIT: usize = 256;
+            if state.events.len() == LIMIT {
+                state.active = false;
+                state.events.clear();
+            } else {
+                state.events.push_back(event);
+            }
+        } else {
+            state.active = false;
+        }
+        self.ble.changed.notify_all();
+    }
+
+    pub(crate) fn ble_connect(&self, peer: &str) -> io::Result<()> {
+        self.open()?;
+        let generation = lock(&self.ble.state).generation;
+        self.java(|env, java| {
+            let peer = env.new_string(peer)?;
+            env.call_method(
+                java,
+                "bleConnect",
+                "(JJLjava/lang/String;)V",
+                &[
+                    JValue::Long(self.handle),
+                    JValue::Long(as_jlong(generation)),
+                    JValue::Object(peer.as_ref()),
+                ],
+            )?
+            .v()
+        })
+    }
+
+    fn key_operation(&self, method: &str, bytes: &[u8], clear_result: bool) -> io::Result<Vec<u8>> {
+        self.java(|env, java| {
+            let array = env.byte_array_from_slice(bytes)?;
+            let object = env
+                .call_method(java, method, "([B)[B", &[JValue::Object(array.as_ref())])?
+                .l()?;
+            let output = JByteArray::from(object);
+            let bytes = env.convert_byte_array(&output)?;
+            if clear_result {
+                env.set_byte_array_region(output, 0, &vec![0; bytes.len()])?;
+            }
+            Ok(bytes)
+        })
+    }
+}
+
+fn optional_array<'local>(
+    env: &JNIEnv<'local>,
+    value: Option<&[u8]>,
+) -> jni::errors::Result<JObject<'local>> {
+    value.map_or_else(
+        || Ok(JObject::null()),
+        |bytes| env.byte_array_from_slice(bytes).map(Into::into),
+    )
+}
+
+pub(crate) const fn as_jlong(value: u64) -> i64 {
+    i64::from_ne_bytes(value.to_ne_bytes())
+}
+pub(crate) const fn as_u64(value: i64) -> u64 {
+    u64::from_ne_bytes(value.to_ne_bytes())
+}
+
+fn request_values(request: Request) -> [JValue<'static, 'static>; 2] {
+    [
+        JValue::Long(as_jlong(request.0)),
+        JValue::Long(as_jlong(request.1)),
+    ]
+}
+
+/// Wireless driver backed by an Android platform instance.
+pub struct AndroidWirelessDriver {
+    platform: Arc<AndroidPlatform>,
+    bundled_consent: Option<WirelessAttempt>,
+    consented_role: Mutex<Option<WifiRole>>,
+}
+
+impl AndroidPlatform {
+    /// Returns its wireless platform driver.
+    #[must_use]
+    pub fn wireless(self: &Arc<Self>) -> AndroidWirelessDriver {
+        self.wireless_with_consent(None)
+    }
+
+    pub(crate) fn wireless_with_consent(
+        self: &Arc<Self>,
+        bundled_consent: Option<WirelessAttempt>,
+    ) -> AndroidWirelessDriver {
+        AndroidWirelessDriver {
+            platform: Arc::clone(self),
+            bundled_consent,
+            consented_role: Mutex::default(),
+        }
+    }
+}
+
+impl WirelessDriver for AndroidWirelessDriver {
+    fn capabilities(&self) -> WifiCapabilities {
+        self.platform.wifi.clone()
+    }
+
+    fn preflight(&self, plan: &WirelessPlan) -> io::Result<WirelessImpact> {
+        self.platform.check_plan(plan)?;
+        let credentials_ready = plan.role == WifiRole::P2pGo
+            || (plan.remote.is_some() && plan.ssid.is_some() && plan.passphrase.is_some());
+        let authorized = if let Some(attempt) = &self.bundled_consent {
+            let authorized = credentials_ready && self.platform.approval(plan, attempt)?;
+            *lock(&self.consented_role) = authorized.then_some(plan.role);
+            authorized
+        } else {
+            self.platform
+                .java(|env, java| env.call_method(java, "wirelessPermitted", "()Z", &[])?.z())?
+        };
+        Ok(WirelessImpact {
+            may_interrupt_uplink: true,
+            credentials_ready,
+            authorized,
+        })
+    }
+
+    fn prepare(
+        &self,
+        attempt: &WirelessAttempt,
+        plan: &WirelessPlan,
+    ) -> io::Result<Arc<dyn WirelessLease>> {
+        self.platform.check_plan(plan)?;
+        attempt.check()?;
+        let authorized = if let Some(bundle) = &self.bundled_consent {
+            bundle.request_id() == attempt.request_id()
+                && bundle.generation() == attempt.generation()
+                && lock(&self.consented_role).take() == Some(plan.role)
+        } else {
+            self.platform.approval(plan, attempt)?
+        };
+        if !authorized {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Android Wi-Fi consent denied",
+            ));
+        }
+        Ok(self.platform.prepare_lease(attempt, plan)?)
+    }
+}
+
+impl AndroidLease {
+    fn socket(&self, port: u16, kind: sockets::Kind) -> io::Result<Socket> {
+        if self.loss.is_lost() {
+            return Err(message("Android wireless lease lost"));
+        }
+        let socket = sockets::bound(
+            self.info.addr,
+            self.info.interface,
+            self.info.network,
+            port,
+            kind,
+        )?;
+        if self.loss.is_lost() {
+            return Err(message("Android wireless lease lost"));
+        }
+        Ok(socket)
+    }
+}
+
+impl WirelessLease for AndroidLease {
+    fn credentials(&self) -> Option<WifiCredentials> {
+        Some(WifiCredentials {
+            ssid: self.info.ssid.clone()?,
+            passphrase: self.info.password.as_ref()?.to_vec(),
+        })
+    }
+
+    fn role(&self) -> WifiRole {
+        self.role
+    }
+    fn lease_id(&self) -> Option<u64> {
+        Some(self.request.0)
+    }
+    fn local_addr(&self) -> IpAddr {
+        self.info.addr
+    }
+    fn interface_index(&self) -> u32 {
+        self.info.interface
+    }
+    fn loss(&self) -> &LeaseLoss {
+        &self.loss
+    }
+    fn tcp_socket(&self) -> io::Result<Socket> {
+        self.socket(0, sockets::Kind::Stream)
+    }
+    fn tcp_listener(&self, port: u16) -> io::Result<TcpListener> {
+        let socket = self.socket(port, sockets::Kind::Listener)?;
+        socket.listen(128)?;
+        Ok(socket.into())
+    }
+    fn udp_socket(&self, port: u16) -> io::Result<UdpSocket> {
+        self.socket(port, sockets::Kind::Datagram).map(Into::into)
+    }
+    fn close(&self) -> io::Result<()> {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        self.loss.mark_lost();
+        lock(&self.platform.active).remove(&self.request);
+        self.platform.cancel(self.request)
+    }
+}
+
+impl Drop for AndroidLease {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
+impl BleDriver for AndroidPlatform {
+    fn roles(&self) -> Vec<BleRole> {
+        vec![BleRole::Central, BleRole::Peripheral]
+    }
+    fn start(&self, role: BleRole) -> io::Result<()> {
+        let _guard = lock(&self.ble_operations);
+        self.open()?;
+        let generation = {
+            let mut state = lock(&self.ble.state);
+            if state.active {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "Android BLE already started",
+                ));
+            }
+            state.generation = state
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| message("BLE generation exhausted"))?;
+            state.active = true;
+            state.events.clear();
+            state.generation
+        };
+        let role = i32::from(role != BleRole::Central);
+        let result = self.java(|env, java| {
+            env.call_method(
+                java,
+                "bleStart",
+                "(JJI)V",
+                &[
+                    JValue::Long(self.handle),
+                    JValue::Long(as_jlong(generation)),
+                    JValue::Int(role),
+                ],
+            )?
+            .v()
+        });
+        if result.is_err() {
+            self.clear_ble();
+        }
+        result
+    }
+    fn stop(&self) -> io::Result<()> {
+        let _guard = lock(&self.ble_operations);
+        self.clear_ble();
+        self.java(|env, java| env.call_method(java, "bleStop", "()V", &[])?.v())
+    }
+    fn write(&self, peer: &str, bytes: &[u8]) -> io::Result<()> {
+        self.open()?;
+        self.java(|env, java| {
+            let peer = env.new_string(peer)?;
+            let bytes = env.byte_array_from_slice(bytes)?;
+            env.call_method(
+                java,
+                "bleWrite",
+                "(Ljava/lang/String;[B)V",
+                &[
+                    JValue::Object(peer.as_ref()),
+                    JValue::Object(bytes.as_ref()),
+                ],
+            )?
+            .v()
+        })
+    }
+    fn next_event(&self, timeout: Duration) -> io::Result<Option<BleEvent>> {
+        let state = lock(&self.ble.state);
+        let generation = state.generation;
+        let (mut state, _) = self
+            .ble
+            .changed
+            .wait_timeout_while(state, timeout, |state| {
+                state.active && state.generation == generation && state.events.is_empty()
+            })
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(if state.generation == generation {
+            state.events.pop_front()
+        } else {
+            None
+        })
+    }
+}
+
+impl KeyProtection for AndroidPlatform {
+    fn protect(&self, input: &[u8]) -> io::Result<Vec<u8>> {
+        self.key_operation("protect", input, false)
+    }
+    fn unprotect(&self, input: &[u8]) -> io::Result<Vec<u8>> {
+        self.key_operation("unprotect", input, true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn callbacks_require_exact_generation_and_a_live_authorized_attempt() {
+        let attempt = WirelessAttempt::new(17, 9, Instant::now() + Duration::from_secs(10));
+        let request = (attempt.request_id(), attempt.generation());
+        let (result, received) = mpsc::sync_channel(1);
+        let pending = HashMap::from([(
+            request,
+            Pending {
+                attempt: attempt.clone(),
+                result,
+                role: WifiRole::P2pGo,
+            },
+        )]);
+        let info = || {
+            Ok(LeaseInfo {
+                addr: "192.168.49.1".parse().unwrap(),
+                interface: 7,
+                network: 0,
+                ssid: None,
+                password: None,
+            })
+        };
+        assert!(
+            !pending
+                .get(&(17, 8))
+                .is_some_and(|operation| operation.ready(info()))
+        );
+        assert!(!pending[&request].ready(info()));
+        attempt.authorize_side_effect().unwrap();
+        assert!(pending[&request].ready(info()));
+        assert_eq!(received.try_recv().unwrap().unwrap().interface, 7);
+        attempt.cancel();
+        assert!(!pending[&request].ready(info()));
+    }
+
+    #[test]
+    fn station_requires_a_framework_network_handle() {
+        let attempt = WirelessAttempt::new(17, 9, Instant::now() + Duration::from_secs(10));
+        attempt.authorize_side_effect().unwrap();
+        let (result, received) = mpsc::sync_channel(1);
+        let pending = Pending {
+            attempt,
+            result,
+            role: WifiRole::LegacySta,
+        };
+        assert!(pending.ready(Ok(LeaseInfo {
+            addr: "192.168.49.2".parse().unwrap(),
+            interface: 7,
+            network: 0,
+            ssid: None,
+            password: None,
+        })));
+        assert_eq!(
+            received.try_recv().unwrap().err().unwrap().kind(),
+            io::ErrorKind::AddrNotAvailable
+        );
+    }
+}

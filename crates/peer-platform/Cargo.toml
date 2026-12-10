@@ -1,0 +1,12 @@
+[package]
+name = "peer-platform"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+socket2 = "0.6"
+tokio = { version = "1", features = ["sync"] }
+zeroize = "1"
+
+[lints]
+workspace = true

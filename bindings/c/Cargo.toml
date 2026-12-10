@@ -1,0 +1,29 @@
+[package]
+name = "peer-connection-c"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[lib]
+name = "peer_connection"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["quic"]
+quic = ["peer-runtime/quic"]
+
+[dependencies]
+peer-runtime = { path = "../../crates/peer-runtime", default-features = false }
+peer-proto = { path = "../../crates/peer-proto" }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+pedantic = "warn"
+undocumented_unsafe_blocks = "deny"
+
+[dev-dependencies]
+tempfile = "3"

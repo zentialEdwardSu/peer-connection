@@ -1,0 +1,5 @@
+-keep class com.betterhv.peer.android.NativeBridge { *; }
+-keep class com.betterhv.peer.android.AndroidPlatform { *; }
+-keep class com.betterhv.peer.android.NativePeerEvent { *; }
+-keep class com.betterhv.peer.android.AndroidLeaseDetails { *; }
+-keep class com.betterhv.peer.android.AndroidBleEvent { *; }

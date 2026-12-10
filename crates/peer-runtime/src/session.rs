@@ -4,7 +4,7 @@ use std::{
     time::Instant,
 };
 
-use peer_core::{Action, Carrier, Command, Core, Medium, Role, Route, SessionError, SessionEvent};
+use peer_core::{Action, Carrier, Command, Core, LinkRoute, Role, SessionError, SessionEvent};
 use peer_proto::{Decoder, Frame, MAX_PAYLOAD_LEN};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -27,6 +27,7 @@ type Requests = mpsc::Sender<Request>;
 /// An authenticated peer on a V5 connection.
 #[derive(Clone)]
 pub struct ConnectedPeer {
+    link: LinkRoute,
     peer: PeerId,
     #[cfg(feature = "quic")]
     paths: Arc<Paths>,
@@ -40,6 +41,12 @@ pub struct ConnectedPeer {
 impl ConnectedPeer {
     pub(crate) fn is_live(&self) -> bool {
         !*self.closed.borrow() && !*self.revoked.borrow()
+    }
+
+    /// Route of the session control stream, including its local topology when known.
+    #[must_use]
+    pub fn control_route(&self) -> LinkRoute {
+        self.link
     }
 
     /// Returns the authenticated public identity of the remote device.
@@ -631,6 +638,7 @@ where
         role,
         stream,
         revoked,
+        &crate::wireless::SocketRoute::default(),
         #[cfg(feature = "quic")]
         PathSetup::TcpOnly,
     )
@@ -641,6 +649,7 @@ pub(crate) fn spawn_with<T>(
     role: Role,
     stream: T,
     revoked: watch::Receiver<bool>,
+    route: &crate::wireless::SocketRoute,
     #[cfg(feature = "quic")] setup: PathSetup,
 ) -> ConnectedPeer
 where
@@ -671,12 +680,9 @@ where
     } else {
         carrier
     };
+    let link = route.link(carrier);
     let actor = Actor {
-        core: Core::new(Route {
-            medium: Medium::Lan,
-            carrier,
-            role,
-        }),
+        core: Core::new_with_link(link, role),
         clock: Instant::now(),
         calls: HashMap::new(),
         opens: HashMap::new(),
@@ -714,6 +720,7 @@ where
         actor_paths.close();
     });
     ConnectedPeer {
+        link,
         peer,
         #[cfg(feature = "quic")]
         paths,

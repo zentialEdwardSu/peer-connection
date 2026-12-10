@@ -1,0 +1,231 @@
+package com.betterhv.peer.android
+
+import android.content.Context
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.net.Inet6Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.resumeWithException
+
+/** Credentials and interface details for a prepared Android Wi-Fi lease. Keep credentials private. */
+class AndroidLeaseDetails internal constructor(
+  val localAddress: String,
+  val interfaceIndex: Int,
+  val ssid: ByteArray?,
+  val passphrase: ByteArray?,
+) {
+  fun endpoint(port: Int): InetSocketAddress {
+    val ip = InetAddress.getByName(localAddress)
+    val scoped = if (ip is Inet6Address && ip.isLinkLocalAddress) {
+      Inet6Address.getByAddress(null, ip.address, interfaceIndex)
+    } else ip
+    return InetSocketAddress(scoped, port)
+  }
+}
+
+/** An owned BLE callback delivered by the Rust platform queue. */
+class AndroidBleEvent internal constructor(type: Int, val peer: String, val data: ByteArray?, val mtu: Int) {
+  enum class Kind { DISCOVERED, CONNECTED, DATA, MTU, DISCONNECTED }
+  val kind: Kind = Kind.entries[type]
+}
+
+sealed interface AndroidPeerEvent : AutoCloseable {
+  data class Notification(val data: ByteArray) : AndroidPeerEvent {
+    override fun close() = Unit
+  }
+
+  data object Disconnected : AndroidPeerEvent {
+    override fun close() = Unit
+  }
+
+  class Call internal constructor(handle: Long, val data: ByteArray) : AndroidHandle(handle), AndroidPeerEvent {
+    suspend fun reply(response: ByteArray) = consume { NativeBridge.reply(it, response) }
+  }
+
+  class PipeRequest internal constructor(handle: Long, val name: String) : AndroidHandle(handle), AndroidPeerEvent {
+    suspend fun accept() = ownedIo { consumeNow { AndroidPipe(NativeBridge.acceptPipe(it)) } }
+  }
+}
+
+/** Application-facing V5 runtime with Android-owned platform adapters. */
+class AndroidPeerSdk private constructor(handle: Long) : AndroidHandle(handle) {
+  suspend fun peerId(): ByteArray = io { NativeBridge.peerId(it, false) }
+
+  suspend fun revoke(peerId: ByteArray): Boolean = io { NativeBridge.revoke(it, peerId) }
+
+  suspend fun host(
+    endpoint: InetSocketAddress,
+    enableQuic: Boolean = true,
+  ): AndroidPeerHost = ioOwned { AndroidPeerHost(NativeBridge.host(it, endpoint.numeric(), enableQuic)) }
+
+  /** Performs V5 invitation pairing over the selected scope and persists the authenticated pin. */
+  suspend fun pair(endpoint: InetSocketAddress, code: String): AndroidPeer =
+    ioOwned { AndroidPeer(NativeBridge.pair(it, endpoint.numeric(), code)) }
+
+  /** Opens a V5 session with the selected pinned peer. */
+  suspend fun connect(endpoint: InetSocketAddress, peerId: ByteArray, quic: Boolean = false): AndroidPeer =
+    ioOwned { AndroidPeer(NativeBridge.connect(it, endpoint.numeric(), peerId, quic)) }
+
+  /** Returns unverified LAN announcements for callers to select and authenticate. */
+  suspend fun discover(target: InetSocketAddress, timeoutMillis: Long = 1_000): List<String> =
+    io { NativeBridge.discover(it, target.numeric(), timeoutMillis).asList() }
+
+  suspend fun leaseDetails(): AndroidLeaseDetails = io(NativeBridge::leaseDetails)
+
+  /**
+   * Creates a scoped SDK. Calls to host, pair or connect on it use sockets bound to the
+   * selected Android group or station network. Closing the scoped SDK releases the network.
+   */
+  @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+  @Suppress("DEPRECATION")
+  suspend fun prepareWireless(
+    role: AndroidWifiRole,
+    remote: InetAddress? = null,
+    ssid: ByteArray? = null,
+    passphrase: ByteArray? = null,
+    timeoutMillis: Long = 90_000,
+  ): AndroidPeerSdk = suspendCancellableCoroutine { continuation ->
+    val owner = liveHandle()
+    val id = wirelessRequestIds.incrementAndGet()
+    val generation = NativeBridge.schedulePreparation(owner, id, timeoutMillis)
+    continuation.invokeOnCancellation { NativeBridge.cancelPreparation(owner, id, generation) }
+    val network = ssid?.copyOf()
+    val password = passphrase?.copyOf()
+    CoroutineScope(Dispatchers.IO).launch {
+      try {
+        val scope = AndroidPeerSdk(NativeBridge.prepare(owner, id, generation, role.ordinal, remote?.address, network, password))
+        continuation.resume(scope) { scope.close() }
+      } catch (failure: Exception) {
+        continuation.resumeWithException(failure)
+      } finally {
+        password?.fill(0)
+        NativeBridge.cancelPreparation(owner, id, generation)
+      }
+    }
+  }
+
+  suspend fun startBle(role: AndroidBleRole) = io { NativeBridge.bleStart(it, role.ordinal) }
+  suspend fun connectBle(peer: String) = io { NativeBridge.bleConnect(it, peer) }
+  suspend fun sendBle(peer: String, bytes: ByteArray) = io { NativeBridge.bleWrite(it, peer, bytes) }
+  suspend fun nextBleEvent(timeoutMillis: Long = 1_000): AndroidBleEvent? =
+    io { NativeBridge.pollBle(it, timeoutMillis) }
+  suspend fun stopBle() = io(NativeBridge::bleStop)
+
+  companion object {
+    private val wirelessRequestIds = AtomicLong()
+
+    /**
+     * Opens one SDK in app-private storage. The consent handler runs on the main thread,
+     * receives the exact request ID and generation, and can await Android permission UI.
+     * Only supply roles verified on the intended hardware.
+     */
+    suspend fun open(
+      context: Context,
+      directory: File = File(context.noBackupFilesDir, "peer-v5"),
+      wrappingKeyAlias: String = "peer-v5-ed25519-wrapping-v1",
+      verifiedWifiRoles: Set<AndroidWifiRole> = emptySet(),
+      consent: suspend (WirelessApproval) -> Boolean = { false },
+    ): AndroidPeerSdk = ownedIo {
+      require(wrappingKeyAlias.isNotBlank())
+      val adapter = AndroidPlatform(context, consent, AndroidIdentityProtection(wrappingKeyAlias))
+      try {
+        val flags = verifiedWifiRoles.fold(0) { mask, role -> mask or (1 shl role.ordinal) }
+        AndroidPeerSdk(NativeBridge.open(directory.absolutePath, adapter, flags))
+      } catch (failure: Throwable) {
+        adapter.close()
+        throw failure
+      }
+    }
+  }
+}
+
+class AndroidPeerHost internal constructor(handle: Long) : AndroidHandle(handle) {
+  val address: String get() = requireNotNull(NativeBridge.hostAddress(liveHandle(), false))
+  val quicAddress: String? get() = NativeBridge.hostAddress(liveHandle(), true)
+  suspend fun openInvitation(): String = io(NativeBridge::invite)
+  suspend fun closeInvitation() = io(NativeBridge::closeInvitation)
+  suspend fun enableDiscovery(address: InetSocketAddress): String =
+    io { NativeBridge.enableDiscovery(it, address.numeric()) }
+  suspend fun accept(timeoutMillis: Long = 1_000): AndroidPeer? =
+    ioOwned { NativeBridge.accept(it, timeoutMillis).takeIf { handle -> handle != 0L }?.let(::AndroidPeer) }
+}
+
+class AndroidPeer internal constructor(handle: Long) : AndroidHandle(handle) {
+  suspend fun peerId(): ByteArray = io { NativeBridge.peerId(it, true) }
+  suspend fun call(data: ByteArray, timeoutMillis: Long = 30_000): ByteArray =
+    io { NativeBridge.call(it, data, timeoutMillis) }
+  suspend fun notify(data: ByteArray) = io { NativeBridge.notify(it, data) }
+  suspend fun attachQuic() = io(NativeBridge::attachQuic)
+
+  suspend fun nextEvent(timeoutMillis: Long = 1_000): AndroidPeerEvent? = ioOwned {
+    val event = NativeBridge.poll(it, timeoutMillis) ?: return@ioOwned null
+    when (event.kind) {
+      0 -> AndroidPeerEvent.Notification(checkNotNull(event.payload))
+      1 -> AndroidPeerEvent.Call(event.token, checkNotNull(event.payload))
+      2 -> AndroidPeerEvent.PipeRequest(event.token, checkNotNull(event.name))
+      3 -> AndroidPeerEvent.Disconnected
+      else -> error("Unknown V5 peer event")
+    }
+  }
+
+  suspend fun openPipe(name: String, timeoutMillis: Long = 30_000): AndroidPipe =
+    ioOwned { AndroidPipe(NativeBridge.openPipe(it, name, timeoutMillis)) }
+}
+
+class AndroidPipe internal constructor(handle: Long) : AndroidHandle(handle) {
+  suspend fun read(timeoutMillis: Long = 30_000): ByteArray? = io { NativeBridge.readPipe(it, timeoutMillis) }
+  suspend fun write(data: ByteArray) = io { NativeBridge.writePipe(it, data) }
+  suspend fun finish() = io(NativeBridge::finishPipe)
+}
+
+/** Owns a single native SDK resource. Close when the resource is no longer needed. */
+abstract class AndroidHandle internal constructor(value: Long) : AutoCloseable {
+  private val handle = AtomicLong(value.also { check(it != 0L) })
+
+  protected fun liveHandle(): Long = handle.get().also { check(it != 0L) { "V5 resource is closed" } }
+
+  protected suspend fun <T> io(operation: (Long) -> T): T =
+    withContext(Dispatchers.IO) { operation(liveHandle()) }
+
+  protected suspend fun <T : AutoCloseable?> ioOwned(operation: (Long) -> T): T =
+    ownedIo { operation(liveHandle()) }
+
+  protected suspend fun <T> consume(operation: (Long) -> T): T =
+    withContext(Dispatchers.IO) { consumeNow(operation) }
+
+  protected fun <T> consumeNow(operation: (Long) -> T): T {
+    val id = handle.getAndSet(0)
+    check(id != 0L) { "V5 resource is closed" }
+    try { return operation(id) } finally { NativeBridge.close(id) }
+  }
+
+  final override fun close() {
+    val id = handle.getAndSet(0)
+    if (id != 0L) NativeBridge.close(id)
+  }
+}
+
+private fun InetSocketAddress.numeric(): String {
+  val address = requireNotNull(address) { "Resolve the endpoint before opening a V5 connection" }
+  val ip = requireNotNull(address.hostAddress).substringBefore('%')
+  return if (address is Inet6Address) {
+    val scope = address.scopeId.takeIf { it != 0 }?.let { "%$it" }.orEmpty()
+    "[$ip$scope]:$port"
+  } else "$ip:$port"
+}
+
+private suspend fun <T : AutoCloseable?> ownedIo(operation: () -> T): T {
+  var result: T? = null
+  return try {
+    withContext(Dispatchers.IO) { operation().also { result = it } }
+  } catch (failure: Throwable) {
+    result?.close()
+    throw failure
+  }
+}

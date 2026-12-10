@@ -6,6 +6,7 @@ mod discovery;
 mod session;
 mod transfer;
 mod transport;
+mod wireless;
 
 use std::{io, sync::Mutex};
 

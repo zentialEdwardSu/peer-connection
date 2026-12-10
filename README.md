@@ -1,87 +1,57 @@
-# Peer Transport
+﻿# Peer Connection V5
 
-## V5 Rust on `feat/rs`
+A Rust 2024 SDK for pairing two devices, exchanging calls and notifications, and streaming data over authenticated TCP or QUIC. The wire format, discovery records, and QUIC stream prefixes are specified in [protocol-v5.md](docs/protocol-v5.md).
 
-The root Cargo workspace contains `peer-proto`, the V5 frame codec, and
-`peer-core`, the synchronous session core. The [V5 wire format](docs/protocol-v5.md)
-includes `Ping` and `Pong` byte vectors. With nightly, rustfmt, and Clippy already
-installed, the workspace checks run offline.
+## Rust SDK
 
-```sh
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
-```
+Open a `PeerRuntime` per device identity directory. The host opens a TCP listener with `host` or a TCP and UDP listener on the same port with `host_quic`. Share the host's single-use invitation code out of band. Use `client().pair` for the first connection and `client().connect` with the expected peer ID for subsequent connections. The host receives sessions through `accept`. Both peers can call, notify, and open or accept duplex pipes. QUIC is a default feature of `peer-runtime`.
 
-## Gradle modules
-
-A standalone Gradle composite build with three modules. Consumers can use
-`includeBuild("submodules/peer-transport")` and depend on one of
-`com.betterhv.peertransport:transport-core:0.1.0`,
-`com.betterhv.peertransport:transport-android:0.1.0`, or
-`com.betterhv.peertransport:transport-windows:0.1.0`.
-
-## Core API
-
-`TransportHost<F>` provides the device identity, pairing storage, capabilities, and command
-registry. `TransportServer<F>` serves control links and handles TCP attachment and UDP discovery.
-A `TransportClient<F>` pairs over a control link, then opens a fresh link for the authenticated
-handshake. The returned `ConnectedPeer<F>` exposes commands, notifications, and the ranked links.
-
-Use `DefaultBinaryWireCodec` with `BinaryFrame` for a new application. Tags 1 through 3 are
-reserved for transport ping, error, and reset. For example, a string echo command can be
-registered on the host and called by either peer.
-
-```kotlin
-val echo = unaryCommand(
-  100, { value: String -> BinaryFrame(100, value.encodeToByteArray()) },
-  { it.payload.decodeToString() }, { value: String -> BinaryFrame(101, value.encodeToByteArray()) },
-  { it.payload.decodeToString() },
-)
-registry.register(echo) { _, message -> message }
-```
-
-`sendStream` and `receiveStream` use the application's `StreamFrameAdapter<F>` for data and
-completion frames. A command can send its own opening frame when its protocol requires one.
-
-## Data pipes
-
-Set `enablePipes = true` on both `TransportClient` and `TransportServer` to negotiate data pipes.
-Register a named handler in the receiving peer's command registry:
-
-```kotlin
-commands.handlePipe("echo") { _, pipe ->
-  while (true) {
-    val chunk = pipe.read() ?: break
-    pipe.write(chunk)
-  }
-}
-```
-
-Open a pipe with `peer.openPipe("echo")` or `server.openPipe(peerId, "echo")`. A pipe is a
-full-duplex byte stream bound to one link within the long-lived `PeerConnection`. By default
-it uses the fastest attached link. Pass a link label to select a specific link. Use
-`closeWrite()` to send EOF while continuing to read. If its link drops, the pipe fails and
-the connection can still open a new pipe on a surviving link.
-
-## Matching an existing wire format
-
-Supply the same `TransportConfig` and a matching `WireCodec<F>` to both sides. The codec owns
-the encrypted frame and bare hello bodies, the clear pairing envelope, ticket bodies, and
-discovery bodies. For SRP, pass the serialized inner init and challenge through
-`PairingMessage.rawTranscriptBytes` or `WireCodec.pairingTranscript`. The PSK derives from
-those two byte arrays in order. Preserve request, response, and extension bytes through the
-opaque fields in the wire models.
+Applications can pass an OS key protector to `PeerRuntime::open_protected`. Windows provides DPAPI. The Android SDK wraps its Ed25519 identity with an Android Keystore AES-GCM key. The identity directory also contains the pin database and must be private to the user or application.
 
 ## Platform integration
 
-Android provides configurable BLE profiles, raw advertisements, Wi-Fi Direct,
-`AndroidPairingStore`, and `PeerConnectionManager<F>`. Pass historical store names through
-`PairingStoreConfig` when moving an existing application to the standalone store. Supply an
-advertisement matcher and, when needed, a command that obtains Wi-Fi Direct group credentials.
+| Location | Responsibility |
+| --- | --- |
+| `crates/peer-proto`, `crates/peer-core` | Wire codecs and deterministic session state |
+| `crates/peer-security`, `crates/peer-quic`, `crates/peer-runtime` | Pairing, pinning, TLS, native QUIC streams, and the Tokio SDK |
+| `crates/peer-platform` | Wi-Fi capabilities and policy, request authorization, lease-bound TCP and UDP sockets, BLE events, and key protection |
+| `native/windows`, `platform/windows` | MSVC DLL and Rust driver for Windows Wi-Fi Direct, BLE peripheral, interface binding, and DPAPI |
+| `platform/android`, `bindings/android` | Rust JNI bridge and standalone Android library for Wi-Fi preparation, network-bound sockets, BLE, Keystore, and the Kotlin SDK |
+| `bindings/c` | Rust shared library, public C header, and compiled consumer test |
 
-Windows provides the existing DLL ABI, optional BLE profile configuration, raw advertisements,
-and `WindowsBleEventPump`. The loader uses the bundled `win32-x86-64/notelink_windows.dll` or
-the `notelink.windows.library.path` system property.
+Pass ordered wireless proposals to `PeerRuntime::prepare_wireless`. A driver checks feasibility before the runtime applies policy. The driver authorizes the selected OS action once for the live request and generation. A returned scoped runtime uses the leased interface for discovery, TCP, and QUIC. Lease loss ends the affected hosts and sessions. Use `on_lease` for an externally owned lease. On Windows the application supplies verified Wi-Fi roles for the chosen adapter. Kindle-specific drivers are deferred.
 
-Run `gradlew.bat test detekt lint --stacktrace` from this directory on Windows.
+The C API uses runtime-scoped handles and caller-assigned request IDs. Poll for completions, dispose event buffers, and release handles according to the ownership contract in [peer_connection.h](bindings/c/include/peer_connection.h).
+
+## Build and test
+
+From the repository root with the toolchain selected by `rust-toolchain.toml`:
+
+```sh
+cargo fetch --locked
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo test --workspace --no-default-features --locked
+```
+
+Build the Windows x64 DLL and run its CTest suite in PowerShell with MSVC and CMake installed:
+
+```powershell
+./native/windows/build-native.ps1 -RunTests
+```
+
+To compile and run a standalone C consumer, build the shared library and point CMake at its profile directory. Run these commands from the repository root:
+
+```sh
+cargo build -p peer-connection-c --locked
+cmake -S bindings/c/tests -B target/c-consumer -DPEER_CARGO_OUTPUT="$PWD/target/debug"
+cmake --build target/c-consumer --config Debug
+ctest --test-dir target/c-consumer -C Debug --output-on-failure
+```
+
+The Android build starts in `bindings/android`. Install the configured Android SDK platform, an Android NDK, Cargo NDK, and the Rust targets `aarch64-linux-android` and `x86_64-linux-android`. Run `bash gradlew assembleRelease` (Windows: `gradlew.bat assembleRelease`). The AAR packages the Rust libraries for arm64-v8a and x86_64. For Kotlin compilation and JVM tests on an SDK-only host, use `gradlew -Ppeer.android.skipNative testDebugUnitTest assembleDebug`; this verification build omits the native libraries.
+
+A host app targeting Android 17 (API 37) or above must declare `android.permission.ACCESS_LOCAL_NETWORK` in its own manifest for raw LAN sockets. Use `TransportPermissions.missingLocalNetworkPermissions(context)` to decide when to request it. [Android local network permissions](https://developer.android.com/privacy-and-security/local-network-permission)
+
+The `hostJniSmoke` Gradle task runs the compiled Kotlin bridge against the desktop Rust shared library under `-Xcheck:jni`. Its test adapter exercises pairing, reconnect, calls, and pipes without an Android device.

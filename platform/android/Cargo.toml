@@ -1,0 +1,27 @@
+[package]
+name = "peer-platform-android"
+version = "0.1.0"
+edition.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = ["quic"]
+quic = ["peer-runtime/quic"]
+
+[dependencies]
+jni = "0.21.1"
+peer-platform = { path = "../../crates/peer-platform" }
+peer-runtime = { path = "../../crates/peer-runtime", default-features = false }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+socket2 = "0.6"
+zeroize = "1.9"
+
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+pedantic = "warn"
+undocumented_unsafe_blocks = "deny"

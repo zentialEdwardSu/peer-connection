@@ -1,0 +1,1120 @@
+use std::{
+    collections::HashMap,
+    io,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicI64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use jni::{
+    JNIEnv,
+    objects::{JByteArray, JClass, JObject, JString, JValue},
+    sys::{jboolean, jbyteArray, jint, jlong, jobject, jobjectArray, jstring},
+};
+use peer_platform::{
+    AttemptScope, BleDriver, BleEvent, BleRole, ConnectionPolicy, WifiRole, WirelessAttempt,
+    WirelessPlan,
+};
+use peer_runtime::{
+    ConnectedPeer, Event, Host, IncomingCall, IncomingPipe, PeerRuntime, Pipe, PipeReader,
+    PipeWriter,
+};
+use tokio::sync::{Mutex as AsyncMutex, watch};
+
+use crate::android::{
+    AndroidPlatform, LeaseInfo, Request, address, as_jlong, as_u64, invalid, lock, message,
+};
+
+type JResult<T> = Result<T, Box<dyn std::error::Error>>;
+type Handle = i64;
+
+struct App {
+    platform: Arc<AndroidPlatform>,
+    slot: AttemptScope,
+    pending: Mutex<Option<ScheduledPreparation>>,
+}
+
+struct ScheduledPreparation {
+    attempt: WirelessAttempt,
+    running: bool,
+}
+
+impl App {
+    fn begin(&self, request: Request) -> io::Result<WirelessAttempt> {
+        let mut pending = lock(&self.pending);
+        let pending = pending
+            .as_mut()
+            .filter(|pending| attempt_key(&pending.attempt) == request)
+            .ok_or_else(|| invalid("wireless operation cancelled or unavailable"))?;
+        if pending.running {
+            return Err(invalid("wireless operation already running"));
+        }
+        pending.running = true;
+        Ok(pending.attempt.clone())
+    }
+
+    fn take(&self, request: Request) -> Option<WirelessAttempt> {
+        let mut pending = lock(&self.pending);
+        if pending
+            .as_ref()
+            .is_some_and(|pending| attempt_key(&pending.attempt) == request)
+        {
+            pending.take().map(|entry| entry.attempt)
+        } else {
+            None
+        }
+    }
+}
+
+fn attempt_key(attempt: &WirelessAttempt) -> Request {
+    (attempt.request_id(), attempt.generation())
+}
+
+struct PendingPreparation<'a>(&'a App, Request);
+
+impl Drop for PendingPreparation<'_> {
+    fn drop(&mut self) {
+        self.0.take(self.1);
+    }
+}
+
+#[derive(Clone)]
+struct Scope {
+    app: Arc<App>,
+    runtime: PeerRuntime,
+}
+
+struct HostHandle {
+    address: String,
+    quic: Option<String>,
+    host: AsyncMutex<Host>,
+    stop: watch::Sender<bool>,
+}
+
+struct PipeHandle {
+    reader: AsyncMutex<PipeReader>,
+    writer: AsyncMutex<PipeWriter>,
+    stop: watch::Sender<bool>,
+}
+
+impl PipeHandle {
+    async fn run<T>(
+        &self,
+        operation: impl Future<Output = Result<T, peer_runtime::Error>>,
+    ) -> Result<T, peer_runtime::Error> {
+        let mut stop = self.stop.subscribe();
+        tokio::select! {
+            biased;
+            _ = stop.wait_for(|closed| *closed) => Err(peer_runtime::Error::Disconnected),
+            result = operation => result,
+        }
+    }
+}
+
+#[derive(Clone)]
+enum Resource {
+    Scope(Scope),
+    Host(Arc<HostHandle>),
+    Peer(ConnectedPeer),
+    Call(Arc<Mutex<Option<IncomingCall>>>),
+    IncomingPipe(Arc<Mutex<Option<IncomingPipe>>>),
+    Pipe(Arc<PipeHandle>),
+}
+
+struct Entry {
+    owner: Handle,
+    resource: Resource,
+}
+
+static HANDLES: OnceLock<Mutex<HashMap<Handle, Entry>>> = OnceLock::new();
+static NEXT: AtomicI64 = AtomicI64::new(1);
+static EXECUTOR: OnceLock<Result<tokio::runtime::Runtime, io::Error>> = OnceLock::new();
+
+fn entries() -> &'static Mutex<HashMap<Handle, Entry>> {
+    HANDLES.get_or_init(Mutex::default)
+}
+fn next() -> io::Result<Handle> {
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        value.checked_add(1)
+    })
+    .map_err(|_| message("JNI handle limit exhausted"))
+}
+fn executor() -> io::Result<&'static tokio::runtime::Runtime> {
+    EXECUTOR
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+        })
+        .as_ref()
+        .map_err(message)
+}
+fn lookup(handle: Handle) -> io::Result<(Handle, Resource)> {
+    lock(entries())
+        .get(&handle)
+        .map(|entry| (entry.owner, entry.resource.clone()))
+        .ok_or_else(|| invalid("closed or invalid JNI handle"))
+}
+fn store(owner: Handle, resource: Resource) -> io::Result<Handle> {
+    let handle = next()?;
+    let mut entries = lock(entries());
+    if !entries.contains_key(&owner) {
+        return Err(message("Android SDK closed"));
+    }
+    entries.insert(handle, Entry { owner, resource });
+    Ok(handle)
+}
+fn scope(handle: Handle) -> io::Result<(Handle, Scope)> {
+    match lookup(handle)? {
+        (owner, Resource::Scope(scope)) => Ok((owner, scope)),
+        _ => Err(invalid("invalid SDK handle")),
+    }
+}
+fn app(handle: Handle) -> io::Result<Arc<App>> {
+    Ok(scope(handle)?.1.app)
+}
+fn host(handle: Handle) -> io::Result<(Handle, Arc<HostHandle>)> {
+    match lookup(handle)? {
+        (owner, Resource::Host(host)) => Ok((owner, host)),
+        _ => Err(invalid("invalid host handle")),
+    }
+}
+fn peer(handle: Handle) -> io::Result<(Handle, ConnectedPeer)> {
+    match lookup(handle)? {
+        (owner, Resource::Peer(peer)) => Ok((owner, peer)),
+        _ => Err(invalid("invalid peer handle")),
+    }
+}
+fn pipe(handle: Handle) -> io::Result<Arc<PipeHandle>> {
+    match lookup(handle)?.1 {
+        Resource::Pipe(pipe) => Ok(pipe),
+        _ => Err(invalid("invalid pipe handle")),
+    }
+}
+fn save_pipe(owner: Handle, pipe: Pipe) -> io::Result<Handle> {
+    let (reader, writer) = pipe.split();
+    store(
+        owner,
+        Resource::Pipe(Arc::new(PipeHandle {
+            reader: AsyncMutex::new(reader),
+            writer: AsyncMutex::new(writer),
+            stop: watch::channel(false).0,
+        })),
+    )
+}
+fn close_resource(resource: Resource) {
+    match resource {
+        Resource::Peer(peer) => peer.close(),
+        Resource::Pipe(pipe) => {
+            pipe.stop.send_replace(true);
+        }
+        Resource::Host(host) => {
+            host.stop.send_replace(true);
+        }
+        Resource::Scope(scope) => {
+            if let Some(lease) = scope.runtime.wireless_lease() {
+                let _ = lease.close();
+            } else {
+                scope.app.platform.close();
+            }
+        }
+        _ => {}
+    }
+}
+fn close(handle: Handle) {
+    let removed = {
+        let mut entries = lock(entries());
+        let Some(entry) = entries.remove(&handle) else {
+            return;
+        };
+        if entry.owner == handle {
+            let children: Vec<_> = entries
+                .iter()
+                .filter_map(|(&id, child)| (child.owner == handle).then_some(id))
+                .collect();
+            let mut resources: Vec<_> = children
+                .into_iter()
+                .filter_map(|id| entries.remove(&id))
+                .map(|entry| entry.resource)
+                .collect();
+            resources.push(entry.resource);
+            resources
+        } else {
+            vec![entry.resource]
+        }
+    };
+    for resource in removed {
+        close_resource(resource);
+    }
+}
+fn string(env: &mut JNIEnv<'_>, value: &JString<'_>) -> io::Result<String> {
+    Ok(env.get_string(value).map_err(message)?.into())
+}
+fn bytes(env: &JNIEnv<'_>, value: &JByteArray<'_>, limit: usize) -> io::Result<Vec<u8>> {
+    let len = usize::try_from(env.get_array_length(value).map_err(message)?)
+        .map_err(|_| invalid("invalid JNI buffer length"))?;
+    if len > limit {
+        return Err(invalid("JNI buffer exceeds its limit"));
+    }
+    env.convert_byte_array(value).map_err(message)
+}
+fn optional_bytes(
+    env: &JNIEnv<'_>,
+    value: &JByteArray<'_>,
+    limit: usize,
+) -> io::Result<Option<Vec<u8>>> {
+    if value.is_null() {
+        Ok(None)
+    } else {
+        bytes(env, value, limit).map(Some)
+    }
+}
+fn byte_array(env: &JNIEnv<'_>, value: &[u8]) -> jni::errors::Result<jbyteArray> {
+    Ok(env.byte_array_from_slice(value)?.into_raw())
+}
+fn optional_array<'a>(env: &JNIEnv<'a>, value: Option<&[u8]>) -> jni::errors::Result<JObject<'a>> {
+    value.map_or_else(
+        || Ok(JObject::null()),
+        |bytes| env.byte_array_from_slice(bytes).map(Into::into),
+    )
+}
+fn duration(ms: i64) -> io::Result<Duration> {
+    let millis = u64::try_from(ms).map_err(|_| invalid("negative Android JNI timeout"))?;
+    if millis > 120_000 {
+        return Err(invalid("Android JNI timeout exceeds 120 seconds"));
+    }
+    Ok(Duration::from_millis(millis))
+}
+fn entry<T: Copy>(
+    mut env: JNIEnv<'_>,
+    default: T,
+    op: impl FnOnce(&mut JNIEnv<'_>) -> JResult<T>,
+) -> T {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| op(&mut env)));
+    let error = match result {
+        Ok(Ok(value)) => return value,
+        Ok(Err(error)) => error.to_string(),
+        Err(_) => "Android JNI operation panicked".into(),
+    };
+    if !env.exception_check().unwrap_or(true) {
+        let _ = env.throw_new("java/io/IOException", error);
+    }
+    default
+}
+const PAYLOAD_LIMIT: usize = 1_048_576;
+
+#[cfg(not(feature = "quic"))]
+fn unsupported_quic() -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, "Android SDK built without QUIC")
+}
+
+macro_rules! jni {
+    ($symbol:ident ($($name:ident : $type:ty),* $(,)?) -> $result:ty, $default:expr, |$env:ident| $body:block) => {
+        #[allow(unsafe_code)] // Only export naming; JNI argument access uses the jni crate.
+        #[unsafe(no_mangle)]
+        extern "system" fn $symbol(env: JNIEnv<'_>, _class: JClass<'_>, $($name: $type),*) -> $result {
+            entry(env, $default, |$env| $body)
+        }
+    };
+}
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_open(
+        directory: JString<'_>,
+        adapter: JObject<'_>,
+        flags: jint,
+    ) -> jlong,
+    0,
+    |env| {
+        let directory = string(env, &directory)?;
+        let id = next()?;
+        let platform = Arc::new(AndroidPlatform::new(
+            env.get_java_vm()?,
+            env.new_global_ref(adapter)?,
+            id,
+            flags,
+        ));
+        let runtime = PeerRuntime::open_protected(directory, platform.as_ref())?;
+        let app = Arc::new(App {
+            platform,
+            slot: AttemptScope::default(),
+            pending: Mutex::default(),
+        });
+        lock(entries()).insert(
+            id,
+            Entry {
+                owner: id,
+                resource: Resource::Scope(Scope { app, runtime }),
+            },
+        );
+        Ok(id)
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_close(handle: jlong) -> (),
+    (),
+    |_env| {
+        close(handle);
+        Ok(())
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_schedulePreparation(
+        handle: jlong,
+        request: jlong,
+        timeout: jlong,
+    ) -> jlong,
+    0,
+    |_env| {
+        let app = app(handle)?;
+        let mut pending = lock(&app.pending);
+        let attempt = app
+            .slot
+            .begin(as_u64(request), Instant::now() + duration(timeout)?)?;
+        let generation = as_jlong(attempt.generation());
+        *pending = Some(ScheduledPreparation {
+            attempt,
+            running: false,
+        });
+        Ok(generation)
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_prepare(
+        handle: jlong,
+        request: jlong,
+        generation: jlong,
+        role: jint,
+        remote: JByteArray<'_>,
+        ssid: JByteArray<'_>,
+        password: JByteArray<'_>,
+    ) -> jlong,
+    0,
+    |env| {
+        let (owner, scope) = scope(handle)?;
+        let request = (as_u64(request), as_u64(generation));
+        let attempt = scope.app.begin(request)?;
+        let _pending = PendingPreparation(&scope.app, request);
+        let mut plan = WirelessPlan::new(match role {
+            0 => WifiRole::P2pGo,
+            1 => WifiRole::LegacySta,
+            _ => return Err(invalid("invalid Android Wi-Fi role").into()),
+        });
+        plan.remote = optional_bytes(env, &remote, 16)?
+            .as_deref()
+            .map(address)
+            .transpose()?;
+        plan.ssid = optional_bytes(env, &ssid, 32)?;
+        plan.passphrase = optional_bytes(env, &password, 63)?;
+        let driver = Arc::new(
+            scope
+                .app
+                .platform
+                .wireless_with_consent(Some(attempt.clone())),
+        );
+        let policy = ConnectionPolicy {
+            allow_uplink_change: true,
+            ..ConnectionPolicy::default()
+        };
+        let runtime = executor()?.block_on(scope.runtime.prepare_wireless(
+            driver,
+            vec![plan],
+            policy,
+            attempt,
+        ));
+        Ok(store(
+            owner,
+            Resource::Scope(Scope {
+                app: Arc::clone(&scope.app),
+                runtime: runtime?,
+            }),
+        )?)
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_cancelPreparation(
+        handle: jlong,
+        request: jlong,
+        generation: jlong,
+    ) -> (),
+    (),
+    |_env| {
+        if let Ok(app) = app(handle)
+            && let Some(attempt) = app.take((as_u64(request), as_u64(generation)))
+        {
+            attempt.cancel();
+        }
+        Ok(())
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_leaseDetails(handle: jlong) -> jobject,
+    std::ptr::null_mut(),
+    |env| {
+        let (_, scope) = scope(handle)?;
+        let lease = scope
+            .runtime
+            .wireless_lease()
+            .ok_or_else(|| invalid("SDK handle has no wireless lease"))?;
+        let ip = env.new_string(lease.local_addr().to_string())?;
+        let index = i32::try_from(lease.interface_index())?;
+        let credentials = lease.credentials();
+        let ssid = optional_array(
+            env,
+            credentials
+                .as_ref()
+                .map(|credentials| credentials.ssid.as_slice()),
+        )?;
+        let password = optional_array(
+            env,
+            credentials
+                .as_ref()
+                .map(|credentials| credentials.passphrase.as_slice()),
+        )?;
+        Ok(env
+            .new_object(
+                "com/betterhv/peer/android/AndroidLeaseDetails",
+                "(Ljava/lang/String;I[B[B)V",
+                &[
+                    JValue::Object(ip.as_ref()),
+                    JValue::Int(index),
+                    JValue::Object(&ssid),
+                    JValue::Object(&password),
+                ],
+            )?
+            .into_raw())
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_host(
+        handle: jlong,
+        endpoint: JString<'_>,
+        quic: jboolean,
+    ) -> jlong,
+    0,
+    |env| {
+        let (owner, scope) = scope(handle)?;
+        let endpoint = string(env, &endpoint)?.parse()?;
+        let host = executor()?.block_on(async {
+            if quic == 0 {
+                return scope.runtime.host(endpoint).await;
+            }
+            #[cfg(feature = "quic")]
+            {
+                scope.runtime.host_quic(endpoint).await
+            }
+            #[cfg(not(feature = "quic"))]
+            {
+                Err(unsupported_quic().into())
+            }
+        })?;
+        let address = host.local_addr().to_string();
+        #[cfg(feature = "quic")]
+        let quic = host.quic_addr().map(|addr| addr.to_string());
+        #[cfg(not(feature = "quic"))]
+        let quic = None;
+        Ok(store(
+            owner,
+            Resource::Host(Arc::new(HostHandle {
+                address,
+                quic,
+                host: AsyncMutex::new(host),
+                stop: watch::channel(false).0,
+            })),
+        )?)
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_hostAddress(
+        handle: jlong,
+        quic: jboolean,
+    ) -> jstring,
+    std::ptr::null_mut(),
+    |env| {
+        let (_, host) = host(handle)?;
+        let value = if quic == 0 {
+            Some(host.address.as_str())
+        } else {
+            host.quic.as_deref()
+        };
+        Ok(value.map_or(Ok(std::ptr::null_mut()), |value| {
+            env.new_string(value).map(JString::into_raw)
+        })?)
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_invite(handle: jlong) -> jstring,
+    std::ptr::null_mut(),
+    |env| {
+        let (_, host) = host(handle)?;
+        let invitation =
+            executor()?.block_on(async { host.host.lock().await.open_invitation() })?;
+        Ok(env.new_string(invitation.code())?.into_raw())
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_closeInvitation(handle: jlong) -> (),
+    (),
+    |_env| {
+        let (_, host) = host(handle)?;
+        executor()?.block_on(async { host.host.lock().await.close_invitation() });
+        Ok(())
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_enableDiscovery(
+        handle: jlong,
+        endpoint: JString<'_>,
+    ) -> jstring,
+    std::ptr::null_mut(),
+    |env| {
+        let (_, host) = host(handle)?;
+        let endpoint = string(env, &endpoint)?.parse()?;
+        let address = executor()?
+            .block_on(async { host.host.lock().await.enable_discovery(endpoint).await })?;
+        Ok(env.new_string(address.to_string())?.into_raw())
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_discover(
+        handle: jlong,
+        endpoint: JString<'_>,
+        timeout: jlong,
+    ) -> jobjectArray,
+    std::ptr::null_mut(),
+    |env| {
+        let (_, scope) = scope(handle)?;
+        let endpoint = string(env, &endpoint)?.parse()?;
+        let candidates = executor()?.block_on(
+            scope
+                .runtime
+                .client()
+                .discover(endpoint, duration(timeout)?),
+        )?;
+        let array = env.new_object_array(
+            i32::try_from(candidates.len())?,
+            "java/lang/String",
+            JObject::null(),
+        )?;
+        for (index, candidate) in candidates.into_iter().enumerate() {
+            let value = env.new_string(candidate.endpoint.to_string())?;
+            env.set_object_array_element(&array, i32::try_from(index)?, &value)?;
+            env.delete_local_ref(value)?;
+        }
+        Ok(array.into_raw())
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_accept(handle: jlong, timeout: jlong) -> jlong,
+    0,
+    |_env| {
+        let (owner, host) = host(handle)?;
+        let timeout = duration(timeout)?;
+        let peer = executor()?.block_on(async {
+        let mut stop = host.stop.subscribe();
+        tokio::select! {
+            biased;
+            _ = stop.wait_for(|ended| *ended) => None,
+            accepted = tokio::time::timeout(timeout, async { host.host.lock().await.accept().await }) =>
+                accepted.ok().flatten(),
+        }
+    });
+        Ok(peer.map_or(Ok(0), |peer| store(owner, Resource::Peer(peer)))?)
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_peerId(
+        handle: jlong,
+        remote: jboolean,
+    ) -> jbyteArray,
+    std::ptr::null_mut(),
+    |env| {
+        let id = if remote == 0 {
+            scope(handle)?.1.runtime.peer_id()
+        } else {
+            peer(handle)?.1.peer_id()
+        };
+        Ok(byte_array(env, &id)?)
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_pair(
+        handle: jlong,
+        endpoint: JString<'_>,
+        code: JString<'_>,
+    ) -> jlong,
+    0,
+    |env| {
+        let (owner, scope) = scope(handle)?;
+        let endpoint = string(env, &endpoint)?.parse()?;
+        let code = zeroize::Zeroizing::new(string(env, &code)?);
+        let peer = executor()?.block_on(scope.runtime.client().pair(endpoint, &code))?;
+        Ok(store(owner, Resource::Peer(peer))?)
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_connect(
+        handle: jlong,
+        endpoint: JString<'_>,
+        expected: JByteArray<'_>,
+        quic: jboolean,
+    ) -> jlong,
+    0,
+    |env| {
+        let (owner, scope) = scope(handle)?;
+        let endpoint = string(env, &endpoint)?.parse()?;
+        let expected = bytes(env, &expected, 32)?
+            .try_into()
+            .map_err(|_| invalid("peer ID requires 32 bytes"))?;
+        let client = scope.runtime.client();
+        let peer = executor()?.block_on(async {
+            if quic == 0 {
+                return client.connect(endpoint, expected).await;
+            }
+            #[cfg(feature = "quic")]
+            {
+                client.connect_quic(endpoint, expected).await
+            }
+            #[cfg(not(feature = "quic"))]
+            {
+                Err(unsupported_quic().into())
+            }
+        })?;
+        Ok(store(owner, Resource::Peer(peer))?)
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_attachQuic(handle: jlong) -> (),
+    (),
+    |_env| {
+        let (_, peer) = peer(handle)?;
+        #[cfg(feature = "quic")]
+        {
+            executor()?.block_on(peer.attach_quic())?;
+            Ok(())
+        }
+        #[cfg(not(feature = "quic"))]
+        {
+            drop(peer);
+            Err(unsupported_quic().into())
+        }
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_revoke(
+        handle: jlong,
+        expected: JByteArray<'_>,
+    ) -> jboolean,
+    0,
+    |env| {
+        let (_, scope) = scope(handle)?;
+        let expected = bytes(env, &expected, 32)?
+            .try_into()
+            .map_err(|_| invalid("peer ID requires 32 bytes"))?;
+        Ok(u8::from(
+            executor()?.block_on(scope.runtime.revoke(expected))?,
+        ))
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_call(
+        handle: jlong,
+        input: JByteArray<'_>,
+        timeout: jlong,
+    ) -> jbyteArray,
+    std::ptr::null_mut(),
+    |env| {
+        let (_, peer) = peer(handle)?;
+        let payload = bytes(env, &input, PAYLOAD_LIMIT)?;
+        let timeout = duration(timeout)?;
+        let result = executor()?
+            .block_on(async { tokio::time::timeout(timeout, peer.call(payload)).await })??;
+        Ok(byte_array(env, &result)?)
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_notify(handle: jlong, input: JByteArray<'_>) -> (),
+    (),
+    |env| {
+        let (_, peer) = peer(handle)?;
+        executor()?.block_on(peer.notify(bytes(env, &input, PAYLOAD_LIMIT)?))?;
+        Ok(())
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_poll(handle: jlong, timeout: jlong) -> jobject,
+    std::ptr::null_mut(),
+    |env| {
+        let (owner, peer) = peer(handle)?;
+        let timeout = duration(timeout)?;
+        let item =
+            executor()?.block_on(async { tokio::time::timeout(timeout, peer.next_event()).await });
+        let (kind, token, payload, name) = match item {
+            Err(_) => return Ok(std::ptr::null_mut()),
+            Ok(None) => (3, 0, None, None),
+            Ok(Some(Event::Notification(payload))) => (0, 0, Some(payload), None),
+            Ok(Some(Event::Call(call))) => {
+                let payload = call.payload().to_vec();
+                let token = store(owner, Resource::Call(Arc::new(Mutex::new(Some(call)))))?;
+                (1, token, Some(payload), None)
+            }
+            Ok(Some(Event::Pipe(pipe))) => {
+                let name = pipe.name().to_owned();
+                let token = store(
+                    owner,
+                    Resource::IncomingPipe(Arc::new(Mutex::new(Some(pipe)))),
+                )?;
+                (2, token, None, Some(name))
+            }
+        };
+        let payload = optional_array(env, payload.as_deref())?;
+        let name = name.map_or_else(
+            || Ok(JObject::null()),
+            |name| env.new_string(name).map(Into::into),
+        )?;
+        let object = env.new_object(
+            "com/betterhv/peer/android/NativePeerEvent",
+            "(IJ[BLjava/lang/String;)V",
+            &[
+                JValue::Int(kind),
+                JValue::Long(token),
+                JValue::Object(&payload),
+                JValue::Object(&name),
+            ],
+        );
+        if object.is_err() && token != 0 {
+            close(token);
+        }
+        Ok(object?.into_raw())
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_reply(handle: jlong, input: JByteArray<'_>) -> (),
+    (),
+    |env| {
+        let (_, Resource::Call(call)) = lookup(handle)? else {
+            return Err(invalid("invalid call handle").into());
+        };
+        let payload = bytes(env, &input, PAYLOAD_LIMIT)?;
+        let call = lock(&call)
+            .take()
+            .ok_or_else(|| invalid("call already answered"))?;
+        close(handle);
+        executor()?.block_on(call.reply(payload))?;
+        Ok(())
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_openPipe(
+        handle: jlong,
+        name: JString<'_>,
+        timeout: jlong,
+    ) -> jlong,
+    0,
+    |env| {
+        let (owner, peer) = peer(handle)?;
+        let name = string(env, &name)?;
+        let timeout = duration(timeout)?;
+        let pipe = executor()?
+            .block_on(async { tokio::time::timeout(timeout, peer.open_pipe(&name)).await })??;
+        Ok(save_pipe(owner, pipe)?)
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_acceptPipe(handle: jlong) -> jlong,
+    0,
+    |_env| {
+        let (owner, Resource::IncomingPipe(incoming)) = lookup(handle)? else {
+            return Err(invalid("invalid incoming pipe").into());
+        };
+        let incoming = lock(&incoming)
+            .take()
+            .ok_or_else(|| invalid("pipe already answered"))?;
+        close(handle);
+        let pipe = executor()?.block_on(incoming.accept())?;
+        Ok(save_pipe(owner, pipe)?)
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_readPipe(
+        handle: jlong,
+        timeout: jlong,
+    ) -> jbyteArray,
+    std::ptr::null_mut(),
+    |env| {
+        let pipe = pipe(handle)?;
+        let timeout = duration(timeout)?;
+        let chunk = executor()?.block_on(async {
+            tokio::time::timeout(timeout, async {
+                pipe.run(async { pipe.reader.lock().await.read_chunk().await })
+                    .await
+            })
+            .await
+        })??;
+        Ok(chunk.map_or(Ok(std::ptr::null_mut()), |chunk| byte_array(env, &chunk))?)
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_writePipe(
+        handle: jlong,
+        input: JByteArray<'_>,
+    ) -> (),
+    (),
+    |env| {
+        let pipe = pipe(handle)?;
+        let input = bytes(env, &input, PAYLOAD_LIMIT)?;
+        executor()?
+            .block_on(pipe.run(async { pipe.writer.lock().await.write_all(&input).await }))?;
+        Ok(())
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_finishPipe(handle: jlong) -> (),
+    (),
+    |_env| {
+        let pipe = pipe(handle)?;
+        executor()?.block_on(pipe.run(async { pipe.writer.lock().await.finish().await }))?;
+        Ok(())
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_approved(
+        handle: jlong,
+        id: jlong,
+        generation: jlong,
+        approved: jboolean,
+    ) -> (),
+    (),
+    |_env| {
+        if let Ok(app) = app(handle) {
+            app.platform
+                .approved((as_u64(id), as_u64(generation)), approved != 0);
+        }
+        Ok(())
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_authorizeWireless(
+        handle: jlong,
+        id: jlong,
+        generation: jlong,
+    ) -> jboolean,
+    0,
+    |_env| {
+        Ok(u8::from(app(handle).is_ok_and(|app| {
+            app.platform.authorize((as_u64(id), as_u64(generation)))
+        })))
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_wirelessReady(
+        handle: jlong,
+        id: jlong,
+        generation: jlong,
+        ip: JByteArray<'_>,
+        index: jint,
+        network: jlong,
+        ssid: JByteArray<'_>,
+        password: JByteArray<'_>,
+    ) -> jboolean,
+    0,
+    |env| {
+        let Ok(app) = app(handle) else {
+            return Ok(0);
+        };
+        let info = (|| {
+            let addr = address(&bytes(env, &ip, 16)?)?;
+            let interface = u32::try_from(index).map_err(message)?;
+            if interface == 0 || addr.is_unspecified() || addr.is_loopback() {
+                return Err(invalid("invalid Android lease endpoint"));
+            }
+            Ok(LeaseInfo {
+                addr,
+                interface,
+                network: as_u64(network),
+                ssid: optional_bytes(env, &ssid, 32)?,
+                password: optional_bytes(env, &password, 63)?.map(zeroize::Zeroizing::new),
+            })
+        })();
+        Ok(u8::from(
+            app.platform
+                .wireless_ready((as_u64(id), as_u64(generation)), info),
+        ))
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_wirelessFailed(
+        handle: jlong,
+        id: jlong,
+        generation: jlong,
+        reason: jint,
+    ) -> (),
+    (),
+    |_env| {
+        if let Ok(app) = app(handle) {
+            app.platform
+                .wireless_failed((as_u64(id), as_u64(generation)), reason);
+        }
+        Ok(())
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_wirelessLost(
+        handle: jlong,
+        id: jlong,
+        generation: jlong,
+    ) -> (),
+    (),
+    |_env| {
+        if let Ok(app) = app(handle) {
+            app.platform.wireless_lost((as_u64(id), as_u64(generation)));
+        }
+        Ok(())
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_bleStart(handle: jlong, role: jint) -> (),
+    (),
+    |_env| {
+        let role = match role {
+            0 => BleRole::Central,
+            1 => BleRole::Peripheral,
+            _ => return Err(invalid("invalid BLE role").into()),
+        };
+        app(handle)?.platform.start(role)?;
+        Ok(())
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_bleStop(handle: jlong) -> (),
+    (),
+    |_env| {
+        app(handle)?.platform.stop()?;
+        Ok(())
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_bleConnect(handle: jlong, peer: JString<'_>) -> (),
+    (),
+    |env| {
+        app(handle)?.platform.ble_connect(&string(env, &peer)?)?;
+        Ok(())
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_bleWrite(
+        handle: jlong,
+        peer: JString<'_>,
+        input: JByteArray<'_>,
+    ) -> (),
+    (),
+    |env| {
+        app(handle)?
+            .platform
+            .write(&string(env, &peer)?, &bytes(env, &input, 512)?)?;
+        Ok(())
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_bleEvent(
+        handle: jlong,
+        generation: jlong,
+        kind: jint,
+        peer: JString<'_>,
+        input: JByteArray<'_>,
+        mtu: jint,
+    ) -> (),
+    (),
+    |env| {
+        let Ok(app) = app(handle) else {
+            return Ok(());
+        };
+        let peer = string(env, &peer)?;
+        let event = match kind {
+            0 => Some(BleEvent::Discovered(peer)),
+            1 => Some(BleEvent::Connected(peer)),
+            2 => Some(BleEvent::Data {
+                peer,
+                bytes: bytes(env, &input, 512)?,
+            }),
+            3 => Some(BleEvent::Mtu {
+                peer,
+                mtu: u16::try_from(mtu)?,
+            }),
+            4 => Some(BleEvent::Disconnected(peer)),
+            5 => None,
+            _ => return Err(invalid("invalid Android BLE callback type").into()),
+        };
+        app.platform.ble_event(as_u64(generation), event);
+        Ok(())
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_pollBle(handle: jlong, timeout: jlong) -> jobject,
+    std::ptr::null_mut(),
+    |env| {
+        let Some(event) = app(handle)?.platform.next_event(duration(timeout)?)? else {
+            return Ok(std::ptr::null_mut());
+        };
+        let (kind, peer, payload, mtu) = match event {
+            BleEvent::Discovered(peer) => (0, peer, None, 0),
+            BleEvent::Connected(peer) => (1, peer, None, 0),
+            BleEvent::Data { peer, bytes } => (2, peer, Some(bytes), 0),
+            BleEvent::Mtu { peer, mtu } => (3, peer, None, i32::from(mtu)),
+            BleEvent::Disconnected(peer) => (4, peer, None, 0),
+        };
+        let peer = env.new_string(peer)?;
+        let payload = optional_array(env, payload.as_deref())?;
+        Ok(env
+            .new_object(
+                "com/betterhv/peer/android/AndroidBleEvent",
+                "(ILjava/lang/String;[BI)V",
+                &[
+                    JValue::Int(kind),
+                    JValue::Object(peer.as_ref()),
+                    JValue::Object(&payload),
+                    JValue::Int(mtu),
+                ],
+            )?
+            .into_raw())
+    }
+);

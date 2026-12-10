@@ -1,0 +1,139 @@
+#ifndef PEER_CONNECTION_H
+#define PEER_CONNECTION_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct pc_v5_runtime pc_v5_runtime;
+typedef uint64_t pc_v5_handle;
+typedef uint64_t pc_v5_request;
+
+#define PC_V5_ABI_VERSION 5u
+#define PC_V5_REQUEST_LIMIT 64u
+#define PC_V5_HANDLE_LIMIT 128u
+#define PC_V5_RESET_ABANDONED 1u
+
+/* All functions returning status use these int32_t values. */
+enum pc_v5_status {
+    PC_V5_OK = 0,
+    PC_V5_INVALID = 1,
+    PC_V5_LIMIT = 2,
+    PC_V5_TIMEOUT = 3,
+    PC_V5_CANCELED = 4,
+    PC_V5_CLOSED = 5,
+    PC_V5_REJECTED = 6,
+    PC_V5_UNTRUSTED = 7,
+    PC_V5_FAILED = 8,
+    PC_V5_PANIC = 9,
+    PC_V5_BUSY = 10
+};
+
+enum pc_v5_event_kind {
+    PC_V5_DONE = 0,
+    PC_V5_LISTENING = 1,    /* Host handle, bound numeric address. */
+    PC_V5_INVITATION = 2,   /* Six ASCII digits. Transfer out of band. */
+    PC_V5_CONNECTED = 3,    /* Peer handle, authenticated 32-byte identity. */
+    PC_V5_NOTIFICATION = 4,
+    PC_V5_CALL = 5,         /* Call handle, request bytes. */
+    PC_V5_PIPE_OFFER = 6,   /* Offer handle, UTF-8 pipe name. */
+    PC_V5_REPLY = 7,
+    PC_V5_PIPE = 8,         /* Pipe handle. */
+    PC_V5_PIPE_DATA = 9,
+    PC_V5_EOF = 10
+};
+
+typedef struct pc_v5_event {
+    pc_v5_request request_id;
+    pc_v5_handle handle;
+    int32_t status;
+    uint32_t kind;
+    uint16_t detail;        /* Remote reason code on PC_V5_REJECTED. */
+    const uint8_t *data;    /* Owned bytes or NULL. A rejection can carry a message. */
+    size_t len;
+} pc_v5_event;
+
+/*
+ * All input spans are copied before return. Supply a readable pointer for a
+ * nonempty span. Text spans use UTF-8 without a terminating NUL. Socket
+ * addresses are numeric IPv4:port or [IPv6]:port. Listening on port 0 asks
+ * the OS for a port. A directory stores the local identity and peer pins.
+ *
+ * A successful async submission reserves one completion slot until polled.
+ * Request IDs must be nonzero and unique across all outstanding requests on
+ * that runtime. Completion order follows readiness. Status from submission
+ * covers admission; status in the event covers the operation. Each successful
+ * submission yields one event unless the runtime closes first. Error events
+ * have kind PC_V5_DONE. Borrowed inputs can be changed immediately after
+ * submission returns. Input spans are limited to the V5 frame payload size.
+ *
+ * Calls may run on multiple threads, including concurrent pollers. The
+ * caller must join all threads using a runtime before closing it. Close is
+ * synchronous and releases the runtime, workers, queued events and handles.
+ * It accepts NULL. Use finite poll timeouts to coordinate thread shutdown.
+ * Poll needs writable, suitably aligned event storage. It only writes on
+ * success. Dispose delivered events before reusing their storage. An event
+ * owns its allocation even after runtime close. Keep its pointer and length
+ * unchanged, do not dispose copies, and synchronize access to event storage.
+ * Disposal zeros data and len, and can be repeated on that same event.
+ *
+ * Release every nonzero event handle on its originating runtime, or close
+ * that runtime. Dispose only frees event bytes. Releasing a call or offer
+ * without replying/accepting abandons it. After reply/accept completes,
+ * release the consumed call or offer. Releasing a peer closes its session.
+ * Releasing a handle signals its pending operations to stop.
+ *
+ * Cancellation yields PC_V5_CANCELED if the request is still pending.
+ * Effects already sent or committed can survive cancellation, including
+ * pairing pins, delivered messages, and a prefix of pipe bytes.
+ */
+uint32_t pc_v5_abi_version(void);
+int32_t pc_v5_runtime_open(const uint8_t *directory, size_t len, pc_v5_runtime **out);
+int32_t pc_v5_runtime_close(pc_v5_runtime *runtime);
+int32_t pc_v5_poll(const pc_v5_runtime *runtime, uint32_t timeout_ms, pc_v5_event *out);
+int32_t pc_v5_event_dispose(pc_v5_event *event);
+int32_t pc_v5_cancel(const pc_v5_runtime *runtime, pc_v5_request request);
+int32_t pc_v5_release(const pc_v5_runtime *runtime, pc_v5_handle handle);
+
+int32_t pc_v5_listen(const pc_v5_runtime *runtime, pc_v5_request request,
+                     const uint8_t *address, size_t len);
+/* Obtain the invitation before submitting host_accept. While an accept is
+ * waiting, invite can complete with PC_V5_BUSY. */
+int32_t pc_v5_invite(const pc_v5_runtime *runtime, pc_v5_request request, pc_v5_handle host);
+int32_t pc_v5_host_accept(const pc_v5_runtime *runtime, pc_v5_request request, pc_v5_handle host);
+int32_t pc_v5_pair(const pc_v5_runtime *runtime, pc_v5_request request,
+                   const uint8_t *address, size_t address_len, const uint8_t *code, size_t code_len);
+int32_t pc_v5_connect(const pc_v5_runtime *runtime, pc_v5_request request,
+                      const uint8_t *address, size_t address_len,
+                      const uint8_t *peer_id, size_t peer_id_len);
+
+/* Receive explicitly pulls one notification, incoming call, or pipe offer. */
+int32_t pc_v5_receive(const pc_v5_runtime *runtime, pc_v5_request request, pc_v5_handle peer);
+int32_t pc_v5_call(const pc_v5_runtime *runtime, pc_v5_request request, pc_v5_handle peer,
+                   const uint8_t *payload, size_t len);
+int32_t pc_v5_reply(const pc_v5_runtime *runtime, pc_v5_request request, pc_v5_handle call,
+                    const uint8_t *payload, size_t len);
+int32_t pc_v5_notify(const pc_v5_runtime *runtime, pc_v5_request request, pc_v5_handle peer,
+                     const uint8_t *payload, size_t len);
+int32_t pc_v5_open_pipe(const pc_v5_runtime *runtime, pc_v5_request request, pc_v5_handle peer,
+                        const uint8_t *name, size_t len);
+int32_t pc_v5_accept_pipe(const pc_v5_runtime *runtime, pc_v5_request request, pc_v5_handle offer);
+/* Allow one outstanding reader and one outstanding writer/finish per pipe.
+ * Overlapping operations on the same half can complete with PC_V5_BUSY. */
+int32_t pc_v5_pipe_read(const pc_v5_runtime *runtime, pc_v5_request request, pc_v5_handle pipe);
+int32_t pc_v5_pipe_write(const pc_v5_runtime *runtime, pc_v5_request request, pc_v5_handle pipe,
+                         const uint8_t *payload, size_t len);
+/* After queued writes complete, send FIN while keeping the read half open. */
+int32_t pc_v5_pipe_finish(const pc_v5_runtime *runtime, pc_v5_request request, pc_v5_handle pipe);
+/* Consume a pipe handle and stop its pending operations. Abandoning a live
+ * stream sends a protocol RESET with PC_V5_RESET_ABANDONED. */
+int32_t pc_v5_pipe_reset(const pc_v5_runtime *runtime, pc_v5_handle pipe);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

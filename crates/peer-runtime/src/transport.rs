@@ -19,6 +19,7 @@ use tokio::{
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
+use crate::wireless::SocketRoute;
 use crate::{Candidate, ConnectedPeer, Error, PeerId, discovery, lock, random, session};
 
 #[cfg(feature = "quic")]
@@ -48,7 +49,7 @@ struct Admissions {
 
 /// Device identity, persistent peer trust, and active V5 connections.
 #[derive(Clone)]
-pub struct PeerRuntime(Arc<State>);
+pub struct PeerRuntime(Arc<State>, SocketRoute);
 
 impl PeerRuntime {
     /// Opens or creates the device's durable state directory.
@@ -60,17 +61,50 @@ impl PeerRuntime {
     ///
     /// Returns an error if identity or pin state cannot be opened.
     pub fn open(directory: impl AsRef<Path>) -> Result<Self, Error> {
-        let directory = directory.as_ref();
+        Self::open_with(directory.as_ref(), Identity::load_or_generate)
+    }
+
+    /// Opens a device with an OS-wrapped persistent identity.
+    ///
+    /// # Errors
+    /// Returns an error if the OS cannot protect or recover the device key.
+    pub fn open_protected(
+        directory: impl AsRef<Path>,
+        protection: &dyn peer_platform::KeyProtection,
+    ) -> Result<Self, Error> {
+        Self::open_with(directory.as_ref(), |path| {
+            Identity::load_or_generate_protected(path, protection)
+        })
+    }
+
+    fn open_with(
+        directory: &Path,
+        load_identity: impl FnOnce(&Path) -> Result<Identity, peer_security::Error>,
+    ) -> Result<Self, Error> {
         private_directory(directory)?;
         let (epoch, _) = watch::channel(0);
-        Ok(Self(Arc::new(State {
-            identity: Identity::load_or_generate(&directory.join("identity"))?,
-            pins: PinStore::open(&directory.join("pins"))?,
-            admissions: AsyncMutex::default(),
-            epoch,
-            #[cfg(feature = "quic")]
-            grants: Mutex::default(),
-        })))
+        Ok(Self(
+            Arc::new(State {
+                identity: load_identity(&directory.join("identity"))?,
+                pins: PinStore::open(&directory.join("pins"))?,
+                admissions: AsyncMutex::default(),
+                epoch,
+                #[cfg(feature = "quic")]
+                grants: Mutex::default(),
+            }),
+            SocketRoute::default(),
+        ))
+    }
+
+    /// Returns this scope's lease so callers can read its address and group credentials,
+    /// observe loss, or explicitly close the OS network and report cleanup errors.
+    #[must_use]
+    pub fn wireless_lease(&self) -> Option<&dyn peer_platform::WirelessLease> {
+        self.1.lease()
+    }
+
+    pub(crate) fn scoped(&self, route: SocketRoute) -> Self {
+        Self(self.0.clone(), route)
     }
 
     /// Returns the device's stable public identity.
@@ -124,17 +158,18 @@ impl PeerRuntime {
         address: SocketAddr,
         #[cfg(feature = "quic")] with_quic: bool,
     ) -> Result<Host, Error> {
-        let listener = TcpListener::bind(address).await?;
+        let listener = self.1.listen(address).await?;
         let address = listener.local_addr()?;
         let (incoming, accepted) = mpsc::channel(INCOMING_SESSIONS);
         let (shutdown, stop) = watch::channel(false);
+        self.1.watch(&shutdown);
         let pairing = Arc::new(Mutex::new(Invitations::default()));
         let tasks = self.clone();
         let invitations = pairing.clone();
         #[cfg(feature = "quic")]
         let quic_addr = if with_quic {
             let config = peer_quic::ServerTls::new(&self.0.identity, &self.0.pins)?;
-            let socket = std::net::UdpSocket::bind(address)?;
+            let socket = self.1.udp(address).await?;
             let endpoint =
                 peer_quic::Endpoint::new(socket, Some(config), peer_quic::Config::default())?;
             let address = endpoint.local_addr()?;
@@ -161,6 +196,7 @@ impl PeerRuntime {
             .await;
         });
         Ok(Host {
+            route: self.1.clone(),
             address,
             #[cfg(feature = "quic")]
             quic_addr,
@@ -209,10 +245,12 @@ impl PeerRuntime {
         peer: PeerId,
         admissions: &mut Admissions,
     ) -> Result<watch::Receiver<bool>, Error> {
+        self.1.check()?;
         if epoch != *self.0.epoch.borrow() || !self.0.pins.contains(peer) {
             return Err(Error::UntrustedPeer);
         }
         let (cancel, cancellation) = watch::channel(false);
+        self.1.watch(&cancel);
         admissions
             .sessions
             .retain(|(_, sender)| !sender.is_closed());
@@ -235,6 +273,7 @@ impl PeerRuntime {
         let runtime = self.clone();
         blocking(move || {
             let mut admissions = runtime.0.admissions.blocking_lock();
+            runtime.1.check()?;
             if epoch != *runtime.0.epoch.borrow() {
                 return Err(Error::UntrustedPeer);
             }
@@ -316,6 +355,7 @@ impl Invitations {
 
 /// Listens for normal pinned sessions and explicitly authorized pairing.
 pub struct Host {
+    route: SocketRoute,
     address: SocketAddr,
     #[cfg(feature = "quic")]
     quic_addr: Option<SocketAddr>,
@@ -389,11 +429,17 @@ impl Host {
     ///
     /// Returns a socket error if the address cannot be bound.
     pub async fn enable_discovery(&mut self, address: SocketAddr) -> Result<SocketAddr, Error> {
-        let socket = UdpSocket::bind(address).await?;
+        let socket = UdpSocket::from_std(self.route.udp(address).await?)?;
         let address = socket.local_addr()?;
         let port = NonZeroU16::new(self.address.port())
             .ok_or(Error::Protocol("TCP listener returned an invalid port"))?;
-        let task = tokio::spawn(discovery::announce(socket, port));
+        let route = self.route.clone();
+        let task = tokio::spawn(async move {
+            tokio::select! {
+                () = route.lost() => (),
+                () = discovery::announce(socket, port) => (),
+            }
+        });
         if let Some(previous) = self.discovery.replace(task) {
             previous.abort();
         }
@@ -441,7 +487,12 @@ impl Client {
         target: SocketAddr,
         window: Duration,
     ) -> Result<Vec<Candidate>, Error> {
-        discovery::probe(target, window).await
+        let route = &self.runtime.1;
+        tokio::select! {
+            biased;
+            () = route.lost() => Err(Error::Disconnected),
+            result = discovery::probe(route, target, window) => result,
+        }
     }
 
     /// Opens a TLS connection to the explicitly selected pinned peer.
@@ -458,6 +509,7 @@ impl Client {
         let epoch = *revoked.borrow_and_update();
         tokio::select! {
             biased;
+            () = self.runtime.1.lost() => Err(Error::Disconnected),
             _ = revoked.changed() => Err(Error::UntrustedPeer),
             result = timeout(HANDSHAKE_TIMEOUT, self.connect_pinned(endpoint, peer, epoch)) => {
                 result.map_err(|_| Error::Timeout)?
@@ -491,6 +543,7 @@ impl Client {
         let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
         tokio::select! {
             biased;
+            () = self.runtime.1.lost() => Err(Error::Disconnected),
             _ = revoked.changed() => Err(Error::UntrustedPeer),
             result = timeout_at(deadline, self.connect_pairing(endpoint, code, epoch, deadline)) => {
                 result.map_err(|_| Error::Timeout)?
@@ -509,7 +562,7 @@ impl Client {
             return Err(Error::UntrustedPeer);
         }
         let config = peer_security::client_config(&runtime.0.identity, &runtime.0.pins, peer)?;
-        let mut socket = connect(endpoint).await?;
+        let mut socket = runtime.1.connect(endpoint).await?;
         socket.write_all(NORMAL).await?;
         let mut tls = TlsConnector::from(config)
             .connect(server_name(), socket)
@@ -528,6 +581,7 @@ impl Client {
             Role::Client,
             tls,
             cancellation,
+            &runtime.1,
             #[cfg(feature = "quic")]
             multipath::PathSetup::Client {
                 runtime: runtime.clone(),
@@ -554,7 +608,7 @@ impl Client {
             )?)
         })
         .await?;
-        let mut socket = connect(endpoint).await?;
+        let mut socket = runtime.1.connect(endpoint).await?;
         socket.write_all(PAIR).await?;
         let pending = pair_client(pairing, &mut socket).await?;
         let config = peer_security::pending_client_config(&runtime.0.identity, &pending)?;
@@ -580,6 +634,7 @@ impl Client {
             Role::Client,
             tls,
             cancellation,
+            &runtime.1,
             #[cfg(feature = "quic")]
             multipath::PathSetup::Client {
                 runtime: runtime.clone(),
@@ -587,12 +642,6 @@ impl Client {
             },
         ))
     }
-}
-
-async fn connect(endpoint: SocketAddr) -> Result<TcpStream, Error> {
-    let socket = TcpStream::connect(endpoint).await?;
-    socket.set_nodelay(true)?;
-    Ok(socket)
 }
 
 async fn serve(
@@ -702,6 +751,7 @@ async fn accept_pinned(
         Role::Server,
         tls,
         cancellation,
+        &runtime.1,
         #[cfg(feature = "quic")]
         multipath::PathSetup::server(runtime, quic_addr),
     ))
@@ -746,6 +796,7 @@ async fn accept_pairing(
         Role::Server,
         tls,
         cancellation,
+        &runtime.1,
         #[cfg(feature = "quic")]
         multipath::PathSetup::server(runtime, quic_addr),
     ))
@@ -898,7 +949,7 @@ mod tests {
             let host = server.host("127.0.0.1:0".parse().unwrap()).await.unwrap();
             let invite = host.open_invitation().unwrap();
 
-            let mut socket = connect(host.local_addr()).await.unwrap();
+            let mut socket = TcpStream::connect(host.local_addr()).await.unwrap();
             socket.write_all(PAIR).await.unwrap();
             let pairing = Pairing::start(
                 peer_security::Role::Initiator,
@@ -931,7 +982,7 @@ mod tests {
             let host = server.host("127.0.0.1:0".parse().unwrap()).await.unwrap();
             let invite = host.open_invitation().unwrap();
 
-            let mut socket = connect(host.local_addr()).await.unwrap();
+            let mut socket = TcpStream::connect(host.local_addr()).await.unwrap();
             socket.write_all(PAIR).await.unwrap();
             let pairing = Pairing::start(
                 peer_security::Role::Initiator,

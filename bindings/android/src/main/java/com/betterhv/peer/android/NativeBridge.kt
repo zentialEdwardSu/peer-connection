@@ -1,0 +1,50 @@
+package com.betterhv.peer.android
+
+internal object NativeBridge {
+  init { System.loadLibrary("peer_platform_android") }
+
+  @JvmStatic external fun open(directory: String, platform: AndroidPlatform, flags: Int): Long
+  @JvmStatic external fun close(handle: Long)
+  @JvmStatic external fun schedulePreparation(handle: Long, request: Long, timeout: Long): Long
+  @JvmStatic external fun prepare(handle: Long, request: Long, generation: Long, role: Int, remote: ByteArray?, ssid: ByteArray?,
+    password: ByteArray?): Long
+  @JvmStatic external fun cancelPreparation(handle: Long, request: Long, generation: Long)
+  @JvmStatic external fun leaseDetails(handle: Long): AndroidLeaseDetails
+  @JvmStatic external fun host(handle: Long, endpoint: String, quic: Boolean): Long
+  @JvmStatic external fun hostAddress(handle: Long, quic: Boolean): String?
+  @JvmStatic external fun invite(handle: Long): String
+  @JvmStatic external fun closeInvitation(handle: Long)
+  @JvmStatic external fun enableDiscovery(handle: Long, endpoint: String): String
+  @JvmStatic external fun discover(handle: Long, endpoint: String, timeout: Long): Array<String>
+  @JvmStatic external fun accept(handle: Long, timeout: Long): Long
+  @JvmStatic external fun peerId(handle: Long, remote: Boolean): ByteArray
+  @JvmStatic external fun pair(handle: Long, endpoint: String, code: String): Long
+  @JvmStatic external fun connect(handle: Long, endpoint: String, expected: ByteArray, quic: Boolean): Long
+  @JvmStatic external fun attachQuic(handle: Long)
+  @JvmStatic external fun revoke(handle: Long, expected: ByteArray): Boolean
+  @JvmStatic external fun call(handle: Long, data: ByteArray, timeout: Long): ByteArray
+  @JvmStatic external fun notify(handle: Long, data: ByteArray)
+  @JvmStatic external fun poll(handle: Long, timeout: Long): NativePeerEvent?
+  @JvmStatic external fun reply(handle: Long, data: ByteArray)
+  @JvmStatic external fun openPipe(handle: Long, name: String, timeout: Long): Long
+  @JvmStatic external fun acceptPipe(handle: Long): Long
+  @JvmStatic external fun readPipe(handle: Long, timeout: Long): ByteArray?
+  @JvmStatic external fun writePipe(handle: Long, data: ByteArray)
+  @JvmStatic external fun finishPipe(handle: Long)
+
+  @JvmStatic external fun approved(handle: Long, id: Long, generation: Long, approved: Boolean)
+  @JvmStatic external fun authorizeWireless(handle: Long, id: Long, generation: Long): Boolean
+  @JvmStatic external fun wirelessReady(handle: Long, id: Long, generation: Long, ip: ByteArray,
+    ifIndex: Int, network: Long, ssid: ByteArray?, password: ByteArray?): Boolean
+  @JvmStatic external fun wirelessFailed(handle: Long, id: Long, generation: Long, reason: Int)
+  @JvmStatic external fun wirelessLost(handle: Long, id: Long, generation: Long)
+
+  @JvmStatic external fun bleStart(handle: Long, role: Int)
+  @JvmStatic external fun bleConnect(handle: Long, peer: String)
+  @JvmStatic external fun bleStop(handle: Long)
+  @JvmStatic external fun bleWrite(handle: Long, peer: String, data: ByteArray)
+  @JvmStatic external fun bleEvent(handle: Long, generation: Long, type: Int, peer: String, data: ByteArray?, mtu: Int)
+  @JvmStatic external fun pollBle(handle: Long, timeout: Long): AndroidBleEvent?
+}
+
+internal data class NativePeerEvent(val kind: Int, val token: Long, val payload: ByteArray?, val name: String?)

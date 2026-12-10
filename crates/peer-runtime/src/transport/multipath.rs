@@ -363,11 +363,12 @@ pub(super) async fn connect_direct(
     let epoch = *revoked.borrow_and_update();
     tokio::select! {
         biased;
+        () = runtime.1.lost() => Err(Error::Disconnected),
         _ = revoked.changed() => Err(Error::UntrustedPeer),
         result = timeout(HANDSHAKE_TIMEOUT, async {
             let connection = connect(runtime, endpoint, peer, Preface::Direct).await?;
             let cancellation = runtime.admit(epoch, peer).await?;
-            direct_session(connection, peer_core::Role::Client, cancellation)
+            direct_session(connection, peer_core::Role::Client, cancellation, &runtime.1)
         }) => result.map_err(|_| Error::Timeout)?,
     }
 }
@@ -386,7 +387,8 @@ async fn connect(
         SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
     };
     let config = peer_quic::ClientTls::new(&runtime.0.identity, &runtime.0.pins, peer)?;
-    let socket = std::net::UdpSocket::bind(local)?;
+    let address = runtime.1.destination(address)?;
+    let socket = runtime.1.udp(local).await?;
     let endpoint = Endpoint::new(socket, None, Config::default())?;
     Ok(endpoint.connect(address, config, preface).await?)
 }
@@ -401,6 +403,7 @@ fn direct_session(
     mut connection: Connection,
     role: peer_core::Role,
     cancellation: watch::Receiver<bool>,
+    route: &crate::wireless::SocketRoute,
 ) -> Result<ConnectedPeer, Error> {
     let peer = connection.peer_id();
     let control = take_control(&mut connection)?;
@@ -409,6 +412,7 @@ fn direct_session(
         role,
         control,
         cancellation,
+        route,
         PathSetup::Direct(connection),
     ))
 }
@@ -476,6 +480,7 @@ async fn admit(
                 connection,
                 peer_core::Role::Server,
                 cancellation,
+                &runtime.1,
             )?);
         }
         Preface::Attach(attachment) => {

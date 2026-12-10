@@ -1,0 +1,450 @@
+//! OS contracts for V5 wireless preparation, socket routing and key custody.
+#![forbid(unsafe_code)]
+
+use std::{
+    io,
+    net::{IpAddr, TcpListener, UdpSocket},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+pub use socket2::Socket;
+use tokio::sync::watch;
+
+/// Local Wi-Fi topology role, independent of TLS initiation and TCP/QUIC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WifiRole {
+    /// Wi-Fi Direct group owner.
+    P2pGo,
+    /// Native group client.
+    P2pClient,
+    /// Infrastructure station.
+    LegacySta,
+    /// Software access point.
+    SoftAp,
+}
+
+/// Radio band verified by a platform adapter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WifiBand {
+    /// 2.4 GHz.
+    Ghz2_4,
+    /// 5 GHz.
+    Ghz5,
+    /// 6 GHz.
+    Ghz6,
+}
+
+/// Wi-Fi combinations enabled by the host on this device.
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub struct WifiCapabilities {
+    /// Validated topology roles.
+    pub roles: Vec<WifiRole>,
+    /// Available bands; empty means unknown.
+    pub bands: Vec<WifiBand>,
+    /// Supports operation alongside the uplink in at least one configuration.
+    pub can_keep_uplink: bool,
+    /// Supports native P2P discovery.
+    pub can_discover_p2p: bool,
+}
+
+/// Bluetooth LE role.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BleRole {
+    /// Scans and dials GATT peripherals.
+    Central,
+    /// Advertises and accepts GATT clients.
+    Peripheral,
+}
+
+/// Capabilities surfaced by one platform.
+#[derive(Clone, Debug, Default)]
+pub struct PlatformCapabilities {
+    /// Verified Wi-Fi capabilities.
+    pub wifi: WifiCapabilities,
+    /// Supported BLE roles.
+    pub ble: Vec<BleRole>,
+}
+
+/// One proposed OS operation. Secret credentials are excluded from Debug output.
+#[derive(Clone)]
+pub struct WirelessPlan {
+    /// Requested local topology.
+    pub role: WifiRole,
+    /// Required band, if specified.
+    pub band: Option<WifiBand>,
+    /// Platform-specific target identifier.
+    pub target: Option<String>,
+    /// Authenticated peer address, if already known.
+    pub remote: Option<IpAddr>,
+    /// Octets of the advertised SSID, when joining.
+    pub ssid: Option<Vec<u8>>,
+    /// Network credential, when joining.
+    pub passphrase: Option<Vec<u8>>,
+}
+
+impl WirelessPlan {
+    /// Constructs a role-only proposal.
+    #[must_use]
+    pub const fn new(role: WifiRole) -> Self {
+        Self {
+            role,
+            band: None,
+            target: None,
+            remote: None,
+            ssid: None,
+            passphrase: None,
+        }
+    }
+}
+
+impl Drop for WirelessPlan {
+    fn drop(&mut self) {
+        if let Some(secret) = self.passphrase.as_mut() {
+            zeroize::Zeroize::zeroize(secret);
+        }
+    }
+}
+
+/// Driver assessment taken before changing a network.
+#[derive(Clone, Copy, Debug)]
+pub struct WirelessImpact {
+    /// A current uplink may be interrupted.
+    pub may_interrupt_uplink: bool,
+    /// Required credentials are available before disrupting that uplink.
+    pub credentials_ready: bool,
+    /// Device permissions and host authorization allow this plan to proceed.
+    pub authorized: bool,
+}
+
+/// Application policy applied to ordered driver proposals before preparation.
+#[derive(Clone, Debug, Default)]
+pub struct ConnectionPolicy {
+    /// Allow an operation that can disconnect the existing uplink.
+    pub allow_uplink_change: bool,
+    /// Restrict proposals to these roles when nonempty.
+    pub allowed_roles: Vec<WifiRole>,
+}
+
+impl ConnectionPolicy {
+    /// Returns whether the selected role, band and impact satisfy this policy.
+    #[must_use]
+    pub fn permits(
+        &self,
+        caps: &WifiCapabilities,
+        plan: &WirelessPlan,
+        impact: WirelessImpact,
+    ) -> bool {
+        caps.roles.contains(&plan.role)
+            && (self.allowed_roles.is_empty() || self.allowed_roles.contains(&plan.role))
+            && plan.band.is_none_or(|band| caps.bands.contains(&band))
+            && impact.authorized
+            && (!impact.may_interrupt_uplink
+                || (self.allow_uplink_change && impact.credentials_ready))
+    }
+}
+
+#[derive(Default)]
+struct Admission {
+    cancelled: bool,
+    authorized: bool,
+}
+
+/// Correlation and one-shot permission for an individual OS operation.
+#[derive(Clone)]
+pub struct WirelessAttempt {
+    request_id: u64,
+    generation: u64,
+    deadline: Instant,
+    state: Arc<Mutex<Admission>>,
+}
+
+impl WirelessAttempt {
+    /// Constructs an independently cancellable attempt.
+    #[must_use]
+    pub fn new(request_id: u64, generation: u64, deadline: Instant) -> Self {
+        Self {
+            request_id,
+            generation,
+            deadline,
+            state: Arc::default(),
+        }
+    }
+    /// Request ID carried by platform callbacks.
+    #[must_use]
+    pub const fn request_id(&self) -> u64 {
+        self.request_id
+    }
+    /// Generation carried by platform callbacks.
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+    /// Absolute monotonic expiry for preparation.
+    #[must_use]
+    pub const fn deadline(&self) -> Instant {
+        self.deadline
+    }
+    fn current(&self, state: &Admission) -> io::Result<()> {
+        if state.cancelled {
+            Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "wireless attempt cancelled",
+            ))
+        } else if Instant::now() >= self.deadline {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "wireless attempt expired",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+    /// Checks liveness after awaiting a callback or platform work.
+    ///
+    /// # Errors
+    /// Returns an error on expiry or cancellation.
+    pub fn check(&self) -> io::Result<()> {
+        self.current(
+            &self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+    /// Authorizes the OS transition once, immediately before issuing it.
+    ///
+    /// # Errors
+    /// Fails on cancellation, expiry, or repeated authorization.
+    pub fn authorize_side_effect(&self) -> io::Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.current(&state)?;
+        if state.authorized {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "wireless attempt already authorized",
+            ));
+        }
+        state.authorized = true;
+        Ok(())
+    }
+    /// Returns whether the driver crossed the OS side-effect boundary.
+    #[must_use]
+    pub fn was_authorized(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .authorized
+    }
+    /// Invalidates all outstanding copies of this attempt.
+    pub fn cancel(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cancelled = true;
+    }
+}
+
+/// Serializes generations for one application's wireless preparation slot.
+#[derive(Default)]
+pub struct AttemptScope(Mutex<Option<WirelessAttempt>>);
+
+impl AttemptScope {
+    /// Replaces any earlier attempt and returns the new generation.
+    ///
+    /// # Errors
+    /// Fails if the generation counter is exhausted.
+    pub fn begin(&self, request_id: u64, deadline: Instant) -> io::Result<WirelessAttempt> {
+        let mut slot = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let generation = if let Some(previous) = slot.as_ref() {
+            let next = previous
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("wireless generation exhausted"))?;
+            previous.cancel();
+            next
+        } else {
+            1
+        };
+        let next = WirelessAttempt::new(request_id, generation, deadline);
+        *slot = Some(next.clone());
+        Ok(next)
+    }
+}
+
+/// Sticky notification shared by driver callbacks, socket factories and runtime.
+#[derive(Clone)]
+pub struct LeaseLoss(watch::Sender<bool>);
+impl Default for LeaseLoss {
+    fn default() -> Self {
+        Self(watch::channel(false).0)
+    }
+}
+impl LeaseLoss {
+    /// Returns the sticky state without waiting.
+    #[must_use]
+    pub fn is_lost(&self) -> bool {
+        *self.0.borrow()
+    }
+    /// Records loss even when there are currently no subscribers.
+    pub fn mark_lost(&self) {
+        self.0.send_if_modified(|lost| {
+            let first = !*lost;
+            *lost = true;
+            first
+        });
+    }
+    /// Subscribes with an immediately readable snapshot. Await `wait_for(|lost| *lost)`.
+    #[must_use]
+    pub fn subscribe(&self) -> watch::Receiver<bool> {
+        self.0.subscribe()
+    }
+}
+
+/// One owned platform network. Factories must bind to its OS network and local address.
+pub trait WirelessLease: Send + Sync {
+    /// Returns generated group credentials if the lease publishes a network.
+    fn credentials(&self) -> Option<WifiCredentials> {
+        None
+    }
+    /// Topology in use.
+    fn role(&self) -> WifiRole;
+    /// Local source address.
+    fn local_addr(&self) -> IpAddr;
+    /// Interface index for scoped addresses.
+    fn interface_index(&self) -> u32;
+    /// Native lease identifier, if exposed by the OS adapter.
+    fn lease_id(&self) -> Option<u64> {
+        None
+    }
+    /// Returns whether the lease has ever been lost or explicitly closed.
+    fn is_lost(&self) -> bool {
+        self.loss().is_lost()
+    }
+    /// Persistent loss state and notifications.
+    fn loss(&self) -> &LeaseLoss;
+    /// Returns an unconnected, source-bound stream socket.
+    ///
+    /// # Errors
+    /// Returns an error for lost lease or OS error.
+    fn tcp_socket(&self) -> io::Result<Socket>;
+    /// Returns a listening socket on the lease interface.
+    ///
+    /// # Errors
+    /// Returns an error for lost lease or OS error.
+    fn tcp_listener(&self, port: u16) -> io::Result<TcpListener>;
+    /// Returns a datagram socket on the lease interface.
+    ///
+    /// # Errors
+    /// Returns an error for lost lease or OS error.
+    fn udp_socket(&self, port: u16) -> io::Result<UdpSocket>;
+    /// Idempotently releases the lease, restores OS state and signals loss.
+    ///
+    /// # Errors
+    /// Returns an error for OS cleanup failure.
+    fn close(&self) -> io::Result<()>;
+}
+
+/// Credentials for an authenticated peer to join an OS-created wireless group.
+pub struct WifiCredentials {
+    /// Group SSID, including arbitrary non-UTF8 network names.
+    pub ssid: Vec<u8>,
+    /// Group secret. Erased when this owned copy is dropped.
+    pub passphrase: Vec<u8>,
+}
+
+impl Drop for WifiCredentials {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.passphrase);
+    }
+}
+
+/// Blocking platform operations, called by the runtime on a worker thread.
+pub trait WirelessDriver: Send + Sync {
+    /// Verified modes available on this installation.
+    fn capabilities(&self) -> WifiCapabilities;
+    /// Side-effect-free feasibility check.
+    ///
+    /// # Errors
+    /// Returns an error for invalid plan or platform failure.
+    fn preflight(&self, plan: &WirelessPlan) -> io::Result<WirelessImpact>;
+    /// Recheck consent, authorize once and acquire a lease; clean up partial state on failure.
+    /// # Errors
+    /// Returns an error on cancellation, denial, deadline or OS failure.
+    fn prepare(
+        &self,
+        attempt: &WirelessAttempt,
+        plan: &WirelessPlan,
+    ) -> io::Result<Arc<dyn WirelessLease>>;
+}
+
+/// An owned notification from an OS Bluetooth callback.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BleEvent {
+    /// A candidate peripheral was found.
+    Discovered(String),
+    /// A GATT connection opened.
+    Connected(String),
+    /// Application bytes copied before the OS callback returned.
+    Data {
+        /// Remote platform identifier.
+        peer: String,
+        /// Owned bytes.
+        bytes: Vec<u8>,
+    },
+    /// GATT payload sizing changed.
+    Mtu {
+        /// Remote platform identifier.
+        peer: String,
+        /// Negotiated ATT MTU.
+        mtu: u16,
+    },
+    /// A GATT connection closed.
+    Disconnected(String),
+}
+
+/// OS BLE event source. Blocking operations belong on a dedicated worker.
+pub trait BleDriver: Send + Sync {
+    /// Supported roles.
+    fn roles(&self) -> Vec<BleRole>;
+    /// Starts the selected role.
+    ///
+    /// # Errors
+    /// Returns an error for unsupported or OS failure.
+    fn start(&self, role: BleRole) -> io::Result<()>;
+    /// Stops activity and wakes blocked consumers.
+    ///
+    /// # Errors
+    /// Returns an error for OS failure.
+    fn stop(&self) -> io::Result<()>;
+    /// Sends an owned copy to the indicated peer.
+    ///
+    /// # Errors
+    /// Returns an error for invalid peer or OS failure.
+    fn write(&self, peer: &str, bytes: &[u8]) -> io::Result<()>;
+    /// Waits at most the requested duration.
+    ///
+    /// # Errors
+    /// Returns an error for event pump failure.
+    fn next_event(&self, timeout: Duration) -> io::Result<Option<BleEvent>>;
+}
+
+/// Device-local secret wrapping, independent of V5 peer identity pinning.
+pub trait KeyProtection: Send + Sync {
+    /// Wraps a secret for this OS identity.
+    ///
+    /// # Errors
+    /// Returns an error for OS key protection failure.
+    fn protect(&self, input: &[u8]) -> io::Result<Vec<u8>>;
+    /// Recovers a previously wrapped secret.
+    ///
+    /// # Errors
+    /// Returns an error for invalid blob or OS key protection failure.
+    fn unprotect(&self, input: &[u8]) -> io::Result<Vec<u8>>;
+}

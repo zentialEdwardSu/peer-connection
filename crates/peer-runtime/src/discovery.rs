@@ -20,14 +20,19 @@ pub struct Candidate {
     pub endpoint: SocketAddr,
 }
 
-pub(crate) async fn probe(target: SocketAddr, window: Duration) -> Result<Vec<Candidate>, Error> {
+pub(crate) async fn probe(
+    route: &crate::wireless::SocketRoute,
+    target: SocketAddr,
+    window: Duration,
+) -> Result<Vec<Candidate>, Error> {
     const MAX_CANDIDATES: usize = 256;
     let ip: IpAddr = if target.is_ipv4() {
         Ipv4Addr::UNSPECIFIED.into()
     } else {
         Ipv6Addr::UNSPECIFIED.into()
     };
-    let socket = UdpSocket::bind(SocketAddr::new(ip, 0)).await?;
+    let target = route.destination(target)?;
+    let socket = UdpSocket::from_std(route.udp(SocketAddr::new(ip, 0)).await?)?;
     if target.is_ipv4() {
         socket.set_broadcast(true)?;
     }
@@ -87,10 +92,13 @@ mod tests {
         sender.send_to(&[0; 4096], address).await.unwrap();
 
         let window = Duration::from_millis(100);
-        let candidates = timeout(Duration::from_secs(5), probe(address, window))
-            .await
-            .unwrap()
-            .unwrap();
+        let candidates = timeout(
+            Duration::from_secs(5),
+            probe(&crate::wireless::SocketRoute::default(), address, window),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(
             candidates,
             vec![Candidate {
