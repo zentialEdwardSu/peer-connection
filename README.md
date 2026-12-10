@@ -1,5 +1,20 @@
 # Peer Transport
 
+## V5 Rust on `feat/rs`
+
+The root Cargo workspace contains `peer-proto`, the V5 frame codec, and
+`peer-core`, the synchronous session core. The [V5 wire format](docs/protocol-v5.md)
+includes `Ping` and `Pong` byte vectors. With nightly, rustfmt, and Clippy already
+installed, the workspace checks run offline.
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+```
+
+## Gradle modules
+
 A standalone Gradle composite build with three modules. Consumers can use
 `includeBuild("submodules/peer-transport")` and depend on one of
 `com.betterhv.peertransport:transport-core:0.1.0`,

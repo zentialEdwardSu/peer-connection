@@ -1,0 +1,89 @@
+# Peer Connection V5: Clean-Slate Rust Nightly 重构备忘录 (PM Memo)
+
+> **PM**: Antigravity  
+> **架构师 & 执行主管 (Architect / Lead)**: `gpt-6.2-astra` (Codex Session `01a25b3c-7a09-71f0-a9ab-7b440699a4d8`)  
+> **执行工程师 (Implementer Subagent)**: `gpt-6.2-sol`（由 `gpt-6.2-astra` 在会话 `01a25b3c-7a09-71f0-a9ab-7b440699a4d8` 内以 subagent 拉起执行，PM 监督并独立验收）  
+> **开发分支**: `feat/rs`（基于 `main` @ `e08d877` 切出）  
+> **参考 RFC**: [peer-connection-rust-kindle-architecture.md](file:///D:/peer-connection/peer-connection-rust-kindle-architecture.md)  
+> **核心策略**: **Clean-Slate V5 激进重构 · 不需要向后兼容**；**因暂无 Kindle 实机，Linux (Kindle) 专属适配任务全部挂起**，本轮集中完成全部非 Linux (Kindle) 重写与验证任务。  
+> **工具链**: Rust nightly + Edition 2024 + Resolver 3（`rust-toolchain.toml` 锁定本机 `nightly` commit `3839a756d1176bb00e7013adf66e7319e3a2e0e4`；初始生产代码 `#![feature]` 白名单为空）  
+> **最后更新**: 2026-12-10  
+
+---
+
+## 1. 进度看板 (Progress Tracker — 非 Linux/Kindle 全量重写)
+
+| 阶段 | 工作包 | 负责人 | 状态 | 备注 / 产物 |
+| :--- | :--- | :--- | :--- | :--- |
+| P0 | 现有 Kotlin SDK 摸底 + 审阅 RFC + 与 Astra 定稿 Clean-Slate V5 | PM + Astra | ✅ Done | Thread `01a25b3c-7a09-71f0-a9ab-7b440699a4d8` 完成两轮评审 |
+| **WP0** | **根级 Cargo Workspace + V5 首帧 (`Ping/Pong`) + 最小闭环** | Sol + PM | ✅ Done | `Cargo.toml`/`Cargo.lock`/`rust-toolchain.toml`/`.github/workflows/rust.yml`/`docs/protocol-v5.md`/`crates/peer-proto`/`crates/peer-core`；PM 复验 `fmt`/`clippy -D warnings`/`test` (10/10) 全绿 |
+| **WP1** | **V5 完整协议、安全与安全 TCP 运行时 (`peer-proto` 扩展 + `peer-core` 完整会话 + `peer-security` + `peer-runtime`)** | Astra → Sol(subagent) | 🔄 In Progress | 全量 V5 帧 (`Call/Reply/Notify/Open/Accept/Reject/Data/Credit/Fin/Reset/Upgrade`)、RFC 9382 SPAKE2 (P-256) + Ed25519 SPKI mTLS + pin 持久化/撤销 + 多 Pipe 公平调度/流控 + 断点续传 (`StreamCheckpoint`/`TransferId`) + UDP 发现/手填端点 + 双独立进程测试 |
+| **WP2** | **原生 Rust QUIC 多流引擎 (`crates/peer-quic`)** | Astra → Sol(subagent) | ⏳ Pending | Quinn + rustls 共享 Ed25519 SPKI mTLS（ALPN `peer-connection/5`，禁 resumption/0-RTT）、Control bidi + 每 Pipe 独立 bidi、有界 `Open` 准入、一次性 `attach_token`、慢消费者反压、UDP 阻断回退 TCP、多进程 E2E 测试 |
+| **WP3** | **平台抽象 + Windows & Android 适配器 + 窄 C ABI + 旧 Kotlin 树彻底清理** | Astra → Sol(subagent) | ⏳ Pending | `crates/peer-platform`、`native/windows/`（搬迁 `pt_wfd.*`/`notelink_windows.*` + CMake/CTest）、`platform/windows/`、`bindings/c/`（V5 C ABI `cdylib` + header + C consumer 测试）、`platform/android/` + `bindings/android/`（薄 JNI + 精简 Kotlin 无线/BLE/Keystore 适配器）；同包移除旧 `transport-core/`、`transport-windows/`、`transport-android/`、`compat/` |
+| **WP4** | **本地 IPC、Daemon、CLI 与全量 V5 软件集成/故障注入测试** | Astra → Sol(subagent) | ⏳ Pending | `crates/peer-ipc`、`apps/peer-connectiond`、`apps/peerctl`（`probe/status/discover/pair/connect/direct/pipe/disconnect/unpair/diagnostics`）、`tests/v5/`（双进程端到端、4 并发 Pipe、大文件 SHA-256 断点续传、故障注入、零泄漏校验） |
+| **HOLD** | **Linux / Kindle 实机适配 (`platform/linux` 完整网络、`platform/kindle`、KS2/KS1 探测、`kindlebt`、LIPC、电源管理、`packaging/kindle/`)** | — | ⏸ Suspended | **暂无 Kindle 实机，按用户指示暂时挂起**；已在 `peer-platform` 预留清晰 trait 边界，后续有实机即可无缝接入 |
+
+---
+
+## 2. Clean-Slate V5 架构总览（非 Linux/Kindle 交付边界）
+
+### 2.1 根目录 Cargo Workspace 布局（`feat/rs`）
+```text
+D:\peer-connection\ (branch: feat/rs)
+├── Cargo.toml                        # edition = "2024", resolver = "3"
+├── Cargo.lock
+├── rust-toolchain.toml               # 锁定本机已验证 nightly
+├── .github/workflows/rust.yml
+├── docs/
+│   └── protocol-v5.md                # V5 完整协议规范与十六进制向量
+├── crates/
+│   ├── peer-proto/                   # [WP0/WP1] V5 全量同步帧编解码与增量解析 (#![forbid(unsafe_code)])
+│   ├── peer-core/                    # [WP0/WP1] 确定性单所有者会话状态机：Call/Notify/Pipe/配额/路由/升级/断点续传 (#![forbid(unsafe_code)])
+│   ├── peer-security/                # [WP1] RFC 9382 SPAKE2 (P-256)、Ed25519 身份、pin 存储与撤销、TCP/QUIC 共享 rustls mTLS 验证器
+│   ├── peer-runtime/                 # [WP1] 公开 Rust SDK、Tokio TCP/mTLS、UDP 发现、多链路调度与有界 I/O
+│   ├── peer-quic/                    # [WP2] Quinn + rustls 原生多流、Control/Pipe bidi、一次性 attach_token、流控与回退
+│   ├── peer-platform/                # [WP3] 正交 Medium×Carrier×Role 平台 traits、WirelessDriver/Lease/Attempt、PairingStore
+│   └── peer-ipc/                     # [WP4] 独立版本化本地认证 IPC 协议（支持 Windows named pipe/loopback token + Unix domain socket）
+├── platform/
+│   ├── windows/                      # [WP3] 消费 native/windows DLL (pt_wfd_* & nl_*) 的 Rust 适配器（独立事件泵、WFD/AP/STA/GC、BLE、DPAPI、恢复）
+│   ├── android/                      # [WP3] Rust JNI 桥接（借用 buffer / owned FD / android_setsocknetwork / 无线与 BLE 回调）
+│   └── (linux / kindle)              # [⏸ Suspended] 仅保留架构预留，待有实机后实施
+├── native/windows/                   # [WP3] 搬迁自 transport-windows/src/main/cpp (pt_wfd.*, notelink_windows.*, CMake, CTest)
+├── bindings/
+│   ├── c/                            # [WP3] 稳定窄 C ABI (cdylib + peer_connection.h + C consumer 测试)
+│   └── android/                      # [WP3] 全新精简 Android Gradle/AAR（仅保留 WifiP2pManager GO/清理、Specifier、GATT、ScanGate、Keystore、权限与薄 JNI）
+├── apps/
+│   ├── peer-connectiond/             # [WP4] 本地 daemon
+│   └── peerctl/                      # [WP4] 命令行客户端与诊断工具
+└── tests/v5/                         # [WP4] 独立双进程、QUIC、大文件断点续传、故障注入与安全负向测试
+```
+
+### 2.2 关键安全与协议铁律（所有 WP 必须遵守）
+1. **RFC 9382 SPAKE2（P-256 / SHA-256 / HKDF / HMAC）**：确认上下文绑定 V5 版本 + suite + 双方随机数 + 双方 SPKI 摘要；key confirmation 后立即以临时 pending pin 完成一次 mTLS 证明持有私钥，再原子提交配对记录；短码与 PAKE 输出永不作为长期共享密钥保存；须通过 RFC 9382 附录 B 向量与负向测试。
+2. **Ed25519 身份 + 统一 TLS 1.3 mTLS**：`PeerId = SHA-256(DER SPKI)`；TCP (`rustls`) 与 QUIC (`quinn + rustls`) 共用同一验证器与 ALPN `peer-connection/5`，**禁用 TLS resumption、0-RTT 与 early data**；连指定对端 A 时已配对的 B 证书必须被拒；**必测“复制正确公钥 + 持有错误私钥”失败**；在线撤销配对立即终止相关会话。
+3. **无第二层业务 AEAD**：直接依托 TLS 1.3 / QUIC 安全通道，不再派生每流加密密钥或第二套 AEAD nonce；文件恢复用 `TransferId` + 已校验 offset + checkpoint + SHA-256，任意命令不自动重放。
+4. **QUIC 极简设计**：删除旧 40B QUIC port shim、`submitPipeAccept`、每次升级私有 CA 及六段 attach 证明；未授权 Pipe 数据绝不进入业务 handler；多路径附加使用旧认证路径签发的一次性随机 `attach_token`（绑定 `session_id`、预期 `PeerId`、carrier、generation、短 TTL）并在新路径 mTLS 后原子消费。
+5. **代码质量与安全红线**：`peer-proto`、`peer-core` 强制 `#![forbid(unsafe_code)]`；FFI 严禁 panic 穿越；每个 WP 完成必须通过 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`。
+
+---
+
+## 3. 架构决策日志 (ADR)
+
+| ID | 决策项 | 状态 | 结论 |
+| :--- | :--- | :--- | :--- |
+| ADR-V5-01 | 兼容策略与分支 | ✅ Accepted | `feat/rs` 根级 Cargo workspace Clean-Slate V5 重构；不兼容 V4/旧 Kotlin ABI/旧配对库 |
+| ADR-V5-02 | 首次配对协议 | ✅ Accepted | RFC 9382 SPAKE2 (P-256/SHA-256/HKDF/HMAC) + 临时 pending pin mTLS 证持钥 + 原子提交 |
+| ADR-V5-03 | 身份与传输加密 | ✅ Accepted | Ed25519 身份 (`PeerId = SHA-256(DER SPKI)`) + 统一 TLS 1.3 mTLS (ALPN `peer-connection/5`，禁 resumption/0-RTT) |
+| ADR-V5-04 | QUIC 简化与附着 | ✅ Accepted | 原生 `quinn` 直连 `peer-core`；删除旧 40B port shim/`submitPipeAccept`/私有 CA；使用一次性 `attach_token` |
+| ADR-V5-05 | Sans-IO 与安全性 | ✅ Accepted | `peer-proto` / `peer-core` 强制 `#![forbid(unsafe_code)]`，单所有者事件+虚拟时钟；`peer-runtime` 跑 Tokio |
+| ADR-V5-06 | Rust Nightly 纪律 | ✅ Accepted | `edition = "2024"`, `resolver = "3"`, 初始生产 `#![feature]` 为空 |
+| ADR-V5-07 | 宿主 FFI 与双端策略 | ✅ Accepted | 窄 C ABI + 薄 JNI；Windows 复用 `native/windows/` 内部 `pt_wfd_*`/`nl_*` DLL 与 CTest；Android 精简 Kotlin 无线/GATT/Keystore 胶水 |
+| ADR-V5-08 | Linux (Kindle) 适配范围 | ⏸ Suspended | 暂无 Kindle 实机，挂起 `platform/kindle`、硬件探针、`kindlebt`、LIPC 与 KPM 打包；架构层通过 `peer-platform` 保持清洁扩展点 |
+| ADR-V5-09 | 协作编排方式 | ✅ Accepted | PM 仅通过 `codex queue --thread 01a25b3c-7a09-71f0-a9ab-7b440699a4d8` 与 `gpt-6.2-astra` 协作，由 `gpt-6.2-astra` 在该会话内以 subagent 拉起 `gpt-6.2-sol` 执行并评审 |
+
+---
+
+## 4. 里程碑执行日志 (Execution Log)
+
+- **2026-12-10 · WP0 Signed Off**：分支 `feat/rs` 创建完毕；根级 Cargo workspace、`docs/protocol-v5.md`、`crates/peer-proto`、`crates/peer-core`、loopback 集成测试与 `.github/workflows/rust.yml` 全部落地并通过 PM 独立验证（`fmt`、`clippy -D warnings`、`test` 10/10 绿）。
+- **2026-12-10 · 范围调整**：按用户指示挂起全部 Linux (Kindle) 专属适配任务；后续 WP1–WP4 全部经 `codex queue` 通知 `gpt-6.2-astra`，由 Astra 在会话内拉起 `gpt-6.2-sol` subagent 实施并评审，PM 逐包独立验收直至全部非 Linux (Kindle) 任务完成。
