@@ -4,7 +4,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use peer_platform::{BleDriver, BleEvent, BleGeneration, BleLinkId, BleStartState, CandidateId};
+use peer_platform::{
+    BleDriver, BleEvent, BleFailure, BleGeneration, BleLinkId, BleStartState, CandidateId,
+};
 use peer_proto::bootstrap::{self, Reassembler, Record};
 
 const POLL: Duration = Duration::from_millis(50);
@@ -114,6 +116,29 @@ impl<'a> Activity<'a> {
         mtu: Mtu,
         deadline: Instant,
     ) -> io::Result<RecordLink<'_, 'a>> {
+        self.link_with_receiver(
+            outgoing,
+            mtu,
+            deadline,
+            Reassembler::new_secure(FRAGMENT_TIMEOUT),
+        )
+    }
+
+    pub(super) fn echo_link(
+        &mut self,
+        mtu: Mtu,
+        deadline: Instant,
+    ) -> io::Result<RecordLink<'_, 'a>> {
+        self.link_with_receiver(true, mtu, deadline, Reassembler::new(FRAGMENT_TIMEOUT))
+    }
+
+    fn link_with_receiver(
+        &mut self,
+        outgoing: bool,
+        mtu: Mtu,
+        deadline: Instant,
+        receiver: Reassembler,
+    ) -> io::Result<RecordLink<'_, 'a>> {
         loop {
             match self.next(deadline, "BLE link ready timed out")? {
                 BleEvent::LinkReady {
@@ -132,15 +157,19 @@ impl<'a> Activity<'a> {
                         link,
                         mtu,
                         negotiated,
-                        receiver: Reassembler::new_secure(FRAGMENT_TIMEOUT),
+                        receiver,
                         tx_fragments: 0,
                         rx_fragments: 0,
                     });
                 }
                 BleEvent::Failed {
-                    link: Some(link), ..
+                    link: Some(link),
+                    reason,
+                    ..
+                } if outgoing && !self.seen_links.contains(&link) => {
+                    return Err(failed(reason));
                 }
-                | BleEvent::LinkClosed { link, .. }
+                BleEvent::LinkClosed { link, .. }
                     if outgoing && !self.seen_links.contains(&link) =>
                 {
                     return Err(closed("BLE link failed before it was ready"));
@@ -227,9 +256,13 @@ impl<'a> Activity<'a> {
                 continue;
             }
             return match event {
-                BleEvent::Stopped { .. } | BleEvent::Failed { link: None, .. } => Err(
-                    io::Error::new(io::ErrorKind::BrokenPipe, "BLE activity stopped"),
-                ),
+                BleEvent::Stopped { .. } => Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "BLE activity stopped",
+                )),
+                BleEvent::Failed {
+                    link: None, reason, ..
+                } => Err(failed(reason)),
                 BleEvent::LinkClosed { link, .. } if Some(link) == self.active_link => {
                     self.active_link = None;
                     Ok(Some(event))
@@ -402,8 +435,10 @@ impl RecordLink<'_, '_> {
             }
             BleEvent::LinkClosed { link, .. } if link == self.link => return Ok(LinkEvent::Closed),
             BleEvent::Failed {
-                link: Some(link), ..
-            } if link == self.link => return Err(closed("BLE link failed during secure exchange")),
+                link: Some(link),
+                reason,
+                ..
+            } if link == self.link => return Err(failed(reason)),
             BleEvent::LinkReady { link, .. } => self.activity.reject_link(link)?,
             _ => {}
         }
@@ -429,6 +464,30 @@ fn timed_out(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, message)
 }
 
+fn failed(reason: BleFailure) -> io::Error {
+    let (kind, message) = match reason {
+        BleFailure::Unsupported => (io::ErrorKind::Unsupported, "BLE operation unsupported"),
+        BleFailure::PermissionDenied => (io::ErrorKind::PermissionDenied, "BLE permission denied"),
+        BleFailure::Unavailable => (
+            io::ErrorKind::NotConnected,
+            "BLE adapter or service unavailable",
+        ),
+        BleFailure::Overflow => (io::ErrorKind::ConnectionAborted, "BLE event queue overflow"),
+        BleFailure::Platform => (
+            io::ErrorKind::ConnectionAborted,
+            "BLE platform operation failed",
+        ),
+    };
+    io::Error::new(kind, message)
+}
+
 fn platform<T>(result: io::Result<T>, message: &'static str) -> io::Result<T> {
-    result.map_err(|error| io::Error::new(error.kind(), message))
+    result.map_err(|error| {
+        let kind = error.kind();
+        let message = match kind {
+            io::ErrorKind::UnexpectedEof => "BLE event stream ended unexpectedly",
+            _ => message,
+        };
+        io::Error::new(kind, message)
+    })
 }

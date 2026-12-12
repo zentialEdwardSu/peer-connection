@@ -55,6 +55,8 @@ internal object NativeBridge {
     progress: Consumer<String>)
   @JvmStatic external fun bleBootstrapCentral(handle: Long, generation: Long, mode: String, mtu: Int, rounds: Int,
     filesDirectory: String, progress: Consumer<String>)
+  @JvmStatic external fun bleBootstrapPeripheral(handle: Long, generation: Long, mode: String, mtu: Int, rounds: Int,
+    filesDirectory: String, progress: Consumer<String>)
   @JvmStatic external fun pollBle(handle: Long, timeout: Long): AndroidBleEvent?
 }
 

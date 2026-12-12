@@ -1,7 +1,14 @@
-//! Read-only Kindle hardware probes and bounded power management for active transfers.
+//! Kindle hardware probes and bounded Bluetooth and power management.
 
 #[cfg(any(target_os = "linux", test))]
 mod ace;
+#[cfg(target_os = "linux")]
+mod ble;
+#[cfg(target_os = "linux")]
+pub use ble::{
+    KindleBleDriver, KindleBleFailure, KindleBleFailureDetails, KindleBleFailureStage,
+    KindleBleTiming,
+};
 #[cfg(target_os = "linux")]
 mod group;
 #[cfg(target_os = "linux")]

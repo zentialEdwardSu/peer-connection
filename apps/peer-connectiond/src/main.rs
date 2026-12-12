@@ -4,6 +4,8 @@
 mod ble_bootstrap;
 #[cfg(windows)]
 mod ble_echo;
+#[cfg(target_os = "linux")]
+mod ble_kindle;
 mod hotspot;
 mod local;
 mod p2p;
@@ -747,6 +749,13 @@ async fn run(options: Options) -> Result<(), &'static str> {
 }
 
 fn main() -> std::process::ExitCode {
+    #[cfg(target_os = "linux")]
+    if env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "ble-kindle-test")
+    {
+        return ble_kindle::command(env::args_os().skip(2));
+    }
     #[cfg(windows)]
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("ble-bootstrap")) {
         return ble_bootstrap::command(env::args_os().skip(2));
@@ -804,6 +813,8 @@ fn main() -> std::process::ExitCode {
         println!("{}", ble_echo::USAGE);
         #[cfg(windows)]
         println!("{}", ble_bootstrap::USAGE);
+        #[cfg(target_os = "linux")]
+        println!("{}", ble_kindle::USAGE);
         #[cfg(target_os = "linux")]
         println!(
             "       peer-connectiond kindle-group OWNER_IPV4 [auto|same|GROUP_MHZ] [--heartbeat]"

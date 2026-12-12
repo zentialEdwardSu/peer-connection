@@ -16,7 +16,7 @@ use jni::{
     sys::{jboolean, jbyte, jbyteArray, jint, jlong, jobject, jobjectArray, jstring},
 };
 use peer_platform::{
-    AttemptScope, BleCandidate, BleDriver, BleEvent, BleFailure, BleGeneration, BleLinkId,
+    AttemptScope, BleCandidate, BleDriver, BleEvent, BleFailure, BleGeneration, BleLinkId, BleRole,
     BleStartState, CandidateId, ConnectionPolicy, WifiRole, WirelessAttempt, WirelessPlan,
 };
 use peer_runtime::bootstrap::diagnostic::{Mode, Mtu};
@@ -1532,53 +1532,121 @@ jni!(
     ) -> (),
     (),
     |env| {
-        let Resource::Ble(ble) = lookup(handle)?.1 else {
-            return Err(invalid("bootstrap central requires a BLE-only handle").into());
-        };
-        let _operation = ble
-            .diagnostic
-            .try_lock()
-            .map_err(|_| message("BLE diagnostic already running"))?;
-        let mode = match string(env, &mode)?.as_str() {
-            "pair" => Mode::Pair,
-            "resume" => Mode::Resume,
-            _ => return Err(invalid("invalid BLE bootstrap mode").into()),
-        };
-        let mtu = match mtu {
-            0 => Mtu::Negotiated,
-            23 => Mtu::Force23,
-            247 => Mtu::Cap247,
-            _ => return Err(invalid("invalid BLE bootstrap MTU mode").into()),
-        };
-        let rounds = u8::try_from(rounds)
-            .ok()
-            .filter(|rounds| (1..=30).contains(rounds))
-            .ok_or_else(|| invalid("BLE bootstrap requires 1 through 30 rounds"))?;
-        let generation = generation
-            .checked_add(i64::from(rounds - 1))
-            .filter(|_| generation > 0)
-            .map(|_| as_u64(generation))
-            .ok_or_else(|| invalid("invalid BLE bootstrap generation"))?;
-        if progress.is_null() {
-            return Err(invalid("missing BLE bootstrap progress callback").into());
-        }
-        let directory = string(env, &files_directory)?;
-        let session = crate::ble_diagnostic::central_bootstrap::Session {
-            first_generation: BleGeneration(generation),
-            mode,
-            mtu,
-            rounds,
-        };
-        with_ble_progress(env, &progress, |report| {
-            session.run(
-                &*ble.platform,
-                Path::new(&directory),
-                &|| ble.closed.load(Ordering::Acquire),
-                report,
-            )
-        })
+        run_ble_bootstrap(
+            env,
+            handle,
+            BleRole::Central,
+            &BootstrapArgs {
+                generation,
+                mode,
+                mtu,
+                rounds,
+                files_directory,
+                progress,
+            },
+        )
     }
 );
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_bleBootstrapPeripheral(
+        handle: jlong,
+        generation: jlong,
+        mode: JString<'_>,
+        mtu: jint,
+        rounds: jint,
+        files_directory: JString<'_>,
+        progress: JObject<'_>,
+    ) -> (),
+    (),
+    |env| {
+        run_ble_bootstrap(
+            env,
+            handle,
+            BleRole::Peripheral,
+            &BootstrapArgs {
+                generation,
+                mode,
+                mtu,
+                rounds,
+                files_directory,
+                progress,
+            },
+        )
+    }
+);
+
+struct BootstrapArgs<'local> {
+    generation: jlong,
+    mode: JString<'local>,
+    mtu: jint,
+    rounds: jint,
+    files_directory: JString<'local>,
+    progress: JObject<'local>,
+}
+
+fn run_ble_bootstrap(
+    env: &mut JNIEnv<'_>,
+    handle: jlong,
+    role: BleRole,
+    args: &BootstrapArgs<'_>,
+) -> JResult<()> {
+    let Resource::Ble(ble) = lookup(handle)?.1 else {
+        let reason = match role {
+            BleRole::Central => "bootstrap central requires a BLE-only handle",
+            BleRole::Peripheral => "bootstrap peripheral requires a BLE-only handle",
+        };
+        return Err(invalid(reason).into());
+    };
+    let _operation = ble
+        .diagnostic
+        .try_lock()
+        .map_err(|_| message("BLE diagnostic already running"))?;
+    let mode = match string(env, &args.mode)?.as_str() {
+        "pair" => Mode::Pair,
+        "resume" => Mode::Resume,
+        _ => return Err(invalid("invalid BLE bootstrap mode").into()),
+    };
+    let mtu = match args.mtu {
+        0 => Mtu::Negotiated,
+        23 => Mtu::Force23,
+        247 => Mtu::Cap247,
+        _ => return Err(invalid("invalid BLE bootstrap MTU mode").into()),
+    };
+    let rounds = u8::try_from(args.rounds)
+        .ok()
+        .filter(|rounds| (1..=30).contains(rounds))
+        .ok_or_else(|| invalid("BLE bootstrap requires 1 through 30 rounds"))?;
+    let generation_span = match role {
+        BleRole::Central => i64::from(rounds - 1),
+        BleRole::Peripheral => 0,
+    };
+    let generation = args
+        .generation
+        .checked_add(generation_span)
+        .filter(|_| args.generation > 0)
+        .map(|_| as_u64(args.generation))
+        .ok_or_else(|| invalid("invalid BLE bootstrap generation"))?;
+    if args.progress.is_null() {
+        return Err(invalid("missing BLE bootstrap progress callback").into());
+    }
+    let directory = string(env, &args.files_directory)?;
+    let session = crate::ble_diagnostic::bootstrap_diagnostic::Session {
+        first_generation: BleGeneration(generation),
+        role,
+        mode,
+        mtu,
+        rounds,
+    };
+    with_ble_progress(env, &args.progress, |report| {
+        session.run(
+            &*ble.platform,
+            Path::new(&directory),
+            &|| ble.closed.load(Ordering::Acquire),
+            report,
+        )
+    })
+}
 
 fn with_ble_progress(
     env: &mut JNIEnv<'_>,

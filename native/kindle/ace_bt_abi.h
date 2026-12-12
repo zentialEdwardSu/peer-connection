@@ -121,6 +121,7 @@ typedef void (*ace_bt_registered_cb_t)(aceBT_status_t);
 typedef void (*ace_bt_connection_cb_t)(
     uint32_t, aceBT_status_t, aceBT_bleConnHandle, aceBT_bdAddr_t *);
 typedef void (*ace_bt_mtu_cb_t)(aceBT_status_t, aceBT_bleConnHandle, int32_t);
+typedef void (*ace_bt_conn_priority_cb_t)(aceBT_status_t, aceBT_bdAddr_t *, int32_t);
 typedef void (*ace_bt_scan_state_cb_t)(
     aceBT_scanInstanceHandle, uint32_t, uint32_t, uint32_t);
 typedef void (*ace_bt_scan_result_cb_t)(aceBT_scanInstanceHandle, const void *);
@@ -149,7 +150,7 @@ typedef struct {
     ace_bt_registered_cb_t ble_registered_cb;
     ace_bt_connection_cb_t connection_state_change_cb;
     ace_bt_mtu_cb_t mtu_updated_cb;
-    ace_bt_unused_cb_t conn_priority_cb;
+    ace_bt_conn_priority_cb_t conn_priority_cb;
 } aceBT_bleCallbacks_t;
 
 typedef struct {
@@ -196,6 +197,9 @@ typedef aceBT_status_t (*ace_bt_gatt_register_fn)(aceBT_sessionHandle session,
 typedef aceBT_status_t (*ace_bt_gatt_deregister_fn)(aceBT_sessionHandle session);
 typedef aceBT_status_t (*ace_bt_connect_fn)(aceBT_sessionHandle session, aceBT_bdAddr_t *addr,
     uint32_t conn_param, uint32_t role, bool auto_connect, uint32_t priority);
+/* aceBt_bleSetConnParam, unlike aceBT_bleRequestConnectionPriority, takes a BD_ADDR pointer. */
+typedef aceBT_status_t (*ace_bt_set_conn_param_fn)(aceBT_sessionHandle session,
+    aceBT_bdAddr_t *addr, uint32_t param);
 typedef aceBT_status_t (*ace_bt_disconnect_fn)(aceBT_bleConnHandle conn);
 typedef aceBT_status_t (*ace_bt_request_mtu_fn)(aceBT_bleConnHandle conn, int32_t mtu);
 typedef aceBT_status_t (*ace_bt_get_mtu_fn)(aceBT_sessionHandle session,

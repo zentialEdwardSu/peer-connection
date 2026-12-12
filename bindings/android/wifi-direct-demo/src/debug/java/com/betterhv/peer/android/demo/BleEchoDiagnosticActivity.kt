@@ -24,7 +24,11 @@ import kotlinx.coroutines.launch
 
 /** Debug-only BLE interoperability diagnostics. */
 class BleEchoDiagnosticActivity : Activity() {
-  private data class BootstrapOptions(val mode: AndroidBleBootstrapDiagnostic.Mode, val cap247: Boolean)
+  private data class BootstrapOptions(
+    val mode: AndroidBleBootstrapDiagnostic.Mode,
+    val role: AndroidBleRole,
+    val cap247: Boolean,
+  )
 
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
   private var job: Job? = null
@@ -49,7 +53,11 @@ class BleEchoDiagnosticActivity : Activity() {
       val protocol = extra("protocol", "echo")
       require(protocol == "echo" || protocol == "bootstrap") { "protocol must be echo or bootstrap" }
       if (protocol == "bootstrap") {
-        require(extra("role", "central") == "central") { "BLE bootstrap requires the central role" }
+        val role = when (extra("role", "central")) {
+          "central" -> AndroidBleRole.CENTRAL
+          "peripheral" -> AndroidBleRole.PERIPHERAL
+          else -> throw IllegalArgumentException("role must be central or peripheral")
+        }
         val mode = when (extra("bootstrap_mode", "")) {
           "pair" -> AndroidBleBootstrapDiagnostic.Mode.PAIR
           "resume" -> AndroidBleBootstrapDiagnostic.Mode.RESUME
@@ -61,7 +69,7 @@ class BleEchoDiagnosticActivity : Activity() {
         val cap247 = extra("force_mtu_247", false)
         require(!force23 || !cap247) { "Select one BLE bootstrap MTU cap" }
         autoStart = extra("auto_start", false)
-        bootstrap = BootstrapOptions(mode, cap247)
+        bootstrap = BootstrapOptions(mode, role, cap247)
       } else {
         rounds = intent.getIntExtra("rounds", 30).coerceIn(1, 30)
         force23 = intent.getBooleanExtra("force_mtu_23", false)
@@ -84,7 +92,7 @@ class BleEchoDiagnosticActivity : Activity() {
       isChecked = bootstrap?.cap247 == true || (savedInstanceState?.getBoolean("force_mtu_23") ?: force23)
     }
     start = Button(this).apply {
-      text = bootstrap?.let { "Run $rounds BLE bootstrap ${it.mode.name.lowercase()} rounds" }
+      text = bootstrap?.let { "Run $rounds BLE bootstrap ${it.mode.name.lowercase()} rounds as ${it.role.name.lowercase()}" }
         ?: "Run $rounds BLE echo rounds"
       setOnClickListener { requestOrRun() }
     }
@@ -125,7 +133,7 @@ class BleEchoDiagnosticActivity : Activity() {
 
   private fun requestOrRun() {
     if (destroyed || job?.isCompleted == false || pendingRole != null) return
-    val role = if (peripheral.isChecked) AndroidBleRole.PERIPHERAL else AndroidBleRole.CENTRAL
+    val role = bootstrap?.role ?: if (peripheral.isChecked) AndroidBleRole.PERIPHERAL else AndroidBleRole.CENTRAL
     val permissions = runtimePermissions(role).filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
     if (permissions.isNotEmpty()) {
       pendingRole = role
@@ -214,7 +222,7 @@ class BleEchoDiagnosticActivity : Activity() {
     var passed = 0
     var summary = false
     try {
-      val client = AndroidBleBootstrapDiagnostic.open(this)
+      val client = AndroidBleBootstrapDiagnostic.open(this, options.role)
       diagnostic = client
       client.run(options.mode, mtu, rounds) { result ->
         if (result.startsWith("round=")) {

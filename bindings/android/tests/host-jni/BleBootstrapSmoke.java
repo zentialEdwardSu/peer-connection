@@ -8,7 +8,7 @@ import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 
-/** Runs the bootstrap JNI entry point against a desktop stand-in for the Android central. */
+/** Runs the bootstrap JNI entry points against desktop stand-ins for the Android radio. */
 final class BleBootstrapSmoke {
     private static final int MTU = 517;
     private static final int PAIR_HELLO_A = 0x10;
@@ -37,6 +37,73 @@ final class BleBootstrapSmoke {
                         () -> waiting.starts == 1, () -> waiting.closed))
                 .get(5_000, TimeUnit.MILLISECONDS);
         check(waiting.connects == 0 && waiting.writes == 0, "Cancellation stopped the scan");
+
+        verifyPeripheral(files, secret, io);
+    }
+
+    private static void verifyPeripheral(Path files, Path secret, ExecutorService io) throws Exception {
+        Files.writeString(secret, "private-malformed-peripheral-credential\n");
+        PeripheralRadio invalid = new PeripheralRadio(false);
+        List<String> lines = new ArrayList<>();
+        long invalidHandle = NativeBridge.openBle(invalid);
+        try {
+            Exception failure = expectFailure(() -> NativeBridge.bleBootstrapPeripheral(invalidHandle, 1, "resume",
+                    247, 2, files.toString(), lines::add));
+            check(failure.getMessage().equals("missing or invalid filesDir/b4_secret.txt"),
+                    "Peripheral setup error must be redacted");
+            check(invalid.starts == 0 && lines.size() == 2 && lines.get(1).startsWith("summary completed=0 "),
+                    "Invalid credentials must precede advertising and produce one summary");
+            check(lines.stream().noneMatch(line -> line.contains("private-malformed-peripheral-credential")),
+                    "Malformed peripheral credentials must remain private");
+        } finally {
+            NativeBridge.close(invalidHandle);
+        }
+
+        Files.writeString(secret, PAIR_CODE + "\n");
+        PeripheralRadio terminal = new PeripheralRadio(true);
+        lines.clear();
+        long terminalHandle = NativeBridge.openBle(terminal);
+        try {
+            expectFailure(() -> NativeBridge.bleBootstrapPeripheral(terminalHandle, 2, "pair", 23, 2,
+                    files.toString(), lines::add));
+            check(terminal.starts == 1 && terminal.disconnects == 1 && terminal.stops == 1,
+                    "Malformed peer record must disconnect and stop advertising");
+            check(lines.size() == 3 && lines.get(0).startsWith("advertising=Ready mode=pair rounds=2 ")
+                    && lines.get(1).startsWith("round=1 mode=pair result=fail negotiated_mtu=517 software_mtu=23 ")
+                    && lines.get(2).equals("summary completed=1 passed=0 requested=2"),
+                    "Expected advertising, failed round, and one stop summary in order");
+        } finally {
+            NativeBridge.close(terminalHandle);
+        }
+
+        Files.writeString(secret, RESUME_KEY + "\n");
+        PeripheralRadio rejectedProgress = new PeripheralRadio(false);
+        long rejectedHandle = NativeBridge.openBle(rejectedProgress);
+        IllegalStateException marker = new IllegalStateException("Synthetic progress failure");
+        lines.clear();
+        try {
+            io.submit(() -> {
+                try {
+                    NativeBridge.bleBootstrapPeripheral(rejectedHandle, 3, "resume", 247, 2, files.toString(), line -> {
+                        lines.add(line);
+                        throw marker;
+                    });
+                    throw new AssertionError("Expected the callback exception");
+                } catch (IllegalStateException thrown) {
+                    check(thrown == marker, "JNI must restore the original callback exception");
+                    check(rejectedProgress.starts == 1 && rejectedProgress.stops == 1 && lines.size() == 1,
+                            "Failing readiness callback must promptly stop advertising without a second callback");
+                }
+            }).get(5_000, TimeUnit.MILLISECONDS);
+        } finally {
+            NativeBridge.close(rejectedHandle);
+        }
+
+        PeripheralRadio cancelled = new PeripheralRadio(false);
+        io.submit(() -> AndroidBleBootstrapHostSmoke.verifyPeripheralCancellation(cancelled, files.toFile(),
+                        () -> cancelled.closed))
+                .get(5_000, TimeUnit.MILLISECONDS);
+        check(cancelled.disconnects == 0, "Cancelled peripheral did not open a link");
     }
 
     private static void verifyInvalid(Path files, String expected, String mode, int mtu, int rounds,
@@ -161,6 +228,62 @@ final class BleBootstrapSmoke {
         private void event(int kind, long id, int number, int flag) {
             check(NativeBridge.bleEvent(handle, generation, kind, id, null, null, number, flag),
                     "Bootstrap mock event accepted");
+        }
+    }
+
+    /** Provides a subscribed central and a deliberately malformed inbound frame when requested. */
+    public static final class PeripheralRadio implements AutoCloseable {
+        private final boolean linkReady;
+        private long handle;
+        private long generation;
+        private int starts;
+        private int disconnects;
+        private int stops;
+        private volatile boolean closed;
+
+        PeripheralRadio(boolean linkReady) {
+            this.linkReady = linkReady;
+        }
+
+        public void bleStart(long handle, long generation, int role, byte[] hint) {
+            check(role == 1 && hint == null, "Bootstrap peripheral advertises without credential data");
+            this.handle = handle;
+            this.generation = generation;
+            starts++;
+            event(0, 0, null, 0);
+            if (linkReady) {
+                event(2, 1, null, MTU);
+                event(4, 1, new byte[] {0}, 0);
+            }
+        }
+
+        public void bleConnect(long generation, long candidate) {
+            throw new AssertionError("Bootstrap peripheral must not connect as a central");
+        }
+
+        public void bleWrite(long generation, long link, byte[] value) {
+            throw new AssertionError("Malformed frame must not receive a bootstrap response");
+        }
+
+        public void bleDisconnect(long generation, long link) {
+            check(generation == this.generation && link == 1, "Bootstrap disconnects the failed link");
+            disconnects++;
+            event(5, link, null, 0);
+        }
+
+        public void bleStop(long generation) {
+            check(generation == this.generation, "Bootstrap stops the advertising generation");
+            stops++;
+        }
+
+        @Override
+        public void close() {
+            closed = true;
+        }
+
+        private void event(int kind, long id, byte[] data, int number) {
+            check(NativeBridge.bleEvent(handle, generation, kind, id, data, null, number, 0),
+                    "Peripheral mock event accepted");
         }
     }
 

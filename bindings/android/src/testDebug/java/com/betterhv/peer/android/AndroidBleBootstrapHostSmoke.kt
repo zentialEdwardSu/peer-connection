@@ -32,4 +32,23 @@ object AndroidBleBootstrapHostSmoke {
       }
     }
   }
+
+  @JvmStatic
+  fun verifyPeripheralCancellation(platform: AutoCloseable, filesDirectory: File, isClosed: BooleanSupplier) {
+    AndroidBleBootstrapDiagnostic.openPlatform(platform, filesDirectory, AndroidBleRole.PERIPHERAL).use { diagnostic ->
+      runBlocking {
+        withTimeout(5_000L) {
+          val lines = mutableListOf<String>()
+          val session = launch {
+            diagnostic.run(AndroidBleBootstrapDiagnostic.Mode.RESUME, AndroidBleBootstrapDiagnostic.Mtu.CAP_247, 2,
+              lines::add)
+          }
+          while (lines.isEmpty()) delay(10)
+          check(lines.single().startsWith("advertising=Ready mode=resume rounds=2 "))
+          session.cancelAndJoin()
+          check(isClosed.asBoolean) { "Bootstrap peripheral cancellation must close the native handle" }
+        }
+      }
+    }
+  }
 }

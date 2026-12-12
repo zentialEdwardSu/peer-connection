@@ -20,6 +20,7 @@ struct ace_api {
     ace_bt_gatt_deregister_fn gatt_deregister;
     ace_bt_connect_fn connect;
     ace_bt_disconnect_fn disconnect;
+    ace_bt_set_conn_param_fn set_conn_param;
     ace_bt_request_mtu_fn request_mtu;
     ace_bt_get_mtu_fn get_mtu;
     ace_bt_discover_uuid_fn discover;
@@ -35,6 +36,8 @@ struct ace_runtime {
     const struct ace_api *api;
     aceBT_sessionHandle session;
     const char *error;
+    bool (*stop_check)(void *);
+    void *stop_context;
 };
 
 struct ace_call {
@@ -55,12 +58,17 @@ struct ace_registration {
     struct ace_call dereg;
 };
 
+struct ace_scan_result;
+
 struct ace_scan_options {
     const uint8_t *target_uuid; /* Optional RFC 4122 bytes. */
     const aceBT_bdAddr_t *target_address;
     unsigned int duration_ms;
     bool stop_on_match;
     bool require_match;
+    bool only_matches;
+    bool (*on_progress)(const struct ace_scan_result *, void *);
+    void *progress_context;
 };
 
 enum { ACE_SCAN_CANDIDATE_CAP = 64 };

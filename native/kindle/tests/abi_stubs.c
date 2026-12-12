@@ -169,6 +169,18 @@ aceBT_status_t abi_probe_connect(
     return status;
 }
 
+extern aceBT_status_t abi_mock_set_conn_param(aceBT_sessionHandle session,
+                                              aceBT_bdAddr_t *addr, uint32_t param);
+CHECK_TYPE(set_conn_param, set_conn_param);
+
+aceBT_status_t abi_probe_set_conn_param(aceBT_sessionHandle session,
+                                       aceBT_bdAddr_t *addr, uint32_t param)
+{
+    aceBT_status_t status = abi_mock_set_conn_param(session, addr, param);
+    completed_probe = 39;
+    return status;
+}
+
 extern aceBT_status_t abi_mock_disconnect(aceBT_bleConnHandle conn);
 CHECK_TYPE(disconnect, disconnect);
 
@@ -331,6 +343,16 @@ void abi_probe_mtu_updated(
 {
     callbacks->mtu_updated_cb(status, conn, mtu);
     completed_probe = 25;
+}
+
+void abi_probe_conn_priority(
+    const aceBT_bleCallbacks_t *callbacks,
+    aceBT_status_t status,
+    aceBT_bdAddr_t *addr,
+    int32_t priority)
+{
+    callbacks->conn_priority_cb(status, addr, priority);
+    completed_probe = 40;
 }
 
 void abi_probe_beacon_registered(

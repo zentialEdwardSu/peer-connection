@@ -12,7 +12,7 @@ The A3–A6 modes use the same library validation and LE-only session. They requ
 | `scan` (A4–A5) | `--duration-ms N` defaults to 5,000 and accepts 100–30,000. `--target-uuid UUID` takes a dashed UUID, and is required with `--stop-on-match`. The stock scan call takes mode 2. The helper waits for state 2 before timed collection, then requests stop and waits for state 4. Each state has a 5,000 ms confirmation interval. A target-free scan window sets `matched_target` to false when the scan and cleanup otherwise succeed. |
 | `gatt-echo` (A6) | `--rounds N` defaults to 1 and accepts 1–30. `--scan-timeout-ms N` defaults to 10,000 and accepts 1–30,000. `--round-timeout-ms N` defaults to 15,000 and accepts 1–120,000. `--round-delay-ms N` defaults to 1,500 and accepts 0–5,000. The interruptible delay runs after a successful round when another round is planned and is outside the round deadlines. Each round scans for the bootstrap service and confirms scan stop before connecting. Use `--target-bdaddr XX:XX:XX:XX:XX:XX` to restrict the match or to provide the required address for `--skip-scan`. The first failure ends the planned rounds. |
 
-All modes accept `--lib PATH`. Active modes emit one JSON record on stdout and direct library output to stderr. Scan JSON includes callback, malformed-record, duplicate, ignored-handle, and overflow counts. It holds up to 64 candidates deduplicated by address and address type, retaining matches in preference to nonmatches. A target UUID restricts the reported candidates. UUID lists and 16-, 32-, and 128-bit Service Data contribute UUIDs. The candidate reports the last RSSI observed, its first sighting relative to scan start, and the selected Service Data bytes with the UUID prefix removed. Callbacks copy records into fixed-capacity storage for the main thread to parse. Queue overflow fails the run. Scan state callbacks have separate storage so advertising traffic cannot use those slots.
+Diagnostic modes accept `--lib PATH`. Active diagnostics emit one JSON record on stdout and direct library output to stderr. Scan JSON includes callback, malformed-record, duplicate, ignored-handle, and overflow counts. It holds up to 64 candidates deduplicated by address and address type, retaining matches in preference to nonmatches. A target UUID restricts the reported candidates. UUID lists and 16-, 32-, and 128-bit Service Data contribute UUIDs. The candidate reports the last RSSI observed, its first sighting relative to scan start, and the selected Service Data bytes with the UUID prefix removed. Callbacks copy records into fixed-capacity storage for the main thread to parse. Queue overflow fails the run. Scan state callbacks have separate storage so advertising traffic cannot use those slots.
 
 GATT echo uses the record format from the [BLE bootstrap diagnostic](../../docs/ble-m11.md). The helper connects, discovers the Control characteristic, configures the MTU, and subscribes. The database callback copies the relevant fields and descriptor data while they are valid. The main thread invokes the stock clone function with its owned data, then uses the cloned Control characteristic for subscription and writes. It sends a fresh 196-byte random challenge, verifies the returned bytes, and acknowledges the echo. Before disconnecting, it makes a best-effort attempt to unsubscribe and waits up to 1,000 ms for the unsubscribe callback when the request is accepted. Round JSON reports elapsed times, fragment counts, MTU, and cleanup results. The top-level `round_delay_ms` field records the configured delay.
 
@@ -20,7 +20,51 @@ Each round allows up to three connection attempts. The helper retries only when 
 
 Round JSON reports the number of connect calls in `connect_attempts` and the number beyond the first in `connect_retry_count`. The raw `connect_callback_status` and `connect_callback_state` refer to the last attempt and are null when no callback result is recorded for it. The raw `first_connect_error_status` and `first_connect_error_state` record the first failed connection callback and are null if there was none. ACE supplies no connection-attempt identifier.
 
+`--conn-param fast|balanced|off` selects the connection priority request after connect in `gatt-echo`. Both `gatt-echo` and `ipc` default to `balanced` (priority 1). The best-effort callback wait ends 20 ms after the request starts, or at the round deadline if earlier. The round reports synchronous and callback status and proceeds with discovery if possible. `cold_start_ms` covers scan through completed subscription, including connect, priority, discovery, and MTU setup. `--skip-discover` probes the existing database cache for the Control characteristic and stops before MTU configuration, subscription, or echo. Use it in place of `--discover uuid|all`. Both `gatt-echo` and `ipc` verify that `aceBt_bleSetConnParam` is a function defined in the pinned library. The load-check contract covers the original 21 symbols.
+
 `--mtu 23` caps the helper's values at 20 bytes in software. `--mtu negotiated` is the default and uses the negotiated ATT MTU with a request of 247 by default. `--request-mtu N` accepts 23–517. The helper waits up to 5,000 ms for an accepted MTU request, capped by the round deadline. If the callback fails to arrive in that interval, the round fails. A completed request with an error still allows MTU fallback. `--write-type resp` is the default and `--write-type no-resp` uses writes without response. Configure the Windows responder to use the same MTU mode.
+
+## Parent socket IPC
+
+The parent creates an anonymous `AF_UNIX` socketpair and passes one connected endpoint to `--mode ipc --ipc-fd FD`. FD 0 is supported. Production IPC uses the stock pinned ACE library. The socket carries raw ATT values, leaving the bootstrap protocol and its state to the parent. Library and helper diagnostics go to stderr.
+
+Each frame has a 26-byte header followed by its body. Encode all integers in big-endian order. A `SOCK_SEQPACKET` packet contains exactly one frame. On `SOCK_STREAM`, prefix each frame with a `u32` byte count covering its header and body.
+
+| Field | Type | Rule |
+| --- | --- | --- |
+| Version | `u8` | `1` |
+| Type | `u8` | Command or event from the tables below |
+| Flags | `u16` | `0` |
+| Request | `u32` | Strictly increasing and nonzero for commands. Events repeat the corresponding request or use zero for unsolicited events. |
+| Generation | `u64` | Nonzero and fixed by StartScan for the life of the helper |
+| Object | `u64` | Session-scoped candidate ID, link ID, or zero |
+| Body length | `u16` | At most 1,024 bytes and equal to the bytes following the header |
+
+| Command | Type | Object | Body |
+| --- | --- | --- | --- |
+| StartScan | `0x01` | Zero | Empty |
+| Connect | `0x02` | Candidate ID | Empty |
+| Send | `0x03` | Link ID | 1 to 512 raw ATT bytes, within MTU minus 3 |
+| Disconnect | `0x04` | Link ID | Empty |
+| Stop | `0x05` | Zero | Empty |
+
+| Event | Type | Request | Object | Body |
+| --- | --- | --- | --- | --- |
+| Started | `0x81` | StartScan | Zero | Empty |
+| CandidateFound | `0x82` | StartScan | Candidate ID | `i16` RSSI, followed by the bootstrap Service Data bytes when present |
+| LinkReady | `0x83` | Connect | Link ID | `u16` ATT MTU, optionally followed by six `u32` elapsed times in ms for scan, connect, priority, discovery, MTU, and subscription |
+| MtuChanged | `0x84` | Zero | Link ID | `u16` ATT MTU |
+| RecordReceived | `0x85` | Zero | Link ID | Raw ATT notification value |
+| LinkClosed | `0x86` | Disconnect or zero | Link ID | Empty |
+| Stopped | `0x87` | Stop | Zero | Empty |
+| Failed | `0x88` | Failed command or zero | Zero | `u8` reason, optionally followed by a ten-byte failure detail |
+| Sent | `0x89` | Send | Link ID | Empty |
+
+Failed reasons are `1` unsupported, `2` permission, `3` unavailable, `4` overflow, and `5` platform failure. The optional detail is a `u8` phase, a raw ACE `i32` status, a raw ACE `u32` connection state, and a `u8` count of connect calls. The phase values are `1` synchronous connect, `2` connect callback, `3` connect callback timeout, `4` post-connect setup, and `5` session or transport. Status `-2147483648` and state `4294967295` indicate an unavailable value. The count can be zero for a failure before the first connect call.
+
+StartScan opens the session and announces scan readiness after the ACE start callback. Only advertisements matching the bootstrap service UUID produce candidates. Candidate IDs are opaque, and the helper keeps addresses local. The scan runs for up to 30 seconds and confirms scan stop before connecting. Each helper accepts one link. Connect uses the GATT echo retry policy and reports terminal failures with the Connect request ID. LinkReady follows the balanced priority request, UUID discovery, MTU setup, and subscription. The helper requests MTU 247. A Send waits for the ACE write callback before Sent. Notifications received during the write are retained and can arrive before Sent. The parent waits for the response before issuing another command, with Stop allowed during outstanding work.
+
+The raw callback queue holds up to 64 events and 8 KiB of data. Scan callback storage, candidate storage, and IPC frames also have fixed limits. Socket output is nonblocking. Overflow, malformed input, parent EOF, and SIGINT or SIGTERM end operations and trigger cleanup. Stop allows the parent to shut down its write side immediately after the command. The helper attempts unsubscribe and disconnect when applicable, stops scanning if needed, deregisters clients, and closes the session before Stopped. A cleanup failure is reported as Failed when the socket is still writable.
 
 ## Offline build and verification
 
@@ -34,7 +78,7 @@ sh native/kindle/build-helper.sh >target/ble-m2ax/arm-build.log 2>&1
 cargo test --offline --workspace --locked >target/ble-m2ax/cargo-test.log 2>&1
 ```
 
-The default output directory is `target/ble-m2ax`. The build targets ARMv7 Cortex-A7 with the GNU hard-float ABI and a glibc 2.35 ceiling. It compiles `beacon.o` and the Thumb-2 call-site probes in `abi_stubs.o` as separate objects. The release executable links the loader, ACE runtime, advertisement parser, GATT echo, framing, and SHA-256 implementation from this directory.
+The default output directory is `target/ble-m2ax`. The build targets ARMv7 Cortex-A7 with the GNU hard-float ABI and a glibc 2.35 ceiling. It compiles `beacon.o` and the Thumb-2 call-site probes in `abi_stubs.o` as separate objects. The release executable links the loader, ACE runtime, advertisement parser, GATT echo, socket IPC, framing, and SHA-256 implementation from this directory.
 
 On Windows, use the LLVM tools from Android NDK r30 to inspect the build output. Set `$llvm` to the NDK's LLVM bin directory.
 

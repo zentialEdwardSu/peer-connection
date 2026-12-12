@@ -12,7 +12,7 @@ mkdir -p -- "$output_dir"
     -std=c11 -Wall -Wextra -Werror -O2 -g0 -Wl,--strip-debug,-z,relro,-z,now \
     "$source_dir/helper.c" "$source_dir/sha256.c" "$source_dir/beacon.c" \
     "$source_dir/ace_runtime.c" "$source_dir/ace_modes.c" \
-    "$source_dir/framing.c" "$source_dir/gatt.c" -ldl \
+    "$source_dir/framing.c" "$source_dir/gatt.c" "$source_dir/ipc.c" -ldl \
     -o "$output_dir/peer-kindle-ble-helper"
 "$zig" cc -target thumb-linux-gnueabihf.2.35 -mcpu=cortex_a7 \
     -std=c11 -Wall -Wextra -Werror -O2 \

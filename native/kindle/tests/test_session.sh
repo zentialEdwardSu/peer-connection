@@ -17,7 +17,7 @@ build_helper() {
     shift
     "$cc" "${flags[@]}" "$@" "$source_dir/helper.c" "$source_dir/sha256.c" \
         "$source_dir/beacon.c" "$source_dir/ace_runtime.c" "$source_dir/ace_modes.c" \
-        "$source_dir/framing.c" "$source_dir/gatt.c" \
+        "$source_dir/framing.c" "$source_dir/gatt.c" "$source_dir/ipc.c" \
         -ldl -o "$output"
 }
 

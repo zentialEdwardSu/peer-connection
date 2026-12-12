@@ -64,7 +64,16 @@ static bool scenario(const char *name)
 
 static bool mode(const char *name)
 {
+#ifdef MOCK_ACE_IPC_B4
+    if (!getenv("MOCK_ACE_TEST_MODE"))
+        return strcmp(name, "ipc") == 0;
+#endif
     return env_is("MOCK_ACE_TEST_MODE", name);
+}
+
+static bool gatt_mode(void)
+{
+    return mode("gatt-echo") || mode("ipc");
 }
 
 static bool inline_db(void)
@@ -134,7 +143,7 @@ aceBT_status_t aceBT_openSession(uint32_t type, aceBT_sessionCallbacks_t *callba
     CHECK(!opened && type == ACE_BT_SESSION_LE_ONLY && callbacks != NULL &&
           callbacks->size == sizeof *callbacks && callbacks->session_state_cb &&
           out != NULL && *out == NULL);
-    CHECK(mode("ble-register-check") || mode("scan") || mode("gatt-echo"));
+    CHECK(mode("ble-register-check") || mode("scan") || gatt_mode());
     control = pthread_self();
     opened = true;
     session_callbacks = callbacks;
@@ -181,9 +190,10 @@ aceBT_status_t aceBT_bleRegister(aceBT_sessionHandle session, aceBT_bleCallbacks
     CHECK(!ble_owned && callbacks && callbacks->size == sizeof *callbacks &&
           callbacks->common_cbs_size == 16 && callbacks->ble_registered_cb &&
           callbacks->adapter_state_cb == NULL && callbacks->bond_state_cb == NULL &&
-          callbacks->reserved == NULL && callbacks->conn_priority_cb == NULL);
-    CHECK((callbacks->connection_state_change_cb != NULL) == mode("gatt-echo"));
-    CHECK((callbacks->mtu_updated_cb != NULL) == mode("gatt-echo"));
+          callbacks->reserved == NULL);
+    CHECK((callbacks->connection_state_change_cb != NULL) == gatt_mode());
+    CHECK((callbacks->mtu_updated_cb != NULL) == gatt_mode());
+    CHECK((callbacks->conn_priority_cb != NULL) == gatt_mode());
     ble_callbacks = callbacks;
     mock_ace_mark("ble-register\n");
     if (scenario("hang")) {
@@ -319,14 +329,16 @@ aceBT_status_t aceBT_bleRegisterGattClient(aceBT_sessionHandle session,
                                           aceBT_bleGattClientCallbacks_t *callbacks)
 {
     check_session(session);
-    CHECK(mode("gatt-echo") && ble_owned && !gatt_owned &&
+    CHECK(gatt_mode() && ble_owned && !gatt_owned &&
           callbacks != NULL && callbacks->size == sizeof *callbacks &&
           callbacks->service_discovered && callbacks->write_char &&
           callbacks->notify_char && callbacks->write_desc && callbacks->get_gatt_db &&
           !callbacks->read_char && !callbacks->read_desc && !callbacks->execute_write);
+    mock_ace_mark("gatt-register\n");
+    if (scenario("gatt-register-fail"))
+        return -11;
     gatt_callbacks = callbacks;
     gatt_owned = true;
-    mock_ace_mark("gatt-register\n");
     if (callbacks->registered)
         callbacks->registered(0);
     return 0;
@@ -387,6 +399,13 @@ aceBT_status_t aceBt_bleConnect(aceBT_sessionHandle session, aceBT_bdAddr_t *tar
     }
     if (scenario("connect-missing"))
         return 0;
+    if (scenario("connect-status10-exhausted") ||
+        (scenario("connect-status10-transient") && connect_calls == 1)) {
+        ble_callbacks->connection_state_change_cb(ACE_BT_CONNECTION_DISCONNECTED, 10,
+                                                  NULL, target);
+        mock_ace_mark("connect-failure\n");
+        return 0;
+    }
     if (scenario("connect-null-handle")) {
         ble_callbacks->connection_state_change_cb(ACE_BT_CONNECTION_CONNECTED, 0, NULL, target);
         return 0;
@@ -459,10 +478,39 @@ aceBT_status_t aceBT_bleDisconnect(aceBT_bleConnHandle conn)
     return 0;
 }
 
+#if defined(MOCK_ACE_CONN_PARAM_DATA)
+int aceBt_bleSetConnParam = 1;
+#elif !defined(MOCK_ACE_NO_CONN_PARAM)
+aceBT_status_t aceBt_bleSetConnParam(aceBT_sessionHandle session, aceBT_bdAddr_t *target,
+                                    uint32_t param)
+{
+    check_session(session);
+    CHECK(gatt_owned && link_owned && !cloned && !subscribed && !mtu_configured &&
+          target && memcmp(target, &address, sizeof address) == 0);
+    CHECK(param == (scenario("conn-param-fast") || scenario("conn-param-sync-fail") ? 0u : 1u));
+    const char *test = getenv("MOCK_ACE_SCENARIO");
+    if (mode("ipc") || (test && strncmp(test, "conn-param-", strlen("conn-param-")) == 0))
+        mock_ace_mark("conn-param\n");
+    if (scenario("conn-param-sync-fail"))
+        return -11;
+    if (scenario("conn-param-cancel"))
+        sleep_ms(60);
+    if (scenario("conn-param-missing") || scenario("conn-param-cancel"))
+        return 0;
+    if (scenario("conn-param-late-return"))
+        sleep_ms(45);
+    aceBT_bdAddr_t wrong_peer = {{0}};
+    ble_callbacks->conn_priority_cb(-6, &wrong_peer, (int32_t)param);
+    ble_callbacks->conn_priority_cb(scenario("conn-param-callback-fail") ? -4 : 0,
+                                    target, (int32_t)param);
+    return 0;
+}
+#endif
+
 static int32_t mock_mtu(void)
 {
     const char *value = getenv("MOCK_ACE_MTU");
-    return value ? (int32_t)strtol(value, NULL, 10) : 23;
+    return value ? (int32_t)strtol(value, NULL, 10) : (mode("ipc") ? 247 : 23);
 }
 
 static void *send_delayed_mtu(void *unused)
@@ -477,7 +525,8 @@ static void *send_delayed_mtu(void *unused)
 aceBT_status_t aceBT_bleRequestMtu(aceBT_bleConnHandle conn, int32_t mtu)
 {
     check_conn(conn);
-    CHECK(cloned != NULL && !subscribed && !mtu_configured && mtu == mock_mtu());
+    CHECK(cloned != NULL && !subscribed && !mtu_configured &&
+          mtu == (mode("ipc") ? 247 : mock_mtu()));
     mock_ace_mark("request-mtu\n");
     if (scenario("mtu-fallback"))
         return -4;
@@ -494,7 +543,7 @@ aceBT_status_t aceBT_bleRequestMtu(aceBT_bleConnHandle conn, int32_t mtu)
         ble_callbacks->mtu_updated_cb(-4, conn, 23);
         return 0;
     }
-    ble_callbacks->mtu_updated_cb(0, conn, mtu);
+    ble_callbacks->mtu_updated_cb(0, conn, mock_mtu());
     mtu_configured = true;
     return 0;
 }
@@ -830,6 +879,12 @@ aceBT_status_t aceBT_bleSetNotification(aceBT_sessionHandle session, aceBT_bleCo
             worker_started = true;
             return 0;
         }
+    } else if (scenario("ipc-subscribe-link-lost")) {
+        link_owned = false;
+        mock_ace_mark("link-lost\n");
+        ble_callbacks->connection_state_change_cb(ACE_BT_CONNECTION_DISCONNECTED, 0,
+                                                  conn, &address);
+        return 0;
     } else if (scenario("cccd-fail")) {
         gatt_callbacks->write_desc(conn, completion, -4);
         return 0;
@@ -893,6 +948,50 @@ static void echo_challenge(aceBT_bleConnHandle conn, unsigned count, unsigned st
     CHECK(munmap(wire, page_size) == 0);
 }
 
+static aceBT_status_t write_ipc(aceBT_bleConnHandle conn,
+                               aceBT_bleGattCharacteristicsValue_t *value, uint32_t request)
+{
+    CHECK(value->blob_size > 0 && value->blob_size <= 512 && request == ACE_BT_WRITE_RESPONSE);
+    mock_ace_mark("ipc-write\n");
+    if (scenario("ipc-write-timeout"))
+        return 0;
+    if (scenario("ipc-link-lost")) {
+        link_owned = false;
+        subscribed = false;
+        mock_ace_mark("link-lost\n");
+        ble_callbacks->connection_state_change_cb(ACE_BT_CONNECTION_DISCONNECTED, 0, conn, &address);
+        return 0;
+    }
+    if (scenario("ipc-mtu-change"))
+        ble_callbacks->mtu_updated_cb(0, conn, 64);
+
+    aceBT_bleGattCharacteristicsValue_t notification = *value;
+    unsigned int iterations = 1;
+    uint8_t bytes[512];
+    memcpy(bytes, value->blob_data, value->blob_size);
+    notification.blob_data = bytes;
+    if (scenario("ipc-notify-overflow"))
+        iterations = 65;
+    if (scenario("ipc-byte-overflow")) {
+        notification.blob_size = 244;
+        memset(bytes, 0xab, notification.blob_size);
+        iterations = 34;
+    }
+#ifdef MOCK_ACE_IPC_B4
+    CHECK(value->blob_size >= FRAME_HEADER && bytes[0] == 0x10 &&
+          (bytes[1] == 1 || bytes[1] == 3));
+    if (bytes[1] == 1)
+        bytes[1] = 2;
+    else
+        iterations = 0;
+#endif
+    for (unsigned int i = 0; i < iterations; ++i)
+        gatt_callbacks->notify_char(conn, notification);
+    memset(bytes, 0, sizeof bytes);
+    gatt_callbacks->write_char(conn, *value, 0);
+    return 0;
+}
+
 aceBT_status_t aceBT_bleWriteCharacteristics(aceBT_sessionHandle session, aceBT_bleConnHandle conn,
                                              aceBT_bleGattCharacteristicsValue_t *value,
                                              uint32_t request)
@@ -901,7 +1000,10 @@ aceBT_status_t aceBT_bleWriteCharacteristics(aceBT_sessionHandle session, aceBT_
     check_conn(conn);
     CHECK(subscribed && cloned != NULL && value != NULL &&
           memcmp(&value->uuid, &control_uuid, sizeof value->uuid) == 0 &&
-          value->blob_data != NULL && value->blob_size >= FRAME_HEADER + 2 &&
+          value->blob_data != NULL);
+    if (mode("ipc"))
+        return write_ipc(conn, value, request);
+    CHECK(value->blob_size >= FRAME_HEADER + 2 &&
           request == (env_is("MOCK_ACE_WRITE", "no-resp") ?
                       ACE_BT_WRITE_NO_RESPONSE : ACE_BT_WRITE_RESPONSE));
     if (!inline_db()) {

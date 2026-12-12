@@ -100,10 +100,18 @@ $discoverAllCall = ($discoverAll -split '\bbl\s', 2)[0]
 if ($discoverAllCall -match '\br[01]\b' -or $discoverAllCall -match '\[sp') {
     throw "Expected discover-all session and connection forwarded unchanged in r0 and r1"
 }
+$setConnParam = $probeFunctions["set_conn_param"]
+if ($setConnParam -notmatch '(?m)R_ARM_THM_CALL\s+abi_mock_set_conn_param\s*$') {
+    throw "Missing Thumb call to optional abi_mock_set_conn_param"
+}
+$setConnParamCall = ($setConnParam -split '\bbl\s', 2)[0]
+if ($setConnParamCall -match '\br[012]\b' -or $setConnParamCall -match '\[sp') {
+    throw "Expected set-connection-parameter session, address pointer, and mode forwarded unchanged in r0-r2"
+}
 
 $callbackOffsets = @{
     session_state = 4; adapter_state = 8; ble_registered = 20; connection = 24;
-    mtu_updated = 28; beacon_registered = 16; scan_state = 8; scan_result = 12;
+    mtu_updated = 28; conn_priority = 32; beacon_registered = 16; scan_state = 8; scan_result = 12;
     gatt_registered = 4; service_discovered = 8; read_char = 12; write_char = 16;
     notify_char = 20; write_desc = 24; read_desc = 28; get_gatt_db = 32; execute_write = 36
 }
@@ -123,6 +131,13 @@ if ($probeFunctions["open_session"] -notmatch
 if ($probeFunctions["session_state"] -notmatch
     '(?s)\bldr(?:\.w)?\s+(?<target>r\d+), \[r0, #(?:0x)?4\]\s+.*?\bmov\s+r0, r1\s+.*?\bmov\s+r1, r2\s+.*?\bblx\s+\k<target>\b') {
     throw "Expected callback at offset 4 with the session handle and state in r0 and r1"
+}
+$priorityCallback = ($probeFunctions["conn_priority"] -split '\bblx\s', 2)[0]
+if ($priorityCallback -notmatch '\[r0, #0x20\]' -or
+    $priorityCallback -notmatch '(?s)\bmov\s+r0, r1\s+.*?\bmov\s+r1, r2\b' -or
+    ($priorityCallback -notmatch '\bmov\s+r2, r3\b' -and
+     $priorityCallback -notmatch '(?s)\bmov\s+(?<value>r\d+|lr), r3\s+.*?\bmov\s+r2, \k<value>\b')) {
+    throw "Expected connection priority callback status, address pointer, and priority in r0-r2"
 }
 
 if ($probeFunctions["connect"] -notmatch
@@ -166,5 +181,5 @@ $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $helper).Hash.ToLowerInva
 "glibc symbol versions are $($versions -join ', ')."
 "SHA-256 $digest"
 "Verified $($apiNames.Count) ACE entry points and $($callbackOffsets.Count) callback slots in the separate Thumb-2 object."
-"Verified 1 optional ACE entry point, discover-all, with session in r0 and connection in r1."
+"Verified 2 optional ACE entry points, discover-all and set-connection-parameter."
 "Verified connect, UUID, characteristic pointer, and by-value characteristic arguments."

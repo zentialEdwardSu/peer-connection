@@ -10,7 +10,7 @@ use std::{
 use peer_platform::{BleDriver, BleGeneration};
 use peer_proto::bootstrap::{
     BootstrapAccept, BootstrapCapabilities, BootstrapMessage, BootstrapMode, BootstrapOffer,
-    BootstrapRequest, BootstrapRole, HandoffId, RecordKind, WifiBand,
+    BootstrapRequest, BootstrapRole, HandoffId, Record, RecordKind, WifiBand,
 };
 use peer_security::bootstrap::{
     BootstrapHello, BootstrapRole as HandshakeRole, PendingBootstrap, SpakeConfirmation,
@@ -41,6 +41,85 @@ const SUBSCRIBE_GRACE: Duration = Duration::from_millis(125);
 // Allow the peripheral to process the final write before the central closes the connection.
 const ACCEPT_GRACE: Duration = Duration::from_millis(350);
 const CAPABILITIES: BootstrapCapabilities = BootstrapCapabilities::WIFI_DIRECT;
+
+/// Runs the original M1.1 random-challenge diagnostic as the GATT central.
+///
+/// Supply a fresh, strictly increasing generation on each call with the same driver.
+///
+/// # Errors
+/// Returns a redacted round report on a transport, protocol, or cleanup failure.
+pub fn echo_central_round(
+    ble: &dyn BleDriver,
+    generation: BleGeneration,
+    round: u8,
+    mtu: Mtu,
+    cancelled: &dyn Fn() -> bool,
+) -> io::Result<String> {
+    const ECHO_TIMEOUT: Duration = Duration::from_secs(8);
+    let began = Instant::now();
+    let mut activity = Activity::new(ble, generation, cancelled);
+    let mut counts = (0, 0, 0, 0);
+    let mut challenge_fragments = 0;
+    let mut echo_ms = 0;
+    let mut ack_ms = 0;
+    let result = (|| {
+        let mut challenge = vec![0; 196];
+        getrandom::fill(&mut challenge).map_err(|_| invalid("could not generate BLE challenge"))?;
+        let scan_deadline = Instant::now() + SCAN_TIMEOUT;
+        activity.start(false, scan_deadline)?;
+        let candidate = activity.candidate(scan_deadline)?;
+        let connect_deadline = Instant::now() + CONNECT_TIMEOUT;
+        activity.connect(candidate, connect_deadline)?;
+        let mut link = activity.echo_link(mtu, connect_deadline)?;
+        let echo = (|| {
+            let deadline = Instant::now() + ECHO_TIMEOUT;
+            link.settle(SUBSCRIBE_GRACE, deadline)?;
+            let echo_began = Instant::now();
+            let challenge = Record {
+                kind: RecordKind::Challenge,
+                sequence: 1,
+                payload: challenge,
+            };
+            let sent = link.send(&challenge, deadline);
+            challenge_fragments = link.counts().2;
+            sent?;
+            let response = link.receive(deadline)?;
+            if response
+                != (Record {
+                    kind: RecordKind::Echo,
+                    ..challenge
+                })
+            {
+                return Err(invalid("BLE echo mismatch"));
+            }
+            echo_ms = echo_began.elapsed().as_millis();
+            let ack_began = Instant::now();
+            let ack = Record {
+                kind: RecordKind::Ack,
+                sequence: 2,
+                payload: Vec::new(),
+            };
+            link.send(&ack, deadline)?;
+            ack_ms = ack_began.elapsed().as_millis();
+            let close_deadline = Instant::now() + DISCONNECT_TIMEOUT;
+            link.settle(ACCEPT_GRACE, close_deadline)?;
+            link.disconnect(close_deadline)
+        })();
+        counts = link.counts();
+        echo
+    })();
+    let result = result.and(activity.stop());
+    let (negotiated_mtu, software_mtu, tx_fragments, echo_fragments) = counts;
+    let ack_fragments = tx_fragments - challenge_fragments;
+    let outcome = if result.is_ok() { "pass" } else { "fail" };
+    let line = format!(
+        "round={round} mode=echo result={outcome} negotiated_mtu={negotiated_mtu} software_mtu={software_mtu} challenge_fragments={challenge_fragments} echo_fragments={echo_fragments} ack_fragments={ack_fragments} echo_ms={echo_ms} ack_ms={ack_ms} total_ms={}",
+        began.elapsed().as_millis(),
+    );
+    result
+        .map(|()| line.clone())
+        .map_err(|error| io::Error::new(error.kind(), format!("{line} reason={error}")))
+}
 
 /// Runs one diagnostic as the GATT central and returns a redacted result line.
 ///

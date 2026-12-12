@@ -100,6 +100,7 @@ static aceBT_bleCallbacks_t ble_gatt_callbacks = {
     .common_cbs_size = 16,
     .ble_registered_cb = on_ble_registered,
     .connection_state_change_cb = ace_gatt_on_connection,
+    .conn_priority_cb = ace_gatt_on_conn_priority,
     .mtu_updated_cb = ace_gatt_on_mtu,
 };
 
@@ -236,6 +237,7 @@ static atomic_uint scan_generation;
 static atomic_bool collect_records;
 static atomic_uint dropped_events;
 static atomic_uint result_callbacks;
+static atomic_uint scan_record_limit;
 
 static void push_scan_event(aceBT_scanInstanceHandle scan, uint32_t state,
                             bool is_record, const void *record)
@@ -256,7 +258,10 @@ static void push_scan_event(aceBT_scanInstanceHandle scan, uint32_t state,
     if (atomic_load_explicit(&scan_generation, memory_order_relaxed) == generation) {
         unsigned int read = atomic_load_explicit(&ring->read, memory_order_acquire);
         unsigned int write = atomic_load_explicit(&ring->write, memory_order_relaxed);
-        if (write - read == ring->capacity) {
+        unsigned int limit = is_record ? atomic_load_explicit(&scan_record_limit,
+                                                               memory_order_relaxed)
+                                       : ring->capacity;
+        if (write - read >= limit) {
             atomic_fetch_add_explicit(&dropped_events, 1, memory_order_relaxed);
         } else {
             struct scan_event *event = &ring->events[write % ring->capacity];
@@ -335,7 +340,7 @@ static bool discard_scan_events(struct scan_ring *ring)
     return true;
 }
 
-static bool reset_scan_queues(struct ace_runtime *runtime)
+static bool reset_scan_queues(struct ace_runtime *runtime, bool ipc)
 {
     if (!discard_scan_events(&record_ring) || !discard_scan_events(&control_ring)) {
         ace_fail(runtime, "previous ACE scan callback still active");
@@ -343,6 +348,9 @@ static bool reset_scan_queues(struct ace_runtime *runtime)
     }
     atomic_store_explicit(&dropped_events, 0, memory_order_relaxed);
     atomic_store_explicit(&result_callbacks, 0, memory_order_relaxed);
+    /* IPC scans keep at most 64 controls and records, with up to 8 KiB of raw records. */
+    atomic_store_explicit(&scan_record_limit, ipc ? 8192 / KINDLE_BEACON_RECORD_MIN_SIZE
+                                                : SCAN_EVENT_CAP, memory_order_relaxed);
     atomic_store_explicit(&collect_records, true, memory_order_relaxed);
     atomic_fetch_add_explicit(&scan_generation, 1, memory_order_release);
     return true;
@@ -356,6 +364,8 @@ static void add_candidate(struct ace_scan_result *result, const struct ace_scan_
     bool matched = ad.matched_target &&
         (options->target_address == NULL ||
          memcmp(packet->address, options->target_address->bytes, sizeof packet->address) == 0);
+    if (options->only_matches && !matched)
+        return;
     if (matched && !result->has_match) {
         result->has_match = true;
         memcpy(result->matched_address.bytes, packet->address, sizeof packet->address);
@@ -482,16 +492,25 @@ static void collect_scan(struct ace_runtime *runtime, const struct ace_scan_opti
         return;
     }
     double deadline = earlier(overall_deadline, progress->started_callback + options->duration_ms);
+    bool interrupted = false;
     while (runtime->error == NULL && !ace_stop_requested(runtime)) {
         drain_scan_controls(runtime, result, progress);
         drain_scan_records(runtime, options, result, progress, deadline);
+        if (runtime->error == NULL && options->on_progress != NULL &&
+            !options->on_progress(result, options->progress_context)) {
+            interrupted = true;
+            break;
+        }
         if (options->stop_on_match && result->has_match)
             break;
         if (!ace_poll(runtime, deadline, false))
             break;
     }
-    if (runtime->error == NULL && !ace_stop_requested(runtime))
+    if (!interrupted && runtime->error == NULL && !ace_stop_requested(runtime)) {
         drain_scan_records(runtime, options, result, progress, deadline);
+        if (runtime->error == NULL && options->on_progress != NULL)
+            options->on_progress(result, options->progress_context);
+    }
     result->collect_ms = ace_elapsed_ms(runtime, progress->started_callback);
     if (options->require_match && !result->has_match)
         ace_fail(runtime, "ACE scan did not find the target");
@@ -537,7 +556,7 @@ bool ace_scan(struct ace_runtime *runtime, const struct ace_scan_options *option
         ace_fail(runtime, "ACE scan deadline reached before start");
         return false;
     }
-    if (!reset_scan_queues(runtime))
+    if (!reset_scan_queues(runtime, options->on_progress != NULL))
         return false;
     result->start.attempted = true;
     result->start.status = runtime->api->scan_start(runtime->session, ACE_BT_SCAN_MODE_DEFAULT,

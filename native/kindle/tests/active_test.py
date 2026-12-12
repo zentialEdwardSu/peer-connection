@@ -241,6 +241,16 @@ def check_mtu(round_result, *, request=None, callback=None, get=None):
         get if get is not None else (None, None)), round_result
 
 
+def check_conn_param(round_result, *, status=0, callback=0):
+    assert round_result["conn_param_attempted"] is (status is not None), round_result
+    assert round_result["conn_param_status"] == status, round_result
+    assert round_result["conn_param_callback_received"] is (callback is not None), round_result
+    assert round_result["conn_param_callback_status"] == callback, round_result
+    assert round_result["conn_param_ms"] >= 0, round_result
+    if status is None:
+        assert round_result["conn_param_ms"] == 0, round_result
+
+
 def check_unsubscribe(round_result, *, status=None, callback=None, error=None):
     assert round_result["unsubscribe_attempted"] is (status is not None), round_result
     assert round_result["unsubscribe_status"] == status, round_result
@@ -293,6 +303,10 @@ def check_gatt(result, *, rounds, mtu, counts, inline=False, cccd=(cccd_hex, 0),
         assert round_result["software_mtu"] == mtu, round_result
         assert tuple(round_result[name + "_fragments"] for name in ("challenge", "echo", "ack")) == counts
         assert round_result["discover_mode"] == discover, round_result
+        assert not round_result["skip_discover"], round_result
+        cold_phases = ("scan", "connect", "conn_param", "discover", "mtu", "subscribe")
+        assert round_result["cold_start_ms"] + 0.01 >= sum(
+            round_result[phase + "_ms"] for phase in cold_phases), round_result
         check_database(round_result, inline=inline, cccd=cccd, service_count=service_count)
         for field in ("scan_ms", "connect_ms", "mtu_ms", "discover_ms", "subscribe_ms", "echo_ms", "disconnect_ms"):
             assert round_result[field] >= 0, round_result
@@ -303,10 +317,56 @@ check_gatt(result, rounds=3, mtu=23, counts=(15, 15, 1))
 assert result["round_delay_ms"] == 1500 and result["elapsed_ms"] >= 2900, result
 for round_result in result["rounds"]:
     check_connection(round_result)
+    check_conn_param(round_result)
     check_mtu(round_result, get=(0, 23))
     check_unsubscribe(round_result, status=0, callback=0)
 round_events = [*scan_events, *fixed_setup, *exchange_events]
 gatt_trace(round_events * 3, scanned=True)
+
+for scenario, options, status, callback in (
+    ("conn-param-default", (), 0, 0),
+    ("conn-param-fast", ("--conn-param", "fast"), 0, 0),
+    ("conn-param-balanced", ("--conn-param", "balanced"), 0, 0),
+    ("conn-param-off", ("--conn-param", "off"), None, None),
+    ("conn-param-sync-fail", ("--conn-param", "fast"), -11, None),
+    ("conn-param-callback-fail", (), 0, -4),
+    ("conn-param-missing", (), 0, None),
+    ("conn-param-late-return", (), 0, None),
+):
+    result = run(gatt_mode, scenario, (*direct, *fixed, *options))
+    check_gatt(result, rounds=1, mtu=23, counts=(15, 15, 1))
+    round_result, = result["rounds"]
+    check_conn_param(round_result, status=status, callback=callback)
+    if scenario == "conn-param-missing":
+        assert 19 <= round_result["conn_param_ms"] < 150, round_result
+    if scenario == "conn-param-late-return":
+        assert round_result["conn_param_ms"] >= 45, round_result
+    param_events = ["conn-param"] if status is not None else []
+    gatt_trace(["connect", *param_events, *fixed_setup[1:], *exchange_events])
+
+for variant, error in (
+    ("priority-missing", "missing symbol aceBt_bleSetConnParam"),
+    ("priority-data", "symbol aceBt_bleSetConnParam is not an ELF function"),
+):
+    run(gatt_mode, "conn-param-off", (*direct, *fixed, "--conn-param", "off"),
+        variant=variant, error=error, opens_session=False)
+    assert trace() == ["loaded", "unloaded"], trace()
+
+result = run(gatt_mode, "conn-param-cancel", (*direct, *fixed), error="cancel",
+             interrupt_at="conn-param")
+check_conn_param(result["rounds"][0], callback=None)
+gatt_trace(["connect", "conn-param", "disconnect"])
+
+for scenario, error in (("normal", None), ("missing-service", "unsupported bootstrap service")):
+    result = run(gatt_mode, scenario, (*direct, "--skip-discover"), error=error)
+    round_result, = result["rounds"]
+    assert round_result["discover_mode"] == "cache-only" and round_result["skip_discover"], round_result
+    assert round_result["discover_svc_ms"] == round_result["discover_svc_call_ms"] == 0, round_result
+    assert round_result["cold_start_ms"] == round_result["subscribe_ms"] == 0, round_result
+    assert round_result["challenge_fragments"] == round_result["ack_fragments"] == 0, round_result
+    if error is None:
+        check_database(round_result)
+    gatt_trace(["connect", "get-service", "disconnect"])
 
 result = run(gatt_mode, "connect-retry-success", (*fixed, "--rounds", "2", "--round-delay-ms", "0"))
 check_gatt(result, rounds=2, mtu=23, counts=(15, 15, 1))
@@ -695,6 +755,9 @@ for mode, options in (
     (gatt_mode, ("--write-type", "unacknowledged")),
     (gatt_mode, ("--discover", "bogus")),
     (gatt_mode, ("--discover",)),
+    (gatt_mode, ("--conn-param", "bogus")),
+    (gatt_mode, ("--conn-param",)),
+    (gatt_mode, ("--skip-discover", "--discover", "all")),
     (gatt_mode, ("--round-delay-ms",)),
     (gatt_mode, ("--round-delay-ms", "-1")),
     (gatt_mode, ("--round-delay-ms", "5001")),

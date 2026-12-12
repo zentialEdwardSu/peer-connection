@@ -7,6 +7,7 @@ enum option_id {
     OPT_LIBRARY, OPT_HOLD, OPT_DURATION, OPT_TARGET_UUID, OPT_STOP_ON_MATCH,
     OPT_ROUNDS, OPT_MTU, OPT_REQUEST_MTU, OPT_SCAN_TIMEOUT, OPT_ROUND_TIMEOUT,
     OPT_WRITE_TYPE, OPT_TARGET_ADDRESS, OPT_SKIP_SCAN, OPT_DISCOVER, OPT_ROUND_DELAY,
+    OPT_CONN_PARAM, OPT_SKIP_DISCOVER,
 };
 
 const char *ace_mode_name(enum active_mode mode)
@@ -26,7 +27,8 @@ void ace_mode_usage(const char *program, enum active_mode mode)
         [MODE_SCAN] = "[--duration-ms N] [--target-uuid UUID] [--stop-on-match]",
         [MODE_GATT_ECHO] = "[--rounds N] [--round-delay-ms N] [--mtu 23|negotiated] [--request-mtu N] "
             "[--scan-timeout-ms N] [--round-timeout-ms N] [--write-type resp|no-resp] "
-            "[--target-bdaddr XX:XX:XX:XX:XX:XX] [--skip-scan] [--discover uuid|all]",
+            "[--target-bdaddr XX:XX:XX:XX:XX:XX] [--skip-scan] "
+            "[--conn-param fast|balanced|off] [--discover uuid|all | --skip-discover]",
     };
     fprintf(stderr, "Usage: %s --mode %s %s [--lib PATH]\n",
             program, ace_mode_name(mode), options[mode]);
@@ -97,6 +99,19 @@ static bool parse_option(struct active_mode_result *active, enum option_id id, c
     case OPT_DISCOVER:
         active->gatt_options.discover_all = strcmp(value, "all") == 0;
         return active->gatt_options.discover_all || strcmp(value, "uuid") == 0;
+    case OPT_CONN_PARAM:
+        if (strcmp(value, "fast") == 0)
+            active->gatt_options.conn_param = ACE_GATT_CONN_PARAM_FAST;
+        else if (strcmp(value, "balanced") == 0)
+            active->gatt_options.conn_param = ACE_GATT_CONN_PARAM_BALANCED;
+        else if (strcmp(value, "off") == 0)
+            active->gatt_options.conn_param = ACE_GATT_CONN_PARAM_OFF;
+        else
+            return false;
+        return true;
+    case OPT_SKIP_DISCOVER:
+        active->gatt_options.skip_discover = true;
+        return true;
     }
     return false;
 }
@@ -113,10 +128,12 @@ bool ace_mode_options(struct active_mode_result *active, int argc, char **argv,
         [OPT_WRITE_TYPE] = "--write-type", [OPT_TARGET_ADDRESS] = "--target-bdaddr",
         [OPT_SKIP_SCAN] = "--skip-scan", [OPT_DISCOVER] = "--discover",
         [OPT_ROUND_DELAY] = "--round-delay-ms",
+        [OPT_CONN_PARAM] = "--conn-param", [OPT_SKIP_DISCOVER] = "--skip-discover",
     };
     active->requested_rounds = 1;
     active->gatt_options = (struct ace_gatt_options){
         .mtu = 247, .request_mtu = true, .write_with_response = true,
+        .conn_param = ACE_GATT_CONN_PARAM_BALANCED,
     };
     active->scan_timeout_ms = 10000;
     active->round_timeout_ms = 15000;
@@ -136,7 +153,8 @@ bool ace_mode_options(struct active_mode_result *active, int argc, char **argv,
                 return false;
         }
         seen |= 1u << flag;
-        bool has_value = flag != OPT_STOP_ON_MATCH && flag != OPT_SKIP_SCAN;
+        bool has_value = flag != OPT_STOP_ON_MATCH && flag != OPT_SKIP_SCAN &&
+                         flag != OPT_SKIP_DISCOVER;
         if (has_value && i + 1 == argc)
             return false;
         if (!parse_option(active, (enum option_id)flag, has_value ? argv[++i] : NULL,
@@ -144,6 +162,8 @@ bool ace_mode_options(struct active_mode_result *active, int argc, char **argv,
             return false;
     }
     if (active->skip_scan && active->scan_options.target_address == NULL)
+        return false;
+    if (active->gatt_options.skip_discover && (seen & (1u << OPT_DISCOVER)) != 0)
         return false;
     if (active->mode == MODE_GATT_ECHO) {
         active->scan_options.target_uuid = kindle_bootstrap_service_uuid;
@@ -192,7 +212,7 @@ void ace_run_gatt_rounds(struct ace_runtime *runtime, struct active_mode_result 
             if (now < 0 || now >= deadline)
                 ace_fail(runtime, "GATT round deadline reached before connect");
             else if (ace_gatt_run(runtime, &round->target, &active->gatt_options,
-                                  &round->gatt, deadline) != 0)
+                                  &round->gatt, started, deadline) != 0)
                 ace_fail(runtime, "GATT echo round failed");
         }
         round->error = runtime->error;

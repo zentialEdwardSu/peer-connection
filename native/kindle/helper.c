@@ -3,6 +3,7 @@
 
 #include "ace_bt_abi.h"
 #include "ace_modes.h"
+#include "ipc.h"
 #include "sha256.h"
 
 #include <dlfcn.h>
@@ -10,6 +11,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <link.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -177,7 +179,7 @@ bool ace_stop_requested(struct ace_runtime *runtime)
         ace_fail(runtime, "duplicate ACE registration callback");
         return true;
     }
-    return false;
+    return runtime->stop_check != NULL && runtime->stop_check(runtime->stop_context);
 }
 
 static double monotonic_ms(void)
@@ -692,7 +694,7 @@ static void *checked_symbol(void *library, struct link_map *library_map,
 }
 
 static void check_symbols(void *library, struct result *result, struct ace_api *api,
-                          bool discover_all)
+                          bool discover_all, bool conn_param)
 {
     struct link_map *library_map = NULL;
     if (dlinfo(library, RTLD_DI_LINKMAP, &library_map) != 0 || library_map == NULL) {
@@ -714,6 +716,9 @@ static void check_symbols(void *library, struct result *result, struct ace_api *
         if (discover_all)
             api->discover_all = (ace_bt_discover_all_fn)checked_symbol(
                 library, library_map, "aceBT_bleDiscoverAllServices", result);
+        if (conn_param && result->error[0] == '\0')
+            api->set_conn_param = (ace_bt_set_conn_param_fn)checked_symbol(
+                library, library_map, "aceBt_bleSetConnParam", result);
     }
 }
 
@@ -767,7 +772,7 @@ static void load_verified_library(const char *canonical_path, int fd,
 
     void *library = verified_dlopen(canonical_path, fd, before, result);
     if (library != NULL) {
-        check_symbols(library, result, NULL, false);
+        check_symbols(library, result, NULL, false, false);
         sample_memory(result);
         result->did_dlclose = true;
         result->dlclose_rc = dlclose(library);
@@ -808,7 +813,8 @@ static void load_session_library(const char *canonical_path, int fd, const struc
         struct ace_api api = {0};
         bool discover_all = active != NULL && active->mode == MODE_GATT_ECHO &&
             active->gatt_options.discover_all;
-        check_symbols(library, result, &api, discover_all);
+        bool conn_param = active != NULL && active->mode == MODE_GATT_ECHO;
+        check_symbols(library, result, &api, discover_all, conn_param);
         if (result->error[0] == '\0') {
             if (active != NULL)
                 run_active(&api, session, active, result);
@@ -819,31 +825,42 @@ static void load_session_library(const char *canonical_path, int fd, const struc
     }
 }
 
-static void load_check(const char *path, struct result *result, struct session_result *session,
-                       struct active_mode_result *active)
+static int open_approved_library(const char *path, struct stat *before, struct result *result)
 {
     result->canonical_path = realpath(path, NULL);
     if (result->canonical_path == NULL) {
         snprintf(result->error, sizeof result->error, "realpath: %s", strerror(errno));
-        return;
+        return -1;
     }
     const char *canonical_path = result->canonical_path;
-    struct stat before;
-    int fd = open_library(canonical_path, &before);
+    int fd = open_library(canonical_path, before);
     if (fd < 0) {
         snprintf(result->error, sizeof result->error,
                  "cannot open trusted regular library: %s", strerror(errno));
-        return;
+        return -1;
     }
     if (hash_library(fd, result->sha256) != 0) {
         snprintf(result->error, sizeof result->error, "read library: %s", strerror(errno));
     } else if (strcmp(result->sha256, allowed_sha256) != 0) {
         snprintf(result->error, sizeof result->error, "SHA-256 is outside whitelist");
-    } else if (session != NULL) {
-        load_session_library(canonical_path, fd, &before, session, active, result);
     } else {
-        load_verified_library(canonical_path, fd, &before, result);
+        return fd;
     }
+    close(fd);
+    return -1;
+}
+
+static void load_check(const char *path, struct result *result, struct session_result *session,
+                       struct active_mode_result *active)
+{
+    struct stat before;
+    int fd = open_approved_library(path, &before, result);
+    if (fd < 0)
+        return;
+    if (session != NULL)
+        load_session_library(result->canonical_path, fd, &before, session, active, result);
+    else
+        load_verified_library(result->canonical_path, fd, &before, result);
     close(fd);
 }
 
@@ -922,11 +939,128 @@ static int active_main(enum active_mode mode, int argc, char **argv)
     return run_session_main(path, &session, &active);
 }
 
+struct ipc_session {
+    const char *path;
+    struct ace_api api;
+    struct result result;
+};
+
+static enum ace_ipc_failure ipc_open_session(struct ace_runtime *runtime, void *context)
+{
+    struct ipc_session *session = context;
+    struct result *result = &session->result;
+    struct stat before;
+    int fd = open_approved_library(session->path, &before, result);
+    if (fd < 0) {
+        ace_fail(runtime, result->error);
+        if (strstr(result->error, "whitelist") != NULL || errno == EPERM || errno == EACCES)
+            return ACE_IPC_PERMISSION;
+        return ACE_IPC_UNAVAILABLE;
+    }
+    void *library = verified_dlopen(result->canonical_path, fd, &before, result);
+    close(fd);
+    if (library != NULL)
+        check_symbols(library, result, &session->api, false, true);
+    if (result->error[0] != '\0') {
+        ace_fail(runtime, result->error);
+        return ACE_IPC_UNAVAILABLE;
+    }
+
+    runtime->api = &session->api;
+    if (ace_stop_requested(runtime))
+        return ACE_IPC_PLATFORM;
+    aceBT_sessionHandle handle = NULL;
+    if (runtime->api->open(ACE_BT_SESSION_LE_ONLY, &session_callbacks, &handle) != 0 || !handle) {
+        ace_fail(runtime, "ACE IPC session open failed");
+        return ACE_IPC_PLATFORM;
+    }
+    runtime->session = handle;
+    if (ace_stop_requested(runtime))
+        return ACE_IPC_PLATFORM;
+    uint32_t radio = 0;
+    if (runtime->api->get_radio_state(&radio) != 0) {
+        ace_fail(runtime, "ACE IPC radio state query failed");
+        return ACE_IPC_PLATFORM;
+    }
+    if (radio != 1) {
+        ace_fail(runtime, "ACE radio is not in the enabled state");
+        return ACE_IPC_UNAVAILABLE;
+    }
+    return 0;
+}
+
+static void ipc_close_session(struct ace_runtime *runtime, void *context)
+{
+    (void)context;
+    if (runtime->session != NULL && runtime->api->close(runtime->session) != 0)
+        ace_fail(runtime, "aceBT_closeSession failed");
+}
+
+static bool parse_ipc_fd(const char *text, int *fd)
+{
+    if (*text == '\0')
+        return false;
+    int value = 0;
+    for (const char *digit = text; *digit; ++digit) {
+        if (*digit < '0' || *digit > '9' || value > (INT_MAX - (*digit - '0')) / 10)
+            return false;
+        value = value * 10 + (*digit - '0');
+    }
+    if (value == STDOUT_FILENO || value == STDERR_FILENO)
+        return false;
+    *fd = value;
+    return true;
+}
+
+static int ipc_main(int argc, char **argv)
+{
+    int fd = -1;
+    struct ipc_session session = {0};
+    for (int i = 3; i + 1 < argc; i += 2) {
+        if (strcmp(argv[i], "--ipc-fd") == 0 && fd < 0 && parse_ipc_fd(argv[i + 1], &fd))
+            continue;
+#ifdef ACE_LOAD_CHECK_TEST_SHA256
+        if (strcmp(argv[i], "--lib") == 0 && session.path == NULL && argv[i + 1][0] != '\0') {
+            session.path = argv[i + 1];
+            continue;
+        }
+#endif
+        goto usage;
+    }
+    if ((argc - 3) % 2 != 0 || fd < 0)
+        goto usage;
+    if (session.path == NULL) {
+#if defined(ACE_LOAD_CHECK_TEST_SHA256) && defined(ACE_LOAD_CHECK_TEST_LIB)
+        session.path = ACE_LOAD_CHECK_TEST_LIB;
+#else
+        session.path = DEFAULT_LIBRARY;
+#endif
+    }
+
+    atomic_init(&callback.first_handle, (uintptr_t)&no_callback_handle);
+    struct sigaction action = {.sa_handler = on_signal};
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGINT, &action, NULL) != 0 || sigaction(SIGTERM, &action, NULL) != 0 ||
+        dup2(STDERR_FILENO, STDOUT_FILENO) < 0) {
+        fprintf(stderr, "cannot configure IPC process: %s\n", strerror(errno));
+        return EXIT_FAILURE;
+    }
+    int status = ace_ipc_run(fd, ipc_open_session, ipc_close_session, &session);
+    free(session.result.canonical_path);
+    return status;
+
+usage:
+    fprintf(stderr, "Usage: %s --mode ipc --ipc-fd FD\n", argv[0]);
+    return EXIT_FAILURE;
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 3 && strcmp(argv[1], "--mode") == 0) {
         if (strcmp(argv[2], "session-check") == 0)
             return session_check_main(argc, argv);
+        if (strcmp(argv[2], "ipc") == 0)
+            return ipc_main(argc, argv);
         for (enum active_mode mode = MODE_BLE_REGISTER_CHECK; mode <= MODE_GATT_ECHO; ++mode) {
             if (strcmp(argv[2], ace_mode_name(mode)) == 0)
                 return active_main(mode, argc, argv);
