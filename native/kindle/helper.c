@@ -2,6 +2,7 @@
 #define _FILE_OFFSET_BITS 64
 
 #include "ace_bt_abi.h"
+#include "ace_modes.h"
 #include "sha256.h"
 
 #include <dlfcn.h>
@@ -31,36 +32,32 @@ static const char allowed_sha256[] =
 #endif
 _Static_assert(sizeof allowed_sha256 == 65, "expected a hexadecimal SHA-256");
 
-enum {
-    RADIO_SYMBOL,
-    OPEN_SYMBOL,
-    CLOSE_SYMBOL,
-    SESSION_SYMBOLS
-};
+#define ACE_SYMBOLS(X) \
+    X(get_radio_state, aceBT_getRadioState, ace_bt_get_radio_state_fn) \
+    X(open, aceBT_openSession, ace_bt_open_session_fn) \
+    X(close, aceBT_closeSession, ace_bt_close_session_fn) \
+    X(ble_register, aceBT_bleRegister, ace_bt_ble_register_fn) \
+    X(ble_deregister, aceBT_bleDeRegister, ace_bt_ble_deregister_fn) \
+    X(beacon_register, aceBT_RegisterBeaconClient, ace_bt_beacon_register_fn) \
+    X(beacon_deregister, aceBT_deregisterBeaconClient, ace_bt_beacon_deregister_fn) \
+    X(scan_start, aceBT_startBeaconScanWithDefaultParams, ace_bt_start_scan_fn) \
+    X(scan_stop, aceBT_stopBeaconScan, ace_bt_stop_scan_fn) \
+    X(gatt_register, aceBT_bleRegisterGattClient, ace_bt_gatt_register_fn) \
+    X(gatt_deregister, aceBT_bleDeRegisterGattClient, ace_bt_gatt_deregister_fn) \
+    X(connect, aceBt_bleConnect, ace_bt_connect_fn) \
+    X(disconnect, aceBT_bleDisconnect, ace_bt_disconnect_fn) \
+    X(request_mtu, aceBT_bleRequestMtu, ace_bt_request_mtu_fn) \
+    X(get_mtu, aceBT_getMtu, ace_bt_get_mtu_fn) \
+    X(discover, aceBT_bleDiscoverPrimaryServicesByUuid, ace_bt_discover_uuid_fn) \
+    X(get_service, aceBT_bleGetServiceByUuid, ace_bt_get_service_fn) \
+    X(clone_service, aceBT_bleCloneGattService, ace_bt_clone_service_fn) \
+    X(cleanup_service, aceBT_bleCleanupGattService, ace_bt_cleanup_service_fn) \
+    X(set_notification, aceBT_bleSetNotification, ace_bt_set_notification_fn) \
+    X(write_characteristics, aceBT_bleWriteCharacteristics, ace_bt_write_characteristics_fn)
 
-static const char *const required_symbols[] = {
-    [RADIO_SYMBOL] = "aceBT_getRadioState",
-    [OPEN_SYMBOL] = "aceBT_openSession",
-    [CLOSE_SYMBOL] = "aceBT_closeSession",
-    "aceBT_bleRegister",
-    "aceBT_bleDeRegister",
-    "aceBT_RegisterBeaconClient",
-    "aceBT_deregisterBeaconClient",
-    "aceBT_startBeaconScanWithDefaultParams",
-    "aceBT_stopBeaconScan",
-    "aceBT_bleRegisterGattClient",
-    "aceBT_bleDeRegisterGattClient",
-    "aceBt_bleConnect",
-    "aceBT_bleDisconnect",
-    "aceBT_bleRequestMtu",
-    "aceBT_getMtu",
-    "aceBT_bleDiscoverPrimaryServicesByUuid",
-    "aceBT_bleGetServiceByUuid",
-    "aceBT_bleCloneGattService",
-    "aceBT_bleCleanupGattService",
-    "aceBT_bleSetNotification",
-    "aceBT_bleWriteCharacteristics",
-};
+#define SYMBOL_NAME(field, symbol, type) #symbol,
+static const char *const required_symbols[] = {ACE_SYMBOLS(SYMBOL_NAME)};
+#undef SYMBOL_NAME
 
 struct result {
     char *canonical_path;
@@ -72,12 +69,6 @@ struct result {
     bool did_dlclose;
     int dlclose_rc;
     double elapsed_ms;
-};
-
-struct session_api {
-    ace_bt_get_radio_state_fn get_radio_state;
-    ace_bt_open_session_fn open;
-    ace_bt_close_session_fn close;
 };
 
 struct session_result {
@@ -167,6 +158,28 @@ static bool session_stop_requested(struct result *result)
     return false;
 }
 
+bool ace_stop_requested(struct ace_runtime *runtime)
+{
+    if (atomic_load_explicit(&cancelled, memory_order_relaxed)) {
+        ace_fail(runtime, "session cancelled");
+        return true;
+    }
+    if (atomic_load_explicit(&callback.count, memory_order_acquire) != 0) {
+        if (atomic_load_explicit(&callback.server_down_seen, memory_order_relaxed))
+            ace_fail(runtime, "ACE session server-down callback received");
+        else if (atomic_load_explicit(&callback.server_up_seen, memory_order_relaxed))
+            ace_fail(runtime, "ACE session server-up callback received");
+        else
+            ace_fail(runtime, "session state callback received");
+        return true;
+    }
+    if (ace_registration_duplicate()) {
+        ace_fail(runtime, "duplicate ACE registration callback");
+        return true;
+    }
+    return false;
+}
+
 static double monotonic_ms(void)
 {
     struct timespec now;
@@ -212,7 +225,7 @@ static double hold_session(unsigned int requested_ms, struct result *result)
     return elapsed;
 }
 
-static void run_session(const struct session_api *api, struct session_result *session,
+static void run_session(const struct ace_api *api, struct session_result *session,
                         struct result *result)
 {
     double start = monotonic_ms();
@@ -251,6 +264,90 @@ static void run_session(const struct session_api *api, struct session_result *se
     session->close_ms = end_timer(start, result);
     if (session->close_status != 0)
         set_session_error(result, "aceBT_closeSession failed");
+}
+
+static void run_active(const struct ace_api *api, struct session_result *session,
+                       struct active_mode_result *active, struct result *result)
+{
+    struct ace_runtime runtime = {.api = api};
+    if (ace_stop_requested(&runtime))
+        goto finish;
+    double started = ace_now_ms();
+    session->open_attempted = true;
+    session->open_status = api->open(ACE_BT_SESSION_LE_ONLY, &session_callbacks, &runtime.session);
+    session->open_ms = ace_elapsed_ms(&runtime, started);
+    if (session->open_status != 0) {
+        ace_fail(&runtime, "aceBT_openSession failed");
+        goto finish;
+    }
+    if (runtime.session == NULL) {
+        ace_fail(&runtime, "aceBT_openSession returned a null handle");
+        goto finish;
+    }
+    session->session_opened = true;
+    session->opened_handle = (uintptr_t)runtime.session;
+    if (ace_stop_requested(&runtime))
+        goto close_session;
+
+    started = ace_now_ms();
+    session->radio_attempted = true;
+    session->radio_status = api->get_radio_state(&session->radio_state);
+    session->radio_ms = ace_elapsed_ms(&runtime, started);
+    if (session->radio_status != 0)
+        ace_fail(&runtime, "aceBT_getRadioState before operations failed");
+    else if (session->radio_state != 1)
+        ace_fail(&runtime, "ACE radio is not in the enabled state");
+
+    bool gatt = active->mode == MODE_GATT_ECHO;
+    if (runtime.error == NULL && ace_ble_register(&runtime, gatt, &active->ble)) {
+        if (active->mode == MODE_BLE_REGISTER_CHECK) {
+            started = ace_now_ms();
+            double hold_until = started + session->requested_hold_ms;
+            if (session->requested_hold_ms == 0) {
+                session->hold_ms = 0;
+            } else {
+                while (ace_poll(&runtime, hold_until, false)) {
+                }
+                session->hold_ms = ace_elapsed_ms(&runtime, started);
+            }
+        } else if ((gatt && active->skip_scan) || ace_beacon_register(&runtime, &active->beacon)) {
+            if (gatt) {
+                ace_run_gatt_rounds(&runtime, active);
+            } else {
+                double deadline = ace_now_ms() + active->scan_options.duration_ms +
+                                  ACE_ASYNC_TIMEOUT_MS;
+                ace_scan(&runtime, &active->scan_options, deadline, &active->scan);
+            }
+        }
+    }
+
+    ace_beacon_deregister(&runtime, &active->beacon);
+    ace_ble_deregister(&runtime, &active->ble);
+
+    if (!atomic_load_explicit(&callback.server_down_seen, memory_order_acquire)) {
+        started = ace_now_ms();
+        active->radio_after.attempted = true;
+        active->radio_after.status = api->get_radio_state(&active->radio_state_after);
+        active->radio_after.ms = ace_elapsed_ms(&runtime, started);
+        if (active->radio_after.status != 0)
+            ace_fail(&runtime, "aceBT_getRadioState after operations failed");
+        else if (session->radio_status == 0 && session->radio_state != active->radio_state_after)
+            ace_fail(&runtime, "ACE radio state changed during operations");
+    }
+
+close_session:
+    started = ace_now_ms();
+    session->close_attempted = true;
+    session->close_status = api->close(runtime.session);
+    session->close_ms = ace_elapsed_ms(&runtime, started);
+    if (session->close_status != 0)
+        ace_fail(&runtime, "aceBT_closeSession failed");
+
+finish:
+    ace_registration_snapshot(&runtime, &active->ble, &active->beacon);
+    ace_stop_requested(&runtime);
+    if (runtime.error != NULL)
+        set_session_error(result, runtime.error);
 }
 
 static void collect_session_events(struct session_result *session, struct result *result)
@@ -300,7 +397,7 @@ static size_t json_unicode(FILE *output, const unsigned char *byte)
     return count;
 }
 
-static void json_string(FILE *output, const char *value)
+void json_string(FILE *output, const char *value)
 {
     if (value == NULL) {
         fputs("null", output);
@@ -325,12 +422,12 @@ static void json_string(FILE *output, const char *value)
     fputc('"', output);
 }
 
-static const char *json_bool(bool value)
+const char *json_bool(bool value)
 {
     return value ? "true" : "false";
 }
 
-static void json_ms(FILE *output, double value)
+void json_ms(FILE *output, double value)
 {
     if (value >= 0)
         fprintf(output, "%.3f", value);
@@ -338,7 +435,7 @@ static void json_ms(FILE *output, double value)
         fputs("null", output);
 }
 
-static void json_status(FILE *output, bool attempted, int32_t status)
+void json_status(FILE *output, bool attempted, int32_t status)
 {
     if (attempted)
         fprintf(output, "%" PRId32, status);
@@ -394,10 +491,11 @@ static int print_result(const struct result *result)
                ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
-static int print_session_result(const struct result *result, const struct session_result *session)
+static int print_session_result(const struct result *result, const struct session_result *session,
+                                const struct active_mode_result *active)
 {
     FILE *output = session->json != NULL ? session->json : stdout;
-    print_prefix(output, result, "session-check");
+    print_prefix(output, result, active == NULL ? "session-check" : ace_mode_name(active->mode));
     fputs(",\"session_type\":\"LE_ONLY\",\"open_status\":", output);
     json_status(output, session->open_attempted, session->open_status);
     fprintf(output, ",\"session_opened\":%s,\"open_ms\":", json_bool(session->session_opened));
@@ -428,6 +526,9 @@ static int print_session_result(const struct result *result, const struct sessio
     fputs(",\"close_ms\":", output);
     json_ms(output, session->close_ms);
     fprintf(output, ",\"dlclose_skipped\":%s", json_bool(session->dlclose_skipped));
+    if (active != NULL)
+        ace_print_mode(output, active, session->radio_attempted && session->radio_status == 0,
+                       session->radio_state);
     print_metrics(output, result);
     print_suffix(output, result);
     bool written = fflush(output) == 0 && !ferror(output);
@@ -563,47 +664,56 @@ static bool verify_library(const char *canonical_path, int fd,
            same_file(before, &after) && same_file(&after, &path);
 }
 
-static void check_symbols(void *library, struct result *result, struct session_api *session_api)
+static void *checked_symbol(void *library, struct link_map *library_map,
+                            const char *name, struct result *result)
+{
+    dlerror();
+    void *address = dlsym(library, name);
+    const char *error = dlerror();
+    if (error != NULL || address == NULL) {
+        snprintf(result->error, sizeof result->error, "missing symbol %s", name);
+        return NULL;
+    }
+    Dl_info info;
+    void *owner = NULL;
+    if (dladdr1(address, &info, &owner, RTLD_DL_LINKMAP) == 0 || owner != library_map) {
+        snprintf(result->error, sizeof result->error,
+                 "symbol %s does not belong to selected library", name);
+        return NULL;
+    }
+    void *definition = NULL;
+    if (dladdr1(address, &info, &definition, RTLD_DL_SYMENT) == 0 ||
+        definition == NULL ||
+        ELF32_ST_TYPE(((const ElfW(Sym) *)definition)->st_info) != STT_FUNC) {
+        snprintf(result->error, sizeof result->error, "symbol %s is not an ELF function", name);
+        return NULL;
+    }
+    return address;
+}
+
+static void check_symbols(void *library, struct result *result, struct ace_api *api,
+                          bool discover_all)
 {
     struct link_map *library_map = NULL;
     if (dlinfo(library, RTLD_DI_LINKMAP, &library_map) != 0 || library_map == NULL) {
         snprintf(result->error, sizeof result->error, "cannot identify loaded library");
         return;
     }
-    void *session_symbols[SESSION_SYMBOLS];
+    void *addresses[sizeof required_symbols / sizeof *required_symbols];
     for (size_t i = 0; i < sizeof required_symbols / sizeof *required_symbols; ++i) {
-        const char *name = required_symbols[i];
-        dlerror();
-        void *address = dlsym(library, name);
-        const char *error = dlerror();
-        if (error != NULL || address == NULL) {
-            snprintf(result->error, sizeof result->error, "missing symbol %s", name);
+        addresses[i] = checked_symbol(library, library_map, required_symbols[i], result);
+        if (addresses[i] == NULL)
             return;
-        }
-        Dl_info info;
-        void *owner = NULL;
-        if (dladdr1(address, &info, &owner, RTLD_DL_LINKMAP) == 0 || owner != library_map) {
-            snprintf(result->error, sizeof result->error,
-                     "symbol %s does not belong to selected library", name);
-            return;
-        }
-        void *definition = NULL;
-        if (dladdr1(address, &info, &definition, RTLD_DL_SYMENT) == 0 ||
-            definition == NULL ||
-            ELF32_ST_TYPE(((const ElfW(Sym) *)definition)->st_info) != STT_FUNC) {
-            snprintf(result->error, sizeof result->error, "symbol %s is not an ELF function", name);
-            return;
-        }
         ++result->resolved_symbols;
-        if (i < SESSION_SYMBOLS)
-            session_symbols[i] = address;
     }
-    if (session_api != NULL) {
-        *session_api = (struct session_api){
-            .get_radio_state = (ace_bt_get_radio_state_fn)session_symbols[RADIO_SYMBOL],
-            .open = (ace_bt_open_session_fn)session_symbols[OPEN_SYMBOL],
-            .close = (ace_bt_close_session_fn)session_symbols[CLOSE_SYMBOL],
-        };
+    if (api != NULL) {
+        size_t index = 0;
+#define BIND_SYMBOL(field, symbol, type) api->field = (type)addresses[index++];
+        ACE_SYMBOLS(BIND_SYMBOL)
+#undef BIND_SYMBOL
+        if (discover_all)
+            api->discover_all = (ace_bt_discover_all_fn)checked_symbol(
+                library, library_map, "aceBT_bleDiscoverAllServices", result);
     }
 }
 
@@ -657,7 +767,7 @@ static void load_verified_library(const char *canonical_path, int fd,
 
     void *library = verified_dlopen(canonical_path, fd, before, result);
     if (library != NULL) {
-        check_symbols(library, result, NULL);
+        check_symbols(library, result, NULL, false);
         sample_memory(result);
         result->did_dlclose = true;
         result->dlclose_rc = dlclose(library);
@@ -672,7 +782,8 @@ static void load_verified_library(const char *canonical_path, int fd,
 }
 
 static void load_session_library(const char *canonical_path, int fd, const struct stat *before,
-                                 struct session_result *session, struct result *result)
+                                 struct session_result *session, struct active_mode_result *active,
+                                 struct result *result)
 {
     if (session_stop_requested(result))
         return;
@@ -694,15 +805,22 @@ static void load_session_library(const char *canonical_path, int fd, const struc
     void *library = verified_dlopen(canonical_path, fd, before, result);
     if (library != NULL) {
         session->dlclose_skipped = true;
-        struct session_api api;
-        check_symbols(library, result, &api);
-        if (result->error[0] == '\0')
-            run_session(&api, session, result);
+        struct ace_api api = {0};
+        bool discover_all = active != NULL && active->mode == MODE_GATT_ECHO &&
+            active->gatt_options.discover_all;
+        check_symbols(library, result, &api, discover_all);
+        if (result->error[0] == '\0') {
+            if (active != NULL)
+                run_active(&api, session, active, result);
+            else
+                run_session(&api, session, result);
+        }
         sample_memory(result);
     }
 }
 
-static void load_check(const char *path, struct result *result, struct session_result *session)
+static void load_check(const char *path, struct result *result, struct session_result *session,
+                       struct active_mode_result *active)
 {
     result->canonical_path = realpath(path, NULL);
     if (result->canonical_path == NULL) {
@@ -722,7 +840,7 @@ static void load_check(const char *path, struct result *result, struct session_r
     } else if (strcmp(result->sha256, allowed_sha256) != 0) {
         snprintf(result->error, sizeof result->error, "SHA-256 is outside whitelist");
     } else if (session != NULL) {
-        load_session_library(canonical_path, fd, &before, session, result);
+        load_session_library(canonical_path, fd, &before, session, active, result);
     } else {
         load_verified_library(canonical_path, fd, &before, result);
     }
@@ -745,6 +863,27 @@ static bool parse_hold_ms(const char *text, unsigned int *hold_ms)
     return true;
 }
 
+static int run_session_main(const char *path, struct session_result *session,
+                            struct active_mode_result *active)
+{
+    struct result result = {.rss = -1, .hwm = -1, .elapsed_ms = -1};
+    double start = monotonic_ms();
+    atomic_init(&callback.first_handle, (uintptr_t)&no_callback_handle);
+    struct sigaction action = {.sa_handler = on_signal};
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGINT, &action, NULL) != 0 || sigaction(SIGTERM, &action, NULL) != 0) {
+        snprintf(result.error, sizeof result.error,
+                 "cannot install signal handlers: %s", strerror(errno));
+    } else {
+        load_check(path != NULL ? path : DEFAULT_LIBRARY, &result, session, active);
+    }
+    result.elapsed_ms = end_timer(start, &result);
+    collect_session_events(session, &result);
+    int exit_code = print_session_result(&result, session, active);
+    free(result.canonical_path);
+    return exit_code;
+}
+
 static int session_check_main(int argc, char **argv)
 {
     const char *path = NULL;
@@ -763,32 +902,36 @@ static int session_check_main(int argc, char **argv)
         }
     }
 
-    struct result result = {.rss = -1, .hwm = -1, .elapsed_ms = -1};
-    double start = monotonic_ms();
-    atomic_init(&callback.first_handle, (uintptr_t)&no_callback_handle);
-    struct sigaction action = {.sa_handler = on_signal};
-    sigemptyset(&action.sa_mask);
-    if (sigaction(SIGINT, &action, NULL) != 0 || sigaction(SIGTERM, &action, NULL) != 0) {
-        snprintf(result.error, sizeof result.error,
-                 "cannot install signal handlers: %s", strerror(errno));
-    } else {
-        load_check(path != NULL ? path : DEFAULT_LIBRARY, &result, &session);
-    }
-    result.elapsed_ms = end_timer(start, &result);
-    collect_session_events(&session, &result);
-    int exit_code = print_session_result(&result, &session);
-    free(result.canonical_path);
-    return exit_code;
+    return run_session_main(path, &session, NULL);
 
 usage:
     fprintf(stderr, "Usage: %s --mode session-check [--hold-ms N] [--lib PATH]\n", argv[0]);
     return EXIT_FAILURE;
 }
 
+static int active_main(enum active_mode mode, int argc, char **argv)
+{
+    const char *path = NULL;
+    static struct active_mode_result active;
+    active.mode = mode;
+    struct session_result session = {.open_ms = -1, .radio_ms = -1, .hold_ms = -1, .close_ms = -1};
+    if (!ace_mode_options(&active, argc, argv, &path, &session.requested_hold_ms)) {
+        ace_mode_usage(argv[0], mode);
+        return EXIT_FAILURE;
+    }
+    return run_session_main(path, &session, &active);
+}
+
 int main(int argc, char **argv)
 {
-    if (argc >= 3 && strcmp(argv[1], "--mode") == 0 && strcmp(argv[2], "session-check") == 0)
-        return session_check_main(argc, argv);
+    if (argc >= 3 && strcmp(argv[1], "--mode") == 0) {
+        if (strcmp(argv[2], "session-check") == 0)
+            return session_check_main(argc, argv);
+        for (enum active_mode mode = MODE_BLE_REGISTER_CHECK; mode <= MODE_GATT_ECHO; ++mode) {
+            if (strcmp(argv[2], ace_mode_name(mode)) == 0)
+                return active_main(mode, argc, argv);
+        }
+    }
     if ((argc != 3 && argc != 5) || strcmp(argv[1], "--mode") != 0 ||
         strcmp(argv[2], "load-check") != 0 || (argc == 5 && strcmp(argv[3], "--lib") != 0)) {
         fprintf(stderr, "Usage: %s --mode load-check [--lib PATH]\n", argv[0]);
@@ -797,7 +940,7 @@ int main(int argc, char **argv)
     struct result result = {.rss = -1, .hwm = -1, .elapsed_ms = -1};
     struct timespec start, end;
     bool started = clock_gettime(CLOCK_MONOTONIC, &start) == 0;
-    load_check(argc == 5 ? argv[4] : DEFAULT_LIBRARY, &result, NULL);
+    load_check(argc == 5 ? argv[4] : DEFAULT_LIBRARY, &result, NULL, NULL);
     if (started && clock_gettime(CLOCK_MONOTONIC, &end) == 0) {
         result.elapsed_ms = (end.tv_sec - start.tv_sec) * 1000.0 +
                             (end.tv_nsec - start.tv_nsec) / 1000000.0;

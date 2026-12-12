@@ -2,10 +2,13 @@
 
 #include <string.h>
 
-/* b6e4f100-77b7-4d35-9f52-3b4be45c3010 in BLE AD byte order. */
-static const uint8_t bootstrap_service_le[] = {
-    0x10, 0x30, 0x5c, 0xe4, 0x4b, 0x3b, 0x52, 0x9f,
-    0x35, 0x4d, 0xb7, 0x77, 0x00, 0xf1, 0xe4, 0xb6
+const uint8_t kindle_bootstrap_service_uuid[16] = {
+    0xb6, 0xe4, 0xf1, 0x00, 0x77, 0xb7, 0x4d, 0x35,
+    0x9f, 0x52, 0x3b, 0x4b, 0xe4, 0x5c, 0x30, 0x10
+};
+
+static const uint8_t base_uuid[16] = {
+    0, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0x80, 0x5f, 0x9b, 0x34, 0xfb
 };
 
 static uint32_t read_le32(const uint8_t *source)
@@ -32,7 +35,27 @@ static int32_t read_signed_le32(const uint8_t *source)
     return (int32_t)bits;
 }
 
-static bool parse_ad(const uint8_t *payload, size_t size, bool *has_service)
+static bool describe_uuid(struct kindle_beacon_ad *ad, const uint8_t *data, size_t width,
+                          const uint8_t *target_uuid)
+{
+    uint8_t uuid[16];
+    memcpy(uuid, base_uuid, sizeof uuid);
+    size_t end = width == sizeof uuid ? sizeof uuid : 4;
+    for (size_t i = 0; i < width; ++i)
+        uuid[end - i - 1] = data[i];
+    bool matched = target_uuid != NULL && memcmp(uuid, target_uuid, sizeof uuid) == 0;
+    ad->matched_target |= matched;
+    for (size_t i = 0; i < ad->uuid_count; ++i) {
+        if (memcmp(ad->uuids[i], uuid, sizeof uuid) == 0)
+            return matched;
+    }
+    if (ad->uuid_count < KINDLE_BEACON_UUID_CAP)
+        memcpy(ad->uuids[ad->uuid_count++], uuid, sizeof uuid);
+    return matched;
+}
+
+static bool parse_ad(const uint8_t *payload, size_t size, const uint8_t *target_uuid,
+                     struct kindle_beacon_ad *ad)
 {
     size_t offset = 0;
     while (offset < size) {
@@ -52,22 +75,23 @@ static bool parse_ad(const uint8_t *payload, size_t size, bool *has_service)
 
         const uint8_t type = payload[offset];
         const size_t data_size = field_size - 1;
-        if ((type == 0x02 || type == 0x03) && data_size % 2 != 0) {
-            return false;
-        }
-        if ((type == 0x04 || type == 0x05) && data_size % 4 != 0) {
-            return false;
-        }
-        if (type == 0x06 || type == 0x07) {
-            const size_t uuid_size = sizeof(bootstrap_service_le);
-            if (data_size % uuid_size != 0) {
+        const uint8_t *data = payload + offset + 1;
+        if (type >= 0x02 && type <= 0x07) {
+            const size_t widths[] = {2, 4, 16};
+            size_t width = widths[(type - 0x02) / 2];
+            if (data_size % width != 0)
                 return false;
-            }
-            const uint8_t *const data = payload + offset + 1;
-            for (size_t i = 0; i < data_size; i += uuid_size) {
-                if (memcmp(data + i, bootstrap_service_le, uuid_size) == 0) {
-                    *has_service = true;
-                }
+            for (size_t i = 0; i < data_size; i += width)
+                describe_uuid(ad, data + i, width, target_uuid);
+        } else if (type == 0x16 || type == 0x20 || type == 0x21) {
+            size_t width = type == 0x16 ? 2 : type == 0x20 ? 4 : 16;
+            if (data_size < width)
+                return false;
+            bool matched = describe_uuid(ad, data, width, target_uuid);
+            if (ad->service_data == NULL || (matched && !ad->service_data_matches)) {
+                ad->service_data = data + width;
+                ad->service_data_len = data_size - width;
+                ad->service_data_matches = matched;
             }
         }
         offset += field_size;
@@ -98,11 +122,60 @@ bool kindle_beacon_parse(const void *record, size_t record_size,
     memcpy(parsed.payload, bytes + KINDLE_BEACON_PAYLOAD_OFFSET,
            parsed.payload_len);
     parsed.rssi = read_signed_le32(bytes + KINDLE_BEACON_RSSI_OFFSET);
-    if (!parse_ad(parsed.payload, parsed.payload_len,
-                  &parsed.has_bootstrap_service)) {
+    struct kindle_beacon_ad ad = {0};
+    if (!parse_ad(parsed.payload, parsed.payload_len, kindle_bootstrap_service_uuid, &ad)) {
         return false;
     }
 
+    parsed.has_bootstrap_service = ad.matched_target;
     *result = parsed;
     return true;
+}
+
+void kindle_beacon_describe(const kindle_beacon_result_t *result, const uint8_t *target_uuid,
+                            struct kindle_beacon_ad *ad)
+{
+    *ad = (struct kindle_beacon_ad){0};
+    parse_ad(result->payload, result->payload_len, target_uuid, ad);
+}
+
+int kindle_hex_digit(char digit)
+{
+    if (digit >= '0' && digit <= '9')
+        return digit - '0';
+    if (digit >= 'a' && digit <= 'f')
+        return digit - 'a' + 10;
+    if (digit >= 'A' && digit <= 'F')
+        return digit - 'A' + 10;
+    return -1;
+}
+
+bool kindle_uuid_parse(const char *text, uint8_t uuid[16])
+{
+    if (strlen(text) != 36)
+        return false;
+    for (size_t i = 0; i < 16; ++i) {
+        if (i == 4 || i == 6 || i == 8 || i == 10) {
+            if (*text++ != '-')
+                return false;
+        }
+        int hi = kindle_hex_digit(*text++);
+        int lo = kindle_hex_digit(*text++);
+        if (hi < 0 || lo < 0)
+            return false;
+        uuid[i] = (uint8_t)(hi * 16 + lo);
+    }
+    return true;
+}
+
+void kindle_uuid_format(const uint8_t uuid[16], char text[37])
+{
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < 16; ++i) {
+        if (i == 4 || i == 6 || i == 8 || i == 10)
+            *text++ = '-';
+        *text++ = hex[uuid[i] >> 4];
+        *text++ = hex[uuid[i] & 15];
+    }
+    *text = '\0';
 }

@@ -8,3 +8,8 @@ void aceBt_bleConnect(void)
 {
     abort();
 }
+
+void aceBT_bleDiscoverAllServices(void)
+{
+    abort();
+}

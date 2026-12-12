@@ -31,6 +31,10 @@ __attribute__((constructor)) static void loaded(void)
 
 __attribute__((destructor)) static void unloaded(void)
 {
+#ifdef MOCK_ACE_ACTIVE
+    extern void mock_ace_check_cleanup(void);
+    mock_ace_check_cleanup();
+#endif
     mock_ace_mark("unloaded\n");
 #ifdef MOCK_ACE_NOISE
     puts("destructor noise");
@@ -41,6 +45,7 @@ __attribute__((destructor)) static void unloaded(void)
 #endif
 }
 
+#ifndef MOCK_ACE_ACTIVE
 #define TRAP(name) void name(void) { abort(); }
 
 #ifndef MOCK_ACE_SESSION
@@ -75,4 +80,5 @@ TRAP(aceBT_bleSetNotification)
 int aceBT_bleWriteCharacteristics = 1;
 #elif !defined(MOCK_ACE_WITHOUT_WRITE)
 TRAP(aceBT_bleWriteCharacteristics)
+#endif
 #endif

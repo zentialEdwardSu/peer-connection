@@ -251,12 +251,13 @@ typedef struct {
 static struct {
     unsigned notifications;
     unsigned writes;
-    uint32_t connection;
-    uint32_t status;
+    aceBT_bleConnHandle connection;
+    aceBT_status_t status;
     uint8_t payload[4];
 } mock_gatt_observation;
+static int mock_connection_token;
 
-static void mock_notify_char(uint32_t connection,
+static void mock_notify_char(aceBT_bleConnHandle connection,
                              aceBT_bleGattCharacteristicsValue_t value)
 {
     CHECK(value.blob_size == sizeof(mock_gatt_observation.payload));
@@ -265,9 +266,9 @@ static void mock_notify_char(uint32_t connection,
     ++mock_gatt_observation.notifications;
 }
 
-static void mock_write_char(uint32_t connection,
+static void mock_write_char(aceBT_bleConnHandle connection,
                             aceBT_bleGattCharacteristicsValue_t value,
-                            uint32_t status)
+                            aceBT_status_t status)
 {
     CHECK(value.blob_size == sizeof(mock_gatt_observation.payload));
     mock_gatt_observation.connection = connection;
@@ -315,11 +316,11 @@ static void test_mock_gatt_table_lifetime(void)
         const aceBT_bleGattCharacteristicsValue_t value = {
             .blob_size = sizeof(borrowed), .blob_data = borrowed
         };
-        callbacks->notify_char(9, value);
+        callbacks->notify_char(&mock_connection_token, value);
         memset(borrowed, 0, sizeof(borrowed));
     }
     CHECK(mock_gatt_observation.notifications == 1);
-    CHECK(mock_gatt_observation.connection == 9);
+    CHECK(mock_gatt_observation.connection == &mock_connection_token);
     CHECK(mock_gatt_observation.payload[0] == 1);
     CHECK(mock_gatt_observation.payload[3] == 4);
 
@@ -334,14 +335,14 @@ static void test_mock_gatt_table_lifetime(void)
         const aceBT_bleGattCharacteristicsValue_t value = {
             .blob_size = sizeof(borrowed), .blob_data = borrowed
         };
-        callbacks->write_char(9, value, UINT32_C(0x11223344));
+        callbacks->write_char(&mock_connection_token, value, INT32_C(0x11223344));
         CHECK(mock_gatt_observation.writes == 1);
-        CHECK(mock_gatt_observation.status == UINT32_C(0x11223344));
-        callbacks->write_desc(9, value, UINT32_C(0x55667788));
+        CHECK(mock_gatt_observation.status == INT32_C(0x11223344));
+        callbacks->write_desc(&mock_connection_token, value, -4);
         memset(borrowed, 0, sizeof(borrowed));
     }
     CHECK(mock_gatt_observation.writes == 2);
-    CHECK(mock_gatt_observation.status == UINT32_C(0x55667788));
+    CHECK(mock_gatt_observation.status == -4);
     CHECK(mock_gatt_observation.payload[0] == 5);
     CHECK(mock_gatt_observation.payload[3] == 8);
     CHECK(mock_gatt_observation.notifications == 1);
