@@ -1,5 +1,6 @@
 //! Tokio SDK for authenticated V5 sessions and LAN discovery.
 
+pub mod bootstrap;
 mod discovery;
 mod session;
 mod transfer;

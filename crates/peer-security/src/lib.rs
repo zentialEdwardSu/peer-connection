@@ -1,5 +1,7 @@
 //! V5 peer pairing, identity storage, and pinned mutual TLS.
 
+pub mod bootstrap;
+pub mod noise;
 mod pairing;
 mod storage;
 mod tls;

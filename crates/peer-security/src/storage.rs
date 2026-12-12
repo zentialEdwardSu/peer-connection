@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, VecDeque},
     fs::{File, OpenOptions, TryLockError},
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -8,6 +8,7 @@ use std::{
 
 use peer_platform::KeyProtection;
 use ring::{
+    hkdf,
     rand::SystemRandom,
     signature::{Ed25519KeyPair, KeyPair},
 };
@@ -20,18 +21,27 @@ use zeroize::Zeroizing;
 
 use crate::{AuthenticatedPin, Error, PeerId, peer_id_from_spki};
 
+mod noise_psk;
+pub(crate) use noise_psk::NoisePin;
+
 pub(crate) const ED25519_SPKI_PREFIX: &[u8] = b"\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00";
 const IDENTITY_MAX: u64 = 128;
 const PROTECTED_IDENTITY_MAX: u64 = 4096;
 const PROTECTED_IDENTITY_MAGIC: &[u8] = b"PC-ED25519-WRAPPED\x01";
 const PIN_MAGIC: &[u8] = b"PC-PINS\x01";
+// V2 adds a little-endian store serial followed by fixed-size peer records.
+// The serial persists even when all pins are revoked, so an epoch is never reused.
+const PIN_MAGIC_V2: &[u8] = b"PC-PINS\x02";
 const PIN_LIMIT: usize = 16_384;
+const WRAPPED_PSK_LEN: usize = 60;
+const PIN_RECORD_LEN: usize = 32 + 8 + 1 + WRAPPED_PSK_LEN;
 
 /// An Ed25519 identity and its DER `SubjectPublicKeyInfo`.
 #[derive(Clone)]
 pub struct Identity {
     pub(crate) certified_key: Arc<CertifiedKey>,
     peer_id: PeerId,
+    noise_wrapping_key: Arc<Zeroizing<[u8; 32]>>,
 }
 
 impl Identity {
@@ -151,9 +161,18 @@ impl Identity {
         let secret = PrivatePkcs8KeyDer::from(bytes);
         let signing_key = rustls::crypto::ring::sign::any_eddsa_type(&secret)?;
         let certified_key = CertifiedKey::new(vec![CertificateDer::from(spki)], signing_key);
+        let wrapping_salt = hkdf::Salt::new(hkdf::HKDF_SHA256, b"peer-connection/pin-store/v2");
+        let wrapping_prk = wrapping_salt.extract(bytes);
+        let mut noise_wrapping_key = Zeroizing::new([0; 32]);
+        wrapping_prk
+            .expand(&[b"noise-psk-wrap"], hkdf::HKDF_SHA256)
+            .map_err(|_| Error::InvalidIdentity)?
+            .fill(&mut *noise_wrapping_key)
+            .map_err(|_| Error::InvalidIdentity)?;
         Ok(Self {
             certified_key: Arc::new(certified_key),
             peer_id,
+            noise_wrapping_key: Arc::new(noise_wrapping_key),
         })
     }
 
@@ -167,10 +186,59 @@ impl Identity {
 struct Database {
     path: PathBuf,
     _lock: File,
-    pins: Mutex<BTreeSet<PeerId>>,
+    pins: Mutex<PinRecords>,
+    confirmed_inits: Mutex<VecDeque<[u8; 32]>>,
+    noise_attempts: Mutex<noise_psk::AttemptWindow>,
 }
 
-/// Atomically persisted peer IDs. Clones share a live set and exclusive writer lock.
+#[derive(Clone, Default)]
+struct PinRecords {
+    serial: u64,
+    entries: BTreeMap<PeerId, PinRecord>,
+}
+
+impl PinRecords {
+    fn advance(&mut self) -> Result<u64, Error> {
+        self.serial = self.serial.checked_add(1).ok_or(Error::InvalidStore)?;
+        Ok(self.serial)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PinRecord {
+    epoch: u64,
+    wrapped_psk: Option<[u8; WRAPPED_PSK_LEN]>,
+}
+
+impl PinRecord {
+    fn new(epoch: u64) -> Self {
+        Self {
+            epoch,
+            wrapped_psk: None,
+        }
+    }
+
+    fn decode(bytes: &[u8; PIN_RECORD_LEN]) -> Result<(PeerId, Self), Error> {
+        let peer = bytes[..32].try_into().expect("fixed peer ID range");
+        let epoch = u64::from_le_bytes(bytes[32..40].try_into().expect("fixed epoch range"));
+        let wrapped_psk = match bytes[40] {
+            0 if bytes[41..].iter().all(|&byte| byte == 0) => None,
+            1 if epoch > 0 => Some(bytes[41..].try_into().expect("fixed PSK range")),
+            _ => return Err(Error::InvalidStore),
+        };
+        Ok((peer, Self { epoch, wrapped_psk }))
+    }
+
+    fn encode(self, peer: &PeerId, bytes: &mut Vec<u8>) {
+        bytes.extend_from_slice(peer);
+        bytes.extend_from_slice(&self.epoch.to_le_bytes());
+        bytes.push(u8::from(self.wrapped_psk.is_some()));
+        bytes.extend_from_slice(&self.wrapped_psk.unwrap_or([0; WRAPPED_PSK_LEN]));
+    }
+}
+
+/// Atomically persisted peer IDs and optional wrapped BLE resumption PSKs.
+/// Clones share the current records and the exclusive writer lock.
 #[derive(Clone)]
 pub struct PinStore(Arc<Database>);
 
@@ -198,21 +266,51 @@ impl PinStore {
             Err(TryLockError::WouldBlock) => return Err(Error::StoreInUse),
             Err(TryLockError::Error(error)) => return Err(error.into()),
         }
-        let mut pins = BTreeSet::new();
+        let mut pins = PinRecords::default();
         match File::open(&path) {
             Ok(file) => {
-                let max_size = PIN_MAGIC.len() + PIN_LIMIT * 32;
+                let max_size = PIN_MAGIC_V2.len() + 8 + PIN_LIMIT * PIN_RECORD_LEN;
                 let mut bytes = Vec::new();
                 file.take((max_size + 1) as u64).read_to_end(&mut bytes)?;
-                let records = bytes.strip_prefix(PIN_MAGIC).ok_or(Error::InvalidStore)?;
-                let (records, remainder) = records.as_chunks::<32>();
-                if bytes.len() > max_size || !remainder.is_empty() {
+                if bytes.len() > max_size {
                     return Err(Error::InvalidStore);
                 }
-                for &pin in records {
-                    if !pins.insert(pin) {
+                if let Some(records) = bytes.strip_prefix(PIN_MAGIC) {
+                    let (records, remainder) = records.as_chunks::<32>();
+                    if records.len() > PIN_LIMIT || !remainder.is_empty() {
                         return Err(Error::InvalidStore);
                     }
+                    for &peer in records {
+                        if pins.entries.insert(peer, PinRecord::new(0)).is_some() {
+                            return Err(Error::InvalidStore);
+                        }
+                    }
+                } else if let Some(records) = bytes.strip_prefix(PIN_MAGIC_V2) {
+                    let (serial, records) = records
+                        .split_first_chunk::<8>()
+                        .ok_or(Error::InvalidStore)?;
+                    pins.serial = u64::from_le_bytes(*serial);
+                    let (records, remainder) = records.as_chunks::<PIN_RECORD_LEN>();
+                    if !remainder.is_empty() {
+                        return Err(Error::InvalidStore);
+                    }
+                    for record in records {
+                        let (peer, pin) = PinRecord::decode(record)?;
+                        if pin.epoch > pins.serial || pins.entries.insert(peer, pin).is_some() {
+                            return Err(Error::InvalidStore);
+                        }
+                    }
+                    if pins
+                        .entries
+                        .values()
+                        .filter(|pin| pin.wrapped_psk.is_some())
+                        .count()
+                        > noise_psk::CANDIDATE_LIMIT
+                    {
+                        return Err(Error::InvalidStore);
+                    }
+                } else {
+                    return Err(Error::InvalidStore);
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -222,13 +320,18 @@ impl PinStore {
             path,
             _lock: lock,
             pins: Mutex::new(pins),
+            confirmed_inits: Mutex::new(VecDeque::new()),
+            noise_attempts: Mutex::new(noise_psk::AttemptWindow::default()),
         })))
     }
 
     /// Check whether this ID is trusted by the current persisted state.
     #[must_use]
     pub fn contains(&self, peer: PeerId) -> bool {
-        self.0.pins.lock().is_ok_and(|pins| pins.contains(&peer))
+        self.0
+            .pins
+            .lock()
+            .is_ok_and(|pins| pins.entries.contains_key(&peer))
     }
 
     /// Persist a pin after key confirmation and the pending mTLS proof.
@@ -239,7 +342,15 @@ impl PinStore {
     /// `CommittedNotSynced` error means the change is visible to this process.
     #[allow(clippy::needless_pass_by_value)] // A proof is consumed once.
     pub fn commit(&self, pin: AuthenticatedPin) -> Result<(), Error> {
-        self.update(|next| next.insert(pin.0)).map(|_| ())
+        self.update::<Error>(|next| {
+            if next.entries.contains_key(&pin.0) {
+                return Ok(false);
+            }
+            let epoch = next.advance()?;
+            next.entries.insert(pin.0, PinRecord::new(epoch));
+            Ok(true)
+        })
+        .map(|_| ())
     }
 
     /// Remove a peer and return whether a pin was removed.
@@ -251,26 +362,38 @@ impl PinStore {
     /// Returns an error when persistence fails. A `CommittedNotSynced` error
     /// means the pin was removed, but the removal may not survive a crash.
     pub fn revoke(&self, peer: PeerId) -> Result<bool, Error> {
-        self.update(|next| next.remove(&peer))
+        self.update(|next| {
+            if next.entries.remove(&peer).is_none() {
+                return Ok(false);
+            }
+            next.advance()?;
+            Ok(true)
+        })
     }
 
-    fn update(&self, change: impl FnOnce(&mut BTreeSet<PeerId>) -> bool) -> Result<bool, Error> {
+    fn update<E>(&self, change: impl FnOnce(&mut PinRecords) -> Result<bool, E>) -> Result<bool, E>
+    where
+        E: From<Error>,
+    {
         let mut pins = self.0.pins.lock().map_err(|_| Error::InvalidStore)?;
         let mut next = pins.clone();
-        if !change(&mut next) {
+        if !change(&mut next)? {
             return Ok(false);
         }
-        if next.len() > PIN_LIMIT {
-            return Err(Error::InvalidStore);
+        if next.entries.len() > PIN_LIMIT {
+            return Err(Error::InvalidStore.into());
         }
-        let mut bytes = Vec::with_capacity(PIN_MAGIC.len() + next.len() * 32);
-        bytes.extend_from_slice(PIN_MAGIC);
-        for peer in &next {
-            bytes.extend_from_slice(peer);
+        let mut bytes =
+            Vec::with_capacity(PIN_MAGIC_V2.len() + 8 + next.entries.len() * PIN_RECORD_LEN);
+        bytes.extend_from_slice(PIN_MAGIC_V2);
+        bytes.extend_from_slice(&next.serial.to_le_bytes());
+        for (peer, pin) in &next.entries {
+            pin.encode(peer, &mut bytes);
         }
-        write_temp(&self.0.path, &bytes)?
+        write_temp(&self.0.path, &bytes)
+            .map_err(Error::Io)?
             .persist(&self.0.path)
-            .map_err(|error| error.error)?;
+            .map_err(|error| Error::Io(error.error))?;
         *pins = next;
         sync_parent(&self.0.path).map_err(Error::CommittedNotSynced)?;
         Ok(true)
@@ -306,6 +429,34 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    #[test]
+    fn legacy_pin_has_no_psk_and_repin_uses_new_epoch_after_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pins");
+        let peer = [13; 32];
+        fs::write(&path, [PIN_MAGIC, &peer].concat()).unwrap();
+        let pins = PinStore::open(&path).unwrap();
+        assert_eq!(pins.noise_epoch(peer), Some(0));
+        assert!(pins.contains(peer));
+        let identity = Identity::load_or_generate(&dir.path().join("identity")).unwrap();
+        assert!(
+            pins.noise_candidates(&identity, Some(peer))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(pins.revoke(peer).unwrap());
+        drop(pins);
+
+        let pins = PinStore::open(&path).unwrap();
+        assert_eq!(pins.noise_epoch(peer), None);
+        assert_eq!(
+            fs::metadata(&path).unwrap().len(),
+            (PIN_MAGIC_V2.len() + 8) as u64
+        );
+        pins.commit(AuthenticatedPin(peer)).unwrap();
+        assert!(pins.noise_epoch(peer).unwrap() > 0);
+    }
 
     #[test]
     fn store_is_exclusive_and_reloads_commits_and_revocations() {
