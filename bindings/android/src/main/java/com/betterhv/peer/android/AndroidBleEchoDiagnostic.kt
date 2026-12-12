@@ -1,31 +1,86 @@
 ﻿package com.betterhv.peer.android
 
 import android.content.Context
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /**
- * Central-side GATT echo diagnostic. Each round scans, subscribes, verifies a random challenge,
- * acknowledges the echo and disconnects. Call one round at a time.
+ * GATT echo diagnostic for central and peripheral roles. Run one operation at a time.
  */
 class AndroidBleEchoDiagnostic private constructor(handle: Long) : AndroidHandle(handle) {
   private val random = SecureRandom()
   private val generations = AtomicLong()
 
+  /** Scans, subscribes, verifies and acknowledges a random challenge, then disconnects. */
   suspend fun round(forceMtu23: Boolean): String {
     val generation = generations.incrementAndGet()
     val challenge = ByteArray(196).also(random::nextBytes)
     return io { NativeBridge.bleEchoRound(it, generation, forceMtu23, challenge) }
   }
 
+  /**
+   * Advertises and answers up to [rounds] central echo rounds (1–30) in one session.
+   * Calls [onProgress] in order on the caller's coroutine context. Cancellation closes this diagnostic.
+   */
+  suspend fun runPeripheral(forceMtu23: Boolean, rounds: Int, onProgress: (String) -> Unit) {
+    require(rounds in 1..30) { "BLE echo rounds must be in 1..30" }
+    val generation = generations.incrementAndGet()
+    try {
+      coroutineScope {
+        // Buffer the bounded session's progress without blocking the native callback.
+        val progress = Channel<String>(rounds * 4 + 4)
+        launch(Dispatchers.IO) {
+          try {
+            suspendCancellableCoroutine<Unit> { continuation ->
+              continuation.invokeOnCancellation { close() }
+              if (continuation.isActive) {
+                try {
+                  NativeBridge.bleEchoPeripheral(liveHandle(), generation, forceMtu23, rounds) { line ->
+                    if (continuation.isActive && progress.trySend(line).isFailure) {
+                      progress.close(IllegalStateException("BLE echo progress buffer overflow"))
+                    }
+                  }
+                } catch (failure: Throwable) {
+                  continuation.resumeWithException(failure)
+                  return@suspendCancellableCoroutine
+                }
+                continuation.resume(Unit)
+              }
+            }
+            progress.close()
+          } catch (failure: Throwable) {
+            progress.close(failure)
+          }
+        }
+        for (line in progress) {
+          ensureActive()
+          onProgress(line)
+        }
+      }
+    } catch (cancelled: CancellationException) {
+      close()
+      throw cancelled
+    }
+  }
+
   /** Opens only BLE resources. */
   companion object {
-    fun open(context: Context): AndroidBleEchoDiagnostic {
-      val platform = AndroidBleOnlyPlatform(context.applicationContext)
+    fun open(context: Context): AndroidBleEchoDiagnostic =
+      openPlatform(AndroidBleOnlyPlatform(context.applicationContext))
+
+    internal fun openPlatform(platform: AutoCloseable): AndroidBleEchoDiagnostic {
       return try {
         AndroidBleEchoDiagnostic(NativeBridge.openBle(platform))
       } catch (failure: Throwable) {

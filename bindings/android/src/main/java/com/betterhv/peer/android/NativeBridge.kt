@@ -1,5 +1,7 @@
 package com.betterhv.peer.android
 
+import java.util.function.Consumer
+
 internal object NativeBridge {
   init { System.loadLibrary("peer_platform_android") }
 
@@ -49,6 +51,8 @@ internal object NativeBridge {
   @JvmStatic external fun bleEvent(handle: Long, generation: Long, type: Int, id: Long, data: ByteArray?,
     extra: ByteArray?, value: Int, flag: Int): Boolean
   @JvmStatic external fun bleEchoRound(handle: Long, generation: Long, forceMtu23: Boolean, challenge: ByteArray): String
+  @JvmStatic external fun bleEchoPeripheral(handle: Long, generation: Long, forceMtu23: Boolean, rounds: Int,
+    progress: Consumer<String>)
   @JvmStatic external fun pollBle(handle: Long, timeout: Long): AndroidBleEvent?
 }
 

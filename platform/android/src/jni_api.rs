@@ -4,7 +4,7 @@ use std::{
     ops::Range,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -102,6 +102,12 @@ struct PipeHandle {
     stop: watch::Sender<bool>,
 }
 
+struct BleHandle {
+    platform: Arc<AndroidPlatform>,
+    peripheral: Mutex<()>,
+    closed: AtomicBool,
+}
+
 impl PipeHandle {
     async fn run<T, E: From<peer_runtime::Error>>(
         &self,
@@ -119,7 +125,7 @@ impl PipeHandle {
 #[derive(Clone)]
 enum Resource {
     Scope(Scope),
-    Ble(Arc<AndroidPlatform>),
+    Ble(Arc<BleHandle>),
     Host(Arc<HostHandle>),
     Peer(ConnectedPeer),
     Call(Arc<Mutex<Option<IncomingCall>>>),
@@ -182,7 +188,7 @@ fn app(handle: Handle) -> io::Result<Arc<App>> {
 fn ble_platform(handle: Handle) -> io::Result<Arc<AndroidPlatform>> {
     match lookup(handle)?.1 {
         Resource::Scope(scope) => Ok(scope.app.platform.clone()),
-        Resource::Ble(platform) => Ok(platform),
+        Resource::Ble(ble) => Ok(ble.platform.clone()),
         _ => Err(invalid("invalid BLE platform handle")),
     }
 }
@@ -220,7 +226,10 @@ fn save_pipe(owner: Handle, pipe: Pipe) -> io::Result<Handle> {
 fn close_resource(resource: Resource) {
     match resource {
         Resource::Peer(peer) => peer.close(),
-        Resource::Ble(platform) => platform.close(),
+        Resource::Ble(ble) => {
+            ble.closed.store(true, Ordering::Release);
+            ble.platform.close();
+        }
         Resource::Pipe(pipe) => {
             pipe.stop.send_replace(true);
         }
@@ -1186,7 +1195,11 @@ jni!(
             id,
             Entry {
                 owner: id,
-                resource: Resource::Ble(platform),
+                resource: Resource::Ble(Arc::new(BleHandle {
+                    platform,
+                    peripheral: Mutex::default(),
+                    closed: AtomicBool::default(),
+                })),
             },
         );
         Ok(id)
@@ -1467,5 +1480,62 @@ jni!(
             &challenge,
         );
         Ok(env.new_string(result)?.into_raw())
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_bleEchoPeripheral(
+        handle: jlong,
+        generation: jlong,
+        force_mtu_23: jboolean,
+        rounds: jint,
+        progress: JObject<'_>,
+    ) -> (),
+    (),
+    |env| {
+        let Resource::Ble(ble) = lookup(handle)?.1 else {
+            return Err(invalid("peripheral echo requires a BLE-only handle").into());
+        };
+        let _operation = ble
+            .peripheral
+            .try_lock()
+            .map_err(|_| message("peripheral echo already running"))?;
+        let rounds = u32::try_from(rounds).map_err(message)?;
+        if progress.is_null() {
+            return Err(invalid("missing BLE echo progress callback").into());
+        }
+
+        let mut thrown = None;
+        let result = crate::ble_diagnostic::run_peripheral(
+            &*ble.platform,
+            BleGeneration(as_u64(generation)),
+            force_mtu_23 != 0,
+            rounds,
+            &ble.closed,
+            |line| {
+                let result = (|| {
+                    let line = env.auto_local(env.new_string(line)?);
+                    env.call_method(
+                        &progress,
+                        "accept",
+                        "(Ljava/lang/Object;)V",
+                        &[JValue::Object(line.as_ref())],
+                    )?
+                    .v()
+                })();
+                if matches!(result, Err(jni::errors::Error::JavaException)) {
+                    // Clear the exception while the runner disconnects and stops the generation.
+                    let exception = env.exception_occurred();
+                    env.exception_clear().map_err(message)?;
+                    thrown = Some(exception.map_err(message)?);
+                }
+                result.map_err(message)
+            },
+        );
+        if let Some(exception) = thrown {
+            env.throw(exception)?;
+        }
+        result?;
+        Ok(())
     }
 );

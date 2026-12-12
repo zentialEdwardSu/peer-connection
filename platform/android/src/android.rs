@@ -730,7 +730,7 @@ impl BleDriver for AndroidPlatform {
             return Err(invalid("invalid GATT value length"));
         }
         self.java(|env, java| {
-            let bytes = env.byte_array_from_slice(bytes)?;
+            let bytes = env.auto_local(env.byte_array_from_slice(bytes)?);
             env.call_method(
                 java,
                 "bleWrite",

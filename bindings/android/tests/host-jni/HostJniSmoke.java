@@ -36,6 +36,7 @@ public final class HostJniSmoke {
             check(!Arrays.equals(hostIdentity, clientIdentity), "independent identities");
             verifyWirelessRequestReuse(server);
             verifyBleBridge();
+            BleEchoSmoke.verify(io);
 
             long listener = NativeBridge.host(server, "127.0.0.1:0", true);
             String endpoint = NativeBridge.hostAddress(listener, false);

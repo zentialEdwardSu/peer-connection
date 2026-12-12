@@ -6,6 +6,9 @@ use std::{
 use peer_platform::{BleDriver, BleEvent, BleGeneration, BleLinkId};
 use peer_proto::bootstrap::{self, Reassembler, Record, RecordKind};
 
+mod peripheral;
+pub(crate) use peripheral::run as run_peripheral;
+
 pub(crate) const CHALLENGE_BYTES: usize = 196;
 const SCAN_TIMEOUT: Duration = Duration::from_secs(22);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(40);

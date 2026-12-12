@@ -19,10 +19,11 @@ import android.content.Context
 import android.os.Build
 import android.os.ParcelUuid
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
+
+private const val DEFAULT_PERIPHERAL_ATT_MTU = 23
 
 internal fun gattWriteStatus(matches: Boolean, prepared: Boolean, offset: Int, ready: Boolean,
   validValue: Boolean): Int = when {
@@ -41,6 +42,57 @@ internal interface ControlPeripheralListener {
   fun onFailure(failure: Exception)
 }
 
+/** The ATT connection outlives any one CCCD subscription. */
+internal class PeripheralPeer<Device>(val device: Device) {
+  var mtu = DEFAULT_PERIPHERAL_ATT_MTU
+  var link: Long? = null
+    private set
+  var disconnecting = false
+    private set
+
+  fun subscribe(open: (Int) -> Long) {
+    if (!disconnecting && link == null) link = open(mtu)
+  }
+
+  fun unsubscribe(): Long? = link.also { link = null }
+
+  fun startDisconnect() {
+    disconnecting = true
+  }
+}
+
+internal fun <Device> MutableMap<String, PeripheralPeer<Device>>.acceptPeripheralConnection(
+  address: String,
+  device: Device,
+  capacity: Int,
+): Boolean {
+  val existing = this[address]
+  if (existing != null && !existing.disconnecting) return true
+  if (existing == null && size >= capacity) return false
+  this[address] = PeripheralPeer(device)
+  return true
+}
+
+/** Callbacks and revocation are serialized by the GATT server lock. */
+internal class PeripheralNotification<Device>(val peer: PeripheralPeer<Device>) {
+  private val result = CompletableDeferred<Int?>()
+  var callbackReceived = false
+    private set
+
+  fun complete(status: Int) {
+    callbackReceived = true
+    result.complete(status)
+  }
+
+  fun revoke() {
+    result.complete(null)
+  }
+
+  fun cancel() = result.cancel()
+
+  suspend fun await(): Int? = result.await()
+}
+
 /** One GATT server and advertising set owned by one BLE generation. */
 @SuppressLint("MissingPermission")
 internal class BleSenderPeripheral(
@@ -49,23 +101,11 @@ internal class BleSenderPeripheral(
   private val listener: ControlPeripheralListener,
   private val profile: BleProfileConfig = BleProfileConfig(),
 ) : AutoCloseable {
-  private data class Peer(
-    val device: BluetoothDevice,
-    var mtu: Int = 23,
-    var link: Long? = null,
-    var disconnecting: Boolean = false,
-  )
-  private data class Notification(
-    val peer: Peer,
-    val sent: CompletableDeferred<Int> = CompletableDeferred(),
-    val revoked: CompletableDeferred<Unit> = CompletableDeferred(),
-  )
-
   private val context = context.applicationContext
   private val manager = context.applicationContext.getSystemService(BluetoothManager::class.java)
   private val lock = Any()
   private val notifyLock = Mutex()
-  private val peers = mutableMapOf<String, Peer>()
+  private val peers = mutableMapOf<String, PeripheralPeer<BluetoothDevice>>()
   private val serviceAdded = CompletableDeferred<Int>()
   private val advertisingStarted = CompletableDeferred<Int>()
   private var server: BluetoothGattServer? = null
@@ -73,7 +113,8 @@ internal class BleSenderPeripheral(
   private var descriptor: BluetoothGattDescriptor? = null
   private var advertising = false
   private var advertisingReady: (() -> Unit)? = null
-  private var pending: Notification? = null
+  private var pending: PeripheralNotification<BluetoothDevice>? = null
+  private var notificationCompletionLost = false
   private var closed = false
 
   private inline fun gattCallback(action: () -> Unit) {
@@ -84,10 +125,9 @@ internal class BleSenderPeripheral(
     }
   }
 
-  private fun unlink(peer: Peer) {
-    val link = peer.link ?: return
-    peer.link = null
-    pending?.takeIf { it.peer === peer }?.revoked?.complete(Unit)
+  private fun unlink(peer: PeripheralPeer<BluetoothDevice>) {
+    val link = peer.unsubscribe() ?: return
+    pending?.takeIf { it.peer === peer }?.revoke()
     listener.onDisconnected(link)
   }
 
@@ -102,12 +142,9 @@ internal class BleSenderPeripheral(
       gattCallback {
         if (closed) return
         if (status == BluetoothGatt.GATT_SUCCESS && newState == BluetoothProfile.STATE_CONNECTED) {
-          if (device.address in peers) return
-          if (peers.size >= MAX_PEERS) {
+          if (!peers.acceptPeripheralConnection(device.address, device, MAX_PEERS)) {
             server?.cancelConnection(device)
-            return
           }
-          peers[device.address] = Peer(device)
         } else {
           peers.remove(device.address)?.let(::unlink)
         }
@@ -116,7 +153,7 @@ internal class BleSenderPeripheral(
 
     override fun onMtuChanged(device: BluetoothDevice, mtu: Int) {
       gattCallback {
-        if (closed || mtu !in 23..517) return
+        if (closed || mtu !in DEFAULT_PERIPHERAL_ATT_MTU..517) return
         val peer = peers[device.address]?.takeUnless { it.disconnecting } ?: return
         peer.mtu = mtu
         peer.link?.let { listener.onMtu(it, mtu) }
@@ -137,7 +174,7 @@ internal class BleSenderPeripheral(
         val peer = peers[device.address]
         val link = peer?.link
         val status = gattWriteStatus(characteristic === control, preparedWrite, offset, link != null,
-          value.size in 1..attValueLimit(peer?.mtu ?: 23))
+          value.size in 1..attValueLimit(peer?.mtu ?: DEFAULT_PERIPHERAL_ATT_MTU))
         if (responseNeeded && server?.sendResponse(device, requestId, status, 0, null) != true) {
           listener.onFailure(BleLinkException("GATT characteristic response refused"))
           return
@@ -167,8 +204,8 @@ internal class BleSenderPeripheral(
           return
         }
         if (status != BluetoothGatt.GATT_SUCCESS || peer == null) return
-        if (enable && peer.link == null) {
-          peer.link = listener.onSubscribed(device.address, peer.mtu)
+        if (enable) {
+          peer.subscribe { mtu -> listener.onSubscribed(device.address, mtu) }
         } else if (disable) {
           unlink(peer)
         }
@@ -206,7 +243,7 @@ internal class BleSenderPeripheral(
 
     override fun onNotificationSent(device: BluetoothDevice, status: Int) {
       gattCallback {
-        pending?.takeIf { it.peer.device.address == device.address }?.sent?.complete(status)
+        pending?.takeIf { it.peer.device.address == device.address }?.complete(status)
       }
     }
   }
@@ -287,11 +324,12 @@ internal class BleSenderPeripheral(
 
   suspend fun notify(link: Long, record: ByteArray) = notifyLock.withLock {
     val notification = synchronized(lock) {
+      if (notificationCompletionLost) throw BleLinkException("GATT notification completion lost")
       val peer = peers.values.firstOrNull { it.link == link } ?: throw BleLinkException("BLE link is closed")
       val characteristic = control ?: throw BleLinkException("GATT server is closed")
       val active = server ?: throw BleLinkException("GATT server is closed")
       require(record.size in 1..attValueLimit(peer.mtu))
-      val notification = Notification(peer)
+      val notification = PeripheralNotification(peer)
       pending = notification
       val accepted = try {
         if (Build.VERSION.SDK_INT >= 33) {
@@ -313,23 +351,20 @@ internal class BleSenderPeripheral(
       notification
     }
     try {
-      val status = withTimeout(NOTIFY_TIMEOUT_MS) {
-        select<Int?> {
-          notification.sent.onAwait { it }
-          notification.revoked.onAwait { null }
-        }
-      } ?: throw BleLinkException("GATT subscription closed during notification")
+      val status = withTimeout(NOTIFY_TIMEOUT_MS) { notification.await() }
+        ?: throw BleLinkException("GATT subscription closed during notification")
       if (status != BluetoothGatt.GATT_SUCCESS) throw GattStatusException("notification", status)
       synchronized(lock) {
-        if (notification.peer.link != link || closed) throw BleLinkException("BLE link is closed")
+        if (closed) throw BleLinkException("BLE link is closed")
       }
     } finally {
       synchronized(lock) {
         if (pending === notification) {
           pending = null
-          if (!closed && !notification.sent.isCompleted) {
+          if (!closed && !notification.callbackReceived) {
             // The callback carries only the device address. Retire this server before another
             // notification could mistake the late completion for its own.
+            notificationCompletionLost = true
             listener.onFailure(BleLinkException("GATT notification completion lost"))
           }
         }
@@ -339,7 +374,7 @@ internal class BleSenderPeripheral(
 
   fun disconnect(link: Long): Unit = synchronized(lock) {
     val peer = peers.values.firstOrNull { it.link == link } ?: return
-    peer.disconnecting = true
+    peer.startDisconnect()
     unlink(peer)
     server?.cancelConnection(peer.device)
   }
@@ -349,7 +384,7 @@ internal class BleSenderPeripheral(
     closed = true
     serviceAdded.cancel()
     advertisingStarted.cancel()
-    pending?.sent?.cancel()
+    pending?.cancel()
     pending = null
     peers.clear()
     runCatching { manager?.adapter?.bluetoothLeAdvertiser?.stopAdvertisingSet(advertiseCallback) }
