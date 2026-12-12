@@ -47,9 +47,19 @@ typedef void (*ace_bt_write_desc_cb_t)(
     uint32_t status);
 typedef uint32_t ace_bt_callback_slot_t;
 
+typedef void *aceBT_sessionHandle;
+
+enum {
+    ACE_BT_SESSION_LE_ONLY = 0,
+    ACE_BT_SESSION_SERVER_DOWN = 1,
+    ACE_BT_SESSION_SERVER_UP = 2
+};
+
+typedef void (*ace_bt_session_state_cb_t)(aceBT_sessionHandle, uint32_t);
+
 typedef struct {
     uint32_t size;
-    ace_bt_callback_slot_t session_state_cb;
+    ace_bt_session_state_cb_t session_state_cb;
 } aceBT_sessionCallbacks_t;
 
 typedef struct {
@@ -63,6 +73,28 @@ typedef struct {
     ace_bt_callback_slot_t mtu_updated_cb;
     ace_bt_callback_slot_t conn_priority_cb;
 } aceBT_bleCallbacks_t;
+
+/*
+ * Kindle 5.20.3 M2-A2 R0 stock libace_bt.so.1 disassembly offsets:
+ *   0x153c2 aceBT_openSession, 0x15a00 aceBT_closeSession
+ *   0x11f50 aceBT_getRadioState
+ *   0x07e36 aceBT_bleRegister, 0x07f6c aceBT_bleDeRegister
+ * The CLI starts setting up DUAL open calls at 0x8ab4 and 0xa1c6 and calls at
+ * 0x8abc and 0xa1d4. The helper passes LE_ONLY (0). Open returns zero and
+ * writes a handle synchronously on success. The session callback reports
+ * SERVER_DOWN (0x15168) and SERVER_UP (0x14c8c), with no session-ready event.
+ * A close returning -7 bypasses local cleanup. The helper reports failure
+ * and exits after a single close attempt. The radio query takes only an
+ * output pointer. The BLE registration signatures are static probes.
+ */
+typedef int32_t (*ace_bt_open_session_fn)(
+    uint32_t session_type, aceBT_sessionCallbacks_t *callbacks,
+    aceBT_sessionHandle *out_handle);
+typedef int32_t (*ace_bt_close_session_fn)(aceBT_sessionHandle session);
+typedef int32_t (*ace_bt_get_radio_state_fn)(uint32_t *out_state);
+typedef int32_t (*ace_bt_ble_register_fn)(
+    aceBT_sessionHandle session, aceBT_bleCallbacks_t *callbacks);
+typedef int32_t (*ace_bt_ble_deregister_fn)(aceBT_sessionHandle session);
 
 typedef struct {
     uint32_t size;
@@ -111,9 +143,16 @@ _Static_assert(_Alignof(aceBT_uuid_t) == 4, "UUID argument alignment");
 _Static_assert(_Alignof(aceBT_bleGattCharacteristicsValue_t) == 4,
                "characteristic value argument alignment");
 
+ACE_BT_SIZE(aceBT_sessionHandle, 4);
+ACE_BT_SIZE(ace_bt_session_state_cb_t, 4);
 ACE_BT_SIZE(aceBT_sessionCallbacks_t, 8);
 ACE_BT_OFFSET(aceBT_sessionCallbacks_t, size, 0);
 ACE_BT_OFFSET(aceBT_sessionCallbacks_t, session_state_cb, 4);
+ACE_BT_SIZE(ace_bt_open_session_fn, 4);
+ACE_BT_SIZE(ace_bt_close_session_fn, 4);
+ACE_BT_SIZE(ace_bt_get_radio_state_fn, 4);
+ACE_BT_SIZE(ace_bt_ble_register_fn, 4);
+ACE_BT_SIZE(ace_bt_ble_deregister_fn, 4);
 
 ACE_BT_SIZE(aceBT_bleCallbacks_t, 36);
 ACE_BT_OFFSET(aceBT_bleCallbacks_t, size, 0);

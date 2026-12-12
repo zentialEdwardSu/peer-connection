@@ -3,7 +3,7 @@ set -eu
 
 source_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 repo_dir=$(CDPATH= cd -- "$source_dir/../.." && pwd)
-output_dir=${1:-"$repo_dir/target/ble-m2a1/host"}
+output_dir=${1:-"$repo_dir/target/ble-m2a2/host"}
 cc=${CC:-cc}
 
 mkdir -p -- "$output_dir"
@@ -12,3 +12,4 @@ mkdir -p -- "$output_dir"
     -o "$output_dir/abi_test"
 "$output_dir/abi_test"
 bash "$source_dir/tests/test_loader.sh" "$output_dir/loader"
+bash "$source_dir/tests/test_session.sh" "$output_dir/session"

@@ -89,6 +89,11 @@ def run(binary, path, success=False, args=None, stderr=""):
     assert proc.stderr == stderr, proc
     assert len(proc.stdout.splitlines()) == 1, proc
     result = json.loads(proc.stdout)
+    assert set(result) == {
+        "mode", "status", "library_path", "sha256", "resolved_symbols",
+        "required_symbols", "vmrss_kib", "vmhwm_kib", "elapsed_ms", "dlclose_rc",
+        "error",
+    }, result
     assert result["status"] == ("ok" if success else "error"), result
     assert result["mode"] == "load-check", result
     assert result["required_symbols"] == 21, result
@@ -163,6 +168,7 @@ for args in (
     ["--mode", "load-check", "--lib"],
     ["--mode", "load-check", "--lib", "x", "--unsafe"],
     ["--mode", "load-check", "--sha256", good_digest],
+    ["--mode", "load-check", "--hold-ms", "0"],
 ):
     proc = subprocess.run([helper, *args], env=env, capture_output=True, text=True)
     assert proc.returncode == 1 and proc.stdout == "", proc

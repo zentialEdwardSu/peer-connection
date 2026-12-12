@@ -1,12 +1,16 @@
 #define _GNU_SOURCE
 #define _FILE_OFFSET_BITS 64
 
+#include "ace_bt_abi.h"
 #include "sha256.h"
 
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <link.h>
+#include <signal.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +20,8 @@
 #include <unistd.h>
 
 #define DEFAULT_LIBRARY "/usr/lib/libace_bt.so.1"
+#define MAX_HOLD_MS 5000u
+#define HOLD_POLL_MS 10u
 
 #ifdef ACE_LOAD_CHECK_TEST_SHA256
 static const char allowed_sha256[] = ACE_LOAD_CHECK_TEST_SHA256;
@@ -25,10 +31,17 @@ static const char allowed_sha256[] =
 #endif
 _Static_assert(sizeof allowed_sha256 == 65, "expected a hexadecimal SHA-256");
 
+enum {
+    RADIO_SYMBOL,
+    OPEN_SYMBOL,
+    CLOSE_SYMBOL,
+    SESSION_SYMBOLS
+};
+
 static const char *const required_symbols[] = {
-    "aceBT_getRadioState",
-    "aceBT_openSession",
-    "aceBT_closeSession",
+    [RADIO_SYMBOL] = "aceBT_getRadioState",
+    [OPEN_SYMBOL] = "aceBT_openSession",
+    [CLOSE_SYMBOL] = "aceBT_closeSession",
     "aceBT_bleRegister",
     "aceBT_bleDeRegister",
     "aceBT_RegisterBeaconClient",
@@ -61,7 +74,208 @@ struct result {
     double elapsed_ms;
 };
 
-static size_t json_unicode(const unsigned char *byte)
+struct session_api {
+    ace_bt_get_radio_state_fn get_radio_state;
+    ace_bt_open_session_fn open;
+    ace_bt_close_session_fn close;
+};
+
+struct session_result {
+    FILE *json;
+    unsigned int requested_hold_ms;
+    bool open_attempted;
+    bool session_opened;
+    bool radio_attempted;
+    bool close_attempted;
+    bool dlclose_skipped;
+    uintptr_t opened_handle;
+    int32_t open_status;
+    int32_t radio_status;
+    int32_t close_status;
+    uint32_t radio_state;
+    double open_ms;
+    double radio_ms;
+    double hold_ms;
+    double close_ms;
+    unsigned int callback_count;
+    uint32_t last_callback_state;
+    bool callback_handle_mismatch;
+    bool server_down_seen;
+    bool server_up_seen;
+    bool cancelled;
+};
+
+_Static_assert(ATOMIC_BOOL_LOCK_FREE == 2 && ATOMIC_INT_LOCK_FREE == 2 &&
+                   __atomic_always_lock_free(sizeof(uintptr_t), 0),
+               "session callbacks and cancellation require lock-free atomics");
+
+/* The address of this private marker distinguishes the first callback from a null handle. */
+static char no_callback_handle;
+static struct {
+    atomic_uintptr_t first_handle;
+    atomic_bool differing_handles;
+    atomic_uint count;
+    atomic_uint last_state;
+    atomic_bool server_down_seen;
+    atomic_bool server_up_seen;
+} callback;
+static atomic_bool cancelled;
+
+static void on_session_state(aceBT_sessionHandle handle, uint32_t state)
+{
+    uintptr_t value = (uintptr_t)handle;
+    uintptr_t first = (uintptr_t)&no_callback_handle;
+    if (!atomic_compare_exchange_strong_explicit(&callback.first_handle, &first, value,
+                                                 memory_order_relaxed, memory_order_relaxed) &&
+        first != value)
+        atomic_store_explicit(&callback.differing_handles, true, memory_order_relaxed);
+    if (state == ACE_BT_SESSION_SERVER_DOWN)
+        atomic_store_explicit(&callback.server_down_seen, true, memory_order_relaxed);
+    if (state == ACE_BT_SESSION_SERVER_UP)
+        atomic_store_explicit(&callback.server_up_seen, true, memory_order_relaxed);
+    atomic_store_explicit(&callback.last_state, state, memory_order_relaxed);
+    atomic_fetch_add_explicit(&callback.count, 1, memory_order_release);
+}
+
+static aceBT_sessionCallbacks_t session_callbacks = {
+    .size = sizeof session_callbacks,
+    .session_state_cb = on_session_state,
+};
+
+static void on_signal(int signal_number)
+{
+    (void)signal_number;
+    atomic_store_explicit(&cancelled, true, memory_order_relaxed);
+}
+
+static void set_session_error(struct result *result, const char *error)
+{
+    if (result->error[0] == '\0')
+        snprintf(result->error, sizeof result->error, "%s", error);
+}
+
+static bool session_stop_requested(struct result *result)
+{
+    if (atomic_load_explicit(&cancelled, memory_order_relaxed)) {
+        set_session_error(result, "session cancelled");
+        return true;
+    }
+    if (atomic_load_explicit(&callback.count, memory_order_acquire) != 0) {
+        set_session_error(result, "session state callback received");
+        return true;
+    }
+    return false;
+}
+
+static double monotonic_ms(void)
+{
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+        return -1;
+    return now.tv_sec * 1000.0 + now.tv_nsec / 1000000.0;
+}
+
+static double end_timer(double start, struct result *result)
+{
+    double end = monotonic_ms();
+    if (start < 0 || end < 0) {
+        set_session_error(result, "cannot measure monotonic elapsed time");
+        return -1;
+    }
+    return end - start;
+}
+
+static double hold_session(unsigned int requested_ms, struct result *result)
+{
+    if (requested_ms == 0)
+        return 0;
+
+    double start = monotonic_ms();
+    double elapsed = 0;
+    if (start < 0) {
+        set_session_error(result, "cannot measure monotonic elapsed time");
+        return -1;
+    }
+    while (!session_stop_requested(result) && elapsed < requested_ms) {
+        double remaining = requested_ms - elapsed;
+        struct timespec slice = {
+            .tv_nsec = (long)((remaining < HOLD_POLL_MS ? remaining : HOLD_POLL_MS) * 1000000.0),
+        };
+        if (nanosleep(&slice, NULL) != 0 && errno != EINTR) {
+            set_session_error(result, "cannot sleep during session hold");
+            return end_timer(start, result);
+        }
+        elapsed = end_timer(start, result);
+        if (elapsed < 0)
+            break;
+    }
+    return elapsed;
+}
+
+static void run_session(const struct session_api *api, struct session_result *session,
+                        struct result *result)
+{
+    double start = monotonic_ms();
+    if (session_stop_requested(result))
+        return;
+
+    aceBT_sessionHandle handle = NULL;
+    session->open_attempted = true;
+    session->open_status = api->open(ACE_BT_SESSION_LE_ONLY, &session_callbacks, &handle);
+    session->open_ms = end_timer(start, result);
+    if (session->open_status != 0) {
+        set_session_error(result, "aceBT_openSession failed");
+        return;
+    }
+    if (handle == NULL) {
+        set_session_error(result, "aceBT_openSession returned a null handle");
+        return;
+    }
+    session->session_opened = true;
+    session->opened_handle = (uintptr_t)handle;
+
+    start = monotonic_ms();
+    if (result->error[0] == '\0' && !session_stop_requested(result)) {
+        session->radio_attempted = true;
+        session->radio_status = api->get_radio_state(&session->radio_state);
+        session->radio_ms = end_timer(start, result);
+        if (session->radio_status != 0)
+            set_session_error(result, "aceBT_getRadioState failed");
+    }
+    if (result->error[0] == '\0' && !session_stop_requested(result))
+        session->hold_ms = hold_session(session->requested_hold_ms, result);
+
+    start = monotonic_ms();
+    session->close_attempted = true;
+    session->close_status = api->close(handle);
+    session->close_ms = end_timer(start, result);
+    if (session->close_status != 0)
+        set_session_error(result, "aceBT_closeSession failed");
+}
+
+static void collect_session_events(struct session_result *session, struct result *result)
+{
+    session->cancelled = atomic_load_explicit(&cancelled, memory_order_relaxed);
+    session->callback_count = atomic_load_explicit(&callback.count, memory_order_acquire);
+    if (session->callback_count != 0) {
+        uintptr_t first = atomic_load_explicit(&callback.first_handle, memory_order_relaxed);
+        session->callback_handle_mismatch = !session->session_opened ||
+            first != session->opened_handle ||
+            atomic_load_explicit(&callback.differing_handles, memory_order_relaxed);
+        session->last_callback_state = atomic_load_explicit(&callback.last_state,
+                                                            memory_order_relaxed);
+        session->server_down_seen = atomic_load_explicit(&callback.server_down_seen,
+                                                         memory_order_relaxed);
+        session->server_up_seen = atomic_load_explicit(&callback.server_up_seen,
+                                                       memory_order_relaxed);
+    }
+    if (session->cancelled)
+        set_session_error(result, "session cancelled");
+    if (session->callback_count != 0)
+        set_session_error(result, "session state callback received");
+}
+
+static size_t json_unicode(FILE *output, const unsigned char *byte)
 {
     /* Linux pathnames can contain invalid UTF-8. Escape those bytes individually. */
     static const unsigned int minimum[] = {0, 0, 0x80, 0x800, 0x10000};
@@ -77,73 +291,149 @@ static size_t json_unicode(const unsigned char *byte)
         return 0;
 
     if (codepoint <= 0xffff)
-        printf("\\u%04x", codepoint);
+        fprintf(output, "\\u%04x", codepoint);
     else {
         codepoint -= 0x10000;
-        printf("\\u%04x\\u%04x", 0xd800 + (codepoint >> 10),
-               0xdc00 + (codepoint & 0x3ff));
+        fprintf(output, "\\u%04x\\u%04x", 0xd800 + (codepoint >> 10),
+                0xdc00 + (codepoint & 0x3ff));
     }
     return count;
 }
 
-static void json_string(const char *value)
+static void json_string(FILE *output, const char *value)
 {
     if (value == NULL) {
-        fputs("null", stdout);
+        fputs("null", output);
         return;
     }
-    putchar('"');
+    fputc('"', output);
     for (const unsigned char *byte = (const unsigned char *)value; *byte; ++byte) {
         if (*byte == '"' || *byte == '\\')
-            printf("\\%c", *byte);
+            fprintf(output, "\\%c", *byte);
         else if (*byte < 0x20 || *byte == 0x7f)
-            printf("\\u%04x", (unsigned int)*byte);
+            fprintf(output, "\\u%04x", (unsigned int)*byte);
         else if (*byte < 0x80)
-            putchar(*byte);
+            fputc(*byte, output);
         else {
-            size_t count = json_unicode(byte);
+            size_t count = json_unicode(output, byte);
             if (count == 0)
-                printf("\\u%04x", (unsigned int)*byte);
+                fprintf(output, "\\u%04x", (unsigned int)*byte);
             else
                 byte += count - 1;
         }
     }
-    putchar('"');
+    fputc('"', output);
+}
+
+static const char *json_bool(bool value)
+{
+    return value ? "true" : "false";
+}
+
+static void json_ms(FILE *output, double value)
+{
+    if (value >= 0)
+        fprintf(output, "%.3f", value);
+    else
+        fputs("null", output);
+}
+
+static void json_status(FILE *output, bool attempted, int32_t status)
+{
+    if (attempted)
+        fprintf(output, "%" PRId32, status);
+    else
+        fputs("null", output);
+}
+
+static void print_prefix(FILE *output, const struct result *result, const char *mode)
+{
+    fprintf(output, "{\"mode\":\"%s\",\"status\":\"%s\",\"library_path\":",
+            mode, result->error[0] == '\0' ? "ok" : "error");
+    json_string(output, result->canonical_path);
+    fputs(",\"sha256\":", output);
+    json_string(output, result->sha256[0] ? result->sha256 : NULL);
+    fprintf(output, ",\"resolved_symbols\":%zu,\"required_symbols\":%zu",
+            result->resolved_symbols, sizeof required_symbols / sizeof *required_symbols);
+}
+
+static void print_metrics(FILE *output, const struct result *result)
+{
+    fputs(",\"vmrss_kib\":", output);
+    if (result->rss >= 0)
+        fprintf(output, "%ld", result->rss);
+    else
+        fputs("null", output);
+    fputs(",\"vmhwm_kib\":", output);
+    if (result->hwm >= 0)
+        fprintf(output, "%ld", result->hwm);
+    else
+        fputs("null", output);
+    fputs(",\"elapsed_ms\":", output);
+    json_ms(output, result->elapsed_ms);
+}
+
+static void print_suffix(FILE *output, const struct result *result)
+{
+    fputs(",\"error\":", output);
+    json_string(output, result->error[0] == '\0' ? NULL : result->error);
+    fputs("}\n", output);
 }
 
 static int print_result(const struct result *result)
 {
-    bool ok = result->error[0] == '\0';
-    printf("{\"mode\":\"load-check\",\"status\":\"%s\",\"library_path\":",
-           ok ? "ok" : "error");
-    json_string(result->canonical_path);
-    fputs(",\"sha256\":", stdout);
-    json_string(result->sha256[0] ? result->sha256 : NULL);
-    printf(",\"resolved_symbols\":%zu,\"required_symbols\":%zu,\"vmrss_kib\":",
-           result->resolved_symbols, sizeof required_symbols / sizeof *required_symbols);
-    if (result->rss >= 0)
-        printf("%ld", result->rss);
-    else
-        fputs("null", stdout);
-    fputs(",\"vmhwm_kib\":", stdout);
-    if (result->hwm >= 0)
-        printf("%ld", result->hwm);
-    else
-        fputs("null", stdout);
-    fputs(",\"elapsed_ms\":", stdout);
-    if (result->elapsed_ms >= 0)
-        printf("%.3f", result->elapsed_ms);
-    else
-        fputs("null", stdout);
+    print_prefix(stdout, result, "load-check");
+    print_metrics(stdout, result);
     fputs(",\"dlclose_rc\":", stdout);
     if (result->did_dlclose)
         printf("%d", result->dlclose_rc);
     else
         fputs("null", stdout);
-    fputs(",\"error\":", stdout);
-    json_string(ok ? NULL : result->error);
-    puts("}");
-    return ok && fflush(stdout) == 0 && !ferror(stdout) ? EXIT_SUCCESS : EXIT_FAILURE;
+    print_suffix(stdout, result);
+    return result->error[0] == '\0' && fflush(stdout) == 0 && !ferror(stdout)
+               ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+
+static int print_session_result(const struct result *result, const struct session_result *session)
+{
+    FILE *output = session->json != NULL ? session->json : stdout;
+    print_prefix(output, result, "session-check");
+    fputs(",\"session_type\":\"LE_ONLY\",\"open_status\":", output);
+    json_status(output, session->open_attempted, session->open_status);
+    fprintf(output, ",\"session_opened\":%s,\"open_ms\":", json_bool(session->session_opened));
+    json_ms(output, session->open_ms);
+    fputs(",\"radio_status\":", output);
+    json_status(output, session->radio_attempted, session->radio_status);
+    fputs(",\"radio_state_raw\":", output);
+    if (session->radio_attempted && session->radio_status == 0)
+        fprintf(output, "%" PRIu32, session->radio_state);
+    else
+        fputs("null", output);
+    fputs(",\"radio_ms\":", output);
+    json_ms(output, session->radio_ms);
+    fputs(",\"hold_ms\":", output);
+    json_ms(output, session->hold_ms);
+    fprintf(output, ",\"callback_count\":%u,\"last_callback_state\":", session->callback_count);
+    if (session->callback_count != 0)
+        fprintf(output, "%" PRIu32, session->last_callback_state);
+    else
+        fputs("null", output);
+    fprintf(output, ",\"callback_handle_mismatch\":%s,\"server_down_seen\":%s,"
+                    "\"server_up_seen\":%s,\"cancelled\":%s,\"close_attempted\":%s,"
+                    "\"close_status\":",
+            json_bool(session->callback_handle_mismatch), json_bool(session->server_down_seen),
+            json_bool(session->server_up_seen), json_bool(session->cancelled),
+            json_bool(session->close_attempted));
+    json_status(output, session->close_attempted, session->close_status);
+    fputs(",\"close_ms\":", output);
+    json_ms(output, session->close_ms);
+    fprintf(output, ",\"dlclose_skipped\":%s", json_bool(session->dlclose_skipped));
+    print_metrics(output, result);
+    print_suffix(output, result);
+    bool written = fflush(output) == 0 && !ferror(output);
+    if (session->json != NULL && fclose(output) != 0)
+        written = false;
+    return result->error[0] == '\0' && written ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
 static bool trusted_mode(const struct stat *metadata)
@@ -273,13 +563,14 @@ static bool verify_library(const char *canonical_path, int fd,
            same_file(before, &after) && same_file(&after, &path);
 }
 
-static void check_symbols(void *library, struct result *result)
+static void check_symbols(void *library, struct result *result, struct session_api *session_api)
 {
     struct link_map *library_map = NULL;
     if (dlinfo(library, RTLD_DI_LINKMAP, &library_map) != 0 || library_map == NULL) {
         snprintf(result->error, sizeof result->error, "cannot identify loaded library");
         return;
     }
+    void *session_symbols[SESSION_SYMBOLS];
     for (size_t i = 0; i < sizeof required_symbols / sizeof *required_symbols; ++i) {
         const char *name = required_symbols[i];
         dlerror();
@@ -304,6 +595,15 @@ static void check_symbols(void *library, struct result *result)
             return;
         }
         ++result->resolved_symbols;
+        if (i < SESSION_SYMBOLS)
+            session_symbols[i] = address;
+    }
+    if (session_api != NULL) {
+        *session_api = (struct session_api){
+            .get_radio_state = (ace_bt_get_radio_state_fn)session_symbols[RADIO_SYMBOL],
+            .open = (ace_bt_open_session_fn)session_symbols[OPEN_SYMBOL],
+            .close = (ace_bt_close_session_fn)session_symbols[CLOSE_SYMBOL],
+        };
     }
 }
 
@@ -325,6 +625,23 @@ static void sample_memory(struct result *result)
         snprintf(result->error, sizeof result->error, "cannot read VmRSS or VmHWM");
 }
 
+static void *verified_dlopen(const char *canonical_path, int fd,
+                             const struct stat *before, struct result *result)
+{
+    if (!verify_library(canonical_path, fd, before)) {
+        snprintf(result->error, sizeof result->error, "library changed before load");
+        return NULL;
+    }
+
+    void *library = dlopen(canonical_path, RTLD_NOW | RTLD_LOCAL);
+    if (library == NULL) {
+        const char *error = dlerror();
+        snprintf(result->error, sizeof result->error,
+                 "dlopen: %s", error != NULL ? error : "unknown error");
+    }
+    return library;
+}
+
 static void load_verified_library(const char *canonical_path, int fd,
                                   const struct stat *before, struct result *result)
 {
@@ -338,22 +655,14 @@ static void load_verified_library(const char *canonical_path, int fd,
         return;
     }
 
-    if (!verify_library(canonical_path, fd, before)) {
-        snprintf(result->error, sizeof result->error, "library changed before load");
-    } else {
-        void *library = dlopen(canonical_path, RTLD_NOW | RTLD_LOCAL);
-        if (library == NULL) {
-            const char *error = dlerror();
-            snprintf(result->error, sizeof result->error,
-                     "dlopen: %s", error != NULL ? error : "unknown error");
-        } else {
-            check_symbols(library, result);
-            sample_memory(result);
-            result->did_dlclose = true;
-            result->dlclose_rc = dlclose(library);
-            if (result->dlclose_rc != 0 && result->error[0] == '\0')
-                snprintf(result->error, sizeof result->error, "dlclose failed");
-        }
+    void *library = verified_dlopen(canonical_path, fd, before, result);
+    if (library != NULL) {
+        check_symbols(library, result, NULL);
+        sample_memory(result);
+        result->did_dlclose = true;
+        result->dlclose_rc = dlclose(library);
+        if (result->dlclose_rc != 0 && result->error[0] == '\0')
+            snprintf(result->error, sizeof result->error, "dlclose failed");
     }
     fflush(stdout);
     if (dup2(output, STDOUT_FILENO) < 0 && result->error[0] == '\0')
@@ -362,7 +671,38 @@ static void load_verified_library(const char *canonical_path, int fd,
     close(output);
 }
 
-static void load_check(const char *path, struct result *result)
+static void load_session_library(const char *canonical_path, int fd, const struct stat *before,
+                                 struct session_result *session, struct result *result)
+{
+    if (session_stop_requested(result))
+        return;
+
+    /* Keep fd 1 pointed at stderr through process exit, including library destructors. */
+    int saved = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
+    FILE *json = saved >= 0 ? fdopen(saved, "w") : NULL;
+    if (json == NULL || dup2(STDERR_FILENO, STDOUT_FILENO) < 0) {
+        snprintf(result->error, sizeof result->error,
+                 "cannot redirect library stdout: %s", strerror(errno));
+        if (json != NULL)
+            fclose(json);
+        else if (saved >= 0)
+            close(saved);
+        return;
+    }
+    session->json = json;
+
+    void *library = verified_dlopen(canonical_path, fd, before, result);
+    if (library != NULL) {
+        session->dlclose_skipped = true;
+        struct session_api api;
+        check_symbols(library, result, &api);
+        if (result->error[0] == '\0')
+            run_session(&api, session, result);
+        sample_memory(result);
+    }
+}
+
+static void load_check(const char *path, struct result *result, struct session_result *session)
 {
     result->canonical_path = realpath(path, NULL);
     if (result->canonical_path == NULL) {
@@ -381,14 +721,74 @@ static void load_check(const char *path, struct result *result)
         snprintf(result->error, sizeof result->error, "read library: %s", strerror(errno));
     } else if (strcmp(result->sha256, allowed_sha256) != 0) {
         snprintf(result->error, sizeof result->error, "SHA-256 is outside whitelist");
+    } else if (session != NULL) {
+        load_session_library(canonical_path, fd, &before, session, result);
     } else {
         load_verified_library(canonical_path, fd, &before, result);
     }
     close(fd);
 }
 
+static bool parse_hold_ms(const char *text, unsigned int *hold_ms)
+{
+    unsigned int value = 0;
+    if (*text == '\0')
+        return false;
+    for (const char *digit = text; *digit; ++digit) {
+        if (*digit < '0' || *digit > '9')
+            return false;
+        value = value * 10 + (unsigned int)(*digit - '0');
+        if (value > MAX_HOLD_MS)
+            return false;
+    }
+    *hold_ms = value;
+    return true;
+}
+
+static int session_check_main(int argc, char **argv)
+{
+    const char *path = NULL;
+    bool has_hold_ms = false;
+    struct session_result session = {.open_ms = -1, .radio_ms = -1, .hold_ms = -1, .close_ms = -1};
+    for (int i = 3; i < argc; i += 2) {
+        if (i + 1 == argc)
+            goto usage;
+        if (strcmp(argv[i], "--lib") == 0 && path == NULL) {
+            path = argv[i + 1];
+        } else if (strcmp(argv[i], "--hold-ms") == 0 && !has_hold_ms &&
+                   parse_hold_ms(argv[i + 1], &session.requested_hold_ms)) {
+            has_hold_ms = true;
+        } else {
+            goto usage;
+        }
+    }
+
+    struct result result = {.rss = -1, .hwm = -1, .elapsed_ms = -1};
+    double start = monotonic_ms();
+    atomic_init(&callback.first_handle, (uintptr_t)&no_callback_handle);
+    struct sigaction action = {.sa_handler = on_signal};
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGINT, &action, NULL) != 0 || sigaction(SIGTERM, &action, NULL) != 0) {
+        snprintf(result.error, sizeof result.error,
+                 "cannot install signal handlers: %s", strerror(errno));
+    } else {
+        load_check(path != NULL ? path : DEFAULT_LIBRARY, &result, &session);
+    }
+    result.elapsed_ms = end_timer(start, &result);
+    collect_session_events(&session, &result);
+    int exit_code = print_session_result(&result, &session);
+    free(result.canonical_path);
+    return exit_code;
+
+usage:
+    fprintf(stderr, "Usage: %s --mode session-check [--hold-ms N] [--lib PATH]\n", argv[0]);
+    return EXIT_FAILURE;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc >= 3 && strcmp(argv[1], "--mode") == 0 && strcmp(argv[2], "session-check") == 0)
+        return session_check_main(argc, argv);
     if ((argc != 3 && argc != 5) || strcmp(argv[1], "--mode") != 0 ||
         strcmp(argv[2], "load-check") != 0 || (argc == 5 && strcmp(argv[3], "--lib") != 0)) {
         fprintf(stderr, "Usage: %s --mode load-check [--lib PATH]\n", argv[0]);
@@ -397,7 +797,7 @@ int main(int argc, char **argv)
     struct result result = {.rss = -1, .hwm = -1, .elapsed_ms = -1};
     struct timespec start, end;
     bool started = clock_gettime(CLOCK_MONOTONIC, &start) == 0;
-    load_check(argc == 5 ? argv[4] : DEFAULT_LIBRARY, &result);
+    load_check(argc == 5 ? argv[4] : DEFAULT_LIBRARY, &result, NULL);
     if (started && clock_gettime(CLOCK_MONOTONIC, &end) == 0) {
         result.elapsed_ms = (end.tv_sec - start.tv_sec) * 1000.0 +
                             (end.tv_nsec - start.tv_nsec) / 1000000.0;

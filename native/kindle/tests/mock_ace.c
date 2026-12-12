@@ -1,7 +1,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-static void mark(const char *event)
+void mock_ace_mark(const char *event)
 {
     const char *path = getenv("MOCK_ACE_MARKER");
     if (path != NULL) {
@@ -23,7 +23,7 @@ __attribute__((constructor)) static void loaded(void)
 #ifdef MOCK_ACE_DEPENDENCY
     mock_dependency_anchor();
 #endif
-    mark("loaded\n");
+    mock_ace_mark("loaded\n");
 #ifdef MOCK_ACE_NOISE
     puts("constructor noise");
 #endif
@@ -31,17 +31,23 @@ __attribute__((constructor)) static void loaded(void)
 
 __attribute__((destructor)) static void unloaded(void)
 {
-    mark("unloaded\n");
+    mock_ace_mark("unloaded\n");
 #ifdef MOCK_ACE_NOISE
     puts("destructor noise");
+#endif
+#ifdef MOCK_ACE_SESSION
+    extern void mock_session_wait_for_json(void);
+    mock_session_wait_for_json();
 #endif
 }
 
 #define TRAP(name) void name(void) { abort(); }
 
+#ifndef MOCK_ACE_SESSION
 TRAP(aceBT_getRadioState)
 TRAP(aceBT_openSession)
 TRAP(aceBT_closeSession)
+#endif
 TRAP(aceBT_bleRegister)
 TRAP(aceBT_bleDeRegister)
 TRAP(aceBT_RegisterBeaconClient)
@@ -65,4 +71,8 @@ TRAP(aceBT_bleGetServiceByUuid)
 TRAP(aceBT_bleCloneGattService)
 TRAP(aceBT_bleCleanupGattService)
 TRAP(aceBT_bleSetNotification)
+#if defined(MOCK_ACE_WRITE_DATA_SYMBOL)
+int aceBT_bleWriteCharacteristics = 1;
+#elif !defined(MOCK_ACE_WITHOUT_WRITE)
 TRAP(aceBT_bleWriteCharacteristics)
+#endif

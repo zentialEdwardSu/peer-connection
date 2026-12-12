@@ -21,6 +21,26 @@ extern void abi_mock_write_characteristics(
     uint32_t session, uint32_t connection,
     const aceBT_bleGattCharacteristicsValue_t *value, uint32_t request_type);
 
+extern int32_t abi_mock_open_session(
+    uint32_t session_type, aceBT_sessionCallbacks_t *callbacks,
+    aceBT_sessionHandle *out_handle);
+extern int32_t abi_mock_close_session(aceBT_sessionHandle session);
+extern int32_t abi_mock_get_radio_state(uint32_t *out_state);
+extern int32_t abi_mock_ble_register(
+    aceBT_sessionHandle session, aceBT_bleCallbacks_t *callbacks);
+extern int32_t abi_mock_ble_deregister(aceBT_sessionHandle session);
+
+#define CHECK_PROTOTYPE(mock, type) \
+    _Static_assert(_Generic(&(mock), type: 1, default: 0), #mock " prototype")
+
+CHECK_PROTOTYPE(abi_mock_open_session, ace_bt_open_session_fn);
+CHECK_PROTOTYPE(abi_mock_close_session, ace_bt_close_session_fn);
+CHECK_PROTOTYPE(abi_mock_get_radio_state, ace_bt_get_radio_state_fn);
+CHECK_PROTOTYPE(abi_mock_ble_register, ace_bt_ble_register_fn);
+CHECK_PROTOTYPE(abi_mock_ble_deregister, ace_bt_ble_deregister_fn);
+
+#undef CHECK_PROTOTYPE
+
 static volatile uint32_t completed_probe;
 
 void abi_probe_discover_uuid(uint32_t connection, const aceBT_uuid_t *uuid)
@@ -72,4 +92,56 @@ void abi_probe_write_desc(
 {
     callbacks->write_desc(connection, *value, status);
     completed_probe = 6;
+}
+
+int32_t abi_probe_open_session(
+    aceBT_sessionCallbacks_t *callbacks, aceBT_sessionHandle *out_handle)
+{
+    /* Session type, callbacks, and the output pointer occupy r0, r1, and r2. */
+    int32_t status = abi_mock_open_session(
+        ACE_BT_SESSION_LE_ONLY, callbacks, out_handle);
+    completed_probe = 7;
+    return status;
+}
+
+int32_t abi_probe_close_session(aceBT_sessionHandle session)
+{
+    /* The handle occupies r0. */
+    int32_t status = abi_mock_close_session(session);
+    completed_probe = 8;
+    return status;
+}
+
+int32_t abi_probe_get_radio_state(uint32_t *out_state)
+{
+    /* The output pointer occupies r0. */
+    int32_t status = abi_mock_get_radio_state(out_state);
+    completed_probe = 9;
+    return status;
+}
+
+int32_t abi_probe_ble_register(
+    aceBT_sessionHandle session, aceBT_bleCallbacks_t *callbacks)
+{
+    /* The handle and callbacks occupy r0 and r1. */
+    int32_t status = abi_mock_ble_register(session, callbacks);
+    completed_probe = 10;
+    return status;
+}
+
+int32_t abi_probe_ble_deregister(aceBT_sessionHandle session)
+{
+    /* The handle occupies r0. */
+    int32_t status = abi_mock_ble_deregister(session);
+    completed_probe = 11;
+    return status;
+}
+
+void abi_probe_session_state(
+    const aceBT_sessionCallbacks_t *callbacks, aceBT_sessionHandle session,
+    uint32_t state)
+{
+    /* Load the callback at offset 4, then pass the handle and state in r0 and r1. */
+    callbacks->session_state_cb(session, state);
+    completed_probe = 12;
 }

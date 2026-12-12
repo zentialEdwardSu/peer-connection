@@ -3,7 +3,7 @@ set -eu
 
 source_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 repo_dir=$(CDPATH= cd -- "$source_dir/../.." && pwd)
-output_dir=${1:-"$repo_dir/target/ble-m2a1"}
+output_dir=${1:-"$repo_dir/target/ble-m2a2"}
 zig=${ZIG:-zig}
 
 mkdir -p -- "$output_dir"

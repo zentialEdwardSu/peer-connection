@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory = $true)]
     [string]$LlvmBin,
-    [string]$OutputDirectory = (Join-Path $PSScriptRoot "../../target/ble-m2a1")
+    [string]$OutputDirectory = (Join-Path $PSScriptRoot "../../target/ble-m2a2")
 )
 
 $ErrorActionPreference = "Stop"
@@ -73,7 +73,7 @@ foreach ($version in $versions) {
     }
 }
 if ($elf -match '\bace(?:BT|Bt)_' -or
-    $helperCode -match '<(?:ace(?:BT|Bt)_|abi_probe_)') {
+    $helperCode -match '<(?:ace(?:BT|Bt)_|abi_(?:mock|probe)_)') {
     throw "Found an ACE symbol or ABI probe in the executable"
 }
 foreach ($name in @("discover_uuid", "set_notification", "write_characteristics",
@@ -81,6 +81,27 @@ foreach ($name in @("discover_uuid", "set_notification", "write_characteristics"
     if ($probeCode -notmatch "<abi_probe_${name}>") {
         throw "Missing ABI call-site probe $name"
     }
+}
+
+$probeFunctions = @{}
+foreach ($entry in [regex]::Matches($probeCode,
+        '(?ms)^[\da-f]+ <abi_probe_(\w+)>:\s*\n(.*?)(?=^[\da-f]+ <|\z)')) {
+    $probeFunctions[$entry.Groups[1].Value] = $entry.Groups[2].Value
+}
+foreach ($name in @("open_session", "close_session", "get_radio_state",
+        "ble_register", "ble_deregister")) {
+    $call = $probeFunctions[$name]
+    if ($call -notmatch "(?m)R_ARM_THM_CALL\s+abi_mock_${name}\s*$") {
+        throw "Missing Thumb call to abi_mock_$name"
+    }
+}
+if ($probeFunctions["open_session"] -notmatch
+    '(?s)\bmov\s+r2, r1\s+.*?\bmov\s+r1, r0\s+.*?\bmovs?\s+r0, #(?:0x)?0\s+.*?\bbl\s') {
+    throw "Expected openSession type, callback table, and output pointer in r0, r1, and r2"
+}
+if ($probeFunctions["session_state"] -notmatch
+    '(?s)\bldr(?:\.w)?\s+(?<target>r\d+), \[r0, #(?:0x)?4\]\s+.*?\bmov\s+r0, r1\s+.*?\bmov\s+r1, r2\s+.*?\bblx\s+\k<target>\b') {
+    throw "Expected callback at offset 4 with the session handle and state in r0 and r1"
 }
 
 $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $helper).Hash.ToLowerInvariant()
@@ -92,4 +113,4 @@ $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $helper).Hash.ToLowerInva
 "Verified ARMv7 hard-float ELF. Dependencies are $($needed -join ', ')."
 "glibc symbol versions are $($versions -join ', ')."
 "SHA-256 $digest"
-"Inspect abi-stubs-disassembly.log for the register and stack arguments."
+"Verified the session ABI Thumb-2 call sites. Inspect abi-stubs-disassembly.log for the register and stack arguments."
