@@ -157,7 +157,7 @@ pub(crate) struct ClientRadio {
     driver: Arc<WindowsWireless>,
     requests: RadioRequests,
     // Keep the initialized bridge alive while accepting sessions.
-    _platform: WindowsPlatform,
+    _platform: Arc<WindowsPlatform>,
 }
 
 #[cfg(windows)]
@@ -173,25 +173,23 @@ impl WirelessPolicy for SelectedGroup {
 }
 
 #[cfg(windows)]
-pub(crate) fn configured_radio() -> io::Result<Option<ClientRadio>> {
+pub(crate) fn configured_radio(
+    platform: &crate::platform::Platform,
+) -> io::Result<Option<ClientRadio>> {
     if std::env::var("PEER_WFD_VERIFIED_ROLE").as_deref() != Ok("gc") {
         return Ok(None);
     }
-    load_radio(WifiRole::P2pClient).map(Some)
+    load_radio(platform, WifiRole::P2pClient).map(Some)
 }
 
 #[cfg(windows)]
-fn load_radio(role: WifiRole) -> io::Result<ClientRadio> {
+fn load_radio(platform: &crate::platform::Platform, role: WifiRole) -> io::Result<ClientRadio> {
     let invalid = || {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             "Wi-Fi Direct requires PEER_WFD_DLL and PEER_WFD_ADAPTER",
         )
     };
-    let path = std::path::PathBuf::from(std::env::var_os("PEER_WFD_DLL").ok_or_else(invalid)?);
-    if !path.is_absolute() {
-        return Err(invalid());
-    }
     let guid = std::env::var("PEER_WFD_ADAPTER")
         .map_err(|_| invalid())?
         .replace('-', "");
@@ -202,7 +200,7 @@ fn load_radio(role: WifiRole) -> io::Result<ClientRadio> {
     for (i, b) in adapter.iter_mut().enumerate() {
         *b = u8::from_str_radix(&guid[2 * i..2 * i + 2], 16).map_err(|_| invalid())?;
     }
-    let platform = WindowsPlatform::load(path)?;
+    let platform = platform.windows.as_ref().ok_or_else(invalid)?.clone();
     let driver = platform.wireless(adapter, [role], Arc::new(SelectedGroup(role)))?;
     Ok(ClientRadio {
         driver: Arc::new(driver),
@@ -232,6 +230,7 @@ impl Drop for GroupOwner {
 pub(crate) async fn group_owner(
     runtime: peer_runtime::PeerRuntime,
     options: &mut crate::Options,
+    platform: &crate::platform::Platform,
 ) -> Result<(peer_runtime::PeerRuntime, Option<GroupOwner>), &'static str> {
     if std::env::var("PEER_WFD_VERIFIED_ROLE").as_deref() != Ok("go") {
         return Ok((runtime, None));
@@ -242,8 +241,8 @@ pub(crate) async fn group_owner(
     {
         return Err("the Windows group owner selects its own listener interface");
     }
-    let radio =
-        load_radio(WifiRole::P2pGo).map_err(|_| "cannot open the selected Windows GO adapter")?;
+    let radio = load_radio(platform, WifiRole::P2pGo)
+        .map_err(|_| "cannot open the selected Windows GO adapter")?;
     let attempt = AttemptScope::default()
         .begin(1, Instant::now() + Duration::from_secs(30))
         .map_err(|_| "cannot reserve Wi-Fi Direct adapter")?;

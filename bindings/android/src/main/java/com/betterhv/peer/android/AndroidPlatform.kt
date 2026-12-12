@@ -10,9 +10,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import java.util.concurrent.ConcurrentHashMap
 
 /** Identifies one permission/consent prompt and the requested local radio role. */
@@ -31,15 +29,19 @@ internal class AndroidPlatform(
   private val context = context.applicationContext
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private val backend = SystemAndroidWireless(this.context)
-  private val scan = ScanGate(BleReceiverScanner(this.context))
   private val approvals = ConcurrentHashMap<Request, Job>()
   private val jobs = ConcurrentHashMap<Request, Job>()
   private val leases = ConcurrentHashMap<Request, WirelessBinding>()
   private val admission = AndroidWirelessAdmission(backend)
-  private val bleLock = Any()
-  private val bleClients = ConcurrentHashMap<String, BleProtocolClient>()
-  private var scanJob: Job? = null
-  private var peripheral: BleSenderPeripheral? = null
+  private val ble = AndroidBleController(this.context, scope)
+
+  fun bleStart(handle: Long, generation: Long, role: Int, hint: ByteArray?) =
+    ble.start(handle, generation, AndroidBleRole.entries[role], hint)
+
+  fun bleStop(generation: Long) = ble.stop(generation)
+  fun bleConnect(generation: Long, candidate: Long) = ble.connect(generation, candidate)
+  fun bleWrite(generation: Long, link: Long, data: ByteArray) = ble.write(generation, link, data)
+  fun bleDisconnect(generation: Long, link: Long) = ble.disconnect(generation, link)
 
   fun wirelessPermitted() = backend.hasPermission()
 
@@ -120,109 +122,13 @@ internal class AndroidPlatform(
     job.start()
   }
 
-  fun bleStart(handle: Long, generation: Long, role: Int) = synchronized(bleLock) {
-    check(scanJob == null && peripheral == null) { "BLE is already active" }
-    if (role == AndroidBleRole.CENTRAL.ordinal) {
-      scanJob = scope.launch {
-        try {
-          val seen = mutableSetOf<String>()
-          while (isActive) scan.discover(20_000L) { peers ->
-            for (peer in peers) {
-              if (seen.add(peer.address)) NativeBridge.bleEvent(handle, generation, BLE_FOUND, peer.address, null, 0)
-            }
-          }
-        } catch (failure: Exception) {
-          if (failure is CancellationException) throw failure
-        } finally {
-          NativeBridge.bleEvent(handle, generation, BLE_STOPPED, "", null, 0)
-        }
-      }
-    } else {
-      val service = BleSenderPeripheral(context, { byteArrayOf() }, listener = object : ControlPeripheralListener {
-        override fun onSubscribed(peerKey: String) {
-          NativeBridge.bleEvent(handle, generation, BLE_CONNECTED, peerKey, null, 0)
-        }
-
-        override fun onRecord(peerKey: String, record: ByteArray) {
-          NativeBridge.bleEvent(handle, generation, BLE_DATA, peerKey, record, 0)
-        }
-
-        override fun onMtu(peerKey: String, mtu: Int) {
-          NativeBridge.bleEvent(handle, generation, BLE_MTU, peerKey, null, mtu)
-        }
-
-        override fun onDisconnected(peerKey: String) {
-          NativeBridge.bleEvent(handle, generation, BLE_DISCONNECTED, peerKey, null, 0)
-        }
-      })
-      try {
-        service.start()
-        peripheral = service
-      } catch (failure: Throwable) {
-        service.close()
-        throw failure
-      }
-    }
-  }
-
-  fun bleStop() = synchronized(bleLock) {
-    scanJob?.cancel()
-    scanJob = null
-    peripheral?.close()
-    peripheral = null
-    bleClients.values.forEach(BleProtocolClient::close)
-    bleClients.clear()
-  }
-
-  fun bleConnect(handle: Long, generation: Long, peer: String) {
-    val scan = synchronized(bleLock) { checkNotNull(scanJob) }
-    val client = runBlocking { BleProtocolClient.connect(context, peer) }
-    synchronized(bleLock) {
-      if (scanJob !== scan || bleClients.putIfAbsent(peer, client) != null) {
-        client.close()
-        error("BLE connection request is stale or already active")
-      }
-      NativeBridge.bleEvent(handle, generation, BLE_CONNECTED, peer, null, 0)
-      NativeBridge.bleEvent(handle, generation, BLE_MTU, peer, null, client.mtu)
-    }
-    scope.launch {
-      try {
-        while (isActive) {
-          val packet = client.receive() ?: break
-          NativeBridge.bleEvent(handle, generation, BLE_DATA, peer, packet, 0)
-        }
-      } finally {
-        bleClients.remove(peer, client)
-        client.close()
-        NativeBridge.bleEvent(handle, generation, BLE_DISCONNECTED, peer, null, 0)
-      }
-    }
-  }
-
-  fun bleWrite(peer: String, data: ByteArray) {
-    val server = synchronized(bleLock) { peripheral }
-    runBlocking {
-      if (server != null) server.notify(peer, data)
-      else checkNotNull(bleClients[peer]) { "Unknown BLE peer" }.send(data)
-    }
-  }
-
   fun protect(data: ByteArray): ByteArray = protection.protect(data)
   fun unprotect(data: ByteArray): ByteArray = protection.unprotect(data)
 
   override fun close() {
+    ble.close()
     scope.cancel()
-    bleStop()
     leases.values.forEach(WirelessBinding::close)
     leases.clear()
-  }
-
-  private companion object {
-    const val BLE_FOUND = 0
-    const val BLE_CONNECTED = 1
-    const val BLE_DATA = 2
-    const val BLE_MTU = 3
-    const val BLE_DISCONNECTED = 4
-    const val BLE_STOPPED = 5
   }
 }

@@ -13,3 +13,7 @@ serde = { version = "1", features = ["derive"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 peer-platform-linux = { path = "../linux" }
 rustix = { version = "1", features = ["fs", "time"] }
+sha2 = "0.10"
+
+[dev-dependencies]
+sha2 = "0.10"

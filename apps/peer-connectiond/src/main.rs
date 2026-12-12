@@ -1,5 +1,7 @@
 //! Local owner of authenticated peer sessions and persistent trust.
 
+#[cfg(windows)]
+mod ble_echo;
 mod hotspot;
 mod local;
 mod p2p;
@@ -653,10 +655,13 @@ async fn run(options: Options) -> Result<(), &'static str> {
     }
     .map_err(|_| "cannot bind private IPC socket")?;
     let (runtime, directory) = open_runtime(&options)?;
+    let platform = platform::Platform::for_daemon(options.profile)
+        .inspect_err(|error| eprintln!("Windows bridge configuration failed: {error}"))
+        .map_err(|_| "cannot open the selected Windows bridge")?;
     #[cfg(windows)]
     let (runtime, options, _group_owner) = {
         let mut options = options;
-        let (runtime, owner) = p2p::group_owner(runtime, &mut options).await?;
+        let (runtime, owner) = p2p::group_owner(runtime, &mut options, &platform).await?;
         (runtime, options, owner)
     };
     let mut host = bind_host(&runtime, &options).await?;
@@ -671,7 +676,7 @@ async fn run(options: Options) -> Result<(), &'static str> {
         discovery,
         quic,
         &directory,
-        platform::Platform::start(options.profile),
+        platform,
     )
     .map_err(|_| "cannot open daemon state")?;
     app.interface = options.interface;
@@ -740,6 +745,10 @@ async fn run(options: Options) -> Result<(), &'static str> {
 }
 
 fn main() -> std::process::ExitCode {
+    #[cfg(windows)]
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("ble-echo")) {
+        return ble_echo::command(env::args_os().skip(2));
+    }
     #[cfg(target_os = "linux")]
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("kindle-group")) {
         use peer_platform_kindle::GroupChannel;
@@ -785,6 +794,8 @@ fn main() -> std::process::ExitCode {
         .is_some_and(|arg| arg == "--help" || arg == "-h")
     {
         println!("{USAGE}");
+        #[cfg(windows)]
+        println!("{}", ble_echo::USAGE);
         #[cfg(target_os = "linux")]
         println!(
             "       peer-connectiond kindle-group OWNER_IPV4 [auto|same|GROUP_MHZ] [--heartbeat]"

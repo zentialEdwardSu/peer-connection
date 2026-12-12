@@ -35,6 +35,7 @@ public final class HostJniSmoke {
             check(hostIdentity.length == 32 && clientIdentity.length == 32, "peer ID lengths");
             check(!Arrays.equals(hostIdentity, clientIdentity), "independent identities");
             verifyWirelessRequestReuse(server);
+            verifyBleBridge();
 
             long listener = NativeBridge.host(server, "127.0.0.1:0", true);
             String endpoint = NativeBridge.hostAddress(listener, false);
@@ -190,6 +191,42 @@ public final class HostJniSmoke {
             NativeBridge.close(clientPipe);
             NativeBridge.close(hostPipe);
         }
+    }
+
+    private static void verifyBleBridge() {
+        AndroidPlatform radio = new AndroidPlatform();
+        long handle = NativeBridge.openBle(radio);
+        try {
+            radio.failNextScan();
+            NativeBridge.bleStart(handle, 1, 0, null);
+            AndroidBleEvent failed = NativeBridge.pollBle(handle, TIMEOUT_MS);
+            check(failed.getKind() == AndroidBleEvent.Kind.FAILED, "terminal scan failure");
+            check(failed.getFailure() == AndroidBleFailure.PLATFORM, "terminal scan failure reason");
+            NativeBridge.bleStart(handle, 2, 0, null);
+            AndroidBleEvent started = NativeBridge.pollBle(handle, TIMEOUT_MS);
+            check(started.getKind() == AndroidBleEvent.Kind.STARTED, "scan restart");
+            AndroidBleCandidate candidate = NativeBridge.pollBle(handle, TIMEOUT_MS).getCandidate();
+            check(candidate.getRssi() == -40 && candidate.getConnectable(), "candidate metadata");
+            check(Arrays.equals(candidate.getServiceData(), new byte[] {4}), "service data");
+            check(Arrays.equals(candidate.getManufacturerData(), new byte[] {5}), "manufacturer data");
+            check(!NativeBridge.bleEvent(handle, 1, 2, 2, null, null, 247, 0), "stale generation");
+            NativeBridge.bleStop(handle, 2);
+            check(NativeBridge.pollBle(handle, TIMEOUT_MS).getKind() == AndroidBleEvent.Kind.STOPPED, "scan stop");
+
+            byte[] challenge = new byte[196];
+            new java.security.SecureRandom().nextBytes(challenge);
+            String forced = NativeBridge.bleEchoRound(handle, 3, true, challenge);
+            check(forced.startsWith("PASS mtu=247 software_mtu=23 fragments_tx=15 fragments_rx=15 ack_fragments=1"),
+                "MTU 23 JNI echo edge: " + forced);
+            check(radio.writes() == 16 && radio.largestWrite() == 20 && radio.disconnectCalled(), "MTU 23 lifecycle");
+            String negotiated = NativeBridge.bleEchoRound(handle, 4, false, challenge);
+            check(negotiated.startsWith("PASS mtu=247 software_mtu=247 fragments_tx=1 fragments_rx=1 ack_fragments=1"),
+                "negotiated JNI echo: " + negotiated);
+            check(radio.writes() == 2 && radio.largestWrite() == 204 && radio.disconnectCalled(), "negotiated lifecycle");
+        } finally {
+            NativeBridge.close(handle);
+        }
+        check(radio.isClosed(), "BLE-only platform close callback");
     }
 
     private static void expectRangeFailure(Runnable operation) {

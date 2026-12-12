@@ -163,11 +163,13 @@ impl App {
         let mut endpoints = read_endpoints(&store)?;
         endpoints.retain(|id, endpoint| runtime.is_pinned(id.0) && valid_endpoint(*endpoint));
         let profile = platform.profile;
+        #[cfg(windows)]
+        let gc = crate::p2p::configured_radio(&platform)?;
         Ok(Self {
             platform,
             runtime,
             #[cfg(windows)]
-            gc: crate::p2p::configured_radio()?,
+            gc,
             tcp,
             discovery,
             quic,

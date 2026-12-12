@@ -561,6 +561,7 @@ dependencies = [
  "peer-platform-kindle",
  "peer-platform-linux",
  "peer-platform-windows",
+ "peer-proto",
  "peer-runtime",
  "serde",
  "serde_json",
@@ -605,6 +606,7 @@ version = "0.1.0"
 dependencies = [
  "jni",
  "peer-platform",
+ "peer-proto",
  "peer-runtime",
  "socket2",
  "tokio",
@@ -619,6 +621,7 @@ dependencies = [
  "peer-platform-linux",
  "rustix",
  "serde",
+ "sha2 0.10.9",
 ]
 
 [[package]]

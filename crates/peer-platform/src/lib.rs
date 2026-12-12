@@ -5,11 +5,17 @@ use std::{
     io,
     net::{IpAddr, TcpListener, UdpSocket},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 pub use socket2::Socket;
 use tokio::sync::watch;
+
+mod ble;
+pub use ble::{
+    BleCandidate, BleDriver, BleEvent, BleFailure, BleGeneration, BleLinkId, BleStartState,
+    CandidateId,
+};
 
 /// Local network path used by a peer connection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -453,57 +459,6 @@ pub trait WirelessDriver: Send + Sync {
         attempt: &WirelessAttempt,
         plan: &WirelessPlan,
     ) -> io::Result<Arc<dyn WirelessLease>>;
-}
-
-/// An owned notification from an OS Bluetooth callback.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum BleEvent {
-    /// A candidate peripheral was found.
-    Discovered(String),
-    /// A GATT connection opened.
-    Connected(String),
-    /// Application bytes copied before the OS callback returned.
-    Data {
-        /// Remote platform identifier.
-        peer: String,
-        /// Owned bytes.
-        bytes: Vec<u8>,
-    },
-    /// GATT payload sizing changed.
-    Mtu {
-        /// Remote platform identifier.
-        peer: String,
-        /// Negotiated ATT MTU.
-        mtu: u16,
-    },
-    /// A GATT connection closed.
-    Disconnected(String),
-}
-
-/// OS BLE event source. Blocking operations belong on a dedicated worker.
-pub trait BleDriver: Send + Sync {
-    /// Supported roles.
-    fn roles(&self) -> Vec<BleRole>;
-    /// Starts the selected role.
-    ///
-    /// # Errors
-    /// Returns an error for unsupported or OS failure.
-    fn start(&self, role: BleRole) -> io::Result<()>;
-    /// Stops activity and wakes blocked consumers.
-    ///
-    /// # Errors
-    /// Returns an error for OS failure.
-    fn stop(&self) -> io::Result<()>;
-    /// Sends an owned copy to the indicated peer.
-    ///
-    /// # Errors
-    /// Returns an error for invalid peer or OS failure.
-    fn write(&self, peer: &str, bytes: &[u8]) -> io::Result<()>;
-    /// Waits at most the requested duration.
-    ///
-    /// # Errors
-    /// Returns an error for event pump failure.
-    fn next_event(&self, timeout: Duration) -> io::Result<Option<BleEvent>>;
 }
 
 /// Device-local secret wrapping, independent of V5 peer identity pinning.

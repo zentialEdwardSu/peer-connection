@@ -40,11 +40,15 @@ internal object NativeBridge {
   @JvmStatic external fun wirelessFailed(handle: Long, id: Long, generation: Long, reason: Int)
   @JvmStatic external fun wirelessLost(handle: Long, id: Long, generation: Long)
 
-  @JvmStatic external fun bleStart(handle: Long, role: Int)
-  @JvmStatic external fun bleConnect(handle: Long, peer: String)
-  @JvmStatic external fun bleStop(handle: Long)
-  @JvmStatic external fun bleWrite(handle: Long, peer: String, data: ByteArray)
-  @JvmStatic external fun bleEvent(handle: Long, generation: Long, type: Int, peer: String, data: ByteArray?, mtu: Int)
+  @JvmStatic external fun openBle(platform: Any): Long
+  @JvmStatic external fun bleStart(handle: Long, generation: Long, role: Int, hint: ByteArray?)
+  @JvmStatic external fun bleConnect(handle: Long, generation: Long, candidate: Long)
+  @JvmStatic external fun bleStop(handle: Long, generation: Long)
+  @JvmStatic external fun bleWrite(handle: Long, generation: Long, link: Long, data: ByteArray)
+  @JvmStatic external fun bleDisconnect(handle: Long, generation: Long, link: Long)
+  @JvmStatic external fun bleEvent(handle: Long, generation: Long, type: Int, id: Long, data: ByteArray?,
+    extra: ByteArray?, value: Int, flag: Int): Boolean
+  @JvmStatic external fun bleEchoRound(handle: Long, generation: Long, forceMtu23: Boolean, challenge: ByteArray): String
   @JvmStatic external fun pollBle(handle: Long, timeout: Long): AndroidBleEvent?
 }
 

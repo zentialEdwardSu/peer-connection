@@ -32,7 +32,7 @@ mod session;
 mod wire;
 
 #[cfg(windows)]
-pub use ble::{BleConfig, WindowsBle};
+pub use ble::WindowsBle;
 #[cfg(windows)]
 pub use driver::{
     DiscoveredP2pDevice, PairingKind, PairingPrompt, PairingResponse, WfdFailureStatus,
@@ -62,7 +62,6 @@ pub struct LanInfo {
 #[cfg(windows)]
 pub struct WindowsPlatform {
     dll: Arc<ffi::Dll>,
-    capabilities: u32,
     peripheral: Mutex<std::sync::Weak<()>>,
 }
 
@@ -74,10 +73,9 @@ impl WindowsPlatform {
     /// Returns the native error if the DLL cannot load or initialize.
     pub fn load(path: impl AsRef<Path>) -> io::Result<Self> {
         let dll = Arc::new(ffi::Dll::load(path.as_ref())?);
-        let capabilities = dll.initialize()?;
+        dll.initialize()?;
         Ok(Self {
             dll,
-            capabilities,
             peripheral: Mutex::default(),
         })
     }
@@ -85,8 +83,8 @@ impl WindowsPlatform {
     /// Constructs the process's BLE peripheral.
     ///
     /// # Errors
-    /// Returns an error for invalid settings or when a peripheral is already configured.
-    pub fn ble(&self, config: BleConfig) -> io::Result<Arc<WindowsBle>> {
+    /// Returns an error when a peripheral is already configured.
+    pub fn ble(&self) -> io::Result<Arc<WindowsBle>> {
         let mut peripheral = self
             .peripheral
             .lock()
@@ -100,10 +98,9 @@ impl WindowsPlatform {
         let permit = Arc::new(());
         let driver = Arc::new(WindowsBle::new(
             self.dll.clone(),
-            self.capabilities & 1 != 0,
-            config,
+            self.dll.ble_supported(),
             permit.clone(),
-        )?);
+        ));
         *peripheral = Arc::downgrade(&permit);
         Ok(driver)
     }

@@ -19,3 +19,15 @@ Applications can use the same flow via `AndroidWifiDirectExperiment.run(context,
 For a Kindle Scribe 2024 on 5.20.3, use **Show Kindle group credentials** to read the SSID and WPA passphrase for the secondary station. The display also gives the actual group frequency. The verified pairing uses 5220 MHz on both original Wi-Fi and the group. V5 first contact still uses the separate V5 invitation. SDK hosts can request the same local handoff with `withGroupCredentials`. [Kindle connection procedure](../../../docs/kindle-wifi.md#connect-a-kindle-to-a-group)
 
 SDK clients can explicitly select `AndroidTransportPolicy.TCP_ONLY` or `AndroidTransportPolicy.QUIC_ONLY`. For repeated pipe transfers, `AndroidPipe.readInto` and ranged `write` reuse the same caller buffer.
+
+
+## BLE echo diagnostic
+
+The debug APK also has a **Peer BLE Echo** activity. Start the Windows peripheral as described in the [BLE interoperability procedure](../../../docs/ble-m11.md), then open the Android activity.
+
+```powershell
+adb shell am start -n com.betterhv.peer.android.demo/.BleEchoDiagnosticActivity --ei rounds 30 --ez force_mtu_23 true
+adb logcat -s PeerBleEcho
+```
+
+Tap **Run 30 BLE echo rounds** and grant the Bluetooth permissions. On Android 10 and 11, grant fine location for discovery and enable Location if the device requires it. Select the same fragmentation mode on both peers. The Android activity reports each scan, connect and subscription, echo, and disconnect duration, along with the negotiated MTU and fragment counts. It pauses between scan starts to stay below Android's scan throttling threshold. It stops on the first failed round so both hosts' results can be matched by round.

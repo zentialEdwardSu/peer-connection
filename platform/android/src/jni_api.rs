@@ -15,8 +15,8 @@ use jni::{
     sys::{jboolean, jbyte, jbyteArray, jint, jlong, jobject, jobjectArray, jstring},
 };
 use peer_platform::{
-    AttemptScope, BleDriver, BleEvent, BleRole, ConnectionPolicy, WifiRole, WirelessAttempt,
-    WirelessPlan,
+    AttemptScope, BleCandidate, BleDriver, BleEvent, BleFailure, BleGeneration, BleLinkId,
+    BleStartState, CandidateId, ConnectionPolicy, WifiRole, WirelessAttempt, WirelessPlan,
 };
 use peer_runtime::{
     Carrier, ConnectedPeer, Event, Host, IncomingCall, IncomingPipe, InvitationIssuer, PeerRuntime,
@@ -119,6 +119,7 @@ impl PipeHandle {
 #[derive(Clone)]
 enum Resource {
     Scope(Scope),
+    Ble(Arc<AndroidPlatform>),
     Host(Arc<HostHandle>),
     Peer(ConnectedPeer),
     Call(Arc<Mutex<Option<IncomingCall>>>),
@@ -178,6 +179,13 @@ fn scope(handle: Handle) -> io::Result<(Handle, Scope)> {
 fn app(handle: Handle) -> io::Result<Arc<App>> {
     Ok(scope(handle)?.1.app)
 }
+fn ble_platform(handle: Handle) -> io::Result<Arc<AndroidPlatform>> {
+    match lookup(handle)?.1 {
+        Resource::Scope(scope) => Ok(scope.app.platform.clone()),
+        Resource::Ble(platform) => Ok(platform),
+        _ => Err(invalid("invalid BLE platform handle")),
+    }
+}
 fn host(handle: Handle) -> io::Result<(Handle, Arc<HostHandle>)> {
     match lookup(handle)? {
         (owner, Resource::Host(host)) => Ok((owner, host)),
@@ -212,6 +220,7 @@ fn save_pipe(owner: Handle, pipe: Pipe) -> io::Result<Handle> {
 fn close_resource(resource: Resource) {
     match resource {
         Resource::Peer(peer) => peer.close(),
+        Resource::Ble(platform) => platform.close(),
         Resource::Pipe(pipe) => {
             pipe.stop.send_replace(true);
         }
@@ -1163,33 +1172,69 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_bleStart(handle: jlong, role: jint) -> (),
-    (),
-    |_env| {
-        let role = match role {
-            0 => BleRole::Central,
-            1 => BleRole::Peripheral,
-            _ => return Err(invalid("invalid BLE role").into()),
-        };
-        app(handle)?.platform.start(role)?;
-        Ok(())
+    Java_com_betterhv_peer_android_NativeBridge_openBle(adapter: JObject<'_>) -> jlong,
+    0,
+    |env| {
+        let id = next()?;
+        let platform = Arc::new(AndroidPlatform::new(
+            env.get_java_vm()?,
+            env.new_global_ref(adapter)?,
+            id,
+            0,
+        ));
+        lock(entries()).insert(
+            id,
+            Entry {
+                owner: id,
+                resource: Resource::Ble(platform),
+            },
+        );
+        Ok(id)
     }
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_bleStop(handle: jlong) -> (),
-    (),
-    |_env| {
-        app(handle)?.platform.stop()?;
-        Ok(())
-    }
-);
-
-jni!(
-    Java_com_betterhv_peer_android_NativeBridge_bleConnect(handle: jlong, peer: JString<'_>) -> (),
+    Java_com_betterhv_peer_android_NativeBridge_bleStart(
+        handle: jlong,
+        generation: jlong,
+        role: jint,
+        hint: JByteArray<'_>,
+    ) -> (),
     (),
     |env| {
-        app(handle)?.platform.ble_connect(&string(env, &peer)?)?;
+        let generation = BleGeneration(as_u64(generation));
+        let platform = ble_platform(handle)?;
+        match role {
+            0 => platform.start_scan(generation)?,
+            1 => platform
+                .start_advertising(generation, optional_bytes(env, &hint, 512)?.as_deref())?,
+            _ => return Err(invalid("invalid BLE role").into()),
+        }
+        Ok(())
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_bleStop(handle: jlong, generation: jlong) -> (),
+    (),
+    |_env| {
+        ble_platform(handle)?.stop(BleGeneration(as_u64(generation)))?;
+        Ok(())
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_bleConnect(
+        handle: jlong,
+        generation: jlong,
+        candidate: jlong,
+    ) -> (),
+    (),
+    |_env| {
+        ble_platform(handle)?.connect(
+            BleGeneration(as_u64(generation)),
+            CandidateId(as_u64(candidate)),
+        )?;
         Ok(())
     }
 );
@@ -1197,50 +1242,120 @@ jni!(
 jni!(
     Java_com_betterhv_peer_android_NativeBridge_bleWrite(
         handle: jlong,
-        peer: JString<'_>,
+        generation: jlong,
+        link: jlong,
         input: JByteArray<'_>,
     ) -> (),
     (),
     |env| {
-        app(handle)?
-            .platform
-            .write(&string(env, &peer)?, &bytes(env, &input, 512)?)?;
+        ble_platform(handle)?.send(
+            BleGeneration(as_u64(generation)),
+            BleLinkId(as_u64(link)),
+            &bytes(env, &input, 512)?,
+        )?;
         Ok(())
     }
 );
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_bleDisconnect(
+        handle: jlong,
+        generation: jlong,
+        link: jlong,
+    ) -> (),
+    (),
+    |_env| {
+        ble_platform(handle)?
+            .disconnect(BleGeneration(as_u64(generation)), BleLinkId(as_u64(link)))?;
+        Ok(())
+    }
+);
+
+fn ble_failure(value: jint) -> BleFailure {
+    match value {
+        0 => BleFailure::Unsupported,
+        1 => BleFailure::PermissionDenied,
+        2 => BleFailure::Unavailable,
+        3 => BleFailure::Overflow,
+        _ => BleFailure::Platform,
+    }
+}
+
+fn ble_failure_code(failure: BleFailure) -> jint {
+    match failure {
+        BleFailure::Unsupported => 0,
+        BleFailure::PermissionDenied => 1,
+        BleFailure::Unavailable => 2,
+        BleFailure::Overflow => 3,
+        BleFailure::Platform => 4,
+    }
+}
 
 jni!(
     Java_com_betterhv_peer_android_NativeBridge_bleEvent(
         handle: jlong,
         generation: jlong,
         kind: jint,
-        peer: JString<'_>,
+        id: jlong,
         input: JByteArray<'_>,
-        mtu: jint,
-    ) -> (),
-    (),
+        extra: JByteArray<'_>,
+        value: jint,
+        flag: jint,
+    ) -> jboolean,
+    0,
     |env| {
-        let Ok(app) = app(handle) else {
-            return Ok(());
+        let Ok(platform) = ble_platform(handle) else {
+            return Ok(0);
         };
-        let peer = string(env, &peer)?;
+        let generation = BleGeneration(as_u64(generation));
+        let link = BleLinkId(as_u64(id));
         let event = match kind {
-            0 => Some(BleEvent::Discovered(peer)),
-            1 => Some(BleEvent::Connected(peer)),
-            2 => Some(BleEvent::Data {
-                peer,
+            0 => BleEvent::Started {
+                generation,
+                state: if flag == 1 {
+                    BleStartState::ReadyWithoutHint
+                } else {
+                    BleStartState::Ready
+                },
+            },
+            1 => BleEvent::CandidateFound {
+                generation,
+                candidate: BleCandidate {
+                    id: CandidateId(as_u64(id)),
+                    service_data: optional_bytes(env, &input, 512)?,
+                    manufacturer_data: optional_bytes(env, &extra, 512)?,
+                    rssi: i16::try_from(value).ok(),
+                    connectable: match flag {
+                        0 => Some(false),
+                        1 => Some(true),
+                        _ => None,
+                    },
+                },
+            },
+            2 => BleEvent::LinkReady {
+                generation,
+                link,
+                mtu: u16::try_from(value)?,
+            },
+            3 => BleEvent::MtuChanged {
+                generation,
+                link,
+                mtu: u16::try_from(value)?,
+            },
+            4 => BleEvent::RecordReceived {
+                generation,
+                link,
                 bytes: bytes(env, &input, 512)?,
-            }),
-            3 => Some(BleEvent::Mtu {
-                peer,
-                mtu: u16::try_from(mtu)?,
-            }),
-            4 => Some(BleEvent::Disconnected(peer)),
-            5 => None,
+            },
+            5 => BleEvent::LinkClosed { generation, link },
+            6 => BleEvent::Failed {
+                generation,
+                link: (id != 0).then_some(link),
+                reason: ble_failure(value),
+            },
             _ => return Err(invalid("invalid Android BLE callback type").into()),
         };
-        app.platform.ble_event(as_u64(generation), event);
-        Ok(())
+        Ok(u8::from(platform.ble_event(generation, event)))
     }
 );
 
@@ -1248,29 +1363,109 @@ jni!(
     Java_com_betterhv_peer_android_NativeBridge_pollBle(handle: jlong, timeout: jlong) -> jobject,
     std::ptr::null_mut(),
     |env| {
-        let Some(event) = app(handle)?.platform.next_event(duration(timeout)?)? else {
+        let Some(event) = ble_platform(handle)?.next_event(duration(timeout)?)? else {
             return Ok(std::ptr::null_mut());
         };
-        let (kind, peer, payload, mtu) = match event {
-            BleEvent::Discovered(peer) => (0, peer, None, 0),
-            BleEvent::Connected(peer) => (1, peer, None, 0),
-            BleEvent::Data { peer, bytes } => (2, peer, Some(bytes), 0),
-            BleEvent::Mtu { peer, mtu } => (3, peer, None, i32::from(mtu)),
-            BleEvent::Disconnected(peer) => (4, peer, None, 0),
+        let mut id = 0;
+        let mut payload = None;
+        let mut extra = None;
+        let mut value = 0;
+        let mut flag = 0;
+        let (kind, generation) = match event {
+            BleEvent::Started { generation, state } => {
+                flag = i32::from(state == BleStartState::ReadyWithoutHint);
+                (0, generation)
+            }
+            BleEvent::CandidateFound {
+                generation,
+                candidate,
+            } => {
+                id = candidate.id.0;
+                payload = candidate.service_data;
+                extra = candidate.manufacturer_data;
+                value = candidate.rssi.map_or(i32::MIN, i32::from);
+                flag = candidate.connectable.map_or(-1, i32::from);
+                (1, generation)
+            }
+            BleEvent::LinkReady {
+                generation,
+                link,
+                mtu,
+            } => {
+                id = link.0;
+                value = i32::from(mtu);
+                (2, generation)
+            }
+            BleEvent::MtuChanged {
+                generation,
+                link,
+                mtu,
+            } => {
+                id = link.0;
+                value = i32::from(mtu);
+                (3, generation)
+            }
+            BleEvent::RecordReceived {
+                generation,
+                link,
+                bytes,
+            } => {
+                id = link.0;
+                payload = Some(bytes);
+                (4, generation)
+            }
+            BleEvent::LinkClosed { generation, link } => {
+                id = link.0;
+                (5, generation)
+            }
+            BleEvent::Failed {
+                generation,
+                link,
+                reason,
+            } => {
+                id = link.map_or(0, |link| link.0);
+                value = ble_failure_code(reason);
+                (6, generation)
+            }
+            BleEvent::Stopped { generation } => (7, generation),
         };
-        let peer = env.new_string(peer)?;
         let payload = optional_array(env, payload.as_deref())?;
+        let extra = optional_array(env, extra.as_deref())?;
         Ok(env
             .new_object(
                 "com/betterhv/peer/android/AndroidBleEvent",
-                "(ILjava/lang/String;[BI)V",
+                "(IJJ[B[BII)V",
                 &[
                     JValue::Int(kind),
-                    JValue::Object(peer.as_ref()),
+                    JValue::Long(as_jlong(generation.0)),
+                    JValue::Long(as_jlong(id)),
                     JValue::Object(&payload),
-                    JValue::Int(mtu),
+                    JValue::Object(&extra),
+                    JValue::Int(value),
+                    JValue::Int(flag),
                 ],
             )?
             .into_raw())
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_bleEchoRound(
+        handle: jlong,
+        generation: jlong,
+        force_mtu_23: jboolean,
+        challenge: JByteArray<'_>,
+    ) -> jstring,
+    std::ptr::null_mut(),
+    |env| {
+        let platform = ble_platform(handle)?;
+        let challenge = bytes(env, &challenge, crate::ble_diagnostic::CHALLENGE_BYTES)?;
+        let result = crate::ble_diagnostic::run(
+            &*platform,
+            BleGeneration(as_u64(generation)),
+            force_mtu_23 != 0,
+            &challenge,
+        );
+        Ok(env.new_string(result)?.into_raw())
     }
 );

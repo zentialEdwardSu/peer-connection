@@ -32,10 +32,40 @@ class AndroidLeaseDetails internal constructor(
   }
 }
 
+@JvmInline value class AndroidBleGeneration(val value: Long)
+@JvmInline value class AndroidBleCandidateId(val value: Long)
+@JvmInline value class AndroidBleLinkId(val value: Long)
+enum class AndroidBleFailure { UNSUPPORTED, PERMISSION_DENIED, UNAVAILABLE, OVERFLOW, PLATFORM }
+
+class AndroidBleCandidate internal constructor(
+  val id: AndroidBleCandidateId,
+  val serviceData: ByteArray?,
+  val manufacturerData: ByteArray?,
+  val rssi: Int?,
+  val connectable: Boolean?,
+)
+
 /** An owned BLE callback delivered by the Rust platform queue. */
-class AndroidBleEvent internal constructor(type: Int, val peer: String, val data: ByteArray?, val mtu: Int) {
-  enum class Kind { DISCOVERED, CONNECTED, DATA, MTU, DISCONNECTED }
+class AndroidBleEvent internal constructor(
+  type: Int,
+  generation: Long,
+  id: Long,
+  val data: ByteArray?,
+  extra: ByteArray?,
+  value: Int,
+  flag: Int,
+) {
+  enum class Kind { STARTED, CANDIDATE_FOUND, LINK_READY, MTU_CHANGED, RECORD_RECEIVED, LINK_CLOSED, FAILED, STOPPED }
   val kind: Kind = Kind.entries[type]
+  val generation = AndroidBleGeneration(generation)
+  val link = id.takeIf { it != 0L && kind != Kind.CANDIDATE_FOUND }?.let(::AndroidBleLinkId)
+  val mtu = value.takeIf { kind == Kind.LINK_READY || kind == Kind.MTU_CHANGED }
+  val readyWithoutHint = kind == Kind.STARTED && flag == 1
+  val failure = value.takeIf { kind == Kind.FAILED }?.let { AndroidBleFailure.entries[it] }
+  val candidate = if (kind == Kind.CANDIDATE_FOUND) AndroidBleCandidate(
+    AndroidBleCandidateId(id), data, extra, value.takeUnless { it == Int.MIN_VALUE },
+    when (flag) { 0 -> false; 1 -> true; else -> null },
+  ) else null
 }
 
 sealed interface AndroidPeerEvent : AutoCloseable {
@@ -128,12 +158,24 @@ class AndroidPeerSdk private constructor(handle: Long) : AndroidHandle(handle) {
     }
   }
 
-  suspend fun startBle(role: AndroidBleRole) = io { NativeBridge.bleStart(it, role.ordinal) }
-  suspend fun connectBle(peer: String) = io { NativeBridge.bleConnect(it, peer) }
-  suspend fun sendBle(peer: String, bytes: ByteArray) = io { NativeBridge.bleWrite(it, peer, bytes) }
+  /** Use a strictly increasing generation for each scan or advertising activity. */
+  suspend fun startBle(role: AndroidBleRole, generation: AndroidBleGeneration, hint: ByteArray? = null) =
+    io { NativeBridge.bleStart(it, generation.value, role.ordinal, hint) }
+
+  suspend fun connectBle(generation: AndroidBleGeneration, candidate: AndroidBleCandidateId) =
+    io { NativeBridge.bleConnect(it, generation.value, candidate.value) }
+
+  suspend fun sendBle(generation: AndroidBleGeneration, link: AndroidBleLinkId, bytes: ByteArray) =
+    io { NativeBridge.bleWrite(it, generation.value, link.value, bytes) }
+
+  suspend fun disconnectBle(generation: AndroidBleGeneration, link: AndroidBleLinkId) =
+    io { NativeBridge.bleDisconnect(it, generation.value, link.value) }
+
   suspend fun nextBleEvent(timeoutMillis: Long = 1_000): AndroidBleEvent? =
     io { NativeBridge.pollBle(it, timeoutMillis) }
-  suspend fun stopBle() = io(NativeBridge::bleStop)
+
+  suspend fun stopBle(generation: AndroidBleGeneration) =
+    io { NativeBridge.bleStop(it, generation.value) }
 
   companion object {
     private val wirelessRequestIds = AtomicLong()

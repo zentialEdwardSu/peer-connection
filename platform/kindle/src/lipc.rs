@@ -11,11 +11,10 @@ use rustix::{
     time::{ClockId, clock_gettime},
 };
 
-use crate::{KindleBluetoothProbe, KindleProbe, KindleWifiProbe, power::PowerBackend};
+use crate::{KindleProbe, KindleWifiProbe, ace, power::PowerBackend};
 
 const POWERD: &str = "com.lab126.powerd";
 const READY: &str = "readyToSuspend";
-const ACE_LIBRARY: &str = "/usr/lib/libace_bt.so.1.0";
 const GET_PROP: &str = "/usr/bin/lipc-get-prop";
 const SET_PROP: &str = "/usr/bin/lipc-set-prop";
 const WAIT_EVENT: &str = "/usr/bin/lipc-wait-event";
@@ -142,7 +141,7 @@ pub(crate) fn probe() -> KindleProbe {
     .into_iter()
     .any(|path| file_contains(path, "kindle"))
         || (file_contains("/proc/sys/kernel/osrelease", "-lab126")
-            && Path::new(ACE_LIBRARY).is_file());
+            && ace::LIBRARIES.iter().any(|path| Path::new(path).is_file()));
     if !detected {
         return KindleProbe::default();
     }
@@ -154,15 +153,19 @@ pub(crate) fn probe() -> KindleProbe {
                 .find(|interface| interface.name == "wlan0")
         });
     let wifi_state = get("com.lab126.wifid", "cmState");
-    let ace = std::fs::File::open(ACE_LIBRARY).ok();
-    let ace_library_present = ace.is_some();
-    let ace_gatt_exports = ace.and_then(crate::ace::exports);
+    let mut bluetooth = ace::probe(&ace::LIBRARIES);
     let supplicant = peer_platform_linux::probe_endpoint(
         Path::new("/var/run/wpa_supplicant/wlan0"),
         COMMAND_TIMEOUT,
     )
     .ok();
     let btfd_running = get("com.lab126.btfd", "isBtchRunning");
+    bluetooth.btfd_reachable = btfd_running.is_ok();
+    bluetooth.btfd_btch_running = match btfd_running.as_deref().ok().and_then(property_value) {
+        Some("0") => Some(false),
+        Some("1") => Some(true),
+        _ => None,
+    };
     KindleProbe {
         detected,
         wifi: KindleWifiProbe {
@@ -178,17 +181,7 @@ pub(crate) fn probe() -> KindleProbe {
             supplicant_p2p_commands: supplicant.map(|endpoint| endpoint.p2p_supported),
             ..KindleWifiProbe::default()
         },
-        bluetooth: KindleBluetoothProbe {
-            ace_library_present,
-            ace_gatt_exports,
-            btfd_reachable: btfd_running.is_ok(),
-            btfd_btch_running: match btfd_running.as_deref().ok().and_then(property_value) {
-                Some("0") => Some(false),
-                Some("1") => Some(true),
-                _ => None,
-            },
-            verified: false,
-        },
+        bluetooth,
         powerd_reachable: get(POWERD, "state").is_ok(),
     }
 }

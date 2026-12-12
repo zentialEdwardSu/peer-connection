@@ -16,27 +16,19 @@ enum nl_capability {
 
 NL_API int32_t nl_initialize();
 NL_API int32_t nl_capabilities();
-NL_API int32_t nl_ble_configure(const char* service_uuid, const char* control_uuid, uint16_t manufacturer_id);
-NL_API int32_t nl_ble_start(const uint8_t* advertisement, int32_t advertisement_length);
-NL_API int32_t nl_ble_update(const uint8_t* advertisement, int32_t advertisement_length);
-enum nl_ble_event_type {
-    NL_BLE_EVENT_RECORD = 1,
-    NL_BLE_EVENT_CONNECTED = 2,
-    NL_BLE_EVENT_DISCONNECTED = 3,
-    NL_BLE_EVENT_MTU = 4
-};
-
-/*
- * Waits up to timeout_ms for the next control event. Returns 1 when an event was written,
- * 0 on timeout, -1 on error and -(needed) when payload_capacity is too small (the event stays
- * queued). client receives the GATT session device id (UTF-8, NUL-terminated). For
- * NL_BLE_EVENT_MTU the payload is the ATT MTU as a little-endian u16.
- */
-NL_API int32_t nl_ble_poll_event(int32_t* type, char* client, int32_t client_capacity,
-    uint8_t* payload, int32_t payload_capacity, int32_t* payload_length, int32_t timeout_ms);
-/* Notifies one subscribed client; blocks until Windows reports the notification result. */
-NL_API int32_t nl_ble_notify(const char* client, const uint8_t* value, int32_t length);
-NL_API void nl_ble_stop();
+/* Fixed bootstrap UUIDs. Optional service hint, at most 31 bytes.
+ * 0 is Ready, 1 is ReadyWithoutHint, -1 is Failed. */
+NL_API int32_t nl_ble_supported_v2();
+NL_API int32_t nl_ble_start_v2(const uint8_t* hint, int32_t length);
+/* Output capacity must be at least 512 bytes. Returns 1 for an event, 0 for timeout or
+ * interruption by stop, and -1 for invalid arguments. The link handle is opaque.
+ * Event types 1 = record, 2 = ready, 3 = closed, 4 = MTU change, 5 = overflow,
+ * 6 = platform failure. Ready and MTU change carry a little-endian u16 ATT MTU. */
+NL_API int32_t nl_ble_poll_v2(int32_t* type, uint64_t* link, uint8_t* payload, int32_t capacity,
+    int32_t* length, int32_t timeout_ms);
+NL_API int32_t nl_ble_notify_v2(uint64_t link, const uint8_t* value, int32_t length);
+NL_API int32_t nl_ble_disconnect_v2(uint64_t link);
+NL_API void nl_ble_stop_v2();
 NL_API int32_t nl_lan_info(char* ipv4, int32_t ipv4_capacity, uint8_t* ssid, int32_t ssid_capacity);
 NL_API int32_t nl_protect(const uint8_t* input, int32_t input_length, uint8_t* output, int32_t output_capacity);
 NL_API int32_t nl_unprotect(const uint8_t* input, int32_t input_length, uint8_t* output, int32_t output_capacity);

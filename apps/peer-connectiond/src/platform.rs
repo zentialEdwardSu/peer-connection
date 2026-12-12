@@ -17,6 +17,10 @@ impl Profile {
 
 pub(crate) struct Platform {
     pub(crate) profile: Profile,
+    #[cfg(windows)]
+    pub(crate) windows: Option<std::sync::Arc<peer_platform_windows::WindowsPlatform>>,
+    #[cfg(windows)]
+    ble: Option<std::sync::Arc<peer_platform_windows::WindowsBle>>,
     #[cfg(target_os = "linux")]
     power: Option<std::sync::Arc<peer_platform_kindle::KindlePowerManager>>,
     #[cfg(target_os = "linux")]
@@ -38,6 +42,10 @@ impl Platform {
         };
         Self {
             profile,
+            #[cfg(windows)]
+            windows: None,
+            #[cfg(windows)]
+            ble: None,
             #[cfg(target_os = "linux")]
             power,
             #[cfg(target_os = "linux")]
@@ -47,7 +55,72 @@ impl Platform {
         }
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg_attr(not(windows), allow(clippy::unnecessary_wraps))]
+    pub(crate) fn for_daemon(profile: Profile) -> std::io::Result<Self> {
+        let platform = Self::start(profile);
+        #[cfg(windows)]
+        let platform = {
+            let mut platform = platform;
+            platform.configure_windows()?;
+            platform
+        };
+        Ok(platform)
+    }
+
+    #[cfg(windows)]
+    fn configure_windows(&mut self) -> std::io::Result<()> {
+        use std::{io, path::PathBuf, sync::Arc};
+
+        let wfd = match std::env::var("PEER_WFD_VERIFIED_ROLE").as_deref() {
+            Ok("gc" | "go") => Some(std::env::var_os("PEER_WFD_DLL").ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Wi-Fi Direct requires PEER_WFD_DLL",
+                )
+            })?),
+            _ => None,
+        };
+        let ble = std::env::var_os("PEER_BLE_DLL");
+        let load_path = |path| -> io::Result<PathBuf> {
+            let path = PathBuf::from(path);
+            if path.is_absolute() {
+                path.canonicalize()
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Windows bridge DLL path must be absolute",
+                ))
+            }
+        };
+        let wfd = wfd.map(load_path).transpose()?;
+        let ble = ble.map(load_path).transpose()?;
+        if matches!((&wfd, &ble), (Some(wfd), Some(ble)) if wfd != ble) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "BLE and Wi-Fi Direct require the same Windows bridge DLL",
+            ));
+        }
+        if let Some(path) = wfd.or_else(|| ble.clone()) {
+            let platform = Arc::new(peer_platform_windows::WindowsPlatform::load(path)?);
+            if ble.is_some() {
+                self.ble = Some(platform.ble()?);
+            }
+            self.windows = Some(platform);
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn report(&self) -> impl Future<Output = Value> {
+        use peer_platform::BleDriver;
+        let mut report = json!({"os": std::env::consts::OS, "profile": self.profile});
+        if let Some(ble) = &self.ble {
+            report["ble_peripheral"] = json!(!ble.roles().is_empty());
+        }
+        std::future::ready(report)
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
     pub(crate) fn report(&self) -> impl Future<Output = Value> {
         std::future::ready(json!({"os": std::env::consts::OS, "profile": self.profile}))
     }

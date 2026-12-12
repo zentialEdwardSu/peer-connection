@@ -1,6 +1,6 @@
 //! Read-only Kindle hardware probes and bounded power management for active transfers.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 mod ace;
 #[cfg(target_os = "linux")]
 mod group;
@@ -10,10 +10,10 @@ mod lipc;
 pub use group::{GroupChannel, group_command};
 mod power;
 
-use peer_platform::{BleDriver, BleEvent, BleRole};
+use peer_platform::{BleDriver, BleEvent, BleGeneration, BleLinkId, BleRole, CandidateId};
 pub use power::{KindlePowerManager, KindlePowerSnapshot, KindleTransferGuard};
 use serde::Serialize;
-use std::{io, time::Duration};
+use std::{io, path::PathBuf, time::Duration};
 
 /// Redacted Kindle capability observations.
 #[derive(Debug, Default, Serialize)]
@@ -73,10 +73,17 @@ impl Default for KindleWifiProbe {
 pub struct KindleBluetoothProbe {
     /// The stock ACE Bluetooth shared library is readable.
     pub ace_library_present: bool,
+    /// Content identity of the first readable stock ACE library.
+    pub ace_library_identity: Option<KindleAceIdentity>,
+    /// Whether static inspection found the expected scan functions.
+    pub ace_scan_exports: Option<bool>,
     /// Whether static inspection found every expected GATT client function export.
     /// `None` indicates that the library could not be inspected by this probe.
-    /// This check does not verify the vendor ABI or GATT operation.
-    pub ace_gatt_exports: Option<bool>,
+    pub ace_gatt_client_exports: Option<bool>,
+    /// Whether static inspection found the expected GATT server functions.
+    pub ace_gatt_server_exports: Option<bool>,
+    /// Whether static inspection found the expected beacon functions.
+    pub ace_beacon_exports: Option<bool>,
     /// The stock Bluetooth service answered a read-only request.
     pub btfd_reachable: bool,
     /// The stock Bluetooth service reports whether its `BTch` component is running.
@@ -85,21 +92,50 @@ pub struct KindleBluetoothProbe {
     pub verified: bool,
 }
 
+/// Content identity of the inspected firmware library.
+#[derive(Debug, Serialize)]
+pub struct KindleAceIdentity {
+    /// Canonical path of the inspected library, when it could be resolved.
+    pub canonical_path: Option<PathBuf>,
+    /// Whether both stock library names resolve to the same canonical path.
+    pub stock_names_share_target: Option<bool>,
+    /// Lowercase SHA-256 hex digest of the entire library.
+    pub sha256: String,
+    /// Lowercase GNU ELF build ID, when present.
+    pub build_id: Option<String>,
+}
+
 impl BleDriver for KindleBluetoothProbe {
     fn roles(&self) -> Vec<BleRole> {
         Vec::new()
     }
 
-    fn start(&self, _role: BleRole) -> io::Result<()> {
+    fn start_scan(&self, _generation: BleGeneration) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
     }
 
-    fn stop(&self) -> io::Result<()> {
+    fn start_advertising(
+        &self,
+        _generation: BleGeneration,
+        _hint: Option<&[u8]>,
+    ) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn connect(&self, _generation: BleGeneration, _candidate: CandidateId) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn send(&self, _generation: BleGeneration, _link: BleLinkId, _bytes: &[u8]) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn disconnect(&self, _generation: BleGeneration, _link: BleLinkId) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn stop(&self, _generation: BleGeneration) -> io::Result<()> {
         Ok(())
-    }
-
-    fn write(&self, _peer: &str, _bytes: &[u8]) -> io::Result<()> {
-        Err(io::ErrorKind::Unsupported.into())
     }
 
     fn next_event(&self, _timeout: Duration) -> io::Result<Option<BleEvent>> {
@@ -126,26 +162,34 @@ mod tests {
     fn bluetooth_evidence_does_not_grant_gatt_roles() {
         let observed = KindleBluetoothProbe {
             ace_library_present: true,
-            ace_gatt_exports: Some(true),
+            ace_scan_exports: Some(true),
+            ace_gatt_client_exports: Some(true),
+            ace_gatt_server_exports: Some(true),
+            ace_beacon_exports: Some(true),
             btfd_reachable: true,
             btfd_btch_running: Some(true),
             verified: false,
+            ..KindleBluetoothProbe::default()
         };
         let driver: &dyn BleDriver = &observed;
+        let generation = BleGeneration(1);
         assert_eq!(driver.roles(), []);
         assert_eq!(
-            driver.start(BleRole::Central).unwrap_err().kind(),
+            driver.start_scan(generation).unwrap_err().kind(),
             io::ErrorKind::Unsupported
         );
         assert_eq!(
-            driver.write("peer", b"test").unwrap_err().kind(),
+            driver
+                .send(generation, BleLinkId(1), b"test")
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::Unsupported
         );
         assert_eq!(
             driver.next_event(Duration::ZERO).unwrap_err().kind(),
             io::ErrorKind::Unsupported
         );
-        driver.stop().unwrap();
-        driver.stop().unwrap();
+        driver.stop(generation).unwrap();
+        driver.stop(generation).unwrap();
     }
 }

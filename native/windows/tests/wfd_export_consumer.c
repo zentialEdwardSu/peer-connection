@@ -11,13 +11,17 @@ int wmain(int argc, wchar_t** argv) {
         return 2;
     }
     const char* symbols[] = {
-        "nl_initialize", "nl_capabilities", "nl_ble_configure", "nl_ble_start", "nl_ble_update",
-        "nl_ble_poll_event", "nl_ble_notify", "nl_ble_stop", "nl_lan_info", "nl_protect", "nl_unprotect",
+        "nl_initialize", "nl_capabilities", "nl_ble_supported_v2", "nl_ble_start_v2",
+        "nl_ble_poll_v2", "nl_ble_notify_v2", "nl_ble_disconnect_v2", "nl_ble_stop_v2",
+        "nl_lan_info", "nl_protect", "nl_unprotect",
         "nl_last_error", "nl_shutdown", "pt_wfd_abi_version", "pt_wfd_open", "pt_wfd_submit",
         "pt_wfd_poll", "pt_wfd_close"
     };
     for (size_t i = 0; i < sizeof(symbols) / sizeof(*symbols); ++i) {
-        if (!GetProcAddress(module, symbols[i])) return 3;
+        if (!GetProcAddress(module, symbols[i])) {
+            fprintf(stderr, "Missing DLL export %s\n", symbols[i]);
+            return 3;
+        }
     }
     typedef uint32_t (__cdecl *version_t)(void);
     typedef int32_t (__cdecl *open_t)(uint32_t, const uint8_t*, uint64_t*);

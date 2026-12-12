@@ -12,9 +12,18 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 
-data class DiscoveredBlePeer(val address: String, val rawAdvertisementData: ByteArray, val deviceName: String?) {
+data class DiscoveredBlePeer(
+  val address: String,
+  val rawAdvertisementData: ByteArray,
+  val deviceName: String?,
+  val serviceData: ByteArray? = null,
+  val manufacturerData: ByteArray? = null,
+  val rssi: Int? = null,
+  val connectable: Boolean? = null,
+) {
   override fun equals(other: Any?): Boolean = other is DiscoveredBlePeer &&
-    address == other.address && deviceName == other.deviceName &&
+    address == other.address && deviceName == other.deviceName && connectable == other.connectable &&
+    serviceData.contentEquals(other.serviceData) && manufacturerData.contentEquals(other.manufacturerData) &&
     rawAdvertisementData.contentEquals(other.rawAdvertisementData)
 
   override fun hashCode(): Int = 31 * address.hashCode() + rawAdvertisementData.contentHashCode()
@@ -111,14 +120,52 @@ class BleReceiverScanner(context: Context, private val profile: BleProfileConfig
     }
   }
 
+  /** Continuous discovery owned by a single caller; cancellation removes this callback. */
+  @SuppressLint("MissingPermission")
+  internal suspend fun scan(onStarted: () -> Unit, onPeer: (DiscoveredBlePeer) -> Unit) {
+    val adapter = manager?.adapter ?: throw BleUnsupportedException("Bluetooth is unavailable")
+    val scanner = adapter.bluetoothLeScanner ?: throw BleUnavailableException("BLE scanner is unavailable")
+    val failed = CompletableDeferred<Unit>()
+    val callback = object : ScanCallback() {
+      override fun onScanResult(callbackType: Int, result: ScanResult) {
+        if (failed.isCompleted) return
+        try {
+          result.toPeer()?.let(onPeer)
+        } catch (failure: Exception) {
+          failed.completeExceptionally(failure)
+        }
+      }
+
+      override fun onBatchScanResults(results: MutableList<ScanResult>) {
+        results.forEach { onScanResult(0, it) }
+      }
+
+      override fun onScanFailed(errorCode: Int) {
+        failed.completeExceptionally(BleLinkException("BLE scan failed: $errorCode"))
+      }
+    }
+    val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
+    try {
+      scanner.startScan(null, settings, callback)
+      if (!failed.isCompleted) onStarted()
+      failed.await()
+    } finally {
+      failed.cancel()
+      runCatching { scanner.stopScan(callback) }
+    }
+  }
+
   @SuppressLint("MissingPermission")
   private fun ScanResult.toPeer(): DiscoveredBlePeer? {
     val record = scanRecord ?: return null
     val service = ParcelUuid(profile.serviceUuid)
-    val serviceData = record.getServiceData(service)
+    val serviceData = record.getServiceData(service)?.takeIf { it.size <= 512 }
     if (record.serviceUuids?.contains(service) != true && serviceData == null) return null
-    val raw = record.getManufacturerSpecificData(profile.manufacturerId) ?: serviceData
-    return DiscoveredBlePeer(device.address, raw ?: byteArrayOf(), record.deviceName)
+    val manufacturer = record.manufacturerSpecificData?.let { if (it.size() == 0) null else it.valueAt(0) }
+      ?.takeIf { it.size <= 512 }
+    val raw = manufacturer ?: serviceData
+    return DiscoveredBlePeer(device.address, raw ?: byteArrayOf(), record.deviceName,
+      serviceData, manufacturer, rssi, isConnectable)
   }
 }
 
@@ -126,4 +173,6 @@ internal fun mergeDiscoveredBlePeer(previous: DiscoveredBlePeer, update: Discove
   update.copy(
     rawAdvertisementData = update.rawAdvertisementData.takeIf { it.isNotEmpty() } ?: previous.rawAdvertisementData,
     deviceName = update.deviceName ?: previous.deviceName,
+    serviceData = update.serviceData ?: previous.serviceData,
+    manufacturerData = update.manufacturerData ?: previous.manufacturerData,
   )

@@ -1,11 +1,12 @@
 use crate::{
     Error,
-    ble::{BlePoll, RadioApi},
+    ble::{BlePoll, MAX_VALUE, RadioApi},
     session::WfdApi,
     wire,
 };
+use peer_platform::{BleLinkId, BleStartState};
 use std::{
-    ffi::{CString, c_char, c_void},
+    ffi::{c_char, c_void},
     os::windows::ffi::OsStrExt,
     path::Path,
     sync::{
@@ -162,18 +163,22 @@ macro_rules! exports {
 exports! {
     RadioExports {
         nl_initialize: unsafe extern "C" fn() -> i32,
-        nl_capabilities: unsafe extern "C" fn() -> i32,
-        nl_ble_configure: unsafe extern "C" fn(*const c_char, *const c_char, u16) -> i32,
-        nl_ble_start: unsafe extern "C" fn(*const u8, i32) -> i32,
-        nl_ble_update: unsafe extern "C" fn(*const u8, i32) -> i32,
-        nl_ble_poll_event: unsafe extern "C" fn(*mut i32, *mut c_char, i32, *mut u8, i32, *mut i32, i32) -> i32,
-        nl_ble_notify: unsafe extern "C" fn(*const c_char, *const u8, i32) -> i32,
-        nl_ble_stop: unsafe extern "C" fn(),
         nl_lan_info: unsafe extern "C" fn(*mut c_char, i32, *mut u8, i32) -> i32,
         nl_protect: unsafe extern "C" fn(*const u8, i32, *mut u8, i32) -> i32,
         nl_unprotect: unsafe extern "C" fn(*const u8, i32, *mut u8, i32) -> i32,
         nl_last_error: unsafe extern "C" fn(*mut c_char, i32) -> i32,
         nl_shutdown: unsafe extern "C" fn(),
+    }
+}
+
+exports! {
+    BleExports {
+        nl_ble_supported_v2: unsafe extern "C" fn() -> i32,
+        nl_ble_start_v2: unsafe extern "C" fn(*const u8, i32) -> i32,
+        nl_ble_poll_v2: unsafe extern "C" fn(*mut i32, *mut u64, *mut u8, i32, *mut i32, i32) -> i32,
+        nl_ble_notify_v2: unsafe extern "C" fn(u64, *const u8, i32) -> i32,
+        nl_ble_disconnect_v2: unsafe extern "C" fn(u64) -> i32,
+        nl_ble_stop_v2: unsafe extern "C" fn(),
     }
 }
 
@@ -212,6 +217,7 @@ impl WfdDll {
 
 pub(crate) struct Dll {
     radio: RadioExports,
+    ble: Option<BleExports>,
     wfd: Arc<WfdDll>,
     calls: Mutex<()>,
     initialized: AtomicBool,
@@ -223,9 +229,11 @@ impl Dll {
     pub(crate) fn load(path: &Path) -> Result<Self, Error> {
         let library = Arc::new(Library::open(path)?);
         let radio = RadioExports::load(&library)?;
+        let ble = BleExports::load(&library).ok();
         let wfd = Arc::new(WfdDll::load(library)?);
         Ok(Self {
             radio,
+            ble,
             wfd,
             calls: Mutex::new(()),
             initialized: AtomicBool::new(false),
@@ -236,7 +244,7 @@ impl Dll {
         self.wfd.clone()
     }
 
-    pub(crate) fn initialize(&self) -> Result<u32, Error> {
+    pub(crate) fn initialize(&self) -> Result<(), Error> {
         let _lock = self.calls.lock().unwrap();
         if !self.initialized.load(Ordering::Acquire) {
             if RADIO_OWNED.swap(true, Ordering::AcqRel) {
@@ -254,9 +262,15 @@ impl Dll {
             }
             self.initialized.store(true, Ordering::Release);
         }
-        // SAFETY: nl_initialize succeeded and the DLL is still loaded.
-        let flags = unsafe { (self.radio.nl_capabilities)() };
-        u32::try_from(flags).map_err(|_| self.last_error("read Windows radio capabilities"))
+        Ok(())
+    }
+
+    pub(crate) fn ble_supported(&self) -> bool {
+        let _lock = self.calls.lock().unwrap();
+        // SAFETY: initialize succeeded and the library is still loaded during the probe.
+        self.ble
+            .as_ref()
+            .is_some_and(|ble| unsafe { (ble.nl_ble_supported_v2)() == 1 })
     }
 
     fn last_error(&self, operation: &'static str) -> Error {
@@ -366,80 +380,86 @@ impl Drop for Dll {
     }
 }
 
+impl Dll {
+    fn ble_exports(&self) -> Result<&BleExports, Error> {
+        self.ble.as_ref().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "Windows BLE requires a bridge with BLE v2 exports",
+            )
+            .into()
+        })
+    }
+}
+
 impl RadioApi for Dll {
-    fn configure(&self, service: &CString, control: &CString, company: u16) -> Result<(), Error> {
-        self.checked("configure Windows BLE", || {
-            // SAFETY: both C strings are NUL-terminated and valid through the call.
-            unsafe { (self.radio.nl_ble_configure)(service.as_ptr(), control.as_ptr(), company) }
-        })
-    }
-
-    fn start(&self, bytes: &[u8]) -> Result<(), Error> {
-        let len = length(bytes.len())?;
-        self.checked("start Windows BLE", || {
-            // SAFETY: bytes is valid for len and the DLL copies the advertisement.
-            unsafe { (self.radio.nl_ble_start)(bytes.as_ptr(), len) }
-        })
-    }
-
-    fn update(&self, bytes: &[u8]) -> Result<(), Error> {
-        let len = length(bytes.len())?;
-        self.checked("update Windows BLE", || {
-            // SAFETY: bytes is valid for len and the DLL copies the advertisement.
-            unsafe { (self.radio.nl_ble_update)(bytes.as_ptr(), len) }
-        })
+    fn start(&self, hint: &[u8]) -> Result<BleStartState, Error> {
+        let ble = self.ble_exports()?;
+        let len = length(hint.len())?;
+        let _lock = self.calls.lock().unwrap();
+        // SAFETY: the native bridge copies the hint during this call.
+        match unsafe { (ble.nl_ble_start_v2)(hint.as_ptr(), len) } {
+            0 => Ok(BleStartState::Ready),
+            1 => Ok(BleStartState::ReadyWithoutHint),
+            _ => Err(self.last_error("start Windows BLE")),
+        }
     }
 
     fn stop(&self) {
         let _lock = self.calls.lock().unwrap();
-        // SAFETY: the library remains loaded and native stop is idempotent.
-        unsafe { (self.radio.nl_ble_stop)() };
+        if let Some(ble) = &self.ble {
+            // SAFETY: the library remains loaded and its stop is idempotent.
+            unsafe { (ble.nl_ble_stop_v2)() };
+        }
     }
 
-    fn notify(&self, peer: &CString, bytes: &[u8]) -> Result<(), Error> {
+    fn notify(&self, link: BleLinkId, bytes: &[u8]) -> Result<(), Error> {
+        let ble = self.ble_exports()?;
         let len = length(bytes.len())?;
         self.checked("notify Windows GATT client", || {
-            // SAFETY: peer is terminated, bytes is valid for len, and both live through the call.
-            unsafe { (self.radio.nl_ble_notify)(peer.as_ptr(), bytes.as_ptr(), len) }
+            // SAFETY: bytes remains valid for len until the call returns.
+            unsafe { (ble.nl_ble_notify_v2)(link.0, bytes.as_ptr(), len) }
         })
     }
 
-    fn poll(&self, client: &mut [u8], payload: &mut [u8], timeout: i32) -> Result<BlePoll, Error> {
+    fn disconnect(&self, link: BleLinkId) -> Result<(), Error> {
+        let ble = self.ble_exports()?;
+        self.checked("disconnect Windows GATT link", || {
+            // SAFETY: the native bridge resolves and validates the opaque link.
+            unsafe { (ble.nl_ble_disconnect_v2)(link.0) }
+        })
+    }
+
+    fn poll(&self, payload: &mut [u8; MAX_VALUE], timeout: i32) -> Result<Option<BlePoll>, Error> {
+        let ble = self.ble_exports()?;
         let mut kind = 0;
+        let mut link = 0;
         let mut used = 0;
-        let client_capacity = length(client.len())?;
-        let payload_capacity = length(payload.len())?;
-        // SAFETY: only the BLE worker polls; both output buffers are initialized,
-        // independent, and writable for their capacities. Scalar outputs are stack locals.
+        let capacity = length(payload.len())?;
+        // SAFETY: all outputs are initialized, writable, and independent.
         let result = unsafe {
-            (self.radio.nl_ble_poll_event)(
+            (ble.nl_ble_poll_v2)(
                 &raw mut kind,
-                client.as_mut_ptr().cast(),
-                client_capacity,
+                &raw mut link,
                 payload.as_mut_ptr(),
-                payload_capacity,
+                capacity,
                 &raw mut used,
                 timeout,
             )
         };
         match result {
-            0 => Ok(BlePoll::Timeout),
+            0 => Ok(None),
             1 => {
                 let len = usize::try_from(used)
                     .ok()
                     .filter(|len| *len <= payload.len())
                     .ok_or_else(|| malformed_output("poll Windows BLE"))?;
-                Ok(BlePoll::Event {
+                Ok(Some(BlePoll {
                     kind,
-                    peer: terminated(client)?.to_owned(),
+                    link: BleLinkId(link),
                     len,
-                })
+                }))
             }
-            // With non-null, nonempty client output and valid scalar outputs, the
-            // native ABI uses negative results exclusively for an undersized buffer.
-            n if n < 0 => Ok(BlePoll::Grow(
-                usize::try_from(n.unsigned_abs()).expect("Windows usize fits u32"),
-            )),
             _ => Err(malformed_output("poll Windows BLE")),
         }
     }
@@ -563,7 +583,7 @@ mod tests {
             return;
         };
         let dll = Dll::load(Path::new(&path)).unwrap();
-        assert_eq!(dll.initialize().unwrap() & 4, 4);
+        dll.initialize().unwrap();
         let value = vec![0x6d; 8192];
         let protected = dll.transform(&value, true).unwrap();
         assert_ne!(value, protected);

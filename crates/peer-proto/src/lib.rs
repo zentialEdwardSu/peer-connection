@@ -4,6 +4,7 @@
 
 use std::fmt;
 
+pub mod bootstrap;
 mod discovery;
 mod quic;
 pub use discovery::{Discovery, DiscoveryError};

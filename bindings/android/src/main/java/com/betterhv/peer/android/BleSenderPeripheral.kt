@@ -1,7 +1,6 @@
 package com.betterhv.peer.android
 
 import android.annotation.SuppressLint
-import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCharacteristic
@@ -19,65 +18,111 @@ import android.bluetooth.le.AdvertisingSetParameters
 import android.content.Context
 import android.os.Build
 import android.os.ParcelUuid
-import android.util.Log
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.withTimeoutOrNull
-import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeout
 
-/** GATT-server side events for the Transport control characteristic. */
-interface ControlPeripheralListener {
-  fun onSubscribed(peerKey: String)
-  fun onRecord(peerKey: String, record: ByteArray)
-  fun onMtu(peerKey: String, mtu: Int)
-  fun onDisconnected(peerKey: String)
+internal fun gattWriteStatus(matches: Boolean, prepared: Boolean, offset: Int, ready: Boolean,
+  validValue: Boolean): Int = when {
+  !matches || prepared -> BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED
+  offset != 0 -> BluetoothGatt.GATT_INVALID_OFFSET
+  !ready -> BluetoothGatt.GATT_WRITE_NOT_PERMITTED
+  !validValue -> BluetoothGatt.GATT_INVALID_ATTRIBUTE_LENGTH
+  else -> BluetoothGatt.GATT_SUCCESS
 }
 
-/**
- * Transport BLE peripheral: one write-without-response + notify control characteristic.
- *
- * Advertising runs as one [AdvertisingSet], so advertisement changes are applied in place with
- * `setScanResponseData` instead of a stop/start cycle that hid the device for ~400 ms.
- * Notifications are sent one at a time per device, gated by `onNotificationSent`.
- */
-class BleSenderPeripheral(
+internal interface ControlPeripheralListener {
+  fun onSubscribed(peer: String, mtu: Int): Long
+  fun onRecord(link: Long, record: ByteArray)
+  fun onMtu(link: Long, mtu: Int)
+  fun onDisconnected(link: Long)
+  fun onFailure(failure: Exception)
+}
+
+/** One GATT server and advertising set owned by one BLE generation. */
+@SuppressLint("MissingPermission")
+internal class BleSenderPeripheral(
   context: Context,
-  private val advertisementProvider: () -> ByteArray,
-  private val profile: BleProfileConfig = BleProfileConfig(),
+  private val hint: ByteArray?,
   private val listener: ControlPeripheralListener,
+  private val profile: BleProfileConfig = BleProfileConfig(),
 ) : AutoCloseable {
-  private val appContext = context.applicationContext
-  private val manager = appContext.getSystemService(BluetoothManager::class.java)
-  private val adapter: BluetoothAdapter? get() = manager?.adapter
-  private val notifyLock = Any()
-  @Volatile private var server: BluetoothGattServer? = null
-  @Volatile private var control: BluetoothGattCharacteristic? = null
-  private val devices = ConcurrentHashMap<String, BluetoothDevice>()
-  private val subscribed = ConcurrentHashMap.newKeySet<String>()
-  private val notifyWaiters = ConcurrentHashMap<String, CompletableDeferred<Int>>()
-  @Volatile private var advertisingSet: AdvertisingSet? = null
-  @Volatile private var lastScanResponse: ByteArray? = null
-  @Volatile private var closed = false
+  private data class Peer(
+    val device: BluetoothDevice,
+    var mtu: Int = 23,
+    var link: Long? = null,
+    var disconnecting: Boolean = false,
+  )
+  private data class Notification(
+    val peer: Peer,
+    val sent: CompletableDeferred<Int> = CompletableDeferred(),
+    val revoked: CompletableDeferred<Unit> = CompletableDeferred(),
+  )
+
+  private val context = context.applicationContext
+  private val manager = context.applicationContext.getSystemService(BluetoothManager::class.java)
+  private val lock = Any()
+  private val notifyLock = Mutex()
+  private val peers = mutableMapOf<String, Peer>()
+  private val serviceAdded = CompletableDeferred<Int>()
+  private val advertisingStarted = CompletableDeferred<Int>()
+  private var server: BluetoothGattServer? = null
+  private var control: BluetoothGattCharacteristic? = null
+  private var descriptor: BluetoothGattDescriptor? = null
+  private var advertising = false
+  private var advertisingReady: (() -> Unit)? = null
+  private var pending: Notification? = null
+  private var closed = false
+
+  private inline fun gattCallback(action: () -> Unit) {
+    try {
+      synchronized(lock) { action() }
+    } catch (failure: SecurityException) {
+      listener.onFailure(failure)
+    }
+  }
+
+  private fun unlink(peer: Peer) {
+    val link = peer.link ?: return
+    peer.link = null
+    pending?.takeIf { it.peer === peer }?.revoked?.complete(Unit)
+    listener.onDisconnected(link)
+  }
 
   private val callback = object : BluetoothGattServerCallback() {
+    override fun onServiceAdded(status: Int, service: BluetoothGattService) {
+      gattCallback {
+        if (!closed && service.uuid == profile.serviceUuid) serviceAdded.complete(status)
+      }
+    }
+
     override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
-      if (newState == BluetoothProfile.STATE_CONNECTED) {
-        devices[device.address] = device
-        Log.i(TAG, "central connected ${device.address}")
-      } else {
-        devices.remove(device.address)
-        subscribed.remove(device.address)
-        notifyWaiters.remove(device.address)?.complete(BluetoothGatt.GATT_FAILURE)
-        Log.i(TAG, "central disconnected ${device.address} status=$status")
-        listener.onDisconnected(device.address)
+      gattCallback {
+        if (closed) return
+        if (status == BluetoothGatt.GATT_SUCCESS && newState == BluetoothProfile.STATE_CONNECTED) {
+          if (device.address in peers) return
+          if (peers.size >= MAX_PEERS) {
+            server?.cancelConnection(device)
+            return
+          }
+          peers[device.address] = Peer(device)
+        } else {
+          peers.remove(device.address)?.let(::unlink)
+        }
       }
     }
 
     override fun onMtuChanged(device: BluetoothDevice, mtu: Int) {
-      Log.i(TAG, "mtu ${device.address} = $mtu")
-      listener.onMtu(device.address, mtu)
+      gattCallback {
+        if (closed || mtu !in 23..517) return
+        val peer = peers[device.address]?.takeUnless { it.disconnecting } ?: return
+        peer.mtu = mtu
+        peer.link?.let { listener.onMtu(it, mtu) }
+      }
     }
 
-    @SuppressLint("MissingPermission")
     override fun onCharacteristicWriteRequest(
       device: BluetoothDevice,
       requestId: Int,
@@ -87,14 +132,20 @@ class BleSenderPeripheral(
       offset: Int,
       value: ByteArray,
     ) {
-      if (responseNeeded) server?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, null)
-      if (characteristic.uuid != profile.controlUuid || preparedWrite || offset != 0) return
-      devices[device.address] = device
-      runCatching { listener.onRecord(device.address, value) }
-        .onFailure { Log.w(TAG, "control record rejected", it) }
+      gattCallback {
+        if (closed) return
+        val peer = peers[device.address]
+        val link = peer?.link
+        val status = gattWriteStatus(characteristic === control, preparedWrite, offset, link != null,
+          value.size in 1..attValueLimit(peer?.mtu ?: 23))
+        if (responseNeeded && server?.sendResponse(device, requestId, status, 0, null) != true) {
+          listener.onFailure(BleLinkException("GATT characteristic response refused"))
+          return
+        }
+        if (status == BluetoothGatt.GATT_SUCCESS && link != null) listener.onRecord(link, value.copyOf())
+      }
     }
 
-    @SuppressLint("MissingPermission")
     override fun onDescriptorWriteRequest(
       device: BluetoothDevice,
       requestId: Int,
@@ -104,47 +155,118 @@ class BleSenderPeripheral(
       offset: Int,
       value: ByteArray,
     ) {
-      if (descriptor.uuid == profile.cccdUuid) {
-        if (value.contentEquals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)) {
-          if (subscribed.add(device.address)) listener.onSubscribed(device.address)
-        } else {
-          subscribed -= device.address
+      gattCallback {
+        if (closed) return
+        val peer = peers[device.address]?.takeUnless { it.disconnecting }
+        val enable = value.contentEquals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+        val disable = value.contentEquals(BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE)
+        val status = gattWriteStatus(descriptor === this@BleSenderPeripheral.descriptor,
+          preparedWrite, offset, peer != null && advertising, enable || disable)
+        if (responseNeeded && server?.sendResponse(device, requestId, status, 0, null) != true) {
+          listener.onFailure(BleLinkException("GATT CCCD response refused"))
+          return
+        }
+        if (status != BluetoothGatt.GATT_SUCCESS || peer == null) return
+        if (enable && peer.link == null) {
+          peer.link = listener.onSubscribed(device.address, peer.mtu)
+        } else if (disable) {
+          unlink(peer)
         }
       }
-      if (responseNeeded) server?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, null)
+    }
+
+    override fun onDescriptorReadRequest(
+      device: BluetoothDevice,
+      requestId: Int,
+      offset: Int,
+      descriptor: BluetoothGattDescriptor,
+    ) {
+      gattCallback {
+        if (closed) return
+        val status = when {
+          descriptor !== this@BleSenderPeripheral.descriptor -> BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED
+          offset != 0 -> BluetoothGatt.GATT_INVALID_OFFSET
+          peers[device.address] == null -> BluetoothGatt.GATT_READ_NOT_PERMITTED
+          else -> BluetoothGatt.GATT_SUCCESS
+        }
+        val value = when {
+          status != BluetoothGatt.GATT_SUCCESS -> null
+          peers[device.address]?.link != null -> BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+          else -> BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
+        }
+        server?.sendResponse(device, requestId, status, 0, value)
+      }
+    }
+
+    override fun onExecuteWrite(device: BluetoothDevice, requestId: Int, execute: Boolean) {
+      gattCallback {
+        if (!closed) server?.sendResponse(device, requestId, BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED, 0, null)
+      }
     }
 
     override fun onNotificationSent(device: BluetoothDevice, status: Int) {
-      notifyWaiters.remove(device.address)?.complete(status)
+      gattCallback {
+        pending?.takeIf { it.peer.device.address == device.address }?.sent?.complete(status)
+      }
     }
   }
 
-  @SuppressLint("MissingPermission")
-  fun start() {
-    val btManager = manager ?: error("Bluetooth is unavailable")
-    val btAdapter = btManager.adapter ?: error("Bluetooth is unavailable")
-    check(btAdapter.isEnabled) { "Bluetooth is off" }
-    val advertiser = btAdapter.bluetoothLeAdvertiser ?: error("BLE peripheral advertising is unsupported")
-    closed = false
-    val characteristic = BluetoothGattCharacteristic(
-      profile.controlUuid,
-      BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE or BluetoothGattCharacteristic.PROPERTY_NOTIFY,
-      BluetoothGattCharacteristic.PERMISSION_WRITE,
-    ).also {
-      it.addDescriptor(
-        BluetoothGattDescriptor(
-          profile.cccdUuid,
-          BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE,
-        ),
-      )
+  private val advertiseCallback = object : AdvertisingSetCallback() {
+    override fun onAdvertisingSetStarted(set: AdvertisingSet?, txPower: Int, status: Int) {
+      synchronized(lock) {
+        if (closed) {
+          if (set != null) runCatching { manager?.adapter?.bluetoothLeAdvertiser?.stopAdvertisingSet(this) }
+          return
+        }
+        advertising = status == ADVERTISE_SUCCESS && set != null
+        if (advertising) advertisingReady?.invoke()
+        advertisingReady = null
+        advertisingStarted.complete(if (advertising) ADVERTISE_SUCCESS else -1)
+      }
     }
-    val service = BluetoothGattService(profile.serviceUuid, BluetoothGattService.SERVICE_TYPE_PRIMARY)
-      .apply { addCharacteristic(characteristic) }
-    control = characteristic
-    val openedServer = btManager.openGattServer(appContext, callback)?.also { it.addService(service) }
-      ?: error("Could not open the GATT server")
-    server = openedServer
-    try {
+
+    override fun onAdvertisingSetStopped(set: AdvertisingSet?) {
+      synchronized(lock) {
+        if (!closed && advertising) {
+          advertising = false
+          listener.onFailure(BleLinkException("BLE advertising stopped"))
+        }
+      }
+    }
+  }
+
+  /** Reports readiness after both service registration and advertising have completed. */
+  suspend fun start(onReady: (Boolean) -> Unit) {
+    val bluetooth = manager ?: throw BleUnsupportedException("Bluetooth is unavailable")
+    val adapter = bluetooth.adapter ?: throw BleUnsupportedException("Bluetooth is unavailable")
+    if (!adapter.isEnabled) throw BleUnavailableException("Bluetooth is off")
+    val advertiser = adapter.bluetoothLeAdvertiser ?: throw BleUnsupportedException("BLE advertising is unavailable")
+    synchronized(lock) {
+      check(!closed && server == null)
+      val cccd = BluetoothGattDescriptor(
+        profile.cccdUuid,
+        BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE,
+      )
+      val characteristic = BluetoothGattCharacteristic(
+        profile.controlUuid,
+        BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE or
+          BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+        BluetoothGattCharacteristic.PERMISSION_WRITE,
+      ).apply { addDescriptor(cccd) }
+      val service = BluetoothGattService(profile.serviceUuid, BluetoothGattService.SERVICE_TYPE_PRIMARY)
+        .apply { addCharacteristic(characteristic) }
+      descriptor = cccd
+      control = characteristic
+      val opened = bluetooth.openGattServer(context, callback) ?: throw BleUnavailableException("GATT server unavailable")
+      server = opened
+      if (!opened.addService(service)) throw BleLinkException("GATT service registration refused")
+    }
+    if (withTimeout(START_TIMEOUT_MS) { serviceAdded.await() } != BluetoothGatt.GATT_SUCCESS) {
+      throw BleLinkException("GATT service registration failed")
+    }
+    val advertisedHint = hint?.takeIf { it.size <= LEGACY_SERVICE_DATA_LIMIT }
+    synchronized(lock) {
+      check(!closed)
       val parameters = AdvertisingSetParameters.Builder()
         .setLegacyMode(true)
         .setConnectable(true)
@@ -152,114 +274,95 @@ class BleSenderPeripheral(
         .setInterval(AdvertisingSetParameters.INTERVAL_LOW)
         .setTxPowerLevel(AdvertisingSetParameters.TX_POWER_MEDIUM)
         .build()
-      val data = AdvertiseData.Builder()
-        .addServiceUuid(ParcelUuid(profile.serviceUuid))
-        .setIncludeDeviceName(false)
-        .build()
-      val response = scanResponse()
-      lastScanResponse = response.second
-      advertiser.startAdvertisingSet(parameters, data, response.first, null, null, advertiseCallback)
-    } catch (error: Throwable) {
-      server = null
-      control = null
-      runCatching { openedServer.close() }
-      throw error
+      val uuid = ParcelUuid(profile.serviceUuid)
+      val data = AdvertiseData.Builder().addServiceUuid(uuid).build()
+      val response = advertisedHint?.let { AdvertiseData.Builder().addServiceData(uuid, it).build() }
+      advertisingReady = { onReady(hint == null || advertisedHint != null) }
+      advertiser.startAdvertisingSet(parameters, data, response, null, null, advertiseCallback)
+    }
+    if (withTimeout(START_TIMEOUT_MS) { advertisingStarted.await() } != AdvertisingSetCallback.ADVERTISE_SUCCESS) {
+      throw BleLinkException("BLE advertising start failed")
     }
   }
 
-  /** Re-publishes advertisement data without interrupting advertising. */
-  @SuppressLint("MissingPermission")
-  fun refreshAdvertisement() {
-    val set = advertisingSet ?: return
-    val (data, bytes) = scanResponse()
-    if (lastScanResponse?.contentEquals(bytes) == true) return
-    lastScanResponse = bytes
-    set.setScanResponseData(data)
-  }
-
-  private fun scanResponse(): Pair<AdvertiseData, ByteArray> {
-    val bytes = advertisementProvider().copyOf()
-    val data = AdvertiseData.Builder()
-      .addManufacturerData(profile.manufacturerId, bytes)
-      .setIncludeDeviceName(false)
-      .build()
-    return data to bytes
-  }
-
-  /** Sends one record as a notification and waits until the stack reported it sent. */
-  @SuppressLint("MissingPermission")
-  suspend fun notify(peerKey: String, record: ByteArray) {
-    val device = devices[peerKey] ?: throw BleLinkException("Central $peerKey is not connected")
-    if (peerKey !in subscribed) throw BleLinkException("Central $peerKey has not subscribed")
-    val characteristic = control ?: throw BleLinkException("GATT server is closed")
-    val active = server ?: throw BleLinkException("GATT server is closed")
-    repeat(NOTIFY_ATTEMPTS) { attempt ->
-      val waiter = CompletableDeferred<Int>()
-      notifyWaiters[peerKey] = waiter
-      val accepted = if (Build.VERSION.SDK_INT >= 33) {
-        active.notifyCharacteristicChanged(device, characteristic, false, record) == BluetoothStatusCodes.SUCCESS
-      } else {
-        synchronized(notifyLock) {
+  suspend fun notify(link: Long, record: ByteArray) = notifyLock.withLock {
+    val notification = synchronized(lock) {
+      val peer = peers.values.firstOrNull { it.link == link } ?: throw BleLinkException("BLE link is closed")
+      val characteristic = control ?: throw BleLinkException("GATT server is closed")
+      val active = server ?: throw BleLinkException("GATT server is closed")
+      require(record.size in 1..attValueLimit(peer.mtu))
+      val notification = Notification(peer)
+      pending = notification
+      val accepted = try {
+        if (Build.VERSION.SDK_INT >= 33) {
+          active.notifyCharacteristicChanged(peer.device, characteristic, false, record) == BluetoothStatusCodes.SUCCESS
+        } else {
           @Suppress("DEPRECATION")
           characteristic.value = record
           @Suppress("DEPRECATION")
-          active.notifyCharacteristicChanged(device, characteristic, false)
+          active.notifyCharacteristicChanged(peer.device, characteristic, false)
         }
+      } catch (failure: Exception) {
+        pending = null
+        throw failure
       }
-      if (accepted) {
-        val status = withTimeoutOrNull(NOTIFY_TIMEOUT_MILLIS) { waiter.await() }
-        if (status == BluetoothGatt.GATT_SUCCESS) return
-        notifyWaiters.remove(peerKey, waiter)
-        if (devices[peerKey] == null) throw BleLinkException("Central $peerKey disconnected")
-        if (status == null) {
-          throw BleLinkException("Notification to $peerKey timed out after $NOTIFY_TIMEOUT_MILLIS ms")
-        }
-        throw BleLinkException("Notification to $peerKey failed: $status")
+      if (!accepted) {
+        pending = null
+        throw BleLinkException("GATT notification refused")
       }
-      notifyWaiters.remove(peerKey, waiter)
-      if (devices[peerKey] == null) throw BleLinkException("Central $peerKey disconnected")
-      kotlinx.coroutines.delay(BUSY_BACKOFF_MILLIS * (attempt + 1))
+      notification
     }
-    throw BleLinkException("Notification to $peerKey failed repeatedly")
+    try {
+      val status = withTimeout(NOTIFY_TIMEOUT_MS) {
+        select<Int?> {
+          notification.sent.onAwait { it }
+          notification.revoked.onAwait { null }
+        }
+      } ?: throw BleLinkException("GATT subscription closed during notification")
+      if (status != BluetoothGatt.GATT_SUCCESS) throw GattStatusException("notification", status)
+      synchronized(lock) {
+        if (notification.peer.link != link || closed) throw BleLinkException("BLE link is closed")
+      }
+    } finally {
+      synchronized(lock) {
+        if (pending === notification) {
+          pending = null
+          if (!closed && !notification.sent.isCompleted) {
+            // The callback carries only the device address. Retire this server before another
+            // notification could mistake the late completion for its own.
+            listener.onFailure(BleLinkException("GATT notification completion lost"))
+          }
+        }
+      }
+    }
   }
 
-  @SuppressLint("MissingPermission")
-  override fun close() {
+  fun disconnect(link: Long): Unit = synchronized(lock) {
+    val peer = peers.values.firstOrNull { it.link == link } ?: return
+    peer.disconnecting = true
+    unlink(peer)
+    server?.cancelConnection(peer.device)
+  }
+
+  override fun close(): Unit = synchronized(lock) {
+    if (closed) return
     closed = true
-    runCatching { adapter?.bluetoothLeAdvertiser?.stopAdvertisingSet(advertiseCallback) }
-    advertisingSet = null
-    notifyWaiters.values.forEach { it.complete(BluetoothGatt.GATT_FAILURE) }
-    notifyWaiters.clear()
-    devices.keys.toList().forEach(listener::onDisconnected)
-    devices.clear()
-    subscribed.clear()
+    serviceAdded.cancel()
+    advertisingStarted.cancel()
+    pending?.sent?.cancel()
+    pending = null
+    peers.clear()
+    runCatching { manager?.adapter?.bluetoothLeAdvertiser?.stopAdvertisingSet(advertiseCallback) }
     runCatching { server?.close() }
     server = null
     control = null
-  }
-
-  private val advertiseCallback = object : AdvertisingSetCallback() {
-    @SuppressLint("MissingPermission")
-    override fun onAdvertisingSetStarted(set: AdvertisingSet?, txPower: Int, status: Int) {
-      if (status == ADVERTISE_SUCCESS && set != null) {
-        advertisingSet = set
-        Log.i(TAG, "BLE advertising started tx=$txPower")
-        if (closed) runCatching { adapter?.bluetoothLeAdvertiser?.stopAdvertisingSet(this) }
-      } else {
-        Log.e(TAG, "BLE advertising failed: $status")
-      }
-    }
-
-    override fun onAdvertisingSetStopped(set: AdvertisingSet?) {
-      if (advertisingSet === set) advertisingSet = null
-    }
+    descriptor = null
   }
 
   private companion object {
-    const val TAG = "TransportPeripheral"
-    const val NOTIFY_ATTEMPTS = 6
-    const val NOTIFY_TIMEOUT_MILLIS = 2_000L
-    const val BUSY_BACKOFF_MILLIS = 8L
+    const val MAX_PEERS = 8
+    const val START_TIMEOUT_MS = 5_000L
+    const val NOTIFY_TIMEOUT_MS = 2_000L
+    const val LEGACY_SERVICE_DATA_LIMIT = 13
   }
 }
-

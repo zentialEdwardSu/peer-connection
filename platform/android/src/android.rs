@@ -15,9 +15,9 @@ use jni::{
     objects::{GlobalRef, JByteArray, JObject, JValue},
 };
 use peer_platform::{
-    BleDriver, BleEvent, BleRole, KeyProtection, LeaseLoss, Socket, WifiCapabilities,
-    WifiCredentials, WifiRole, WirelessAttempt, WirelessDriver, WirelessImpact, WirelessLease,
-    WirelessPlan,
+    BleDriver, BleEvent, BleFailure, BleGeneration, BleLinkId, BleRole, CandidateId, KeyProtection,
+    LeaseLoss, Socket, WifiCapabilities, WifiCredentials, WifiRole, WirelessAttempt,
+    WirelessDriver, WirelessImpact, WirelessLease, WirelessPlan,
 };
 
 use crate::sockets;
@@ -65,8 +65,9 @@ impl Pending {
 
 #[derive(Default)]
 struct BleState {
-    generation: u64,
+    generation: Option<BleGeneration>,
     active: bool,
+    queued_bytes: usize,
     events: std::collections::VecDeque<BleEvent>,
 }
 
@@ -192,6 +193,7 @@ impl AndroidPlatform {
         for (_, loss) in lock(&self.active).drain() {
             loss.mark_lost();
         }
+        let _operations = lock(&self.ble_operations);
         self.clear_ble();
         let _ = self.java(|env, java| env.call_method(java, "close", "()V", &[])?.v());
     }
@@ -393,45 +395,74 @@ impl AndroidPlatform {
         let mut state = lock(&self.ble.state);
         state.active = false;
         state.events.clear();
+        state.queued_bytes = 0;
         self.ble.changed.notify_all();
     }
 
-    pub(crate) fn ble_event(&self, generation: u64, event: Option<BleEvent>) {
+    pub(crate) fn ble_event(&self, generation: BleGeneration, event: BleEvent) -> bool {
         let mut state = lock(&self.ble.state);
-        if !state.active || state.generation != generation {
-            return;
-        }
-        if let Some(event) = event {
-            const LIMIT: usize = 256;
-            if state.events.len() == LIMIT {
-                state.active = false;
-                state.events.clear();
-            } else {
-                state.events.push_back(event);
-            }
-        } else {
-            state.active = false;
-        }
+        let active = state.push(generation, event);
         self.ble.changed.notify_all();
+        active
     }
 
-    pub(crate) fn ble_connect(&self, peer: &str) -> io::Result<()> {
+    fn start_ble(
+        &self,
+        generation: BleGeneration,
+        role: BleRole,
+        hint: Option<&[u8]>,
+    ) -> io::Result<()> {
+        let _operations = lock(&self.ble_operations);
         self.open()?;
-        let generation = lock(&self.ble.state).generation;
-        self.java(|env, java| {
-            let peer = env.new_string(peer)?;
+        {
+            let mut state = lock(&self.ble.state);
+            if state.active {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "Android BLE already started",
+                ));
+            }
+            if state
+                .generation
+                .is_some_and(|previous| generation.0 <= previous.0)
+            {
+                return Err(invalid("BLE generations must increase"));
+            }
+            *state = BleState {
+                generation: Some(generation),
+                active: true,
+                ..BleState::default()
+            };
+        }
+        let result = self.java(|env, java| {
+            let hint = optional_array(env, hint)?;
             env.call_method(
                 java,
-                "bleConnect",
-                "(JJLjava/lang/String;)V",
+                "bleStart",
+                "(JJI[B)V",
                 &[
                     JValue::Long(self.handle),
-                    JValue::Long(as_jlong(generation)),
-                    JValue::Object(peer.as_ref()),
+                    JValue::Long(as_jlong(generation.0)),
+                    JValue::Int(i32::from(role != BleRole::Central)),
+                    JValue::Object(&hint),
                 ],
             )?
             .v()
-        })
+        });
+        if result.is_err() {
+            self.clear_ble();
+        }
+        result
+    }
+
+    fn check_ble(&self, generation: BleGeneration) -> io::Result<()> {
+        self.open()?;
+        let state = lock(&self.ble.state);
+        if state.active && state.generation == Some(generation) {
+            Ok(())
+        } else {
+            Err(invalid("BLE generation is stale"))
+        }
     }
 
     fn key_operation(&self, method: &str, bytes: &[u8], clear_result: bool) -> io::Result<Vec<u8>> {
@@ -617,70 +648,140 @@ impl Drop for AndroidLease {
     }
 }
 
+fn event_payload(event: &BleEvent) -> usize {
+    match event {
+        BleEvent::RecordReceived { bytes, .. } => bytes.len(),
+        BleEvent::CandidateFound { candidate, .. } => {
+            candidate.service_data.as_ref().map_or(0, Vec::len)
+                + candidate.manufacturer_data.as_ref().map_or(0, Vec::len)
+        }
+        _ => 0,
+    }
+}
+
+impl BleState {
+    fn push(&mut self, generation: BleGeneration, event: BleEvent) -> bool {
+        const MAX_EVENTS: usize = 64;
+        const MAX_PAYLOAD_BYTES: usize = 4096;
+        if !self.active || self.generation != Some(generation) {
+            return false;
+        }
+        let payload = event_payload(&event);
+        if self.events.len() >= MAX_EVENTS || self.queued_bytes + payload > MAX_PAYLOAD_BYTES {
+            self.active = false;
+            self.events.clear();
+            self.queued_bytes = 0;
+            self.events.push_back(BleEvent::Failed {
+                generation,
+                link: None,
+                reason: BleFailure::Overflow,
+            });
+            return false;
+        }
+        if matches!(
+            event,
+            BleEvent::Failed { link: None, .. } | BleEvent::Stopped { .. }
+        ) {
+            self.active = false;
+            self.events.clear();
+            self.queued_bytes = 0;
+        }
+        self.queued_bytes += payload;
+        self.events.push_back(event);
+        self.active
+    }
+
+    fn pop(&mut self) -> Option<BleEvent> {
+        let event = self.events.pop_front()?;
+        self.queued_bytes -= event_payload(&event);
+        Some(event)
+    }
+}
+
 impl BleDriver for AndroidPlatform {
     fn roles(&self) -> Vec<BleRole> {
         vec![BleRole::Central, BleRole::Peripheral]
     }
-    fn start(&self, role: BleRole) -> io::Result<()> {
-        let _guard = lock(&self.ble_operations);
-        self.open()?;
-        let generation = {
-            let mut state = lock(&self.ble.state);
-            if state.active {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "Android BLE already started",
-                ));
-            }
-            state.generation = state
-                .generation
-                .checked_add(1)
-                .ok_or_else(|| message("BLE generation exhausted"))?;
-            state.active = true;
-            state.events.clear();
-            state.generation
-        };
-        let role = i32::from(role != BleRole::Central);
-        let result = self.java(|env, java| {
+
+    fn start_scan(&self, generation: BleGeneration) -> io::Result<()> {
+        self.start_ble(generation, BleRole::Central, None)
+    }
+
+    fn start_advertising(&self, generation: BleGeneration, hint: Option<&[u8]>) -> io::Result<()> {
+        self.start_ble(generation, BleRole::Peripheral, hint)
+    }
+
+    fn connect(&self, generation: BleGeneration, candidate: CandidateId) -> io::Result<()> {
+        self.check_ble(generation)?;
+        self.java(|env, java| {
             env.call_method(
                 java,
-                "bleStart",
-                "(JJI)V",
-                &[
-                    JValue::Long(self.handle),
-                    JValue::Long(as_jlong(generation)),
-                    JValue::Int(role),
-                ],
+                "bleConnect",
+                "(JJ)V",
+                &request_values((generation.0, candidate.0)),
             )?
             .v()
-        });
-        if result.is_err() {
-            self.clear_ble();
+        })
+    }
+
+    fn send(&self, generation: BleGeneration, link: BleLinkId, bytes: &[u8]) -> io::Result<()> {
+        self.check_ble(generation)?;
+        if bytes.is_empty() || bytes.len() > 512 {
+            return Err(invalid("invalid GATT value length"));
         }
-        result
-    }
-    fn stop(&self) -> io::Result<()> {
-        let _guard = lock(&self.ble_operations);
-        self.clear_ble();
-        self.java(|env, java| env.call_method(java, "bleStop", "()V", &[])?.v())
-    }
-    fn write(&self, peer: &str, bytes: &[u8]) -> io::Result<()> {
-        self.open()?;
         self.java(|env, java| {
-            let peer = env.new_string(peer)?;
             let bytes = env.byte_array_from_slice(bytes)?;
             env.call_method(
                 java,
                 "bleWrite",
-                "(Ljava/lang/String;[B)V",
+                "(JJ[B)V",
                 &[
-                    JValue::Object(peer.as_ref()),
+                    JValue::Long(as_jlong(generation.0)),
+                    JValue::Long(as_jlong(link.0)),
                     JValue::Object(bytes.as_ref()),
                 ],
             )?
             .v()
         })
     }
+
+    fn disconnect(&self, generation: BleGeneration, link: BleLinkId) -> io::Result<()> {
+        self.check_ble(generation)?;
+        self.java(|env, java| {
+            env.call_method(
+                java,
+                "bleDisconnect",
+                "(JJ)V",
+                &request_values((generation.0, link.0)),
+            )?
+            .v()
+        })
+    }
+
+    fn stop(&self, generation: BleGeneration) -> io::Result<()> {
+        let _operations = lock(&self.ble_operations);
+        {
+            let mut state = lock(&self.ble.state);
+            if state.generation != Some(generation) {
+                return Ok(());
+            }
+            state.active = false;
+            state.events.clear();
+            state.queued_bytes = 0;
+            state.events.push_back(BleEvent::Stopped { generation });
+            self.ble.changed.notify_all();
+        }
+        self.java(|env, java| {
+            env.call_method(
+                java,
+                "bleStop",
+                "(J)V",
+                &[JValue::Long(as_jlong(generation.0))],
+            )?
+            .v()
+        })
+    }
+
     fn next_event(&self, timeout: Duration) -> io::Result<Option<BleEvent>> {
         let state = lock(&self.ble.state);
         let generation = state.generation;
@@ -692,7 +793,7 @@ impl BleDriver for AndroidPlatform {
             })
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok(if state.generation == generation {
-            state.events.pop_front()
+            state.pop()
         } else {
             None
         })
@@ -711,6 +812,37 @@ impl KeyProtection for AndroidPlatform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ble_queue_rejects_stale_events_and_surfaces_byte_overflow() {
+        let generation = BleGeneration(2);
+        let mut state = BleState {
+            generation: Some(generation),
+            active: true,
+            ..BleState::default()
+        };
+        let record = |generation| BleEvent::RecordReceived {
+            generation,
+            link: BleLinkId(7),
+            bytes: vec![0; 512],
+        };
+        assert!(!state.push(BleGeneration(1), record(BleGeneration(1))));
+        assert!(state.pop().is_none());
+        for _ in 0..8 {
+            assert!(state.push(generation, record(generation)));
+        }
+        assert!(!state.push(generation, record(generation)));
+        assert_eq!(
+            state.pop(),
+            Some(BleEvent::Failed {
+                generation,
+                link: None,
+                reason: BleFailure::Overflow,
+            })
+        );
+        assert_eq!(state.queued_bytes, 0);
+        assert!(!state.push(generation, record(generation)));
+    }
 
     #[test]
     fn callbacks_require_exact_generation_and_a_live_authorized_attempt() {

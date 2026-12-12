@@ -1,4 +1,5 @@
 #include "notelink_windows.h"
+#include "ble_advertising.hpp"
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -8,7 +9,6 @@
 #include <wlanapi.h>
 #include <iphlpapi.h>
 #include <winrt/Windows.Devices.Bluetooth.h>
-#include <winrt/Windows.Devices.Bluetooth.Advertisement.h>
 #include <winrt/Windows.Devices.Bluetooth.GenericAttributeProfile.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
@@ -18,8 +18,6 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
-#include <deque>
-#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -27,53 +25,59 @@
 
 using namespace winrt;
 using namespace Windows::Devices::Bluetooth;
-using namespace Windows::Devices::Bluetooth::Advertisement;
 using namespace Windows::Devices::Bluetooth::GenericAttributeProfile;
 using namespace Windows::Storage::Streams;
 
 namespace {
-uint16_t g_manufacturer_id = 0x0B17;
-guid g_service_uuid{L"b6e4f100-77b7-4d35-9f52-3b4be45c3010"};
-guid g_control_uuid{L"b6e4f110-77b7-4d35-9f52-3b4be45c3010"};
-
-struct ControlEvent {
-    int32_t type;
-    std::string client;
-    std::vector<uint8_t> payload;
-};
+const guid kServiceUuid{L"b6e4f100-77b7-4d35-9f52-3b4be45c3010"};
+const guid kControlUuid{L"b6e4f110-77b7-4d35-9f52-3b4be45c3010"};
 
 struct Subscriber {
     GattSubscribedClient client{nullptr};
     GattSession session{nullptr};
+    GattLocalCharacteristic control{nullptr};
+    hstring device_id;
+    uint64_t link = 0;
+    bool retired = false;
+    bool session_closed = false;
+    event_token write_token{};
     event_token mtu_token{};
+    event_token status_token{};
+    bool write_registered = false;
+    bool mtu_registered = false;
+    bool status_registered = false;
 };
 
-// g_mutex guards every global below; WinRT objects are copied out under the lock and used
-// outside it, so a blocking WinRT call never holds the lock.
 std::recursive_mutex g_ble_lifecycle;
+std::timed_mutex g_cccd_callbacks;
 std::mutex g_mutex;
 std::condition_variable g_events_changed;
-std::deque<ControlEvent> g_events;
-std::map<std::string, Subscriber> g_subscribers;
+std::mutex g_write_order;
+std::condition_variable g_write_changed;
+uint64_t g_write_next = 0;
+uint64_t g_write_serving = 0;
+constexpr uint64_t kMaxPendingWrites = 4;
+nl_ble::inbox g_inbox;
+nl_ble::advertising_state g_advertising;
+uint64_t g_generation = 0;
+uint64_t g_link = 0;
+Subscriber g_subscriber;
 std::string g_last_error;
-std::vector<uint8_t> g_advertisement_payload;
 
 GattServiceProvider g_service_provider{nullptr};
 GattLocalCharacteristic g_control{nullptr};
-BluetoothLEAdvertisementPublisher g_advertisement{nullptr};
-event_token g_write_token{};
 event_token g_subscribed_token{};
+event_token g_status_token{};
 
-constexpr size_t kMaxQueuedEvents = 4096;
-
-void push_event(int32_t type, std::string client, std::vector<uint8_t> payload = {}) {
-    {
-        std::lock_guard lock(g_mutex);
-        if (g_events.size() >= kMaxQueuedEvents) g_events.pop_front();
-        g_events.push_back(ControlEvent{type, std::move(client), std::move(payload)});
+struct WriteSlot {
+    ~WriteSlot() {
+        {
+            std::lock_guard lock(g_write_order);
+            ++g_write_serving;
+        }
+        g_write_changed.notify_all();
     }
-    g_events_changed.notify_one();
-}
+};
 
 std::vector<uint8_t> mtu_payload(uint16_t mtu) {
     return {static_cast<uint8_t>(mtu & 0xff), static_cast<uint8_t>(mtu >> 8)};
@@ -112,18 +116,6 @@ void ensure_apartment() {
     static_cast<void>(apartment);
 }
 
-std::wstring widen(const char* value) {
-    if (value == nullptr || *value == 0) return {};
-    int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value, -1, nullptr, 0);
-    if (length <= 0) throw std::runtime_error("Invalid UTF-8 input");
-    std::wstring result(static_cast<size_t>(length), L'\0');
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value, -1, result.data(), length) <= 0) {
-        throw std::runtime_error("Unable to convert UTF-8 input");
-    }
-    result.pop_back();
-    return result;
-}
-
 std::string narrow(hstring const& value) {
     if (value.empty()) return {};
     int length = WideCharToMultiByte(CP_UTF8, 0, value.c_str(), -1, nullptr, 0, nullptr, nullptr);
@@ -149,88 +141,221 @@ std::vector<uint8_t> bytes_from(IBuffer const& buffer) {
     return result;
 }
 
-std::vector<uint8_t> advertisement_bytes() {
+bool enqueue(uint64_t generation, nl_ble::event event) {
+    auto queued = g_inbox.push(generation, std::move(event));
+    g_events_changed.notify_all();
+    return queued;
+}
+
+void fail_ble(uint64_t generation, int kind, uint64_t link = 0) {
     std::lock_guard lock(g_mutex);
-    return g_advertisement_payload;
+    if (link != 0 && (g_subscriber.link != link || g_subscriber.retired)) return;
+    g_inbox.fail(generation, kind, link);
+    g_events_changed.notify_all();
 }
 
-void wait_for_gatt_advertisement_start(GattServiceProvider const& provider) {
-    for (int attempt = 0; attempt < 40; ++attempt) {
-        auto status = provider.AdvertisementStatus();
-        if (status == GattServiceProviderAdvertisementStatus::Started ||
-            status == GattServiceProviderAdvertisementStatus::StartedWithoutAllAdvertisementData) {
-            trace("GATT advertising status=" + std::to_string(static_cast<int32_t>(status)));
-            return;
+template <typename Operation>
+auto await_ble(Operation const& operation) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (operation.Status() == Windows::Foundation::AsyncStatus::Started) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            operation.Cancel();
+            throw std::runtime_error("Windows BLE operation timed out");
         }
-        if (status == GattServiceProviderAdvertisementStatus::Aborted) {
-            // Some desktop adapters report Aborted while the provider remains
-            // discoverable and continues serving reads/writes. Keep the GATT
-            // objects alive and let the command path prove availability.
-            trace("GATT advertising reported aborted; continuing in degraded mode");
-            return;
-        }
-        Sleep(25);
+        Sleep(5);
     }
-    trace("GATT advertising status did not settle; continuing in degraded mode");
+    return operation.GetResults();
 }
 
-void wait_for_advertisement_start(BluetoothLEAdvertisementPublisher const& publisher) {
-    for (int attempt = 0; attempt < 40; ++attempt) {
-        auto status = publisher.Status();
-        if (status == BluetoothLEAdvertisementPublisherStatus::Started) return;
-        if (status == BluetoothLEAdvertisementPublisherStatus::Aborted) {
-            throw std::runtime_error("Windows BLE advertisement was aborted");
-        }
-        Sleep(25);
-    }
-    throw std::runtime_error("Windows BLE advertisement did not start");
-}
-
-void start_optional_summary_advertisement() noexcept {
-    BluetoothLEAdvertisementPublisher publisher{nullptr};
+void receive_write(uint64_t generation, uint64_t link, GattWriteRequestedEventArgs const& args) {
     try {
-        publisher = BluetoothLEAdvertisementPublisher();
-        BluetoothLEManufacturerData manufacturer;
-        manufacturer.CompanyId(g_manufacturer_id);
-        manufacturer.Data(buffer_from(advertisement_bytes()));
-        publisher.Advertisement().ManufacturerData().Append(manufacturer);
-        publisher.Start();
-        wait_for_advertisement_start(publisher);
-        BluetoothLEAdvertisementPublisher previous{nullptr};
+        const auto session = args.Session();
+        const auto device = session.DeviceId().Id();
         {
             std::lock_guard lock(g_mutex);
-            previous = g_advertisement;
-            g_advertisement = publisher;
+            if (!g_inbox.current(generation) || g_subscriber.link != link || g_subscriber.retired) return;
+            if (g_subscriber.device_id != device) return;
         }
-        try { if (previous) previous.Stop(); } catch (...) {}
-    } catch (std::exception const& error) {
-        // The connectable GATT provider remains usable on adapters that reject
-        // a second publisher. Android can read service advertisement data from it.
-        trace(std::string("BLE summary advertisement unavailable: ") + error.what());
-        try { if (publisher) publisher.Stop(); } catch (...) {}
+        auto deferral = args.GetDeferral();
+        try {
+            std::unique_lock order(g_write_order);
+            bool generation_current;
+            {
+                std::lock_guard lock(g_mutex);
+                generation_current = g_inbox.current(generation) && g_subscriber.link == link && !g_subscriber.retired;
+            }
+            if (!generation_current) {
+                order.unlock();
+                deferral.Complete();
+                return;
+            }
+            if (g_write_next - g_write_serving == kMaxPendingWrites) {
+                order.unlock();
+                fail_ble(generation, nl_ble::overflow, link);
+                deferral.Complete();
+                return;
+            }
+            const auto ticket = g_write_next++;
+            g_write_changed.wait(order, [ticket] { return g_write_serving == ticket; });
+            order.unlock();
+            const WriteSlot release_slot;
+            bool current;
+            {
+                std::lock_guard lock(g_mutex);
+                current = g_inbox.current(generation) && g_subscriber.link == link && !g_subscriber.retired;
+            }
+            auto request = current ? await_ble(args.GetRequestAsync()) : nullptr;
+            if (request) {
+                auto value = request.Value();
+                bool accepted = false;
+                const auto mtu = session.MaxPduSize();
+                if (value.Length() > 0 && value.Length() <= nl_ble::max_value &&
+                        mtu >= 23 && value.Length() <= static_cast<uint32_t>(mtu - 3)) {
+                    auto bytes = bytes_from(value);
+                    const auto still_active = session.SessionStatus() == GattSessionStatus::Active;
+                    std::lock_guard lock(g_mutex);
+                    if (still_active && g_inbox.current(generation) && g_subscriber.link == link &&
+                            !g_subscriber.retired) {
+                        accepted = enqueue(generation, {nl_ble::record, link, std::move(bytes)});
+                    }
+                } else {
+                    fail_ble(generation, nl_ble::failed, link);
+                }
+                if (request.Option() == GattWriteOption::WriteWithResponse) {
+                    if (accepted) request.Respond();
+                    else request.RespondWithProtocolError(0x03); // Write Not Permitted
+                }
+            }
+            deferral.Complete();
+        } catch (...) {
+            try { deferral.Complete(); } catch (...) {}
+            fail_ble(generation, nl_ble::failed, link);
+        }
     } catch (...) {
-        trace("BLE summary advertisement unavailable: unknown error");
-        try { if (publisher) publisher.Stop(); } catch (...) {}
+        fail_ble(generation, nl_ble::failed, link);
     }
 }
 
-void start_gatt_advertising(GattServiceProvider const& provider) {
-    GattServiceProviderAdvertisingParameters advertising;
-    advertising.IsConnectable(true);
-    advertising.IsDiscoverable(true);
-    // Windows 10 2004+ can carry service data in the connectable advertisement, so the Note
-    // finds the identity hash on the same radio address it must connect to.
-    try {
-        advertising.ServiceData(buffer_from(advertisement_bytes()));
-    } catch (...) {
-        trace("GATT service data unsupported; identity only in the summary advertisement");
+std::string bluetooth_error(std::optional<int> error) {
+    return "BluetoothError=" + (error ? std::to_string(*error) : "unavailable");
+}
+
+void fail_advertising(uint64_t generation, bool live_aborted, std::string const& message) {
+    std::lock_guard lock(g_mutex);
+    if (!g_advertising.confirm_abort(generation, live_aborted) || !g_inbox.current(generation)) return;
+    g_last_error = message;
+    g_inbox.fail(generation, nl_ble::failed);
+    g_events_changed.notify_all();
+}
+
+void advertisement_status_changed(uint64_t generation, GattServiceProvider const& provider,
+        GattServiceProviderAdvertisementStatusChangedEventArgs const& args) {
+    if (args.Status() != GattServiceProviderAdvertisementStatus::Aborted) return;
+    std::optional<int> error;
+    try { error = static_cast<int>(args.Error()); } catch (...) {}
+    bool was_ready;
+    {
+        std::lock_guard lock(g_mutex);
+        if (!g_advertising.current(generation)) return;
+        was_ready = g_advertising.observe_abort(generation, error);
     }
-    provider.StartAdvertising(advertising);
-    wait_for_gatt_advertisement_start(provider);
-    // Windows 10 IoT does not support GattServiceProvider service data on all
-    // adapters. Keep the queue summary in a scan response while the provider
-    // owns the connectable service advertisement.
-    start_optional_summary_advertisement();
+    const auto message = "Windows GATT advertising reported Aborted, " + bluetooth_error(error);
+    trace(message);
+    // A startup notification can be dispatched after readiness. Re-read the
+    // provider outside the mutex before treating that report as terminal.
+    if (was_ready) {
+        try {
+            const auto live_aborted = provider.AdvertisementStatus() == GattServiceProviderAdvertisementStatus::Aborted;
+            fail_advertising(generation, live_aborted, message);
+        } catch (...) {
+            const auto failure = message + ", unable to verify live status";
+            trace(failure);
+            fail_advertising(generation, true, failure);
+        }
+    }
+}
+
+int start_advertising(uint64_t generation, GattServiceProvider const& provider, const uint8_t* hint, int32_t length) {
+    using nl_ble::advertisement_start;
+    using nl_ble::advertisement_status;
+    using state = nl_ble::advertising_state;
+    const bool requested_hint = length > 0;
+    GattServiceProviderAdvertisingParameters parameters;
+    parameters.IsConnectable(true);
+    parameters.IsDiscoverable(true);
+    bool configured_hint = false;
+    if (requested_hint) {
+        try {
+            parameters.ServiceData(buffer_from({hint, hint + length}));
+            configured_hint = true;
+        } catch (...) {
+            trace("GATT service data unavailable");
+        }
+    }
+    const auto deadline = state::clock::now() + state::timeout;
+    provider.StartAdvertising(parameters);
+    for (;;) {
+        uint64_t revision;
+        {
+            std::lock_guard lock(g_mutex);
+            revision = g_advertising.abort_revision;
+        }
+        auto raw_status = provider.AdvertisementStatus();
+        if (raw_status == GattServiceProviderAdvertisementStatus::Started ||
+                raw_status == GattServiceProviderAdvertisementStatus::StartedWithoutAllAdvertisementData) {
+            // Confirm live readiness and commit it only if no abort callback
+            // crossed the sample. Later callbacks validate the live status.
+            raw_status = provider.AdvertisementStatus();
+        }
+        auto status = advertisement_status::pending;
+        if (raw_status == GattServiceProviderAdvertisementStatus::Started) status = advertisement_status::full;
+        if (raw_status == GattServiceProviderAdvertisementStatus::StartedWithoutAllAdvertisementData) {
+            status = advertisement_status::partial;
+        }
+        {
+            std::lock_guard lock(g_mutex);
+            if (!g_inbox.current(generation)) {
+                throw std::runtime_error("Windows GATT provider failed during start, " +
+                    bluetooth_error(g_advertising.abort_error));
+            }
+            switch (g_advertising.observe_start(generation, revision, status, requested_hint, configured_hint,
+                    state::clock::now(), deadline)) {
+            case advertisement_start::full:
+                return nl_ble::started;
+            case advertisement_start::without_hint:
+                return nl_ble::without_hint;
+            case advertisement_start::missing_uuid:
+                throw std::runtime_error("Windows omitted data from UUID-only GATT advertising, " +
+                    bluetooth_error(g_advertising.abort_error));
+            case advertisement_start::timed_out:
+                throw std::runtime_error("Windows GATT advertising did not become ready, AdvertisementStatus=" +
+                    std::to_string(static_cast<int>(raw_status)) + ", " + bluetooth_error(g_advertising.abort_error));
+            case advertisement_start::cancelled:
+                throw std::runtime_error("Windows GATT advertising startup was superseded");
+            case advertisement_start::pending:
+                break;
+            }
+        }
+        std::this_thread::sleep_until(std::min(deadline, state::clock::now() + state::poll_interval));
+    }
+}
+
+void retire(Subscriber& subscriber, bool close = false) noexcept {
+    try { if (subscriber.write_registered) subscriber.control.WriteRequested(subscriber.write_token); } catch (...) {}
+    try { if (subscriber.mtu_registered) subscriber.session.MaxPduSizeChanged(subscriber.mtu_token); } catch (...) {}
+    try { if (subscriber.status_registered) subscriber.session.SessionStatusChanged(subscriber.status_token); } catch (...) {}
+    try { if (close && subscriber.session) subscriber.session.Close(); } catch (...) {}
+}
+
+// Windows may invoke an already-dispatched callback after event removal.
+// Pin the module once BLE is used so those callbacks can check their scope
+// safely even if the caller releases its library handle.
+void pin_ble_module() {
+    HMODULE module{};
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+            reinterpret_cast<LPCWSTR>(&nl_ble_start_v2), &module)) {
+        throw std::runtime_error("Cannot retain Windows BLE bridge callbacks");
+    }
 }
 
 void set_error(std::string value) {
@@ -239,10 +364,10 @@ void set_error(std::string value) {
 }
 
 template <typename Function>
-int guarded(Function&& function) noexcept {
+int guarded(Function&& function, bool clear_error_on_success = true) noexcept {
     try {
         function();
-        set_error({});
+        if (clear_error_on_success) set_error({});
         return 0;
     } catch (hresult_error const& error) {
         set_error(narrow(error.message()));
@@ -273,8 +398,11 @@ GattLocalCharacteristic create_characteristic(
     );
     if ((raw_properties & read_bit) != 0) parameters.ReadProtectionLevel(read_level);
     if ((raw_properties & write_bits) != 0) parameters.WriteProtectionLevel(write_level);
-    auto result = provider.Service().CreateCharacteristicAsync(uuid, parameters).get();
-    if (result.Error() != BluetoothError::Success) throw std::runtime_error("Unable to create BLE characteristic");
+    auto result = await_ble(provider.Service().CreateCharacteristicAsync(uuid, parameters));
+    const auto error = result.Error();
+    if (error != BluetoothError::Success) {
+        throw std::runtime_error("Unable to create BLE characteristic, " + bluetooth_error(static_cast<int>(error)));
+    }
     return result.Characteristic();
 }
 
@@ -296,12 +424,7 @@ int32_t nl_initialize() {
 
 int32_t nl_capabilities() {
     int result = NL_CAP_DPAPI;
-    try {
-        ensure_apartment();
-        auto adapter = BluetoothAdapter::GetDefaultAsync().get();
-        if (adapter && adapter.IsPeripheralRoleSupported()) result |= NL_CAP_BLE_PERIPHERAL;
-    } catch (...) {
-    }
+    if (nl_ble_supported_v2() == 1) result |= NL_CAP_BLE_PERIPHERAL;
     char address[64]{};
     uint8_t ssid[DOT11_SSID_MAX_LENGTH]{};
     if (nl_lan_info(address, static_cast<int32_t>(sizeof(address)), ssid, static_cast<int32_t>(sizeof(ssid))) >= 0) {
@@ -310,256 +433,286 @@ int32_t nl_capabilities() {
     return result;
 }
 
-int32_t nl_ble_configure(const char* service_uuid, const char* control_uuid, uint16_t manufacturer_id) {
-    std::lock_guard lifecycle(g_ble_lifecycle);
-    return guarded([&] {
-        auto parse = [](const char* uuid) -> guid {
-            if (uuid == nullptr || std::strlen(uuid) != 36) throw std::invalid_argument("Invalid BLE UUID");
-            auto text = L"{" + std::wstring(to_hstring(uuid)) + L"}";
-            GUID value{};
-            check_hresult(CLSIDFromString(text.c_str(), &value));
-            return guid{value};
-        };
-        auto service = parse(service_uuid);
-        auto control = parse(control_uuid);
-        std::lock_guard lock(g_mutex);
-        if (g_service_provider) throw std::runtime_error("Stop BLE before configuring the profile");
-        g_service_uuid = service;
-        g_control_uuid = control;
-        g_manufacturer_id = manufacturer_id;
-    });
+int32_t nl_ble_supported_v2() {
+    try {
+        ensure_apartment();
+        auto adapter = await_ble(BluetoothAdapter::GetDefaultAsync());
+        return adapter && adapter.IsPeripheralRoleSupported() ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
 }
 
-int32_t nl_ble_start(const uint8_t* advertisement, int32_t advertisement_length) {
+int32_t nl_ble_start_v2(const uint8_t* hint, int32_t length) {
     std::lock_guard lifecycle(g_ble_lifecycle);
-    return guarded([&] {
+    int result = nl_ble::start_failed;
+    const auto status = guarded([&] {
         ensure_apartment();
-        trace("BLE start requested");
-        nl_ble_stop();
-        {
-            std::lock_guard lock(g_mutex);
-            if (advertisement == nullptr || advertisement_length <= 0) {
-                throw std::runtime_error("Invalid encoded BLE advertisement");
-            }
-            g_advertisement_payload.assign(advertisement, advertisement + advertisement_length);
+        if (length < 0 || length > nl_ble::max_hint || (length > 0 && !hint)) {
+            throw std::invalid_argument("Invalid BLE service data");
         }
-        auto created = GattServiceProvider::CreateAsync(g_service_uuid).get();
-        if (created.Error() != BluetoothError::Success) throw std::runtime_error("Unable to create GATT service");
+        nl_ble_stop_v2();
+        set_error({});
+        {
+            std::unique_lock order(g_write_order);
+            if (!g_write_changed.wait_for(order, std::chrono::milliseconds(2250),
+                    [] { return g_write_next == g_write_serving; })) {
+                throw std::runtime_error("Previous Windows BLE writes did not drain");
+            }
+        }
+        {
+            std::unique_lock callbacks(g_cccd_callbacks, std::defer_lock);
+            if (!callbacks.try_lock_for(std::chrono::milliseconds(2250))) {
+                throw std::runtime_error("Previous Windows BLE CCCD callbacks did not drain");
+            }
+        }
+        pin_ble_module();
+        auto created = await_ble(GattServiceProvider::CreateAsync(kServiceUuid));
+        const auto error = created.Error();
+        if (error != BluetoothError::Success) {
+            throw std::runtime_error("Unable to create GATT service, " + bluetooth_error(static_cast<int>(error)));
+        }
         auto provider = created.ServiceProvider();
         auto control = create_characteristic(
-            provider,
-            g_control_uuid,
-            GattCharacteristicProperties::WriteWithoutResponse | GattCharacteristicProperties::Notify,
+            provider, kControlUuid,
+            GattCharacteristicProperties::Write | GattCharacteristicProperties::WriteWithoutResponse |
+                GattCharacteristicProperties::Notify,
             GattProtectionLevel::Plain, GattProtectionLevel::Plain
         );
-        auto write_token = control.WriteRequested([](GattLocalCharacteristic const&, GattWriteRequestedEventArgs const& args) {
-            auto deferral = args.GetDeferral();
-            try {
-                auto client = narrow(args.Session().DeviceId().Id());
-                auto request = args.GetRequestAsync().get();
-                if (request) {
-                    push_event(NL_BLE_EVENT_RECORD, client, bytes_from(request.Value()));
-                    if (request.Option() == GattWriteOption::WriteWithResponse) request.Respond();
-                }
-            } catch (std::exception const& error) {
-                trace(std::string("BLE control write failed: ") + error.what());
-            } catch (...) {
-                trace("BLE control write failed: unknown error");
-            }
-            deferral.Complete();
-        });
-
-        auto subscribed_token = control.SubscribedClientsChanged([](GattLocalCharacteristic const& sender, auto const&) {
-            try {
-                std::map<std::string, GattSubscribedClient> current;
-                for (auto const& client : sender.SubscribedClients()) {
-                    current.emplace(narrow(client.Session().DeviceId().Id()), client);
-                }
-                std::vector<std::pair<std::string, uint16_t>> added;
-                std::vector<std::string> removed;
-                {
-                    std::lock_guard lock(g_mutex);
-                    for (auto it = g_subscribers.begin(); it != g_subscribers.end();) {
-                        if (current.count(it->first) == 0) {
-                            try { it->second.session.MaxPduSizeChanged(it->second.mtu_token); } catch (...) {}
-                            removed.push_back(it->first);
-                            it = g_subscribers.erase(it);
-                        } else {
-                            ++it;
-                        }
-                    }
-                    for (auto& [id, client] : current) {
-                        if (g_subscribers.count(id) != 0) continue;
-                        Subscriber subscriber;
-                        subscriber.client = client;
-                        subscriber.session = client.Session();
-                        auto key = id;
-                        subscriber.mtu_token = subscriber.session.MaxPduSizeChanged(
-                            [key](GattSession const& session, auto const&) {
-                                push_event(NL_BLE_EVENT_MTU, key, mtu_payload(session.MaxPduSize()));
-                            });
-                        added.emplace_back(id, subscriber.session.MaxPduSize());
-                        g_subscribers.emplace(id, std::move(subscriber));
-                    }
-                }
-                for (auto& id : removed) {
-                    trace("BLE client unsubscribed " + id);
-                    push_event(NL_BLE_EVENT_DISCONNECTED, id);
-                }
-                for (auto& [id, mtu] : added) {
-                    trace("BLE client subscribed " + id + " mtu=" + std::to_string(mtu));
-                    push_event(NL_BLE_EVENT_CONNECTED, id);
-                    push_event(NL_BLE_EVENT_MTU, id, mtu_payload(mtu));
-                }
-            } catch (...) {
-                trace("BLE subscriber tracking failed");
-            }
-        });
-
+        uint64_t generation = 0;
         {
             std::lock_guard lock(g_mutex);
+            generation = ++g_generation;
+            g_advertising = {};
+            g_advertising.generation = generation;
+            g_inbox.start(generation);
             g_service_provider = provider;
             g_control = control;
-            g_write_token = write_token;
-            g_subscribed_token = subscribed_token;
         }
+
         try {
-            start_gatt_advertising(provider);
+            g_subscribed_token = control.SubscribedClientsChanged(
+                [generation](GattLocalCharacteristic const& sender, auto const&) {
+                    // Serialize snapshots so an older CCCD observation cannot
+                    // overwrite a later one when WinRT dispatches concurrently.
+                    std::lock_guard callback(g_cccd_callbacks);
+                    Subscriber previous;
+                    Subscriber fresh;
+                    try {
+                        hstring subscribed_device;
+                        GattSession subscribed_session{nullptr};
+                        bool retired;
+                        bool session_closed;
+                        {
+                            std::lock_guard lock(g_mutex);
+                            if (!g_inbox.current(generation)) return;
+                            subscribed_device = g_subscriber.device_id;
+                            subscribed_session = g_subscriber.session;
+                            retired = g_subscriber.retired;
+                            session_closed = g_subscriber.session_closed;
+                        }
+                        auto clients = sender.SubscribedClients();
+                        bool retired_present = false;
+                        for (auto const& client : clients) {
+                            auto session = client.Session();
+                            auto device = session.DeviceId().Id();
+                            if (subscribed_device == device && !retired &&
+                                    subscribed_session.SessionStatus() == GattSessionStatus::Active) return;
+                            if (subscribed_device == device && subscribed_session == session && retired && !session_closed) {
+                                retired_present = true;
+                                continue;
+                            }
+                            if (session.SessionStatus() != GattSessionStatus::Active) continue;
+                            if (!fresh.client) {
+                                fresh.client = client;
+                                fresh.session = std::move(session);
+                                fresh.device_id = std::move(device);
+                            }
+                        }
+                        if (retired_present && !fresh.client) return;
+                        {
+                            std::lock_guard lock(g_mutex);
+                            if (!g_inbox.current(generation)) return;
+                            if (g_subscriber.client) {
+                                if (!g_subscriber.retired) enqueue(generation, {nl_ble::closed, g_subscriber.link, {}});
+                                previous = std::exchange(g_subscriber, {});
+                            }
+                            if (fresh.client) fresh.link = ++g_link;
+                        }
+                        retire(previous);
+                        if (!fresh.client) return;
+                        const auto link = fresh.link;
+                        fresh.mtu_token = fresh.session.MaxPduSizeChanged(
+                            [generation, link](GattSession const& session, auto const&) {
+                                try {
+                                    const auto mtu = session.MaxPduSize();
+                                    std::lock_guard lock(g_mutex);
+                                    if (g_inbox.current(generation) && link == g_subscriber.link && !g_subscriber.retired) {
+                                        enqueue(generation, {nl_ble::mtu, link, mtu_payload(mtu)});
+                                    }
+                                } catch (...) { fail_ble(generation, nl_ble::failed, link); }
+                            });
+                        fresh.mtu_registered = true;
+                        fresh.status_token = fresh.session.SessionStatusChanged(
+                            [generation, link](auto const&, GattSessionStatusChangedEventArgs const& args) {
+                                try {
+                                    if (args.Status() != GattSessionStatus::Closed) return;
+                                    std::lock_guard lock(g_mutex);
+                                    if (g_inbox.current(generation) && link == g_subscriber.link) {
+                                        g_subscriber.session_closed = true;
+                                        if (!g_subscriber.retired) {
+                                            g_subscriber.retired = true;
+                                            enqueue(generation, {nl_ble::closed, link, {}});
+                                        }
+                                    }
+                                } catch (...) { fail_ble(generation, nl_ble::failed, link); }
+                            });
+                        fresh.status_registered = true;
+                        // When a subscription is retired WinRT may still dispatch its
+                        // old handler. Each installed handler retains that link only.
+                        fresh.control = sender;
+                        fresh.write_token = sender.WriteRequested(
+                            [generation, link](auto const&, GattWriteRequestedEventArgs const& args) {
+                                receive_write(generation, link, args);
+                            });
+                        fresh.write_registered = true;
+                        {
+                            std::lock_guard lock(g_mutex);
+                            if (g_inbox.current(generation) && fresh.session.SessionStatus() == GattSessionStatus::Active) {
+                                const auto mtu = fresh.session.MaxPduSize();
+                                if (enqueue(generation, {nl_ble::ready, link, mtu_payload(mtu)})) {
+                                    g_subscriber = std::exchange(fresh, {});
+                                }
+                            }
+                        }
+                        retire(fresh);
+                    } catch (...) {
+                        retire(fresh);
+                        fail_ble(generation, nl_ble::failed);
+                    }
+                });
+            g_status_token = provider.AdvertisementStatusChanged(
+                [generation](GattServiceProvider const& sender, GattServiceProviderAdvertisementStatusChangedEventArgs const& args) {
+                    try { advertisement_status_changed(generation, sender, args); }
+                    catch (...) {
+                        const auto message = "Unable to read Windows GATT advertisement status, BluetoothError=unavailable";
+                        trace(message);
+                        fail_advertising(generation, true, message);
+                    }
+                });
+            result = start_advertising(generation, provider, hint, length);
+            {
+                std::lock_guard lock(g_mutex);
+                if (!g_inbox.current(generation)) {
+                    throw std::runtime_error("Windows GATT provider failed during start, " +
+                        bluetooth_error(g_advertising.abort_error));
+                }
+            }
+        } catch (hresult_error const& error) {
+            const auto context = [&] {
+                std::lock_guard lock(g_mutex);
+                return bluetooth_error(g_advertising.abort_error);
+            }();
+            nl_ble_stop_v2();
+            throw std::runtime_error("Windows GATT advertising startup failed: " + narrow(error.message()) + ", " + context);
         } catch (...) {
-            nl_ble_stop();
+            nl_ble_stop_v2();
             throw;
         }
-        trace("BLE advertising started");
-    });
+    }, false);
+    return status == 0 ? result : nl_ble::start_failed;
 }
 
-int32_t nl_ble_update(const uint8_t* advertisement, int32_t advertisement_length) {
-    std::lock_guard lifecycle(g_ble_lifecycle);
-    return guarded([&] {
-        ensure_apartment();
-        GattServiceProvider provider{nullptr};
-        BluetoothLEAdvertisementPublisher publisher{nullptr};
-        {
-            std::lock_guard lock(g_mutex);
-            if (advertisement == nullptr || advertisement_length <= 0) {
-                throw std::runtime_error("Invalid encoded BLE advertisement");
-            }
-            g_advertisement_payload.assign(advertisement, advertisement + advertisement_length);
-            provider = g_service_provider;
-            publisher = g_advertisement;
-            g_advertisement = nullptr;
-        }
-        if (publisher) {
-            publisher.Stop();
-        }
-        // Service data is fixed while the provider advertises, so it is restarted with the new
-        // payload. Existing GATT connections are not affected.
-        if (provider) {
-            try { provider.StopAdvertising(); } catch (...) {}
-            start_gatt_advertising(provider);
-        } else {
-            start_optional_summary_advertisement();
-        }
-    });
-}
-
-int32_t nl_ble_poll_event(int32_t* type, char* client, int32_t client_capacity,
-    uint8_t* payload, int32_t payload_capacity, int32_t* payload_length, int32_t timeout_ms) {
-    if (type == nullptr || client == nullptr || client_capacity <= 0 || payload_length == nullptr) {
-        set_error("Invalid BLE event output");
-        return -1;
-    }
+int32_t nl_ble_poll_v2(int32_t* type, uint64_t* link, uint8_t* payload, int32_t capacity,
+        int32_t* length, int32_t timeout_ms) {
+    if (!type || !link || !payload || capacity < nl_ble::max_value || !length) return -1;
     std::unique_lock lock(g_mutex);
-    g_events_changed.wait_for(
-        lock,
-        std::chrono::milliseconds(std::max(0, timeout_ms)),
-        [] { return !g_events.empty(); }
-    );
-    if (g_events.empty()) return 0;
-    auto& event = g_events.front();
-    auto needed = static_cast<int32_t>(event.payload.size());
-    if (needed > payload_capacity || (needed > 0 && payload == nullptr) ||
-        static_cast<int32_t>(event.client.size()) >= client_capacity) {
-        return -std::max<int32_t>(1, needed);
-    }
-    *type = event.type;
-    std::memcpy(client, event.client.c_str(), event.client.size() + 1);
-    if (needed > 0) std::memcpy(payload, event.payload.data(), event.payload.size());
-    *payload_length = needed;
-    g_events.pop_front();
+    const auto generation = g_generation;
+    g_events_changed.wait_for(lock, std::chrono::milliseconds(std::clamp(timeout_ms, 0, 1000)),
+        [generation] { return g_inbox.front() || generation != g_generation; });
+    if (generation != g_generation) return 0;
+    const auto event = g_inbox.front();
+    if (!event) return 0;
+    *type = event->kind;
+    *link = event->link;
+    *length = static_cast<int32_t>(event->payload.size());
+    if (*length > 0) std::memcpy(payload, event->payload.data(), *length);
+    g_inbox.pop();
     return 1;
 }
 
-int32_t nl_ble_notify(const char* client, const uint8_t* value, int32_t length) {
+int32_t nl_ble_notify_v2(uint64_t link, const uint8_t* value, int32_t length) {
+    std::lock_guard lifecycle(g_ble_lifecycle);
     return guarded([&] {
         ensure_apartment();
-        if (client == nullptr) throw std::runtime_error("Missing BLE client id");
-        if (length < 0 || (length > 0 && value == nullptr)) throw std::runtime_error("Invalid control record");
+        if (length <= 0 || length > nl_ble::max_value || !value) throw std::invalid_argument("Invalid GATT value size");
         GattLocalCharacteristic control{nullptr};
         GattSubscribedClient target{nullptr};
+        GattSession session{nullptr};
         {
             std::lock_guard lock(g_mutex);
+            if (!g_inbox.current(g_generation) || link == 0 || g_subscriber.link != link || g_subscriber.retired) {
+                throw std::runtime_error("BLE link is closed");
+            }
             control = g_control;
-            auto found = g_subscribers.find(client);
-            if (found != g_subscribers.end()) target = found->second.client;
+            target = g_subscriber.client;
+            session = g_subscriber.session;
         }
-        if (!control) throw std::runtime_error("BLE control characteristic is not running");
-        if (!target) throw std::runtime_error("BLE client is not subscribed");
-        std::vector<uint8_t> bytes(value, value + length);
-        auto result = control.NotifyValueAsync(buffer_from(bytes), target).get();
+        if (length > session.MaxPduSize() - 3) throw std::runtime_error("GATT value exceeds the negotiated ATT MTU");
+        auto result = await_ble(control.NotifyValueAsync(buffer_from({value, value + length}), target));
         if (result.Status() != GattCommunicationStatus::Success) {
             throw std::runtime_error("BLE notification failed status=" +
                 std::to_string(static_cast<int32_t>(result.Status())));
         }
+        std::lock_guard lock(g_mutex);
+        if (!g_inbox.current(g_generation) || g_subscriber.link != link || g_subscriber.retired) {
+            throw std::runtime_error("BLE link closed during notification");
+        }
     });
 }
 
-void nl_ble_stop() {
+int32_t nl_ble_disconnect_v2(uint64_t link) {
     std::lock_guard lifecycle(g_ble_lifecycle);
+    return guarded([&] {
+        ensure_apartment();
+        GattSession session{nullptr};
+        {
+            std::lock_guard lock(g_mutex);
+            if (!g_inbox.current(g_generation) || link == 0 || g_subscriber.link != link || g_subscriber.retired) {
+                throw std::runtime_error("BLE link is closed");
+            }
+            g_subscriber.retired = true;
+            enqueue(g_generation, {nl_ble::closed, link, {}});
+            session = g_subscriber.session;
+        }
+        session.Close();
+    });
+}
+
+void nl_ble_stop_v2() {
+    std::lock_guard lifecycle(g_ble_lifecycle);
+    try { ensure_apartment(); } catch (...) {}
     GattServiceProvider provider{nullptr};
     GattLocalCharacteristic control{nullptr};
-    BluetoothLEAdvertisementPublisher publisher{nullptr};
-    event_token write_token{};
-    event_token subscribed_token{};
-    std::map<std::string, Subscriber> subscribers;
+    Subscriber subscriber;
     {
         std::lock_guard lock(g_mutex);
-        provider = g_service_provider;
-        control = g_control;
-        publisher = g_advertisement;
-        write_token = g_write_token;
-        subscribed_token = g_subscribed_token;
-        g_service_provider = nullptr;
-        g_control = nullptr;
-        g_advertisement = nullptr;
-        g_write_token = {};
-        g_subscribed_token = {};
-        subscribers.swap(g_subscribers);
-        g_events.clear();
-        g_advertisement_payload.clear();
-    }
-    for (auto& [id, subscriber] : subscribers) {
-        try { subscriber.session.MaxPduSizeChanged(subscriber.mtu_token); } catch (...) {}
-    }
-    try {
-        if (control && write_token.value != 0) control.WriteRequested(write_token);
-    } catch (...) {
-    }
-    try {
-        if (control && subscribed_token.value != 0) control.SubscribedClientsChanged(subscribed_token);
-    } catch (...) {
-    }
-    try {
-        if (provider) provider.StopAdvertising();
-    } catch (...) {
-    }
-    try {
-        if (publisher) publisher.Stop();
-    } catch (...) {
+        ++g_generation;
+        g_advertising = {};
+        g_inbox.start(0);
+        provider = std::exchange(g_service_provider, nullptr);
+        control = std::exchange(g_control, nullptr);
+        subscriber = std::exchange(g_subscriber, {});
     }
     g_events_changed.notify_all();
-    trace("BLE stopped");
+    try { if (control && g_subscribed_token.value != 0) control.SubscribedClientsChanged(g_subscribed_token); } catch (...) {}
+    try { if (provider && g_status_token.value != 0) provider.AdvertisementStatusChanged(g_status_token); } catch (...) {}
+    g_subscribed_token = {};
+    g_status_token = {};
+    retire(subscriber, true);
+    try { if (provider) provider.StopAdvertising(); } catch (...) {}
 }
+
 
 namespace {
 std::string connected_ssid() {
@@ -701,5 +854,5 @@ int32_t nl_last_error(char* output, int32_t capacity) {
 }
 
 void nl_shutdown() {
-    nl_ble_stop();
+    nl_ble_stop_v2();
 }
