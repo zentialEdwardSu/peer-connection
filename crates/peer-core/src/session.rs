@@ -105,7 +105,7 @@ pub const MAX_PIPES: usize = 16;
 /// Maximum queued control frames, including notifications.
 pub const MAX_QUEUED_CONTROLS: usize = 64;
 /// Initial independent send and receive windows of an accepted pipe.
-pub const INITIAL_PIPE_CREDIT: u32 = 128 * 1024;
+pub const INITIAL_PIPE_CREDIT: u32 = 512 * 1024;
 
 const PIPE_WINDOW: usize = INITIAL_PIPE_CREDIT as usize;
 const MAX_NAME_BYTES: usize = 128;

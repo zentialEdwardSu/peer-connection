@@ -191,13 +191,13 @@ class AndroidWifiDirectExperiment private constructor(
       val buffer = ByteArray(128 * 1024)
       var total = 0
       while (true) {
-        val count = pipe.readInto(buffer, timeoutMillis = 3_000L)
+        val count = pipe.readInto(buffer, timeoutMillis = ECHO_IO_TIMEOUT_MILLIS)
         if (count == 0) break
         total += count
         if (total > ECHO_LIMIT) return@withTimeout
-        pipe.write(buffer, 0, count)
+        pipe.write(buffer, 0, count, timeoutMillis = ECHO_IO_TIMEOUT_MILLIS)
       }
-      pipe.finish()
+      pipe.finish(timeoutMillis = ECHO_IO_TIMEOUT_MILLIS)
       current.update { it.copy(completedEchoes = it.completedEchoes + 1, lastEchoCarrier = carrier) }
     }
   }
@@ -206,6 +206,7 @@ class AndroidWifiDirectExperiment private constructor(
     const val DISCOVERY_PORT = 44195
     const val ECHO_PIPE = "echo"
     private const val ECHO_LIMIT = 256 * 1024
+    private const val ECHO_IO_TIMEOUT_MILLIS = 3_000L
 
     /**
      * Start the host after permission is granted and Wi-Fi is associated. Invoke [block]

@@ -32,7 +32,7 @@ pub(crate) struct App {
     pub(crate) quic: Option<SocketAddr>,
     pub(crate) interface: Option<IpAddr>,
     pub(crate) hotspot: crate::hotspot::State,
-    pub(crate) gateway_route: AsyncMutex<Option<crate::local::GatewayRoute>>,
+    pub(crate) gateway_route: AsyncMutex<crate::local::GatewayCache>,
     pub(crate) mutations: AsyncMutex<()>,
     pub(crate) pipes: Arc<Semaphore>,
     store: PathBuf,
@@ -173,7 +173,7 @@ impl App {
             quic,
             interface: None,
             hotspot: crate::hotspot::State::default(),
-            gateway_route: AsyncMutex::new(None),
+            gateway_route: AsyncMutex::default(),
             mutations: AsyncMutex::new(()),
             pipes: Arc::new(Semaphore::new(if profile.compact() { 4 } else { 32 })),
             store,
@@ -486,6 +486,7 @@ impl App {
     }
 
     pub(crate) fn disconnect(&self, id: PeerId) -> (Vec<ConnectedPeer>, bool) {
+        let radio_cancelled = crate::p2p::interrupt(self, Some(id));
         let mut state = self.lock();
         state.announcements.remove(&id);
         let signal = state.dials.remove(&id).and_then(|s| s.upgrade());
@@ -493,7 +494,10 @@ impl App {
             signal.cancel.send_replace(true);
         }
         let sessions = state.sessions.remove(&id).unwrap_or_default();
-        (close_sessions(&sessions), signal.is_some())
+        (
+            close_sessions(&sessions),
+            radio_cancelled || signal.is_some(),
+        )
     }
 
     pub(crate) fn session_status(&self) -> Vec<SessionStatus> {
@@ -528,10 +532,16 @@ impl App {
             .collect()
     }
 
+    pub(crate) fn begin_shutdown(&self) {
+        let mut state = self.lock();
+        state.shutting_down = true;
+        crate::p2p::interrupt(self, None);
+    }
+
     pub(crate) async fn shutdown(&self) {
+        self.begin_shutdown();
         let sessions = {
             let mut state = self.lock();
-            state.shutting_down = true;
             state.announcements.clear();
             for signal in std::mem::take(&mut state.dials)
                 .into_values()

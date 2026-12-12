@@ -26,7 +26,7 @@ use tokio::{sync::watch, task::JoinSet, time::timeout};
 
 use state::{App, Operation, Outcome, valid_endpoint, wait_closed};
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Failure {
     InvalidRequest,
@@ -295,7 +295,7 @@ async fn pair(app: &Arc<App>, body: &[u8]) -> Result<Vec<u8>, Failure> {
     }
     let _mutation = app.mutations.try_lock().map_err(|_| Failure::Capacity)?;
     let (runtime, endpoint) = match request.endpoint {
-        Some(endpoint) => (local::outbound(app, endpoint).await, endpoint),
+        Some(endpoint) => (local::outbound(app, endpoint).await?, endpoint),
         None => local::gateway_host(app).await?,
     };
     let peer = runtime.client().pair(endpoint, &request.code).await?;
@@ -352,7 +352,7 @@ async fn connect_on_route(
     } else {
         let remembered = app.endpoint(id);
         let gateway_scope = match remembered {
-            Ok(endpoint) => local::cached_route(app, endpoint).await,
+            Ok(endpoint) => local::cached_route(app, endpoint).await?,
             Err(_) => None,
         };
         let required = gateway_scope
@@ -526,8 +526,10 @@ async fn dispatch(
         Command::Pipe => app.transact(body).await,
         Command::Disconnect => {
             let id: PeerId = parse(body)?;
-            let _mutation = app.mutations.try_lock().map_err(|_| Failure::Capacity)?;
-            let (peers, cancelled) = app.disconnect(id);
+            let (peers, cancelled) = {
+                let _mutation = app.mutations.try_lock().map_err(|_| Failure::Capacity)?;
+                app.disconnect(id)
+            };
             wait_closed(&peers).await;
             response(&Changed {
                 changed: cancelled || !peers.is_empty(),
@@ -535,11 +537,15 @@ async fn dispatch(
         }
         Command::Unpair => {
             let id: PeerId = parse(body)?;
-            let _mutation = app.mutations.try_lock().map_err(|_| Failure::Capacity)?;
-            let changed = app.runtime.revoke(id.0).await?;
-            let (peers, _) = app.disconnect(id);
+            let (changed, peers) = {
+                let _mutation = app.mutations.try_lock().map_err(|_| Failure::Capacity)?;
+                p2p::interrupt(app, Some(id));
+                let changed = app.runtime.revoke(id.0).await?;
+                let (peers, _) = app.disconnect(id);
+                app.forget(id).await?;
+                (changed, peers)
+            };
             wait_closed(&peers).await;
-            app.forget(id).await?;
             response(&Changed { changed })
         }
         Command::Diagnostics => {
@@ -551,6 +557,7 @@ async fn dispatch(
         }
         Command::Shutdown => {
             no_body(body)?;
+            app.begin_shutdown();
             response(&Changed { changed: true })
         }
     }
@@ -721,8 +728,8 @@ async fn run(options: Options) -> Result<(), &'static str> {
     };
     drop(server);
     drop(host);
-    clients.shutdown().await;
     app.shutdown().await;
+    clients.shutdown().await;
     let _ = timeout(Duration::from_secs(2), async {
         while requests.join_next().await.is_some() {}
     })

@@ -56,6 +56,55 @@ static void open_pair_of_pipes(pc_v5_runtime *host, pc_v5_runtime *client,
     CHECK(pc_v5_event_dispose(&client_open) == PC_V5_OK);
 }
 
+static uint8_t pattern(size_t index)
+{
+    return (uint8_t)(index * 31u + index / 256u);
+}
+
+static void verify_batched_read(pc_v5_runtime *host, pc_v5_runtime *client,
+                                pc_v5_handle server_pipe, pc_v5_handle client_pipe)
+{
+    const size_t size = 384u * 1024u + 31u;
+    uint8_t input[32u * 1024u];
+    for (size_t sent = 0; sent < size;) {
+        const size_t count = size - sent < sizeof(input) ? size - sent : sizeof(input);
+        for (size_t i = 0; i < count; ++i) {
+            input[i] = pattern(sent + i);
+        }
+        CHECK(pc_v5_pipe_write(client, 65, client_pipe, input, count) == PC_V5_OK);
+        memset(input, 0, count);
+        done(client, 65);
+        sent += count;
+    }
+
+    pc_v5_event first = {0};
+    size_t total = 0;
+    while (total < size) {
+        CHECK(pc_v5_pipe_read(host, 65, server_pipe) == PC_V5_OK);
+        pc_v5_event data = completion(host, 65, PC_V5_OK, PC_V5_PIPE_DATA);
+        CHECK(data.len > 0 && data.len <= 128u * 1024u && data.len <= size - total);
+        for (size_t i = 0; i < data.len; ++i) {
+            CHECK(data.data[i] == pattern(total + i));
+        }
+        total += data.len;
+        if (first.data == NULL) {
+            first = data;
+        } else {
+            CHECK(pc_v5_event_dispose(&data) == PC_V5_OK);
+        }
+    }
+    CHECK(pc_v5_pipe_finish(client, 66, client_pipe) == PC_V5_OK);
+    done(client, 66);
+    CHECK(pc_v5_pipe_read(host, 66, server_pipe) == PC_V5_OK);
+    pc_v5_event eof = completion(host, 66, PC_V5_OK, PC_V5_EOF);
+    CHECK(eof.data == NULL && eof.len == 0);
+    CHECK(pc_v5_event_dispose(&eof) == PC_V5_OK);
+    for (size_t i = 0; i < first.len; ++i) {
+        CHECK(first.data[i] == pattern(i));
+    }
+    CHECK(pc_v5_event_dispose(&first) == PC_V5_OK);
+}
+
 int main(int argc, char **argv)
 {
     CHECK(argc == 3 || argc == 4);
@@ -106,6 +155,7 @@ int main(int argc, char **argv)
     CHECK(pc_v5_cancel(host, 10) == PC_V5_OK);
     pc_v5_event canceled = completion(host, 10, PC_V5_CANCELED, PC_V5_DONE);
     CHECK(pc_v5_event_dispose(&canceled) == PC_V5_OK);
+    CHECK(pc_v5_poll(host, 0, &canceled) == PC_V5_TIMEOUT);
     CHECK(pc_v5_receive(host, 11, server_peer) == PC_V5_OK);
     CHECK(pc_v5_receive(host, 11, server_peer) == PC_V5_INVALID);
     uint8_t borrowed[] = "greeting";
@@ -162,10 +212,17 @@ int main(int argc, char **argv)
     CHECK(pc_v5_pipe_reset(client, client_pipe) == PC_V5_INVALID);
     pc_v5_event local_closed = completion(client, 64, PC_V5_CLOSED, PC_V5_DONE);
     CHECK(pc_v5_event_dispose(&local_closed) == PC_V5_OK);
+    CHECK(pc_v5_poll(client, 0, &local_closed) == PC_V5_TIMEOUT);
     pc_v5_event reset = completion(host, 64, PC_V5_REJECTED, PC_V5_DONE);
     CHECK(reset.detail == PC_V5_RESET_ABANDONED);
     CHECK(pc_v5_event_dispose(&reset) == PC_V5_OK);
     CHECK(pc_v5_release(host, server_pipe) == PC_V5_OK);
+
+    open_pair_of_pipes(host, client, server_peer, client_peer, &server_pipe, &client_pipe);
+    verify_batched_read(host, client, server_pipe, client_pipe);
+    CHECK(pc_v5_release(host, server_pipe) == PC_V5_OK);
+    CHECK(pc_v5_release(client, client_pipe) == PC_V5_OK);
+
     for (pc_v5_request id = 100; id < 100 + PC_V5_REQUEST_LIMIT; ++id) {
         CHECK(pc_v5_receive(host, id, server_peer) == PC_V5_OK);
     }

@@ -26,6 +26,7 @@ pub const PANIC: i32 = 9;
 pub const BUSY: i32 = 10;
 const REQUEST_LIMIT: usize = 64;
 const HANDLE_LIMIT: usize = 128;
+const PIPE_READ_BATCH: usize = 128 * 1024;
 
 #[repr(u32)]
 pub enum Kind {
@@ -47,7 +48,27 @@ pub enum Resource {
     Peer(ConnectedPeer),
     Call(Mutex<Option<IncomingCall>>),
     Offer(Mutex<Option<IncomingPipe>>),
-    Pipe(AsyncMutex<PipeReader>, AsyncMutex<PipeWriter>),
+    Pipe(AsyncMutex<PipeRead>, AsyncMutex<PipeWriter>),
+}
+
+pub struct PipeRead {
+    reader: PipeReader,
+    scratch: Option<Box<[u8]>>,
+}
+
+impl PipeRead {
+    pub async fn read(&mut self) -> Outcome {
+        let scratch = self
+            .scratch
+            .get_or_insert_with(|| vec![0; PIPE_READ_BATCH].into_boxed_slice());
+        match self.reader.read_into(scratch).await {
+            Ok(count) if count > 0 => Outcome::bytes(Kind::PipeData, scratch[..count].to_vec()),
+            result => {
+                self.scratch = None;
+                result.map_or_else(Outcome::error, |_| Outcome::bytes(Kind::Eof, Vec::new()))
+            }
+        }
+    }
 }
 
 impl Drop for Resource {
@@ -107,7 +128,13 @@ impl Outcome {
         let (reader, writer) = pipe.split();
         Self::resource(
             Kind::Pipe,
-            Resource::Pipe(AsyncMutex::new(reader), AsyncMutex::new(writer)),
+            Resource::Pipe(
+                AsyncMutex::new(PipeRead {
+                    reader,
+                    scratch: None,
+                }),
+                AsyncMutex::new(writer),
+            ),
             Vec::new(),
         )
     }
@@ -200,39 +227,39 @@ impl Runtime {
         })
     }
 
-    pub fn submit<F>(&self, id: u64, entry: Option<&Arc<Entry>>, operation: F) -> Result<(), i32>
+    pub fn submit<F>(&self, id: u64, operation: F) -> Result<(), i32>
     where
         F: Future<Output = Operation> + Send + 'static,
     {
-        let mut state = lock(&self.shared.state);
-        if id == 0 || state.requests.contains_key(&id) {
-            return Err(INVALID);
-        }
-        if state.requests.len() == REQUEST_LIMIT {
-            return Err(LIMIT);
-        }
-        let (cancel, mut canceled) = watch::channel(false);
-        state.requests.insert(
-            id,
-            Request {
-                cancel,
-                completed: false,
-            },
-        );
-        let mut stop = entry.map(|entry| entry.stop.subscribe());
+        let canceled = lock(&self.shared.state).reserve(id)?;
+        self.spawn(id, canceled, None, operation);
+        Ok(())
+    }
+
+    fn spawn<F>(
+        &self,
+        id: u64,
+        mut canceled: watch::Receiver<bool>,
+        mut stop: Option<watch::Receiver<bool>>,
+        operation: F,
+    ) where
+        F: Future<Output = Operation> + Send + 'static,
+    {
         let shared = self.shared.clone();
-        let worker = self.engine.spawn(async move {
-            tokio::select! {
+        self.engine.spawn(async move {
+            let mut pending = PendingCompletion {
+                shared,
+                id: Some(id),
+            };
+            let outcome = tokio::select! {
                 biased;
                 () = stopped(&mut canceled) => Err(CANCELED),
                 () = entry_stopped(&mut stop) => Err(CLOSED),
                 result = operation => result,
-            }
+            };
+            pending.id = None;
+            pending.shared.complete(id, outcome);
         });
-        self.engine.spawn(async move {
-            shared.complete(id, worker.await.unwrap_or(Err(PANIC)));
-        });
-        Ok(())
     }
 
     pub fn with_resource<F, Fut>(
@@ -243,18 +270,24 @@ impl Runtime {
         operation: F,
     ) -> Result<(), i32>
     where
-        F: FnOnce(Arc<Entry>) -> Fut,
+        F: FnOnce(Arc<Entry>) -> Fut + Send + 'static,
         Fut: Future<Output = Operation> + Send + 'static,
     {
-        let entry = lock(&self.shared.state)
-            .resources
-            .get(&handle)
-            .cloned()
-            .ok_or(INVALID)?;
+        let mut state = lock(&self.shared.state);
+        let entry = state.resources.get(&handle).cloned().ok_or(INVALID)?;
         if !matches(&entry.resource) {
             return Err(INVALID);
         }
-        self.submit(id, Some(&entry), operation(entry.clone()))
+        let canceled = state.reserve(id)?;
+        let stop = entry.stop.subscribe();
+        drop(state);
+        self.spawn(
+            id,
+            canceled,
+            Some(stop),
+            async move { operation(entry).await },
+        );
+        Ok(())
     }
 
     pub fn release(&self, handle: u64, pipe_only: bool) -> Result<(), i32> {
@@ -297,10 +330,30 @@ impl Runtime {
     }
 }
 
+struct PendingCompletion {
+    shared: Arc<Shared>,
+    id: Option<u64>,
+}
+
+impl Drop for PendingCompletion {
+    fn drop(&mut self) {
+        // Tokio contains the unwind. Report it from the same task before it exits.
+        if std::thread::panicking()
+            && let Some(id) = self.id
+        {
+            self.shared.complete(id, Err(PANIC));
+        }
+    }
+}
+
 impl Shared {
     fn complete(&self, id: u64, outcome: Operation) {
         let mut state = lock(&self.state);
-        let Some(request) = state.requests.get_mut(&id) else {
+        let Some(request) = state
+            .requests
+            .get_mut(&id)
+            .filter(|request| !request.completed)
+        else {
             return;
         };
         let outcome = if *request.cancel.borrow() {
@@ -339,6 +392,24 @@ impl Shared {
 }
 
 impl State {
+    fn reserve(&mut self, id: u64) -> Result<watch::Receiver<bool>, i32> {
+        if id == 0 || self.requests.contains_key(&id) {
+            return Err(INVALID);
+        }
+        if self.requests.len() == REQUEST_LIMIT {
+            return Err(LIMIT);
+        }
+        let (cancel, canceled) = watch::channel(false);
+        self.requests.insert(
+            id,
+            Request {
+                cancel,
+                completed: false,
+            },
+        );
+        Ok(canceled)
+    }
+
     fn allocate(&mut self, resource: Resource) -> Option<u64> {
         if self.resources.len() == HANDLE_LIMIT {
             return None;
@@ -379,10 +450,10 @@ mod tests {
         let runtime = Runtime::new(directory.path().join("state").to_str().unwrap()).unwrap();
         let limit = REQUEST_LIMIT as u64;
         for id in 1..=limit {
-            assert_eq!(runtime.submit(id, None, pending()), Ok(()));
+            assert_eq!(runtime.submit(id, pending()), Ok(()));
         }
-        assert_eq!(runtime.submit(1, None, pending()), Err(INVALID));
-        assert_eq!(runtime.submit(limit + 1, None, pending()), Err(LIMIT));
+        assert_eq!(runtime.submit(1, pending()), Err(INVALID));
+        assert_eq!(runtime.submit(limit + 1, pending()), Err(LIMIT));
         assert_eq!(runtime.cancel(limit), Ok(()));
         {
             let state = lock(&runtime.shared.state);
@@ -395,12 +466,12 @@ mod tests {
                 .unwrap();
             assert_eq!(state.ready.len(), 1);
         }
-        assert_eq!(runtime.submit(limit + 1, None, pending()), Err(LIMIT));
+        assert_eq!(runtime.submit(limit + 1, pending()), Err(LIMIT));
         assert_eq!(runtime.cancel(limit), Err(INVALID));
         let (id, completion) = runtime.poll(0).unwrap();
         assert_eq!(id, limit);
         assert_eq!(completion.status, CANCELED);
-        assert_eq!(runtime.submit(limit, None, pending()), Ok(()));
+        assert_eq!(runtime.submit(limit, pending()), Ok(()));
         assert!(matches!(runtime.poll(0), Err(TIMEOUT)));
         // Dropping a runtime drains all pending futures and their owned resources.
         drop(runtime);
@@ -425,7 +496,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let runtime = Runtime::new(directory.path().join("state").to_str().unwrap()).unwrap();
         assert_eq!(
-            runtime.submit(5, None, async {
+            runtime.submit(5, async {
                 panic!("worker panic test");
             }),
             Ok(())
@@ -433,12 +504,11 @@ mod tests {
         let (id, event) = runtime.poll(3000).unwrap();
         assert_eq!(id, 5);
         assert_eq!(event.status, PANIC);
-        assert_eq!(
-            runtime.submit(6, None, async { Ok(Outcome::done(())) }),
-            Ok(())
-        );
+        assert!(matches!(runtime.poll(0), Err(TIMEOUT)));
+        assert_eq!(runtime.submit(5, async { Ok(Outcome::done(())) }), Ok(()));
         let (id, event) = runtime.poll(3000).unwrap();
-        assert_eq!(id, 6);
+        assert_eq!(id, 5);
         assert_eq!(event.status, OK);
+        assert!(matches!(runtime.poll(0), Err(TIMEOUT)));
     }
 }

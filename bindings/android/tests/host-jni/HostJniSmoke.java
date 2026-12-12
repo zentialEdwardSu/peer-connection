@@ -39,9 +39,12 @@ public final class HostJniSmoke {
             long listener = NativeBridge.host(server, "127.0.0.1:0", true);
             String endpoint = NativeBridge.hostAddress(listener, false);
             check(endpoint.equals(NativeBridge.hostAddress(listener, true)), "TCP and QUIC listen on the same endpoint");
-            String invitation = NativeBridge.invite(listener);
+            Future<Long> accepting = io.submit(() -> NativeBridge.accept(listener, 120_000));
+            checkPending(accepting, "accept waits before an invitation exists");
+            io.submit(() -> NativeBridge.closeInvitation(listener)).get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            String invitation = io.submit(() -> NativeBridge.invite(listener)).get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
             long paired = NativeBridge.pair(client, endpoint, invitation);
-            long accepted = NativeBridge.accept(listener, TIMEOUT_MS);
+            long accepted = accepting.get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
             check(Arrays.equals(hostIdentity, NativeBridge.peerId(paired, true)), "server authentication");
             check(Arrays.equals(clientIdentity, NativeBridge.peerId(accepted, true)), "client authentication");
             NativeBridge.close(paired);
@@ -68,7 +71,7 @@ public final class HostJniSmoke {
             long hostPipe = NativeBridge.acceptPipe(offer.getToken());
             long clientPipe = pipe.get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
             writePipe(clientPipe, bytes("upstream"));
-            NativeBridge.finishPipe(clientPipe);
+            NativeBridge.finishPipe(clientPipe, TIMEOUT_MS);
             check(Arrays.equals(NativeBridge.readPipe(hostPipe, TIMEOUT_MS), bytes("upstream")), "pipe bytes");
             check(NativeBridge.readPipe(hostPipe, TIMEOUT_MS) == null, "pipe EOF");
             writePipe(hostPipe, bytes("downstream"));
@@ -77,6 +80,9 @@ public final class HostJniSmoke {
             NativeBridge.close(hostPipe);
 
             verifyPipeCloseCancelsIo(io, clientPeer, serverPeer);
+            verifyPipeShutdown(io, clientPeer, serverPeer, AndroidPipeHostSmoke::verifyWriteDeadline);
+            verifyPipeShutdown(io, clientPeer, serverPeer, AndroidPipeHostSmoke::verifyFinishDeadline);
+            verifyPipeShutdown(io, clientPeer, serverPeer, AndroidPipeHostSmoke::verifyWriteCancellation);
             verifyRangedPipe(io, clientPeer, serverPeer, TCP);
             NativeBridge.close(clientPeer);
             verifyPinnedCarrier(io, client, listener, hostIdentity, AUTO, QUIC);
@@ -85,6 +91,10 @@ public final class HostJniSmoke {
             long tcpListener = NativeBridge.host(server, "127.0.0.1:0", false);
             try {
                 verifyPinnedCarrier(io, client, tcpListener, hostIdentity, AUTO, TCP);
+                Future<Long> closing = io.submit(() -> NativeBridge.accept(tcpListener, 120_000));
+                checkPending(closing, "accept waits before host close");
+                NativeBridge.close(tcpListener);
+                check(closing.get(TIMEOUT_MS, TimeUnit.MILLISECONDS) == 0, "close wakes accept");
             } finally {
                 NativeBridge.close(tcpListener);
             }
@@ -154,12 +164,12 @@ public final class HostJniSmoke {
             }
             byte[] scratch = new byte[64 * 1024 + 11];
             expectRangeFailure(() -> NativeBridge.readPipeInto(hostPipe, scratch, -1, 3, TIMEOUT_MS));
-            expectRangeFailure(() -> NativeBridge.writePipe(clientPipe, input, 7, Integer.MAX_VALUE));
+            expectRangeFailure(() -> NativeBridge.writePipe(clientPipe, input, 7, Integer.MAX_VALUE, TIMEOUT_MS));
             check(NativeBridge.readPipeInto(hostPipe, scratch, scratch.length, 0, TIMEOUT_MS) == 0,
                   "empty read range");
             Future<?> sending = io.submit(() -> {
-                NativeBridge.writePipe(clientPipe, input, offset, payloadLength);
-                NativeBridge.finishPipe(clientPipe);
+                NativeBridge.writePipe(clientPipe, input, offset, payloadLength, TIMEOUT_MS);
+                NativeBridge.finishPipe(clientPipe, TIMEOUT_MS);
             });
             int total = 0;
             while (true) {
@@ -192,7 +202,7 @@ public final class HostJniSmoke {
     }
 
     private static void writePipe(long handle, byte[] bytes) {
-        NativeBridge.writePipe(handle, bytes, 0, bytes.length);
+        NativeBridge.writePipe(handle, bytes, 0, bytes.length, TIMEOUT_MS);
     }
 
     private static void expectPreparationFailure(long runtime, long request, long generation, String message) {
@@ -248,6 +258,26 @@ public final class HostJniSmoke {
             throw new AssertionError(message);
         } catch (TimeoutException expected) {
             check(!operation.isDone(), message);
+        }
+    }
+
+    @FunctionalInterface
+    private interface PipeShutdown {
+        void verify(long local, long remote);
+    }
+
+    private static void verifyPipeShutdown(
+            ExecutorService io, long clientPeer, long serverPeer, PipeShutdown test) throws Exception {
+        Future<Long> opening = io.submit(() -> NativeBridge.openPipe(clientPeer, "shutdown", TIMEOUT_MS));
+        NativePeerEvent offer = NativeBridge.poll(serverPeer, TIMEOUT_MS);
+        check(offer != null && offer.getKind() == 2, "shutdown pipe offer");
+        long hostPipe = NativeBridge.acceptPipe(offer.getToken());
+        long clientPipe = opening.get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        try {
+            test.verify(clientPipe, hostPipe);
+        } finally {
+            NativeBridge.close(clientPipe);
+            NativeBridge.close(hostPipe);
         }
     }
 

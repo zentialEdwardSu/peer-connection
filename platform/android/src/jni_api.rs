@@ -19,8 +19,8 @@ use peer_platform::{
     WirelessPlan,
 };
 use peer_runtime::{
-    Carrier, ConnectedPeer, Event, Host, IncomingCall, IncomingPipe, PeerRuntime, Pipe, PipeReader,
-    PipeWriter, TransportPolicy,
+    Carrier, ConnectedPeer, Event, Host, IncomingCall, IncomingPipe, InvitationIssuer, PeerRuntime,
+    Pipe, PipeReader, PipeWriter, TransportPolicy,
 };
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
@@ -90,6 +90,7 @@ struct Scope {
 struct HostHandle {
     address: String,
     quic: Option<String>,
+    issuer: InvitationIssuer,
     host: AsyncMutex<Host>,
     stop: watch::Sender<bool>,
 }
@@ -580,6 +581,7 @@ jni!(
             Resource::Host(Arc::new(HostHandle {
                 address,
                 quic,
+                issuer: host.invitation_issuer(),
                 host: AsyncMutex::new(host),
                 stop: watch::channel(false).0,
             })),
@@ -611,8 +613,7 @@ jni!(
     std::ptr::null_mut(),
     |env| {
         let (_, host) = host(handle)?;
-        let invitation =
-            executor()?.block_on(async { host.host.lock().await.open_invitation() })?;
+        let invitation = host.issuer.open_invitation()?;
         Ok(env.new_string(invitation.code())?.into_raw())
     }
 );
@@ -622,7 +623,7 @@ jni!(
     (),
     |_env| {
         let (_, host) = host(handle)?;
-        executor()?.block_on(async { host.host.lock().await.close_invitation() });
+        host.issuer.close_invitation();
         Ok(())
     }
 );
@@ -973,40 +974,93 @@ jni!(
         input: JByteArray<'_>,
         offset: jint,
         length: jint,
+        timeout: jlong,
     ) -> (),
     (),
     |env| {
         let pipe = pipe(handle)?;
         let range = byte_range(env, &input, offset, length)?;
-        executor()?.block_on(pipe.run(async {
-            let mut write = pipe.writer.lock().await;
-            let (writer, scratch) = &mut *write;
-            let mut cursor = range.start;
-            while cursor < range.end {
-                let count = usize::try_from(range.end - cursor)?.min(PIPE_BATCH);
-                if scratch.len() < count {
-                    scratch.resize(count, 0);
+        let timeout = duration(timeout)?;
+        let completed = run_pipe_write(
+            handle,
+            timeout,
+            pipe.run(async {
+                let mut write = pipe.writer.lock().await;
+                let (writer, scratch) = &mut *write;
+                let mut cursor = range.start;
+                while cursor < range.end {
+                    let count = usize::try_from(range.end - cursor)?.min(PIPE_BATCH);
+                    if scratch.len() < count {
+                        scratch.resize(count, 0);
+                    }
+                    let block = &mut scratch[..count];
+                    // Copy this range into native storage before waiting for flow control.
+                    read_byte_range(env, &input, cursor, block)?;
+                    writer.write_all(block).await?;
+                    cursor += jint::try_from(count)?;
+                    if cursor < range.end {
+                        // Give close and the deadline a chance to run even while the carrier
+                        // accepts consecutive batches without blocking.
+                        tokio::task::yield_now().await;
+                    }
                 }
-                let block = &mut scratch[..count];
-                // Copy this range into native storage before waiting for flow control.
-                read_byte_range(env, &input, cursor, block)?;
-                writer.write_all(block).await?;
-                cursor += jint::try_from(count)?;
-            }
-            Ok::<(), Box<dyn std::error::Error>>(())
-        }))
+                Ok::<(), Box<dyn std::error::Error>>(())
+            }),
+        )?;
+        report_pipe_write_timeout(env, completed)
     }
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_finishPipe(handle: jlong) -> (),
+    Java_com_betterhv_peer_android_NativeBridge_finishPipe(handle: jlong, timeout: jlong) -> (),
     (),
-    |_env| {
+    |env| {
         let pipe = pipe(handle)?;
-        executor()?.block_on(pipe.run(async { pipe.writer.lock().await.0.finish().await }))?;
-        Ok(())
+        let completed = run_pipe_write(
+            handle,
+            duration(timeout)?,
+            pipe.run(async {
+                pipe.writer.lock().await.0.finish().await?;
+                Ok(())
+            }),
+        )?;
+        report_pipe_write_timeout(env, completed)
     }
 );
+
+fn run_pipe_write(
+    handle: Handle,
+    timeout: Duration,
+    operation: impl Future<Output = JResult<()>>,
+) -> JResult<bool> {
+    if timeout.is_zero() {
+        close(handle);
+        return Ok(false);
+    }
+    executor()?.block_on(async {
+        // Keep the pending operation pinned until after close signals waiters.
+        // Its writer lock may still be held when the deadline expires.
+        tokio::pin!(operation);
+        tokio::select! {
+            biased;
+            () = tokio::time::sleep(timeout) => {
+                close(handle);
+                Ok(false)
+            }
+            result = &mut operation => result.map(|()| true),
+        }
+    })
+}
+
+fn report_pipe_write_timeout(env: &mut JNIEnv<'_>, completed: bool) -> JResult<()> {
+    if !completed {
+        env.throw_new(
+            "java/net/SocketTimeoutException",
+            "Android pipe operation timed out and the pipe was closed",
+        )?;
+    }
+    Ok(())
+}
 
 jni!(
     Java_com_betterhv_peer_android_NativeBridge_approved(

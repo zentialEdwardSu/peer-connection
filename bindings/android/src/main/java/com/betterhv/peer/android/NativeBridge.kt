@@ -30,8 +30,8 @@ internal object NativeBridge {
   @JvmStatic external fun pipeCarrier(handle: Long): Int
   @JvmStatic external fun readPipe(handle: Long, timeout: Long): ByteArray?
   @JvmStatic external fun readPipeInto(handle: Long, data: ByteArray, offset: Int, length: Int, timeout: Long): Int
-  @JvmStatic external fun writePipe(handle: Long, data: ByteArray, offset: Int, length: Int)
-  @JvmStatic external fun finishPipe(handle: Long)
+  @JvmStatic external fun writePipe(handle: Long, data: ByteArray, offset: Int, length: Int, timeout: Long)
+  @JvmStatic external fun finishPipe(handle: Long, timeout: Long)
 
   @JvmStatic external fun approved(handle: Long, id: Long, generation: Long, approved: Boolean)
   @JvmStatic external fun authorizeWireless(handle: Long, id: Long, generation: Long): Boolean

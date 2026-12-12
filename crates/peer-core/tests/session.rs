@@ -266,6 +266,40 @@ fn replenishes_credit_after_consumption_and_preserves_half_close() {
 }
 
 #[test]
+fn rejects_credit_one_byte_above_the_exhausted_pipe_window() {
+    let mut tx = Core::default();
+    let mut rx = server();
+    let id = open(&mut tx, &mut rx, "file");
+    let mut sent = 0;
+    while tx.pipe_write_capacity(id) != 0 {
+        let bytes = vec![0; tx.pipe_write_capacity(id)];
+        sent += bytes.len();
+        tx.submit(Command::Data { id, bytes }).unwrap();
+        send_to(&mut tx, &mut rx);
+    }
+    assert_eq!(sent, 512 * 1024);
+    let overgrant = Frame::new(
+        MessageType::PipeCredit,
+        id,
+        (INITIAL_PIPE_CREDIT + 1).to_be_bytes().to_vec(),
+    )
+    .unwrap();
+    assert!(matches!(
+        tx.handle(Event::FrameReceived(overgrant)),
+        Err(SessionError::Protocol(_))
+    ));
+    assert_eq!(tx.pipe_write_capacity(id), 0);
+
+    rx.submit(Command::Consume {
+        id,
+        bytes: INITIAL_PIPE_CREDIT,
+    })
+    .unwrap();
+    send_to(&mut rx, &mut tx);
+    assert_eq!(tx.pipe_write_capacity(id), MAX_PAYLOAD_LEN);
+}
+
+#[test]
 fn control_priority_has_a_bound_and_ready_pipes_take_turns() {
     let mut client = Core::default();
     let mut server = server();

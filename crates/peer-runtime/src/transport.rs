@@ -1172,23 +1172,14 @@ impl Client {
         socket.write_all(PAIR).await?;
         let pending = pair_client(pairing, &mut socket).await?;
         let config = peer_security::pending_client_config(&runtime.0.identity, &pending)?;
-        let peer = pending.peer_id();
         let mut tls = TlsConnector::from(config)
             .connect(server_name(), socket)
             .await?;
-        if authenticated_peer(tls.get_ref().1)? != peer {
-            return Err(Error::UntrustedPeer);
-        }
+        let authenticated = pending.authenticate(tls.get_ref().1)?;
+        let peer = authenticated.peer_id();
         send_pair(&mut tls, 7, &[]).await?;
         receive_pair::<0>(&mut tls, 8).await?;
-        let cancellation = runtime
-            .commit(
-                epoch,
-                pending.authenticate(tls.get_ref().1)?,
-                deadline,
-                None,
-            )
-            .await?;
+        let cancellation = runtime.commit(epoch, authenticated, deadline, None).await?;
         Ok(session::spawn_with(
             peer,
             Role::Client,

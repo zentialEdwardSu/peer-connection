@@ -38,7 +38,7 @@ EOF between frames is valid.
 | 03 Call / 04 Reply | nonzero | Opaque application request or result. Exactly one Reply or Error terminates a call. |
 | 05 Notify | zero | One-way application payload. |
 | 10 PipeOpen | nonzero | UTF-8 service name, 1 through 128 bytes. |
-| 11 PipeAccept | pipe | Empty. Both endpoints start with 131,072 bytes of send credit. |
+| 11 PipeAccept | pipe | Empty. Both endpoints start with 524,288 bytes (512 KiB) of send credit. |
 | 12 PipeReject | pipe | Nonzero BE u16 error code, then zero through 256 bytes of UTF-8 diagnostics. |
 | 13 PipeData | pipe | Nonempty bytes within remaining send credit. |
 | 14 PipeCredit | pipe | Positive BE u32 count of bytes consumed. Cannot increase the window beyond its initial size. |
@@ -61,6 +61,22 @@ controls before selecting a ready pipe in round-robin order. Accept precedes
 the first data frame. Credit is counted in payload bytes, independently in
 each direction. FIN closes only that sender's direction. Unread bytes still
 belong to the receiver until consumed or reset.
+
+The TCP receiver returns credit after consuming 32 KiB or when it drains the
+receive buffer, whichever occurs first. After receiving FIN, it accounts for
+remaining consumption locally. Reset discards buffered data and pending credit.
+The TCP window is implicit in PipeAccept. Upgrading it from 128 KiB to 512 KiB
+requires updating both TCP endpoints together. Mixing those versions can fail
+flow-control validation. QUIC native streams use their own flow-control limits.
+
+Each accepted TCP pipe can buffer up to 512 KiB of unread payload, or up to
+8 MiB across 16 pipes per connection. Send credit likewise bounds pending and
+in-flight credited payload to 8 MiB in aggregate per direction. The runtime
+copies at most four frame payloads (just under 256 KiB) into one pending write
+request per pipe. These request buffers add up to just under 4 MiB across 16
+pipes, in addition to control, frame and transport overhead. The TCP writer
+batches up to 128 KiB of encoded frames. Any frame other than PipeData ends
+its batch and triggers a flush.
 
 Disconnect fails outstanding operations. A fresh connection does not replay calls.
 Resumable applications agree on the transfer ID, expected total size and final

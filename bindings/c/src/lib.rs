@@ -151,7 +151,7 @@ entrypoint!(pc_v5_listen(context: *const PcV5Runtime, id: u64, address: *const u
     let address = endpoint(address, len)?;
     let context = runtime!(context);
     let runtime = context.peer.clone();
-    context.submit(id, None, async move {
+    context.submit(id, async move {
         #[cfg(feature = "quic")]
         let listener = runtime.host_quic(address).await;
         #[cfg(not(feature = "quic"))]
@@ -174,7 +174,7 @@ entrypoint!(pc_v5_pair(context: *const PcV5Runtime, id: u64, address: *const u8,
     }
     let context = runtime!(context);
     let client = context.peer.client();
-    context.submit(id, None, async move {
+    context.submit(id, async move {
         Ok(client.pair(address, &code).await.map_or_else(Outcome::error, Outcome::peer))
     })
 });
@@ -213,7 +213,7 @@ fn submit_connect(
     policy: TransportPolicy,
 ) -> Result<(), i32> {
     let client = context.peer.client();
-    context.submit(id, None, async move {
+    context.submit(id, async move {
         Ok(client
             .connect_with_policy(address, peer_id, policy)
             .await
@@ -287,13 +287,7 @@ resource_operation!(pc_v5_accept_pipe, Offer(offer), {
 
 resource_operation!(pc_v5_pipe_read, Pipe(reader, _writer), {
     let mut reader = reader.try_lock().map_err(|_| BUSY)?;
-    Ok(reader
-        .read_chunk()
-        .await
-        .map_or_else(Outcome::error, |result| match result {
-            Some(bytes) => Outcome::bytes(Kind::PipeData, bytes),
-            None => Outcome::bytes(Kind::Eof, Vec::new()),
-        }))
+    Ok(reader.read().await)
 });
 
 resource_operation!(pc_v5_pipe_write, Pipe(_reader, writer), bytes => copy, {

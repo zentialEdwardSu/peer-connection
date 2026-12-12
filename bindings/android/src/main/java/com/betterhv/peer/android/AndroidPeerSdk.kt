@@ -1,6 +1,7 @@
 package com.betterhv.peer.android
 
 import android.content.Context
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -10,7 +11,9 @@ import java.io.File
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.SocketTimeoutException
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 /** Credentials and interface details for a prepared Android Wi-Fi lease. Keep credentials private. */
@@ -209,10 +212,56 @@ class AndroidPipe internal constructor(handle: Long) : AndroidHandle(handle) {
 
   suspend fun write(data: ByteArray) = write(data, 0, data.size)
 
-  /** Writes the selected range in bounded batches. Keep the range stable until the call returns. */
+  suspend fun write(data: ByteArray, timeoutMillis: Long) =
+    write(data, 0, data.size, timeoutMillis)
+
   suspend fun write(data: ByteArray, offset: Int, length: Int) =
-    io { NativeBridge.writePipe(it, data, offset, length) }
-  suspend fun finish() = io(NativeBridge::finishPipe)
+    write(data, offset, length, 30_000)
+
+  /**
+   * Writes the selected range in bounded batches. Keep the range stable until the call returns.
+   * Set [timeoutMillis] between 0 and 120,000. The deadline covers waiting for the writer and
+   * sending every batch. A timeout throws [SocketTimeoutException]. Both timeout and cancellation
+   * close the pipe. The peer may already have received a prefix.
+   */
+  suspend fun write(data: ByteArray, offset: Int, length: Int, timeoutMillis: Long) =
+    writeIo { NativeBridge.writePipe(it, data, offset, length, timeoutMillis) }
+
+  suspend fun finish() = finish(30_000)
+
+  /**
+   * Finishes the write half within [timeoutMillis] (0 to 120,000 ms).
+   * A timeout throws [SocketTimeoutException]. Both timeout and cancellation close the pipe.
+   */
+  suspend fun finish(timeoutMillis: Long) = writeIo { NativeBridge.finishPipe(it, timeoutMillis) }
+
+  private suspend fun writeIo(operation: (Long) -> Unit) {
+    try {
+      withContext(Dispatchers.IO) {
+        val handle = liveHandle()
+        // Run JNI inline so the caller cannot reuse its array while JNI is still copying it.
+        // Parent cancellation can invoke close on another thread while this thread is in JNI.
+        suspendCancellableCoroutine<Unit> { continuation ->
+          continuation.invokeOnCancellation { close() }
+          if (continuation.isActive) {
+            try {
+              operation(handle)
+            } catch (failure: Throwable) {
+              continuation.resumeWithException(failure)
+              return@suspendCancellableCoroutine
+            }
+            continuation.resume(Unit)
+          }
+        }
+      }
+    } catch (failure: SocketTimeoutException) {
+      close()
+      throw failure
+    } catch (failure: CancellationException) {
+      close()
+      throw failure
+    }
+  }
 }
 
 /** Owns a single native SDK resource. Close when the resource is no longer needed. */

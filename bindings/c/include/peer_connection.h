@@ -137,7 +137,10 @@ int32_t pc_v5_open_pipe(const pc_v5_runtime *runtime, pc_v5_request request, pc_
                         const uint8_t *name, size_t len);
 int32_t pc_v5_accept_pipe(const pc_v5_runtime *runtime, pc_v5_request request, pc_v5_handle offer);
 /* Allow one outstanding reader and one outstanding writer/finish per pipe.
- * Overlapping operations on the same half can complete with PC_V5_BUSY. */
+ * Overlapping operations on the same half can complete with PC_V5_BUSY.
+ * Reads yield owned PC_V5_PIPE_DATA events of 1 to 131072 bytes, or
+ * PC_V5_EOF with no data after the peer finishes and all bytes have been
+ * read. Read sizes need not match the caller's write sizes. */
 int32_t pc_v5_pipe_read(const pc_v5_runtime *runtime, pc_v5_request request, pc_v5_handle pipe);
 int32_t pc_v5_pipe_write(const pc_v5_runtime *runtime, pc_v5_request request, pc_v5_handle pipe,
                          const uint8_t *payload, size_t len);

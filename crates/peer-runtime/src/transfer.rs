@@ -19,6 +19,7 @@ pub struct ResumableFile {
     data_path: PathBuf,
     state_path: PathBuf,
     verifier: TransferVerifier,
+    cursor_at_offset: bool,
     length: u64,
     digest: [u8; 32],
 }
@@ -105,6 +106,7 @@ impl ResumableFile {
             data_path,
             state_path,
             verifier,
+            cursor_at_offset: true,
             length,
             digest,
         };
@@ -126,12 +128,27 @@ impl ResumableFile {
     ///
     /// Rejects an offset mismatch or data beyond the agreed length.
     pub fn append(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        self.append_with(offset, bytes, Write::write_all)
+    }
+
+    fn append_with(
+        &mut self,
+        offset: u64,
+        bytes: &[u8],
+        write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
         if offset != self.offset() || bytes.len() as u64 > self.length - offset {
             return Err(invalid("chunk outside contiguous transfer extent"));
         }
-        self.data.seek(SeekFrom::Start(offset))?;
-        self.data.write_all(bytes)?;
-        self.verifier.append(offset, bytes).map_err(invalid)
+        if !self.cursor_at_offset {
+            self.data.seek(SeekFrom::Start(offset))?;
+        }
+        // A failed write may have advanced the file cursor without advancing the verifier.
+        self.cursor_at_offset = false;
+        write(&mut self.data, bytes)?;
+        self.verifier.append(offset, bytes).map_err(invalid)?;
+        self.cursor_at_offset = true;
+        Ok(())
     }
 
     /// Synchronizes data, then atomically publishes its manifest and checkpoint.
@@ -176,6 +193,44 @@ impl ResumableFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovers_cursor_and_checkpoint_after_partial_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = TransferId([8; 16]);
+        let mut hash = TransferVerifier::new(id);
+        hash.append(0, b"abcdef").unwrap();
+        let open = || ResumableFile::open(dir.path(), id, 6, hash.checkpoint().digest());
+        let mut transfer = open().unwrap();
+        transfer.append(0, b"ab").unwrap();
+        let error = transfer
+            .append_with(2, b"XX", |data, bytes| {
+                data.write_all(&bytes[..1])?;
+                Err(io::Error::other("injected failure after a short write"))
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert_eq!(transfer.offset(), 2);
+        transfer.append(2, b"cd").unwrap();
+        transfer.checkpoint().unwrap();
+        assert!(
+            transfer
+                .append_with(4, b"XX", |data, bytes| {
+                    data.write_all(&bytes[..1])?;
+                    Err(io::Error::other("injected failure after a short write"))
+                })
+                .is_err()
+        );
+        assert_eq!(transfer.checkpoint().unwrap().offset(), 4);
+        drop(transfer);
+        let mut transfer = open().unwrap();
+        assert_eq!(transfer.offset(), 4);
+        transfer.append(4, b"e").unwrap();
+        transfer.append(5, b"f").unwrap();
+        let mut data = Vec::new();
+        transfer.finish().unwrap().read_to_end(&mut data).unwrap();
+        assert_eq!(data, b"abcdef");
+    }
 
     #[test]
     fn restores_only_verified_committed_bytes() {

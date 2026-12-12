@@ -67,11 +67,14 @@ val hostJni = tasks.register<Exec>("buildHostJni") {
 val bridgeClasses = providers.provider {
     tasks.named<KotlinJvmCompile>("compileDebugKotlin").get().destinationDirectory.get()
 }
-val hostSmokeClasspath = files(bridgeClasses, providers.provider {
+val hostSmokeKotlin = providers.provider {
+    tasks.named<KotlinJvmCompile>("compileDebugUnitTestKotlin").get().destinationDirectory.get()
+}
+val hostSmokeClasspath = files(bridgeClasses, hostSmokeKotlin, providers.provider {
     configurations.getByName("debugCompileClasspath")
 })
 val compileHostJniSmoke = tasks.register<JavaCompile>("compileHostJniSmoke") {
-    dependsOn("compileDebugKotlin")
+    dependsOn("compileDebugKotlin", "compileDebugUnitTestKotlin")
     source(fileTree("tests/host-jni") { include("*.java") })
     classpath = hostSmokeClasspath
     destinationDirectory.set(layout.buildDirectory.dir("classes/hostJniSmoke"))

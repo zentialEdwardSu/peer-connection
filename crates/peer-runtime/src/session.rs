@@ -7,7 +7,7 @@ use peer_core::{
     Action, Carrier, Command, Core, INITIAL_PIPE_CREDIT, LinkRoute, MAX_PIPES, Role, SessionError,
     SessionEvent,
 };
-use peer_proto::{Decoder, Frame, MAX_FRAME_LEN, MAX_PAYLOAD_LEN};
+use peer_proto::{Decoder, Frame, MAX_FRAME_LEN, MAX_PAYLOAD_LEN, MessageType};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::{Mutex, Notify, mpsc, oneshot, watch},
@@ -20,10 +20,11 @@ use crate::{Error, PeerId};
 const APPLICATION_QUEUE: usize = 64;
 const INBOUND_QUEUE: usize = 8;
 const OUTBOUND_QUEUE: usize = 4;
-const WRITE_BATCH_BYTES: usize = 2 * MAX_FRAME_LEN;
+const WRITE_BATCH_BYTES: usize = 128 * 1024;
+const WRITE_REQUEST_BYTES: usize = 4 * MAX_PAYLOAD_LEN;
 const ABANDONED: u16 = 1;
 const PIPE_WINDOW: usize = INITIAL_PIPE_CREDIT as usize;
-const CREDIT_BATCH: usize = PIPE_WINDOW / 4;
+const CREDIT_BATCH: usize = 32 * 1024;
 
 type Answer<T> = oneshot::Sender<Result<T, Error>>;
 type Requests = mpsc::Sender<Request>;
@@ -164,13 +165,7 @@ impl ConnectedPeer {
             .send(Request::Open(name.to_owned(), answer))
             .await
             .map_err(|_| Error::Disconnected)?;
-        let mut opening = OpeningPipe {
-            pending,
-            wake: Some(&self.actor_ready),
-        };
-        let result = (&mut opening.pending).await;
-        opening.wake = None;
-        result.map_err(|_| Error::Disconnected)?
+        await_actor(pending, &self.actor_ready).await
     }
 
     /// Waits for an incoming notification, call, or pipe request.
@@ -576,6 +571,7 @@ enum Writer {
 struct TcpWriter {
     guard: Arc<Guard>,
     requests: Requests,
+    actor_ready: Arc<Notify>,
 }
 
 impl PipeWriter {
@@ -617,9 +613,16 @@ impl PipeWriter {
 impl TcpWriter {
     async fn write_all(&mut self, bytes: &[u8]) -> Result<(), Error> {
         let id = self.guard.id;
-        for window in bytes.chunks(PIPE_WINDOW) {
-            let blocks = window.chunks(MAX_PAYLOAD_LEN).map(<[u8]>::to_vec).collect();
-            request(&self.requests, |answer| Request::Write(id, blocks, answer)).await?;
+        for chunk in bytes.chunks(WRITE_REQUEST_BYTES) {
+            let permit = self
+                .requests
+                .reserve()
+                .await
+                .map_err(|_| Error::Disconnected)?;
+            let blocks = chunk.chunks(MAX_PAYLOAD_LEN).map(<[u8]>::to_vec).collect();
+            let (answer, pending) = oneshot::channel();
+            permit.send(Request::Write(id, blocks, answer));
+            await_actor(pending, &self.actor_ready).await?;
         }
         Ok(())
     }
@@ -650,7 +653,10 @@ struct ReceiveBuffer {
 
 impl ReceiveBuffer {
     fn credit_ready(&self) -> bool {
-        self.consumed >= CREDIT_BATCH || (self.consumed != 0 && self.bytes.is_empty())
+        self.consumed != 0
+            && (self.consumed >= CREDIT_BATCH
+                || self.bytes.is_empty()
+                || matches!(self.end, ReceiveEnd::Fin))
     }
 }
 
@@ -678,12 +684,25 @@ async fn submit(requests: &Requests, command: Command) -> Result<(), Error> {
     request(requests, |answer| Request::Submit(command, answer)).await
 }
 
-struct OpeningPipe<'a> {
-    pending: oneshot::Receiver<Result<Pipe, Error>>,
+async fn await_actor<T>(
+    pending: oneshot::Receiver<Result<T, Error>>,
+    ready: &Notify,
+) -> Result<T, Error> {
+    let mut request = PendingRequest {
+        pending,
+        wake: Some(ready),
+    };
+    let result = (&mut request.pending).await;
+    request.wake = None;
+    result.map_err(|_| Error::Disconnected)?
+}
+
+struct PendingRequest<'a, T> {
+    pending: oneshot::Receiver<Result<T, Error>>,
     wake: Option<&'a Notify>,
 }
 
-impl Drop for OpeningPipe<'_> {
+impl<T> Drop for PendingRequest<'_, T> {
     fn drop(&mut self) {
         if let Some(wake) = self.wake {
             // Make the cancellation visible to the actor before waking it.
@@ -721,7 +740,30 @@ impl Drop for Guard {
 
 struct PendingWrite {
     blocks: VecDeque<Vec<u8>>,
+    offset: usize,
     answer: Answer<()>,
+}
+
+impl PendingWrite {
+    fn take_data(&mut self, capacity: usize) -> Option<Vec<u8>> {
+        let block = self.blocks.front()?;
+        let count = capacity.min(block.len() - self.offset);
+        if count == 0 {
+            return None;
+        }
+        if self.offset == 0 && count == block.len() {
+            return self.blocks.pop_front();
+        }
+        let end = self.offset + count;
+        let bytes = block[self.offset..end].to_vec();
+        if end == block.len() {
+            self.blocks.pop_front();
+            self.offset = 0;
+        } else {
+            self.offset = end;
+        }
+        Some(bytes)
+    }
 }
 
 struct PipeState {
@@ -1000,20 +1042,34 @@ async fn write_frames(
     mut stream: impl AsyncWrite + Unpin,
     mut outgoing: mpsc::Receiver<Frame>,
 ) -> Result<(), Error> {
-    let mut bytes = Vec::with_capacity(WRITE_BATCH_BYTES + MAX_FRAME_LEN);
-    while let Some(frame) = outgoing.recv().await {
-        bytes.clear();
+    let mut bytes = Vec::with_capacity(WRITE_BATCH_BYTES);
+    let mut next = None;
+    loop {
+        let frame = if let Some(frame) = next.take() {
+            frame
+        } else if let Some(frame) = outgoing.recv().await {
+            frame
+        } else {
+            return Ok(());
+        };
+        let mut bulk = frame.message_type() == MessageType::PipeData;
         frame.encode_into(&mut bytes);
-        while bytes.len() < WRITE_BATCH_BYTES {
+        while bulk && bytes.len() < WRITE_BATCH_BYTES {
             let Ok(frame) = outgoing.try_recv() else {
                 break;
             };
+            let frame_len = MAX_FRAME_LEN - MAX_PAYLOAD_LEN + frame.payload().len();
+            if bytes.len() + frame_len > WRITE_BATCH_BYTES {
+                next = Some(frame);
+                break;
+            }
+            bulk = frame.message_type() == MessageType::PipeData;
             frame.encode_into(&mut bytes);
         }
         stream.write_all(&bytes).await?;
         stream.flush().await?;
+        bytes.clear();
     }
-    Ok(())
 }
 
 impl Actor {
@@ -1139,13 +1195,18 @@ impl Actor {
             }
             Request::Write(id, blocks, answer) => match self.pipes.get_mut(&id) {
                 Some(pipe)
-                    if !pipe.write_ended
+                    if !answer.is_closed()
+                        && !pipe.write_ended
                         && pipe
                             .write
                             .as_ref()
                             .is_none_or(|write| write.answer.is_closed()) =>
                 {
-                    pipe.write = Some(PendingWrite { blocks, answer });
+                    pipe.write = Some(PendingWrite {
+                        blocks,
+                        offset: 0,
+                        answer,
+                    });
                 }
                 _ => {
                     let _ = answer.send(Err(Error::Disconnected));
@@ -1163,16 +1224,7 @@ impl Actor {
                 continue;
             }
             let mut result = Ok(());
-            while let Some(mut bytes) = write.blocks.pop_front() {
-                let capacity = self.core.pipe_write_capacity(id);
-                if capacity == 0 {
-                    write.blocks.push_front(bytes);
-                    break;
-                }
-                if capacity < bytes.len() {
-                    write.blocks.push_front(bytes.split_off(capacity));
-                    bytes.shrink_to_fit();
-                }
+            while let Some(bytes) = write.take_data(self.core.pipe_write_capacity(id)) {
                 if let Err(error) = self.core.submit(Command::Data { id, bytes }) {
                     result = Err(error.into());
                     break;
@@ -1229,7 +1281,11 @@ impl Actor {
                 revoked: self.revoked.clone(),
                 shutdown: self.stop.subscribe(),
             })),
-            writer: PipeWriter(Writer::Tcp(TcpWriter { guard, requests })),
+            writer: PipeWriter(Writer::Tcp(TcpWriter {
+                guard,
+                requests,
+                actor_ready: self.ready.clone(),
+            })),
         })
     }
 
@@ -1249,7 +1305,7 @@ impl Actor {
             if read_ended && let Some(discarded) = &mut state.discarded {
                 state.consumed += std::mem::take(discarded);
             }
-            if state.credit_ready() || (read_ended && state.consumed > 0) {
+            if state.credit_ready() {
                 let command = Command::Consume {
                     id,
                     bytes: u32::try_from(state.consumed).expect("bounded consumed bytes"),
@@ -1406,6 +1462,8 @@ impl Actor {
                     let mut state = pipe.buffer.inner.lock().expect("pipe buffer lock");
                     state.end = ReceiveEnd::Reset(code, message);
                     state.bytes = VecDeque::new();
+                    state.consumed = 0;
+                    state.discarded = None;
                     pipe.buffer.ready.notify_one();
                 } else if let Some(answer) = self.opens.remove(&id) {
                     let _ = answer.send(Err(Error::Rejected { code, message }));
@@ -1437,7 +1495,11 @@ fn check_payload(len: usize) -> Result<(), Error> {
 }
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+        time::Duration,
+    };
 
     use peer_proto::MessageType;
     use tokio::{
@@ -1481,6 +1543,190 @@ mod tests {
             .decode(&mut encoded.as_slice())
             .unwrap()
             .unwrap()
+    }
+
+    async fn accept_tcp_pipe(remote: &mut DuplexStream, local: &ConnectedPeer) -> Pipe {
+        let open = Frame::new(MessageType::PipeOpen, 1, b"test".to_vec()).unwrap();
+        remote.write_all(&open.encode()).await.unwrap();
+        let Some(Event::Pipe(offer)) = local.next_event().await else {
+            panic!("expected TCP offer");
+        };
+        let pipe = offer.accept().await.unwrap();
+        assert_eq!(
+            read_frame(remote).await.message_type(),
+            MessageType::PipeAccept
+        );
+        pipe
+    }
+
+    #[tokio::test]
+    async fn tcp_credit_returns_at_32_kib_or_on_drain() {
+        timeout(TEST_TIMEOUT, async {
+            let (stream, mut remote) = duplex(4096);
+            let (_, revoked) = watch::channel(false);
+            let local = spawn([1; 32], Role::Server, stream, revoked);
+            let mut pipe = accept_tcp_pipe(&mut remote, &local).await;
+            let data = Frame::new(MessageType::PipeData, 1, vec![7; 32 * 1024 + 3]).unwrap();
+            remote.write_all(&data.encode()).await.unwrap();
+
+            let mut output = vec![0; 32 * 1024 - 1];
+            assert_eq!(pipe.read_into(&mut output).await.unwrap(), output.len());
+            let ping = Frame::new(MessageType::Ping, 2, Vec::new()).unwrap();
+            remote.write_all(&ping.encode()).await.unwrap();
+            assert_eq!(
+                read_frame(&mut remote).await.message_type(),
+                MessageType::Pong
+            );
+
+            assert_eq!(pipe.read_into(&mut output[..1]).await.unwrap(), 1);
+            assert_eq!(read_frame(&mut remote).await.pipe_credit(), Some(32 * 1024));
+            assert_eq!(pipe.read_into(&mut output).await.unwrap(), 3);
+            assert_eq!(read_frame(&mut remote).await.pipe_credit(), Some(3));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn drained_tcp_credit_retries_after_the_control_queue_fills() {
+        timeout(TEST_TIMEOUT, async {
+            let (stream, mut remote) = duplex(4096);
+            let (_, revoked) = watch::channel(false);
+            let local = spawn([1; 32], Role::Server, stream, revoked);
+            let mut pipe = accept_tcp_pipe(&mut remote, &local).await;
+
+            let mut queued = 0;
+            loop {
+                match local.notify(vec![0; 8192]).await {
+                    Ok(()) => queued += 1,
+                    Err(Error::Session(SessionError::QuotaExceeded)) => break,
+                    Err(error) => panic!("unexpected notification error: {error}"),
+                }
+            }
+            assert!(queued >= peer_core::MAX_QUEUED_CONTROLS);
+            let data = Frame::new(MessageType::PipeData, 1, vec![7]).unwrap();
+            remote.write_all(&data.encode()).await.unwrap();
+            assert_eq!(pipe.read_chunk().await.unwrap().unwrap(), [7]);
+            for _ in 0..queued {
+                assert_eq!(
+                    read_frame(&mut remote).await.message_type(),
+                    MessageType::Notify
+                );
+            }
+            assert_eq!(read_frame(&mut remote).await.pipe_credit(), Some(1));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn partial_tcp_credit_preserves_bytes_through_tiny_grants_and_fin() {
+        timeout(TEST_TIMEOUT, async {
+            let (stream, mut remote) = duplex(4096);
+            let (_, revoked) = watch::channel(false);
+            let local = spawn([1; 32], Role::Server, stream, revoked);
+            let mut pipe = accept_tcp_pipe(&mut remote, &local).await;
+            let payload = (0..251_u8)
+                .cycle()
+                .take(512 * 1024 + 19)
+                .collect::<Vec<_>>();
+            let ((), ()) = tokio::join!(
+                async {
+                    pipe.write_all(&payload).await.unwrap();
+                    pipe.finish().await.unwrap();
+                },
+                async {
+                    let mut offset = 0;
+                    while offset < 512 * 1024 {
+                        let frame = read_frame(&mut remote).await;
+                        assert_eq!(frame.message_type(), MessageType::PipeData);
+                        let end = offset + frame.payload().len();
+                        assert_eq!(frame.payload(), &payload[offset..end]);
+                        offset = end;
+                    }
+                    assert_eq!(offset, 512 * 1024);
+                    for count in [1_u32, 2, 1, 3, 12] {
+                        let credit =
+                            Frame::new(MessageType::PipeCredit, 1, count.to_be_bytes().to_vec())
+                                .unwrap();
+                        remote.write_all(&credit.encode()).await.unwrap();
+                        let frame = read_frame(&mut remote).await;
+                        assert_eq!(frame.message_type(), MessageType::PipeData);
+                        let end = offset + count as usize;
+                        assert_eq!(frame.payload(), &payload[offset..end]);
+                        offset = end;
+                    }
+                    assert_eq!(offset, payload.len());
+                    assert_eq!(
+                        read_frame(&mut remote).await.message_type(),
+                        MessageType::PipeFin
+                    );
+                },
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[derive(Default)]
+    struct FlushRecorder {
+        pending: Vec<u8>,
+        flushed: Vec<Vec<u8>>,
+    }
+
+    impl AsyncWrite for FlushRecorder {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.pending.extend_from_slice(bytes);
+            Poll::Ready(Ok(bytes.len()))
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            let bytes = std::mem::take(&mut self.pending);
+            self.flushed.push(bytes);
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn tcp_writer_flushes_at_batch_limit_and_after_each_non_data_frame() {
+        let data = Frame::new(MessageType::PipeData, 1, vec![5; MAX_PAYLOAD_LEN]).unwrap();
+        let small = Frame::new(MessageType::PipeData, 1, vec![6]).unwrap();
+        let credit = Frame::new(MessageType::PipeCredit, 1, 1_u32.to_be_bytes().to_vec()).unwrap();
+        let fin = Frame::new(MessageType::PipeFin, 1, Vec::new()).unwrap();
+        let ping = Frame::new(MessageType::Ping, 2, Vec::new()).unwrap();
+        let other_data = Frame::new(MessageType::PipeData, 3, vec![7]).unwrap();
+        let groups = [
+            vec![&small, &data],
+            vec![&data, &data],
+            vec![&small, &credit],
+            vec![&small, &fin],
+            vec![&ping],
+            vec![&other_data],
+        ];
+        let (outgoing, queued) = mpsc::channel(16);
+        for frame in groups.iter().flatten() {
+            outgoing.try_send((*frame).clone()).unwrap();
+        }
+        drop(outgoing);
+        let mut stream = FlushRecorder::default();
+        write_frames(&mut stream, queued).await.unwrap();
+        let expected = groups.map(|frames| {
+            frames
+                .into_iter()
+                .flat_map(Frame::encode)
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(stream.flushed, expected);
+        assert_eq!(stream.flushed[1].len(), 128 * 1024);
+        assert_eq!(stream.pending, []);
     }
 
     #[tokio::test]
