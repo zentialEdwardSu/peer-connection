@@ -249,6 +249,10 @@ impl KindleBleDriver {
 }
 
 impl BleDriver for KindleBleDriver {
+    fn supports_confirmed_stop(&self) -> bool {
+        true
+    }
+
     fn roles(&self) -> Vec<BleRole> {
         vec![BleRole::Central]
     }

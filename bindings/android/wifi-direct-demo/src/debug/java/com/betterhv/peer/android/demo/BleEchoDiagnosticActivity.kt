@@ -13,7 +13,9 @@ import android.widget.Switch
 import android.widget.TextView
 import com.betterhv.peer.android.AndroidBleBootstrapDiagnostic
 import com.betterhv.peer.android.AndroidBleEchoDiagnostic
+import com.betterhv.peer.android.AndroidBleLanHandoff
 import com.betterhv.peer.android.AndroidBleRole
+import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -42,6 +44,7 @@ class BleEchoDiagnosticActivity : Activity() {
   private var pendingRole: AndroidBleRole? = null
   private var rounds = 30
   private var bootstrap: BootstrapOptions? = null
+  private var handoff: AndroidBleLanHandoff.Options? = null
   private var destroyed = false
 
   override fun onCreate(savedInstanceState: Bundle?) {
@@ -51,13 +54,12 @@ class BleEchoDiagnosticActivity : Activity() {
     var force23 = false
     try {
       val protocol = extra("protocol", "echo")
-      require(protocol == "echo" || protocol == "bootstrap") { "protocol must be echo or bootstrap" }
-      if (protocol == "bootstrap") {
-        val role = when (extra("role", "central")) {
-          "central" -> AndroidBleRole.CENTRAL
-          "peripheral" -> AndroidBleRole.PERIPHERAL
-          else -> throw IllegalArgumentException("role must be central or peripheral")
-        }
+      require(protocol in setOf("echo", "bootstrap", "ble-handoff")) { "Invalid protocol" }
+      if (protocol == "ble-handoff") {
+        handoff = handoffOptions()
+        autoStart = extra("auto_start", false)
+      } else if (protocol == "bootstrap") {
+        val role = readRole()
         val mode = when (extra("bootstrap_mode", "")) {
           "pair" -> AndroidBleBootstrapDiagnostic.Mode.PAIR
           "resume" -> AndroidBleBootstrapDiagnostic.Mode.RESUME
@@ -92,7 +94,8 @@ class BleEchoDiagnosticActivity : Activity() {
       isChecked = bootstrap?.cap247 == true || (savedInstanceState?.getBoolean("force_mtu_23") ?: force23)
     }
     start = Button(this).apply {
-      text = bootstrap?.let { "Run $rounds BLE bootstrap ${it.mode.name.lowercase()} rounds as ${it.role.name.lowercase()}" }
+      text = handoff?.let { "Run LAN ${it.mode.name.lowercase()} as ${it.role.name.lowercase()}" }
+        ?: bootstrap?.let { "Run $rounds BLE bootstrap ${it.mode.name.lowercase()} rounds as ${it.role.name.lowercase()}" }
         ?: "Run $rounds BLE echo rounds"
       setOnClickListener { requestOrRun() }
     }
@@ -103,8 +106,8 @@ class BleEchoDiagnosticActivity : Activity() {
     }
     log = TextView(this).apply { setTextIsSelectable(true) }
     scroller = ScrollView(this).apply { addView(log) }
-    if (bootstrap == null) layout.addView(peripheral)
-    layout.addView(forced)
+    if (bootstrap == null && handoff == null) layout.addView(peripheral)
+    if (handoff == null) layout.addView(forced)
     layout.addView(start)
     layout.addView(cancel)
     layout.addView(scroller, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -112,10 +115,40 @@ class BleEchoDiagnosticActivity : Activity() {
     window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     setControls(busy = inputError != null, canCancel = false)
     if (inputError != null) {
-      line("FAIL $inputError")
+      line("result=fail reason=invalid_options detail=$inputError")
     } else if (savedInstanceState == null && autoStart) {
       requestOrRun()
     }
+  }
+
+  private fun readRole(): AndroidBleRole = when (extra("role", "central")) {
+    "central" -> AndroidBleRole.CENTRAL
+    "peripheral" -> AndroidBleRole.PERIPHERAL
+    else -> throw IllegalArgumentException("role must be central or peripheral")
+  }
+
+  private fun handoffOptions(): AndroidBleLanHandoff.Options {
+    val keys = setOf("protocol", "handoff_mode", "role", "peer_id", "interface", "host", "port", "prewarm",
+      "udp_unavailable", "mtu", "mib", "timeout_ms", "auto_start")
+    require(intent.extras?.keySet()?.all { it in keys } == true) { "Unexpected LAN handoff extra" }
+    val mode = when (extra("handoff_mode", "")) {
+      "provision" -> AndroidBleLanHandoff.Mode.PROVISION
+      "resume" -> AndroidBleLanHandoff.Mode.RESUME
+      "lan_pair" -> AndroidBleLanHandoff.Mode.LAN_PAIR
+      "revoke" -> AndroidBleLanHandoff.Mode.REVOKE
+      else -> throw IllegalArgumentException("handoff_mode must be provision, resume, lan_pair or revoke")
+    }
+    val mtu = when (extra("mtu", 0)) {
+      0 -> AndroidBleBootstrapDiagnostic.Mtu.NEGOTIATED
+      23 -> AndroidBleBootstrapDiagnostic.Mtu.FORCE_23
+      247 -> AndroidBleBootstrapDiagnostic.Mtu.CAP_247
+      else -> throw IllegalArgumentException("mtu must be 0, 23 or 247")
+    }
+    return AndroidBleLanHandoff.Options(mode, readRole(),
+      if (intent.hasExtra("peer_id")) extra("peer_id", "") else null, extra("interface", ""),
+      host = if (intent.hasExtra("host")) extra("host", "") else null,
+      port = extra("port", 0), prewarm = extra("prewarm", false), udpUnavailable = extra("udp_unavailable", false),
+      mtu = mtu, mib = extra("mib", 8), timeoutMs = extra("timeout_ms", 90_000))
   }
 
   @Suppress("DEPRECATION")
@@ -133,8 +166,10 @@ class BleEchoDiagnosticActivity : Activity() {
 
   private fun requestOrRun() {
     if (destroyed || job?.isCompleted == false || pendingRole != null) return
-    val role = bootstrap?.role ?: if (peripheral.isChecked) AndroidBleRole.PERIPHERAL else AndroidBleRole.CENTRAL
-    val permissions = runtimePermissions(role).filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+    val role = handoff?.role ?: bootstrap?.role
+      ?: if (peripheral.isChecked) AndroidBleRole.PERIPHERAL else AndroidBleRole.CENTRAL
+    val permissions = if (handoff?.mode?.usesBle == false) emptyList()
+      else runtimePermissions(role).filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
     if (permissions.isNotEmpty()) {
       pendingRole = role
       setControls(busy = true, canCancel = false)
@@ -167,7 +202,7 @@ class BleEchoDiagnosticActivity : Activity() {
       runRounds(role)
     } else {
       val denied = permissions.filterIndexed { index, _ -> results.getOrNull(index) != PackageManager.PERMISSION_GRANTED }
-      line("FAIL permissions denied for ${role.name.lowercase()} ${denied.joinToString()}")
+      line("result=fail reason=permission_denied role=${role.name.lowercase()} permissions=${denied.joinToString(",")}")
       setControls(busy = false, canCancel = false)
     }
   }
@@ -177,6 +212,10 @@ class BleEchoDiagnosticActivity : Activity() {
     log.text = ""
     setControls(busy = true, canCancel = true)
     job = scope.launch {
+      handoff?.let {
+        runHandoff(it)
+        return@launch
+      }
       val options = bootstrap
       if (options != null) {
         runBootstrap(options, forceMtu23)
@@ -208,6 +247,27 @@ class BleEchoDiagnosticActivity : Activity() {
       } finally {
         finishRun()
       }
+    }
+  }
+
+  private suspend fun runHandoff(options: AndroidBleLanHandoff.Options) {
+    val mode = options.mode.name.lowercase()
+    var terminal = false
+    try {
+      val directory = File(noBackupFilesDir, "peer-v5-wifi-direct-demo")
+      AndroidBleLanHandoff.run(this, directory, options) { result ->
+        terminal = terminal || result.startsWith("result=") || result == "provision=complete" ||
+          result.startsWith("provision=incomplete") || result.startsWith("lan_pair=complete ") ||
+          result.startsWith("revoke=complete ")
+        line(result)
+      }
+    } catch (cancelled: CancellationException) {
+      line("result=cancelled mode=$mode")
+      throw cancelled
+    } catch (_: Exception) {
+      if (!terminal) line("result=fail mode=$mode reason=lan_or_local_state")
+    } finally {
+      finishRun()
     }
   }
 

@@ -6,6 +6,8 @@ mod ble_bootstrap;
 mod ble_echo;
 #[cfg(target_os = "linux")]
 mod ble_kindle;
+#[cfg(any(windows, target_os = "linux"))]
+mod ble_handoff;
 mod hotspot;
 mod local;
 mod p2p;
@@ -26,7 +28,7 @@ use peer_connectiond::{
     DISCOVERY_PORT, DiscoverRequest, Invitation, PairRequest, PeerId, valid_code,
 };
 use peer_ipc::{Command, Request, Response, Server, ensure_private_dir};
-use peer_runtime::{Carrier, Error, Host, InvitationIssuer, PeerRuntime, TransportPolicy};
+use peer_runtime::{Error, Host, InvitationIssuer, PeerRuntime, TransportPolicy};
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::{sync::watch, task::JoinSet, time::timeout};
 
@@ -348,11 +350,7 @@ async fn connect_on_route(
     desired: TransportPolicy,
     cancel: &watch::Sender<bool>,
 ) -> Result<state::Session, Failure> {
-    let eligible = |s: &state::Session| match desired {
-        TransportPolicy::QuicOnly => s.peer.control_route().carrier == Carrier::Quic,
-        TransportPolicy::TcpOnly => s.peer.control_route().carrier == Carrier::Tcp,
-        TransportPolicy::Auto => true,
-    };
+    let eligible = |s: &state::Session| s.runtime.can_reuse(&s.peer, id.0, desired);
     let (runtime, endpoint) = if gateway {
         local::gateway_host(app).await?
     } else {
@@ -749,6 +747,10 @@ async fn run(options: Options) -> Result<(), &'static str> {
 }
 
 fn main() -> std::process::ExitCode {
+    #[cfg(any(windows, target_os = "linux"))]
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("ble-handoff")) {
+        return ble_handoff::command(env::args_os().skip(2));
+    }
     #[cfg(target_os = "linux")]
     if env::args_os()
         .nth(1)

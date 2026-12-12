@@ -19,6 +19,7 @@ internal class AndroidBleController(
   private val context: Context,
   private val scope: CoroutineScope,
   private val unsubscribeOnDisconnect: Boolean = false,
+  private val awaitRadioStop: Boolean = false,
 ) : AutoCloseable {
   private class Link(val id: Long) {
     var client: BleProtocolClient? = null
@@ -33,6 +34,7 @@ internal class AndroidBleController(
   ) {
     var job: Job? = null
     var server: BleSenderPeripheral? = null
+    var scanStopFailure: Throwable? = null
     var connecting = false
     val links = mutableMapOf<Long, Link>()
   }
@@ -95,6 +97,7 @@ internal class AndroidBleController(
           }
         }
       },
+      onStopFailure = { session.scanStopFailure = it },
     )
   }
 
@@ -225,6 +228,7 @@ internal class AndroidBleController(
       finishLink(session, link)
       link.job?.cancel()
       link.client?.close()
+      if (awaitRadioStop) runBlocking { link.job?.join() }
     }
   }
 
@@ -247,12 +251,13 @@ internal class AndroidBleController(
     val session = synchronized(lock) {
       active?.takeIf { it.generation == generation }?.also { active = null }
     }
-    session?.let(::release)
+    if (awaitRadioStop && session == null) throw BleLinkException("BLE generation stopped without confirmation")
+    session?.let { release(it, awaitRadioStop) }
   }
 
   override fun close() {
     val session = synchronized(lock) { active.also { active = null } }
-    session?.let(::release)
+    session?.let { release(it) }
   }
 
   private fun requireSession(generation: Long): Session =
@@ -272,14 +277,23 @@ internal class AndroidBleController(
     scope.launch(Dispatchers.IO + NonCancellable) { release(session) }
   }
 
-  private fun release(session: Session) {
+  private fun release(session: Session, awaitStop: Boolean = false) {
     session.job?.cancel()
     val links = synchronized(lock) { session.links.values.toList().also { session.links.clear() } }
     for (link in links) {
       link.job?.cancel()
       link.client?.close()
     }
-    session.server?.close()
+    if (awaitStop) {
+      runBlocking {
+        session.server?.stop()
+        session.job?.join()
+        for (link in links) link.job?.join()
+      }
+      session.scanStopFailure?.let { throw BleLinkException("BLE scanner stop failed") }
+    } else {
+      session.server?.close()
+    }
   }
 
   // All callbacks are serialized by the controller lock and invalidated by session identity.

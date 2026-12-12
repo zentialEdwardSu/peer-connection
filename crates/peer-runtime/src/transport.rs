@@ -28,6 +28,9 @@ use crate::{Candidate, ConnectedPeer, Error, PeerId, discovery, lock, random, se
 
 #[cfg(feature = "quic")]
 pub(crate) mod multipath;
+mod provisioning;
+
+pub use provisioning::BleProvisioner;
 
 const NORMAL: &[u8; 5] = b"PCV5\x00";
 const PAIR: &[u8; 5] = b"PCV5\x01";
@@ -342,6 +345,18 @@ impl PeerRuntime {
         self.1.same_route(&peer.route)
     }
 
+    /// Checks whether an existing authenticated session satisfies an explicit route and carrier.
+    #[must_use]
+    pub fn can_reuse(&self, session: &ConnectedPeer, peer: PeerId, policy: TransportPolicy) -> bool {
+        session.peer_id() == peer && self.is_pinned(peer) && self.matches_route(session)
+            && session.is_live()
+            && match policy {
+                TransportPolicy::Auto => true,
+                TransportPolicy::QuicOnly => session.control_route().carrier == Carrier::Quic,
+                TransportPolicy::TcpOnly => session.control_route().carrier == Carrier::Tcp,
+            }
+    }
+
     /// Returns the device's stable public identity.
     #[must_use]
     pub fn peer_id(&self) -> PeerId {
@@ -352,6 +367,31 @@ impl PeerRuntime {
     #[must_use]
     pub fn is_pinned(&self, peer: PeerId) -> bool {
         self.0.pins.contains(peer)
+    }
+
+    pub(crate) fn bootstrap_identity(&self) -> (&Identity, &PinStore) {
+        (&self.0.identity, &self.0.pins)
+    }
+
+    pub(crate) fn trust_epoch(&self) -> u64 {
+        *self.0.epoch.borrow()
+    }
+
+    pub(crate) fn lan_source(&self) -> Option<std::net::IpAddr> {
+        self.1.lan_source()
+    }
+
+    pub(crate) fn check_route(&self) -> io::Result<()> {
+        self.1.check()
+    }
+
+    pub(crate) async fn with_bootstrap_admission<T>(
+        &self,
+        operation: impl FnOnce() -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let _admission = self.0.admissions.lock().await;
+        self.1.check()?;
+        operation()
     }
 
     /// Creates a client using this device's identity and pins.
@@ -641,6 +681,10 @@ pub struct Host {
 }
 
 impl Host {
+    pub(crate) fn matches_runtime(&self, runtime: &PeerRuntime) -> bool {
+        self.route.same_route(&runtime.1.identity()) && !*self.shutdown.borrow()
+    }
+
     /// The bound TCP address.
     #[must_use]
     pub fn local_addr(&self) -> SocketAddr {

@@ -16,6 +16,8 @@ use peer_security::{
 
 mod ble;
 pub mod diagnostic;
+pub mod handoff;
+pub mod production;
 
 const RESUME_REQUEST_SEQUENCE: u16 = 2;
 

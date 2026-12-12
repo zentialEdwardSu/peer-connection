@@ -6,7 +6,9 @@ struct MockRadio {
     writes: Mutex<Vec<(BleLinkId, Vec<u8>)>>,
     stops: Mutex<usize>,
     starts: Mutex<usize>,
+    confirmed_stop: bool,
     reject_start: AtomicBool,
+    reject_stop: AtomicBool,
 }
 
 impl MockRadio {
@@ -16,6 +18,10 @@ impl MockRadio {
 }
 
 impl RadioApi for MockRadio {
+    fn supports_confirmed_stop(&self) -> bool {
+        self.confirmed_stop
+    }
+
     fn start(&self, hint: &[u8]) -> Result<BleStartState, Error> {
         *self.starts.lock().unwrap() += 1;
         if self.reject_start.load(Ordering::Acquire) {
@@ -28,9 +34,13 @@ impl RadioApi for MockRadio {
         })
     }
 
-    fn stop(&self) {
+    fn stop(&self) -> Result<(), Error> {
         self.inbox.lock().unwrap().clear();
         *self.stops.lock().unwrap() += 1;
+        if self.reject_stop.load(Ordering::Acquire) {
+            return Err(io::Error::other("mock provider stop not confirmed").into());
+        }
+        Ok(())
     }
 
     fn notify(&self, link: BleLinkId, bytes: &[u8]) -> Result<(), Error> {
@@ -65,10 +75,11 @@ fn next(ble: &WindowsBle) -> BleEvent {
 }
 
 #[test]
-fn scoped_ready_data_mtu_and_stop() {
+fn legacy_bridge_supports_diagnostic_advertising_and_stop() {
     let radio = Arc::new(MockRadio::default());
     let ble = WindowsBle::new(radio.clone(), true, Arc::new(()));
     assert_eq!(ble.roles(), vec![BleRole::Peripheral]);
+    assert!(!ble.supports_confirmed_stop());
     ble.start_advertising(GEN, Some(&[1])).unwrap();
     assert!(matches!(
         next(&ble),
@@ -157,6 +168,36 @@ fn aborted_start_is_never_reported_as_ready() {
     assert!(ble.start_advertising(GEN, None).is_err());
     assert_eq!(next(&ble), failed(GEN, None, BleFailure::Platform));
     assert_eq!(*radio.stops.lock().unwrap(), 1);
+}
+
+#[test]
+fn failed_stop_does_not_publish_a_stopped_event() {
+    let radio = Arc::new(MockRadio {
+        confirmed_stop: true,
+        ..MockRadio::default()
+    });
+    radio.reject_stop.store(true, Ordering::Release);
+    let ble = WindowsBle::new(radio, true, Arc::new(()));
+    assert!(ble.supports_confirmed_stop());
+    ble.start_advertising(GEN, None).unwrap();
+    assert!(matches!(next(&ble), BleEvent::Started { .. }));
+    assert!(ble.stop(GEN).is_err());
+    assert_eq!(ble.next_event(Duration::ZERO).unwrap(), None);
+}
+
+#[test]
+fn confirmed_stop_publishes_stopped_after_the_native_call() {
+    let radio = Arc::new(MockRadio {
+        confirmed_stop: true,
+        ..MockRadio::default()
+    });
+    let ble = WindowsBle::new(radio.clone(), true, Arc::new(()));
+    assert!(ble.supports_confirmed_stop());
+    ble.start_advertising(GEN, None).unwrap();
+    assert!(matches!(next(&ble), BleEvent::Started { .. }));
+    ble.stop(GEN).unwrap();
+    assert_eq!(*radio.stops.lock().unwrap(), 1);
+    assert_eq!(next(&ble), BleEvent::Stopped { generation: GEN });
 }
 
 #[test]

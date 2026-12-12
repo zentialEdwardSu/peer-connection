@@ -25,8 +25,9 @@ pub(crate) struct BlePoll {
 }
 
 pub(crate) trait RadioApi: Send + Sync + 'static {
+    fn supports_confirmed_stop(&self) -> bool;
     fn start(&self, hint: &[u8]) -> Result<BleStartState, Error>;
-    fn stop(&self);
+    fn stop(&self) -> Result<(), Error>;
     fn notify(&self, link: BleLinkId, bytes: &[u8]) -> Result<(), Error>;
     fn disconnect(&self, link: BleLinkId) -> Result<(), Error>;
     fn poll(
@@ -89,7 +90,7 @@ fn event_bytes(event: &BleEvent) -> usize {
 struct Reader {
     generation: BleGeneration,
     stop: Arc<AtomicBool>,
-    thread: JoinHandle<()>,
+    thread: JoinHandle<io::Result<()>>,
 }
 
 impl WindowsBle {
@@ -127,6 +128,10 @@ impl WindowsBle {
 }
 
 impl BleDriver for WindowsBle {
+    fn supports_confirmed_stop(&self) -> bool {
+        self.api.supports_confirmed_stop()
+    }
+
     fn roles(&self) -> Vec<BleRole> {
         if self.supported {
             vec![BleRole::Peripheral]
@@ -169,7 +174,7 @@ impl BleDriver for WindowsBle {
         let state = match self.api.start(hint) {
             Ok(state) => state,
             Err(error) => {
-                self.api.stop();
+                let _ = self.api.stop();
                 inbox.push(BleEvent::Failed {
                     generation,
                     link: None,
@@ -191,7 +196,7 @@ impl BleDriver for WindowsBle {
         let thread = match thread {
             Ok(thread) => thread,
             Err(error) => {
-                self.api.stop();
+                let _ = self.api.stop();
                 inbox.push(BleEvent::Failed {
                     generation,
                     link: None,
@@ -239,20 +244,34 @@ impl BleDriver for WindowsBle {
         reader.stop.store(true, Ordering::Release);
         {
             let mut inbox = self.events.inbox.lock().unwrap();
+            inbox.closing = true;
             if inbox.active == Some(generation) {
                 inbox.active = None;
                 inbox.link = None;
                 inbox.queued.clear();
                 inbox.bytes = 0;
-                inbox.push(BleEvent::Stopped { generation });
                 self.events.changed.notify_all();
             }
         }
-        self.api.stop();
-        reader
+        let stopped = self.api.stop().map_err(io::Error::from);
+        let joined = reader
             .thread
             .join()
             .map_err(|_| io::Error::other("Windows BLE reader panicked"))
+            .and_then(|result| result);
+        let result = stopped.and(joined);
+        let mut inbox = self.events.inbox.lock().unwrap();
+        inbox.closing = false;
+        if result.is_ok()
+            && !inbox
+                .queued
+                .iter()
+                .any(|event| matches!(event, BleEvent::Stopped { .. }))
+        {
+            inbox.push(BleEvent::Stopped { generation });
+        }
+        self.events.changed.notify_all();
+        result
     }
 
     fn next_event(&self, timeout: Duration) -> io::Result<Option<BleEvent>> {
@@ -289,7 +308,12 @@ impl Drop for WindowsBle {
     }
 }
 
-fn pump(api: &dyn RadioApi, events: &Events, stop: &AtomicBool, generation: BleGeneration) {
+fn pump(
+    api: &dyn RadioApi,
+    events: &Events,
+    stop: &AtomicBool,
+    generation: BleGeneration,
+) -> io::Result<()> {
     let mut payload = [0; MAX_VALUE];
     while !stop.load(Ordering::Acquire) {
         let mut event = match api.poll(&mut payload, 100) {
@@ -300,7 +324,7 @@ fn pump(api: &dyn RadioApi, events: &Events, stop: &AtomicBool, generation: BleG
         let link = link_of(&event);
         let mut inbox = events.inbox.lock().unwrap();
         if inbox.active != Some(generation) {
-            return;
+            return Ok(());
         }
         match event {
             BleEvent::LinkReady { link, .. } if inbox.link.is_none() => inbox.link = Some(link),
@@ -334,16 +358,19 @@ fn pump(api: &dyn RadioApi, events: &Events, stop: &AtomicBool, generation: BleG
         let closed = inbox.link.take().or(link);
         events.changed.notify_all();
         drop(inbox);
-        api.stop();
+        let stopped = api.stop().map_err(io::Error::from);
         let mut inbox = events.inbox.lock().unwrap();
         if let Some(link) = closed {
             inbox.push(BleEvent::LinkClosed { generation, link });
         }
-        inbox.push(BleEvent::Stopped { generation });
+        if stopped.is_ok() {
+            inbox.push(BleEvent::Stopped { generation });
+        }
         inbox.closing = false;
         events.changed.notify_all();
-        return;
+        return stopped;
     }
+    Ok(())
 }
 
 fn link_of(event: &BleEvent) -> Option<BleLinkId> {

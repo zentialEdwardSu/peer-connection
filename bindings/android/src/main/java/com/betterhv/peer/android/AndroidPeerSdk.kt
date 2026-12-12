@@ -188,7 +188,7 @@ class AndroidPeerSdk private constructor(handle: Long) : AndroidHandle(handle) {
     suspend fun open(
       context: Context,
       directory: File = File(context.noBackupFilesDir, "peer-v5"),
-      wrappingKeyAlias: String = "peer-v5-ed25519-wrapping-v1",
+      wrappingKeyAlias: String = DEFAULT_WRAPPING_KEY_ALIAS,
       verifiedWifiRoles: Set<AndroidWifiRole> = emptySet(),
       consent: suspend (WirelessApproval) -> Boolean = { false },
     ): AndroidPeerSdk = ownedIo {
@@ -204,6 +204,8 @@ class AndroidPeerSdk private constructor(handle: Long) : AndroidHandle(handle) {
     }
   }
 }
+
+internal const val DEFAULT_WRAPPING_KEY_ALIAS = "peer-v5-ed25519-wrapping-v1"
 
 class AndroidPeerHost internal constructor(handle: Long) : AndroidHandle(handle) {
   val address: String get() = requireNotNull(NativeBridge.hostAddress(liveHandle(), false))

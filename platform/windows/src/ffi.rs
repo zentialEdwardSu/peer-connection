@@ -183,6 +183,12 @@ exports! {
 }
 
 exports! {
+    ConfirmedBleStop {
+        nl_ble_stop_confirmed_v3: unsafe extern "C" fn() -> i32,
+    }
+}
+
+exports! {
     WfdExports {
         pt_wfd_abi_version: unsafe extern "C" fn() -> u32,
         pt_wfd_open: unsafe extern "C" fn(u32, *const u8, *mut u64) -> i32,
@@ -218,6 +224,7 @@ impl WfdDll {
 pub(crate) struct Dll {
     radio: RadioExports,
     ble: Option<BleExports>,
+    confirmed_ble_stop: Option<ConfirmedBleStop>,
     wfd: Arc<WfdDll>,
     calls: Mutex<()>,
     initialized: AtomicBool,
@@ -226,14 +233,20 @@ pub(crate) struct Dll {
 static RADIO_OWNED: AtomicBool = AtomicBool::new(false);
 
 impl Dll {
-    pub(crate) fn load(path: &Path) -> Result<Self, Error> {
+    pub(crate) fn load(path: &Path, require_ble_stop_confirmation: bool) -> Result<Self, Error> {
         let library = Arc::new(Library::open(path)?);
         let radio = RadioExports::load(&library)?;
         let ble = BleExports::load(&library).ok();
+        let confirmed_ble_stop = match ConfirmedBleStop::load(&library) {
+            Ok(stop) => Some(stop),
+            Err(error) if require_ble_stop_confirmation => return Err(error),
+            Err(_) => None,
+        };
         let wfd = Arc::new(WfdDll::load(library)?);
         Ok(Self {
             radio,
             ble,
+            confirmed_ble_stop,
             wfd,
             calls: Mutex::new(()),
             initialized: AtomicBool::new(false),
@@ -393,6 +406,10 @@ impl Dll {
 }
 
 impl RadioApi for Dll {
+    fn supports_confirmed_stop(&self) -> bool {
+        self.ble.is_some() && self.confirmed_ble_stop.is_some()
+    }
+
     fn start(&self, hint: &[u8]) -> Result<BleStartState, Error> {
         let ble = self.ble_exports()?;
         let len = length(hint.len())?;
@@ -405,12 +422,18 @@ impl RadioApi for Dll {
         }
     }
 
-    fn stop(&self) {
+    fn stop(&self) -> Result<(), Error> {
         let _lock = self.calls.lock().unwrap();
-        if let Some(ble) = &self.ble {
+        if let Some(stop) = &self.confirmed_ble_stop {
+            // SAFETY: the native export takes no arguments and the DLL remains loaded.
+            if unsafe { (stop.nl_ble_stop_confirmed_v3)() } != 0 {
+                return Err(self.last_error("confirm Windows BLE stop"));
+            }
+        } else if let Some(ble) = &self.ble {
             // SAFETY: the library remains loaded and its stop is idempotent.
             unsafe { (ble.nl_ble_stop_v2)() };
         }
+        Ok(())
     }
 
     fn notify(&self, link: BleLinkId, bytes: &[u8]) -> Result<(), Error> {
@@ -565,7 +588,7 @@ mod tests {
         let Some(path) = std::env::var_os("PEER_WINDOWS_OLD_WFD_DLL_TEST") else {
             return;
         };
-        let error = Dll::load(Path::new(&path))
+        let error = Dll::load(Path::new(&path), false)
             .err()
             .expect("old DLL must fail to load");
         assert_eq!(
@@ -582,7 +605,8 @@ mod tests {
         let Some(path) = std::env::var_os("PEER_WINDOWS_DLL_TEST") else {
             return;
         };
-        let dll = Dll::load(Path::new(&path)).unwrap();
+        let dll = Dll::load(Path::new(&path), false).unwrap();
+        assert!(dll.supports_confirmed_stop());
         dll.initialize().unwrap();
         let value = vec![0x6d; 8192];
         let protected = dll.transform(&value, true).unwrap();
@@ -594,6 +618,18 @@ mod tests {
             dll.wfd().open(&[0; 16]).unwrap_err(),
             Error::status("open WFD context", 26)
         );
+    }
+
+    #[test]
+    fn legacy_ble_exports_load_for_diagnostics_but_lack_confirmed_stop() {
+        let Some(path) = std::env::var_os("PEER_WINDOWS_LEGACY_BLE_DLL_TEST") else {
+            return;
+        };
+        let dll = Dll::load(Path::new(&path), false).unwrap();
+        assert!(dll.ble_exports().is_ok());
+        assert!(!dll.supports_confirmed_stop());
+        dll.stop().unwrap();
+        assert!(Dll::load(Path::new(&path), true).is_err());
     }
 
     #[test]

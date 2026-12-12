@@ -44,7 +44,7 @@ export AR_armv7_unknown_linux_musleabihf="$tool_dir/ar"
 export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER="$tool_dir/cc"
 export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUSTFLAGS='-C target-feature=+crt-static -C link-self-contained=no'
 
-cargo build --locked --release --target "$target" -p peerctl -p peer-connectiond "$@"
+cargo build --offline --locked --release --target "$target" -p peerctl -p peer-connectiond "$@"
 
 for binary in peerctl peer-connectiond; do
     artifact="$CARGO_TARGET_DIR/$target/release/$binary"

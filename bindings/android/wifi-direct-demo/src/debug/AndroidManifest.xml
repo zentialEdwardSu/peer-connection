@@ -9,11 +9,7 @@
     <activity
       android:name=".BleEchoDiagnosticActivity"
       android:exported="true"
-      android:label="Peer BLE Echo">
-      <intent-filter>
-        <action android:name="android.intent.action.MAIN" />
-        <category android:name="android.intent.category.LAUNCHER" />
-      </intent-filter>
-    </activity>
+      android:permission="android.permission.DUMP"
+      android:label="Peer BLE Echo" />
   </application>
 </manifest>

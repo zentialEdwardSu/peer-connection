@@ -18,6 +18,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -57,6 +58,7 @@ std::condition_variable g_write_changed;
 uint64_t g_write_next = 0;
 uint64_t g_write_serving = 0;
 constexpr uint64_t kMaxPendingWrites = 4;
+constexpr auto kBleDrainTimeout = std::chrono::milliseconds(2250);
 nl_ble::inbox g_inbox;
 nl_ble::advertising_state g_advertising;
 uint64_t g_generation = 0;
@@ -78,6 +80,11 @@ struct WriteSlot {
         g_write_changed.notify_all();
     }
 };
+
+bool drain_ble_writes(std::chrono::steady_clock::time_point deadline) {
+    std::unique_lock order(g_write_order);
+    return g_write_changed.wait_until(order, deadline, [] { return g_write_next == g_write_serving; });
+}
 
 std::vector<uint8_t> mtu_payload(uint16_t mtu) {
     return {static_cast<uint8_t>(mtu & 0xff), static_cast<uint8_t>(mtu >> 8)};
@@ -177,6 +184,8 @@ void receive_write(uint64_t generation, uint64_t link, GattWriteRequestedEventAr
             if (g_subscriber.device_id != device) return;
         }
         auto deferral = args.GetDeferral();
+        // Keep the ticket until the deferral is completed, including the error path.
+        std::optional<WriteSlot> release_slot;
         try {
             std::unique_lock order(g_write_order);
             bool generation_current;
@@ -198,7 +207,7 @@ void receive_write(uint64_t generation, uint64_t link, GattWriteRequestedEventAr
             const auto ticket = g_write_next++;
             g_write_changed.wait(order, [ticket] { return g_write_serving == ticket; });
             order.unlock();
-            const WriteSlot release_slot;
+            release_slot.emplace();
             bool current;
             {
                 std::lock_guard lock(g_mutex);
@@ -453,16 +462,12 @@ int32_t nl_ble_start_v2(const uint8_t* hint, int32_t length) {
         }
         nl_ble_stop_v2();
         set_error({});
-        {
-            std::unique_lock order(g_write_order);
-            if (!g_write_changed.wait_for(order, std::chrono::milliseconds(2250),
-                    [] { return g_write_next == g_write_serving; })) {
-                throw std::runtime_error("Previous Windows BLE writes did not drain");
-            }
+        if (!drain_ble_writes(std::chrono::steady_clock::now() + kBleDrainTimeout)) {
+            throw std::runtime_error("Previous Windows BLE writes did not drain");
         }
         {
             std::unique_lock callbacks(g_cccd_callbacks, std::defer_lock);
-            if (!callbacks.try_lock_for(std::chrono::milliseconds(2250))) {
+            if (!callbacks.try_lock_for(kBleDrainTimeout)) {
                 throw std::runtime_error("Previous Windows BLE CCCD callbacks did not drain");
             }
         }
@@ -689,7 +694,7 @@ int32_t nl_ble_disconnect_v2(uint64_t link) {
     });
 }
 
-void nl_ble_stop_v2() {
+static void stop_ble(bool confirm) {
     std::lock_guard lifecycle(g_ble_lifecycle);
     try { ensure_apartment(); } catch (...) {}
     GattServiceProvider provider{nullptr};
@@ -705,12 +710,63 @@ void nl_ble_stop_v2() {
         subscriber = std::exchange(g_subscriber, {});
     }
     g_events_changed.notify_all();
+
+    std::exception_ptr stop_error;
+    bool writes_drained = true;
+    bool callbacks_drained = true;
+    if (confirm) {
+        if (provider) {
+            using status = GattServiceProviderAdvertisementStatus;
+            bool stop_required = true;
+            try {
+                const auto current = provider.AdvertisementStatus();
+                stop_required = current != status::Stopped && current != status::Aborted && current != status::Created;
+            } catch (...) {
+                // If the status cannot be read, still ask WinRT to stop.
+            }
+            if (stop_required) {
+                try {
+                    provider.StopAdvertising();
+                } catch (...) {
+                    stop_error = std::current_exception();
+                }
+            }
+        }
+        // WinRT can keep reporting Started after a successful StopAdvertising, even
+        // with the status handler still registered. Drain this retired generation
+        // and release the provider without waiting for a Stopped transition.
+        const auto deadline = std::chrono::steady_clock::now() + kBleDrainTimeout;
+        writes_drained = drain_ble_writes(deadline);
+        std::unique_lock callbacks(g_cccd_callbacks, std::defer_lock);
+        callbacks_drained = callbacks.try_lock_until(deadline);
+    }
+
     try { if (control && g_subscribed_token.value != 0) control.SubscribedClientsChanged(g_subscribed_token); } catch (...) {}
     try { if (provider && g_status_token.value != 0) provider.AdvertisementStatusChanged(g_status_token); } catch (...) {}
     g_subscribed_token = {};
     g_status_token = {};
     retire(subscriber, true);
-    try { if (provider) provider.StopAdvertising(); } catch (...) {}
+    if (!confirm && provider) {
+        try { provider.StopAdvertising(); } catch (...) {}
+    }
+    subscriber = {};
+    control = nullptr;
+    provider = nullptr;
+
+    if (stop_error) std::rethrow_exception(stop_error);
+    if (!writes_drained) throw std::runtime_error("Windows BLE writes did not drain during stop");
+    if (!callbacks_drained) throw std::runtime_error("Windows BLE CCCD callbacks did not drain during stop");
+}
+
+void nl_ble_stop_v2() {
+    stop_ble(false);
+}
+
+int32_t nl_ble_stop_confirmed_v3() {
+    return guarded([] {
+        ensure_apartment();
+        stop_ble(true);
+    });
 }
 
 

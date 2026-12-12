@@ -213,6 +213,11 @@ impl PeerRuntime {
 }
 
 impl SocketRoute {
+    pub(crate) fn lan_source(&self) -> Option<IpAddr> {
+        self.0.as_ref().filter(|held| held.lease.path_kind() == PathKind::Lan)
+            .map(|held| held.lease.local_addr())
+    }
+
     pub(crate) fn identity(&self) -> RouteIdentity {
         RouteIdentity(self.0.as_ref().map(Arc::downgrade))
     }

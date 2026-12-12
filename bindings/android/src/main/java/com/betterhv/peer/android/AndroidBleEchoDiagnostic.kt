@@ -53,7 +53,7 @@ class AndroidBleEchoDiagnostic private constructor(handle: Long) : AndroidHandle
 }
 
 internal fun openBleDiagnosticHandle(platform: AutoCloseable): Long = try {
-  NativeBridge.openBle(platform)
+  NativeBridge.openBle(platform, platform is AndroidBleOnlyPlatform && platform.awaitRadioStop)
 } catch (failure: Throwable) {
   platform.close()
   throw failure
@@ -108,9 +108,11 @@ internal suspend fun runBleDiagnosticProgress(
 internal class AndroidBleOnlyPlatform(
   context: Context,
   unsubscribeOnDisconnect: Boolean = false,
+  private val protection: AndroidIdentityProtection? = null,
+  internal val awaitRadioStop: Boolean = false,
 ) : AutoCloseable {
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-  private val ble = AndroidBleController(context, scope, unsubscribeOnDisconnect)
+  private val ble = AndroidBleController(context, scope, unsubscribeOnDisconnect, awaitRadioStop)
 
   fun bleStart(handle: Long, generation: Long, role: Int, hint: ByteArray?) =
     ble.start(handle, generation, AndroidBleRole.entries[role], hint)
@@ -119,6 +121,8 @@ internal class AndroidBleOnlyPlatform(
   fun bleWrite(generation: Long, link: Long, data: ByteArray) = ble.write(generation, link, data)
   fun bleDisconnect(generation: Long, link: Long) = ble.disconnect(generation, link)
   fun bleStop(generation: Long) = ble.stop(generation)
+  fun protect(data: ByteArray): ByteArray = checkNotNull(protection).protect(data)
+  fun unprotect(data: ByteArray): ByteArray = checkNotNull(protection).unprotect(data)
 
   override fun close() {
     ble.close()

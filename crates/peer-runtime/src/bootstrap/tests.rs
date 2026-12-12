@@ -240,7 +240,12 @@ fn transfer_tls(from: &mut Connection, to: &mut Connection) {
     }
 }
 
-fn provision_noise(a: &Identity, b: &Identity, a_pins: &PinStore, b_pins: &PinStore) {
+pub(super) fn noise_tls(
+    a: &Identity,
+    b: &Identity,
+    a_pins: &PinStore,
+    b_pins: &PinStore,
+) -> (ClientConnection, ServerConnection) {
     let mut client = Connection::Client(
         ClientConnection::new(
             client_config(a, a_pins, b.peer_id()).unwrap(),
@@ -260,6 +265,11 @@ fn provision_noise(a: &Identity, b: &Identity, a_pins: &PinStore, b_pins: &PinSt
     let (Connection::Client(client), Connection::Server(server)) = (client, server) else {
         panic!("unexpected TLS roles")
     };
+    (client, server)
+}
+
+fn provision_noise(a: &Identity, b: &Identity, a_pins: &PinStore, b_pins: &PinStore) {
+    let (client, server) = noise_tls(a, b, a_pins, b_pins);
     let a_epoch = a_pins.noise_epoch(b.peer_id()).unwrap();
     let b_epoch = b_pins.noise_epoch(a.peer_id()).unwrap();
     a_pins

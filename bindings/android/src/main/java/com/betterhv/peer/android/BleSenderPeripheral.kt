@@ -264,6 +264,7 @@ internal class BleSenderPeripheral(
 
     override fun onAdvertisingSetStopped(set: AdvertisingSet?) {
       synchronized(lock) {
+        advertisingStopped.complete(Unit)
         if (!closed && advertising) {
           advertising = false
           listener.onFailure(BleLinkException("BLE advertising stopped"))
@@ -379,19 +380,37 @@ internal class BleSenderPeripheral(
     server?.cancelConnection(peer.device)
   }
 
-  override fun close(): Unit = synchronized(lock) {
-    if (closed) return
+  /** Waits for Android to acknowledge stopping an active advertising set. */
+  suspend fun stop() {
+    if (closeRadio()) withTimeout(START_TIMEOUT_MS) { advertisingStopped.await() }
+  }
+
+  override fun close() {
+    runCatching { closeRadio() }
+  }
+
+  private val advertisingStopped = CompletableDeferred<Unit>()
+
+  private fun closeRadio(): Boolean = synchronized(lock) {
+    if (closed) return@synchronized false
     closed = true
     serviceAdded.cancel()
     advertisingStarted.cancel()
     pending?.cancel()
     pending = null
     peers.clear()
-    runCatching { manager?.adapter?.bluetoothLeAdvertiser?.stopAdvertisingSet(advertiseCallback) }
-    runCatching { server?.close() }
-    server = null
-    control = null
-    descriptor = null
+    try {
+      val advertiser = manager?.adapter?.bluetoothLeAdvertiser
+      check(!advertising || advertiser != null) { "BLE advertising stop unavailable" }
+      advertiser?.stopAdvertisingSet(advertiseCallback)
+    } finally {
+      val opened = server
+      server = null
+      control = null
+      descriptor = null
+      opened?.close()
+    }
+    advertising
   }
 
   private companion object {

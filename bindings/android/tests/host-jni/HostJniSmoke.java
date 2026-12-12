@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.concurrent.ExecutionException;
@@ -38,6 +39,8 @@ public final class HostJniSmoke {
             verifyBleBridge();
             BleEchoSmoke.verify(io);
             BleBootstrapSmoke.verify(directory, io);
+            verifyBleHandoffBridge(directory);
+            verifyLanRevoke(directory.resolve("revoke-client"), server, hostIdentity, io);
 
             long listener = NativeBridge.host(server, "127.0.0.1:0", true);
             String endpoint = NativeBridge.hostAddress(listener, false);
@@ -120,6 +123,128 @@ public final class HostJniSmoke {
                     Files.delete(path);
                 }
             }
+        }
+    }
+
+    private static void verifyBleHandoffBridge(Path directory) {
+        verifyResumeWithoutConfirmedStop(directory);
+        AndroidPlatform radio = new AndroidPlatform();
+        long handle = NativeBridge.openBle(radio, true);
+        byte[] source = {(byte) 192, (byte) 168, 1, 10};
+        byte[] unpinned = new byte[32];
+        String store = directory.resolve("handoff").toString();
+        var lines = new ArrayList<String>();
+        try {
+            try {
+                NativeBridge.bleHandoff(handle, 1, store, unpinned, source, 24, 1, 1,
+                        "resume central - 0 false false 247 8 5000", lines::add);
+                throw new AssertionError("Expected the unpinned handoff to fail");
+            } catch (Exception failure) {
+                check(failure instanceof IOException && failure.getMessage().equals("LAN handoff verification stopped"),
+                        "Handoff returns a redacted failure");
+                check(lines.equals(java.util.List.of("result=fail mode=ble-handoff reason=untrusted_or_revoked")),
+                        "Handoff emits one structured untrusted-peer line");
+            }
+            lines.clear();
+            verifyLanPairFailure(handle, store, source, bytes("secret"), "192.168.1.20:18080",
+                    "expected a six-digit pairing code", lines);
+            verifyLanPairFailure(handle, store, source, bytes("012345"), "192.168.2.20:18080",
+                    "pairing host is outside the selected LAN", lines);
+            verifyLanPairFailure(handle, store, source, bytes("012345"), "192.168.1.20:18080",
+                    "LAN pairing failed", lines);
+            NativeBridge.bleHandoffLanLost(handle);
+            try {
+                NativeBridge.bleHandoff(handle, 2, store, unpinned, source, 24, 1, 1,
+                        "provision peripheral - 18080 false false 0 8 5000", lines::add);
+                throw new AssertionError("Expected the lost Wi-Fi lease to prevent provisioning");
+            } catch (Exception failure) {
+                check(failure instanceof IOException && failure.getMessage().equals("missing active Android Wi-Fi lease"),
+                        "Handoff fails before attempting network work on a lost lease");
+                check(lines.isEmpty(), "No readiness progress for a lost lease");
+            }
+        } finally {
+            NativeBridge.close(handle);
+        }
+        check(radio.isClosed(), "LAN handoff handle closes the BLE adapter");
+    }
+
+    private static void verifyResumeWithoutConfirmedStop(Path directory) {
+        AndroidPlatform radio = new AndroidPlatform();
+        long handle = NativeBridge.openBle(radio, false);
+        byte[] source = {(byte) 192, (byte) 168, 1, 10};
+        var lines = new ArrayList<String>();
+        try {
+            NativeBridge.bleHandoff(handle, 1, directory.resolve("legacy-stop").toString(),
+                    new byte[32], source, 24, 1, 1, "resume central - 0 false false 247 8 5000", lines::add);
+            throw new AssertionError("Expected Android Resume without confirmed stop to fail");
+        } catch (Exception failure) {
+            check(failure instanceof IOException && lines.equals(
+                    java.util.List.of("result=fail mode=ble-handoff reason=confirmed_ble_stop_required")),
+                    "Handoff rejects a non-confirming Android adapter before trust or BLE");
+            check(radio.bleStarts() == 0, "An unsupported adapter must not scan or advertise");
+        } finally {
+            NativeBridge.close(handle);
+        }
+    }
+
+    private static void verifyLanPairFailure(long handle, String store, byte[] source, byte[] code,
+            String endpoint, String expected, ArrayList<String> lines) {
+        try {
+            NativeBridge.bleHandoff(handle, 1, store, code, source, 24, 1, 1,
+                    "lan_pair central " + endpoint + " 0 false false 0 8 5000", lines::add);
+            throw new AssertionError("Expected LAN pairing to fail on the desktop adapter");
+        } catch (Exception failure) {
+            check(failure instanceof IOException && expected.equals(failure.getMessage()),
+                    "LAN pairing returns a redacted error");
+            check(lines.isEmpty(), "Failed LAN pairing reports no completion or credential");
+        }
+    }
+
+    private static void verifyLanRevoke(Path directory, long server, byte[] pinnedPeer, ExecutorService io)
+            throws Exception {
+        long listener = NativeBridge.host(server, "127.0.0.1:0", false);
+        try {
+            long client = NativeBridge.open(directory.toString(), new AndroidPlatform(), 0);
+            try {
+                String invite = NativeBridge.invite(listener);
+                Future<Long> accepting = io.submit(() -> NativeBridge.accept(listener, TIMEOUT_MS));
+                long paired = NativeBridge.pair(client, NativeBridge.hostAddress(listener, false), invite);
+                try {
+                    NativeBridge.close(accepting.get(TIMEOUT_MS, TimeUnit.MILLISECONDS));
+                } finally {
+                    NativeBridge.close(paired);
+                }
+            } finally {
+                NativeBridge.close(client);
+            }
+        } finally {
+            NativeBridge.close(listener);
+        }
+        byte[] source = {(byte) 192, (byte) 168, 1, 10};
+        var lines = new ArrayList<String>();
+        for (boolean changed : new boolean[] {true, false}) {
+            long handle = NativeBridge.openBle(new AndroidPlatform());
+            try {
+                NativeBridge.bleHandoff(handle, 1, directory.toString(), pinnedPeer, source, 24, 1, 1,
+                        "revoke central - 0 false false 0 8 5000", lines::add);
+                check(lines.equals(java.util.List.of("revoke=complete changed=" + changed)),
+                        "LAN revocation persists across protected store reopen");
+                lines.clear();
+            } finally {
+                NativeBridge.close(handle);
+            }
+        }
+        long handle = NativeBridge.openBle(new AndroidPlatform(), true);
+        try {
+            NativeBridge.bleHandoff(handle, 1, directory.toString(), pinnedPeer, source, 24, 1, 1,
+                    "resume central - 0 false false 0 8 5000", lines::add);
+            throw new AssertionError("Expected the revoked pin to block Resume");
+        } catch (Exception failure) {
+            check(failure instanceof IOException && lines.equals(
+                    java.util.List.of("result=fail mode=ble-handoff reason=untrusted_or_revoked")),
+                    "LAN handoff refuses a revoked pin before attempting BLE");
+        } finally {
+            NativeBridge.close(handle);
         }
     }
 

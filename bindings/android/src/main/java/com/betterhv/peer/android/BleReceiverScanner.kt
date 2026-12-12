@@ -122,7 +122,11 @@ class BleReceiverScanner(context: Context, private val profile: BleProfileConfig
 
   /** Continuous discovery owned by a single caller; cancellation removes this callback. */
   @SuppressLint("MissingPermission")
-  internal suspend fun scan(onStarted: () -> Unit, onPeer: (DiscoveredBlePeer) -> Unit) {
+  internal suspend fun scan(
+    onStarted: () -> Unit,
+    onPeer: (DiscoveredBlePeer) -> Unit,
+    onStopFailure: (Throwable) -> Unit,
+  ) {
     val adapter = manager?.adapter ?: throw BleUnsupportedException("Bluetooth is unavailable")
     val scanner = adapter.bluetoothLeScanner ?: throw BleUnavailableException("BLE scanner is unavailable")
     val failed = CompletableDeferred<Unit>()
@@ -151,7 +155,7 @@ class BleReceiverScanner(context: Context, private val profile: BleProfileConfig
       failed.await()
     } finally {
       failed.cancel()
-      runCatching { scanner.stopScan(callback) }
+      runCatching { scanner.stopScan(callback) }.onFailure(onStopFailure)
     }
   }
 

@@ -110,6 +110,11 @@ pub enum BleEvent {
 pub trait BleDriver: Send + Sync {
     /// Supported roles.
     fn roles(&self) -> Vec<BleRole>;
+
+    /// Whether a successful stop confirms native BLE activity for that generation is quiescent.
+    fn supports_confirmed_stop(&self) -> bool {
+        false
+    }
     /// Starts scanning for the bootstrap service.
     ///
     /// # Errors

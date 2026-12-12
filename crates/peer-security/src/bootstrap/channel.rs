@@ -677,6 +677,17 @@ impl PendingBootstrap {
         self.with_valid(current_epoch, || Ok(()))
     }
 
+    /// Validates that this handoff came from an authenticated production Noise exchange.
+    ///
+    /// # Errors
+    /// Rejects diagnostics, first pairings, expired handoffs and stale pins.
+    pub fn validate_resume(&self, current_peer_epoch: u64) -> Result<(), BootstrapError> {
+        if self.purpose != Purpose::Production || self.noise_pin.is_none() {
+            return Err(BootstrapError::Authentication);
+        }
+        self.validate(current_peer_epoch)
+    }
+
     fn with_valid<T>(
         &self,
         current_epoch: u64,

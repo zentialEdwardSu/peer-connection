@@ -24,7 +24,7 @@ const WRONG_PSK: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9
 const NATIVE_ERROR: &str = "private native error and device identifier";
 
 #[derive(Clone, Copy)]
-enum Fault {
+pub(in crate::bootstrap) enum Fault {
     None,
     Tamper(RecordKind),
     PrematureClose,
@@ -79,27 +79,31 @@ impl Radio {
     }
 }
 
-struct Duplex {
+pub(in crate::bootstrap) struct Duplex {
     radio: Mutex<Radio>,
     events: Condvar,
     mtu: u16,
     fault: Fault,
+    pub(in crate::bootstrap) confirmed_stop: bool,
+    pub(in crate::bootstrap) before_stop: Option<Box<dyn Fn(usize) -> io::Result<()> + Sync>>,
 }
 
 impl Duplex {
-    fn new(mtu: u16, fault: Fault) -> Self {
+    pub(in crate::bootstrap) fn new(mtu: u16, fault: Fault) -> Self {
         Self {
             radio: Mutex::default(),
             events: Condvar::new(),
             mtu,
             fault,
+            confirmed_stop: true,
+            before_stop: None,
         }
     }
 }
 
-struct Driver<'a> {
-    duplex: &'a Duplex,
-    side: usize,
+pub(in crate::bootstrap) struct Driver<'a> {
+    pub(in crate::bootstrap) duplex: &'a Duplex,
+    pub(in crate::bootstrap) side: usize,
 }
 
 impl Driver<'_> {
@@ -122,6 +126,10 @@ impl Driver<'_> {
 }
 
 impl BleDriver for Driver<'_> {
+    fn supports_confirmed_stop(&self) -> bool {
+        self.duplex.confirmed_stop
+    }
+
     fn roles(&self) -> Vec<BleRole> {
         vec![if self.side == 0 {
             BleRole::Central
@@ -244,6 +252,11 @@ impl BleDriver for Driver<'_> {
     }
 
     fn stop(&self, generation: BleGeneration) -> io::Result<()> {
+        let stopped = self
+            .duplex
+            .before_stop
+            .as_ref()
+            .map_or(Ok(()), |hook| hook(self.side));
         let mut radio = self.duplex.radio.lock().unwrap();
         assert_eq!(radio.generations[self.side].take(), Some(generation));
         radio.stops[self.side] += 1;
@@ -251,7 +264,7 @@ impl BleDriver for Driver<'_> {
             radio.close();
         }
         self.duplex.events.notify_all();
-        Ok(())
+        stopped
     }
 
     fn next_event(&self, timeout: Duration) -> io::Result<Option<BleEvent>> {

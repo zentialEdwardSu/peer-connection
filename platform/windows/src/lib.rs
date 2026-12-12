@@ -72,7 +72,19 @@ impl WindowsPlatform {
     /// # Errors
     /// Returns the native error if the DLL cannot load or initialize.
     pub fn load(path: impl AsRef<Path>) -> io::Result<Self> {
-        let dll = Arc::new(ffi::Dll::load(path.as_ref())?);
+        Self::load_with_ble_stop(path.as_ref(), false)
+    }
+
+    /// Loads the bridge that can confirm the GATT provider has stopped for a LAN handoff.
+    ///
+    /// # Errors
+    /// Returns an error if loading fails or the confirmed stop export is unavailable.
+    pub fn load_for_ble_handoff(path: impl AsRef<Path>) -> io::Result<Self> {
+        Self::load_with_ble_stop(path.as_ref(), true)
+    }
+
+    fn load_with_ble_stop(path: &Path, require_confirmation: bool) -> io::Result<Self> {
+        let dll = Arc::new(ffi::Dll::load(path, require_confirmation)?);
         dll.initialize()?;
         Ok(Self {
             dll,

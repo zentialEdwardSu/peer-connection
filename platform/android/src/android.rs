@@ -35,6 +35,7 @@ pub struct AndroidPlatform {
     pending: Mutex<HashMap<Request, Pending>>,
     active: Arc<Mutex<HashMap<Request, LeaseLoss>>>,
     ble: Arc<BleQueue>,
+    await_radio_stop: bool,
     ble_operations: Mutex<()>,
     closed: AtomicBool,
 }
@@ -148,7 +149,13 @@ fn wait_for<T>(rx: &Receiver<T>, check: impl Fn() -> io::Result<()>) -> io::Resu
 }
 
 impl AndroidPlatform {
-    pub(crate) fn new(vm: JavaVM, java: GlobalRef, handle: i64, flags: i32) -> Self {
+    pub(crate) fn new(
+        vm: JavaVM,
+        java: GlobalRef,
+        handle: i64,
+        flags: i32,
+        await_radio_stop: bool,
+    ) -> Self {
         let roles = [(1, WifiRole::P2pGo), (2, WifiRole::LegacySta)]
             .into_iter()
             .filter_map(|(flag, role)| (flags & flag != 0).then_some(role))
@@ -165,6 +172,7 @@ impl AndroidPlatform {
             pending: Mutex::default(),
             active: Arc::default(),
             ble: Arc::default(),
+            await_radio_stop,
             ble_operations: Mutex::default(),
             closed: AtomicBool::default(),
         }
@@ -699,6 +707,10 @@ impl BleState {
 }
 
 impl BleDriver for AndroidPlatform {
+    fn supports_confirmed_stop(&self) -> bool {
+        self.await_radio_stop
+    }
+
     fn roles(&self) -> Vec<BleRole> {
         vec![BleRole::Central, BleRole::Peripheral]
     }
@@ -768,7 +780,6 @@ impl BleDriver for AndroidPlatform {
             state.active = false;
             state.events.clear();
             state.queued_bytes = 0;
-            state.events.push_back(BleEvent::Stopped { generation });
             self.ble.changed.notify_all();
         }
         self.java(|env, java| {
@@ -779,7 +790,11 @@ impl BleDriver for AndroidPlatform {
                 &[JValue::Long(as_jlong(generation.0))],
             )?
             .v()
-        })
+        })?;
+        let mut state = lock(&self.ble.state);
+        state.events.push_back(BleEvent::Stopped { generation });
+        self.ble.changed.notify_all();
+        Ok(())
     }
 
     fn next_event(&self, timeout: Duration) -> io::Result<Option<BleEvent>> {

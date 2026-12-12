@@ -48,7 +48,7 @@ val rustJni = tasks.register<BuildRustJni>("buildRustJni") {
     val targets = abis.flatMap { listOf("-t", it) }
     commandLine(listOf("cargo", "ndk", "--platform", "29") + targets +
         listOf("-o", libraries.get().asFile.absolutePath,
-            "build", "--locked", "--release", "-p", "peer-platform-android"))
+            "build", "--offline", "--locked", "--release", "-p", "peer-platform-android"))
 }
 
 androidComponents.onVariants { variant ->
@@ -61,7 +61,7 @@ androidComponents.onVariants { variant ->
 val hostRustOutput = layout.buildDirectory.dir("hostJniRust")
 val hostJni = tasks.register<Exec>("buildHostJni") {
     workingDir(rootDir.resolve("../.."))
-    commandLine("cargo", "build", "--locked", "-p", "peer-platform-android",
+    commandLine("cargo", "build", "--offline", "--locked", "-p", "peer-platform-android",
         "--target-dir", hostRustOutput.get().asFile.absolutePath)
 }
 val bridgeClasses = providers.provider {

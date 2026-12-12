@@ -9,6 +9,8 @@ use peer_platform::{
 };
 use peer_proto::bootstrap::{self, Reassembler, Record};
 
+use super::{decode_handshake, encode_handshake};
+
 const POLL: Duration = Duration::from_millis(50);
 const FRAGMENT_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_SEEN_LINKS: usize = 64;
@@ -310,6 +312,28 @@ enum LinkEvent {
 }
 
 impl RecordLink<'_, '_> {
+    pub(super) fn send_flight(
+        &mut self,
+        kind: bootstrap::RecordKind,
+        payload: &[u8],
+        deadline: Instant,
+    ) -> io::Result<()> {
+        let record = encode_handshake(kind, payload)
+            .map_err(|_| invalid("invalid outbound secure BLE handshake flight"))?;
+        self.send(&record, deadline)
+    }
+
+    pub(super) fn receive_flight(
+        &mut self,
+        kind: bootstrap::RecordKind,
+        deadline: Instant,
+    ) -> io::Result<Vec<u8>> {
+        let record = self.receive(deadline)?;
+        decode_handshake(kind, &record)
+            .map_err(|_| invalid("unexpected secure BLE handshake flight"))?;
+        Ok(record.payload)
+    }
+
     pub(super) fn counts(&self) -> (u16, u16, usize, usize) {
         (
             self.negotiated,

@@ -312,6 +312,10 @@ fn diagnostic_handoff_disallows_every_tls_promotion() {
     assert!(a.validate(A_EPOCH).is_ok());
     assert!(b.validate(B_EPOCH).is_ok());
     assert!(matches!(
+        a.validate_resume(A_EPOCH),
+        Err(BootstrapError::Authentication)
+    ));
+    assert!(matches!(
         a.client_config(&id_a, A_EPOCH),
         Err(BootstrapError::Authentication)
     ));

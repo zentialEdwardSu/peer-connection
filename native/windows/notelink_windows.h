@@ -29,6 +29,9 @@ NL_API int32_t nl_ble_poll_v2(int32_t* type, uint64_t* link, uint8_t* payload, i
 NL_API int32_t nl_ble_notify_v2(uint64_t link, const uint8_t* value, int32_t length);
 NL_API int32_t nl_ble_disconnect_v2(uint64_t link);
 NL_API void nl_ble_stop_v2();
+/* Returns 0 after stopping advertising, draining pending BLE work, and releasing the GATT provider.
+ * WinRT need not report a Stopped status after StopAdvertising succeeds. */
+NL_API int32_t nl_ble_stop_confirmed_v3();
 NL_API int32_t nl_lan_info(char* ipv4, int32_t ipv4_capacity, uint8_t* ssid, int32_t ssid_capacity);
 NL_API int32_t nl_protect(const uint8_t* input, int32_t input_length, uint8_t* output, int32_t output_capacity);
 NL_API int32_t nl_unprotect(const uint8_t* input, int32_t input_length, uint8_t* output, int32_t output_capacity);

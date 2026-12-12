@@ -108,6 +108,7 @@ struct BleHandle {
     platform: Arc<AndroidPlatform>,
     diagnostic: Mutex<()>,
     closed: AtomicBool,
+    lan_loss: peer_platform::LeaseLoss,
 }
 
 impl PipeHandle {
@@ -230,6 +231,7 @@ fn close_resource(resource: Resource) {
         Resource::Peer(peer) => peer.close(),
         Resource::Ble(ble) => {
             ble.closed.store(true, Ordering::Release);
+            ble.lan_loss.mark_lost();
             ble.platform.close();
         }
         Resource::Pipe(pipe) => {
@@ -410,6 +412,7 @@ jni!(
             env.new_global_ref(adapter)?,
             id,
             flags,
+            false,
         ));
         let runtime = PeerRuntime::open_protected(directory, platform.as_ref())?;
         let app = Arc::new(App {
@@ -1183,7 +1186,10 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_openBle(adapter: JObject<'_>) -> jlong,
+    Java_com_betterhv_peer_android_NativeBridge_openBleAdapter(
+        adapter: JObject<'_>,
+        await_radio_stop: jboolean,
+    ) -> jlong,
     0,
     |env| {
         let id = next()?;
@@ -1192,6 +1198,7 @@ jni!(
             env.new_global_ref(adapter)?,
             id,
             0,
+            await_radio_stop != 0,
         ));
         lock(entries()).insert(
             id,
@@ -1201,6 +1208,7 @@ jni!(
                     platform,
                     diagnostic: Mutex::default(),
                     closed: AtomicBool::default(),
+                    lan_loss: peer_platform::LeaseLoss::default(),
                 })),
             },
         );
@@ -1647,6 +1655,9 @@ fn run_ble_bootstrap(
         )
     })
 }
+
+#[path = "jni_api/handoff.rs"]
+mod handoff;
 
 fn with_ble_progress(
     env: &mut JNIEnv<'_>,

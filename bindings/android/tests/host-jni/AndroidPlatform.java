@@ -5,6 +5,7 @@ public final class AndroidPlatform {
     private boolean closed;
     private long bleHandle;
     private long bleGeneration;
+    private int bleStarts;
     private int writes;
     private int largestWrite;
     private boolean disconnectCalled;
@@ -19,6 +20,7 @@ public final class AndroidPlatform {
     }
 
     public void bleStart(long handle, long generation, int role, byte[] hint) {
+        bleStarts++;
         bleHandle = handle;
         bleGeneration = generation;
         writes = 0;
@@ -73,5 +75,9 @@ public final class AndroidPlatform {
 
     public boolean isClosed() {
         return closed;
+    }
+
+    int bleStarts() {
+        return bleStarts;
     }
 }

@@ -24,11 +24,11 @@ pub use super::ble::Mtu;
 use super::{
     RESUME_REQUEST_SEQUENCE, SecureBootstrap,
     ble::{Activity, RecordLink, invalid},
-    decode_handshake, encode_handshake, new_handoff_id,
+    new_handoff_id,
 };
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 const SCAN_TIMEOUT: Duration = Duration::from_secs(22);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(40);
@@ -467,16 +467,11 @@ impl Exchange<'_, '_, '_> {
     }
 
     fn send_flight(&mut self, kind: RecordKind, payload: &[u8]) -> io::Result<()> {
-        let record = encode_handshake(kind, payload)
-            .map_err(|_| invalid("invalid outbound secure BLE handshake flight"))?;
-        self.link.send(&record, self.deadline)
+        self.link.send_flight(kind, payload, self.deadline)
     }
 
     fn receive_flight(&mut self, kind: RecordKind) -> io::Result<Vec<u8>> {
-        let record = self.link.receive(self.deadline)?;
-        decode_handshake(kind, &record)
-            .map_err(|_| invalid("unexpected secure BLE handshake flight"))?;
-        Ok(record.payload)
+        self.link.receive_flight(kind, self.deadline)
     }
 
     fn send_protected(
