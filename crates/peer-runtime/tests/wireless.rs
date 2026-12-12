@@ -1,7 +1,7 @@
 //! Routes real sockets through a lease and checks isolation when it is lost.
 use peer_platform::{
-    ConnectionPolicy, LeaseLoss, Socket, WifiCapabilities, WifiRole, WirelessAttempt,
-    WirelessDriver, WirelessImpact, WirelessLease, WirelessPlan,
+    ConnectionPolicy, LeaseLoss, LocalInterfaceLease, PathKind, Socket, WifiCapabilities, WifiRole,
+    WirelessAttempt, WirelessDriver, WirelessImpact, WirelessLease, WirelessPlan,
 };
 use peer_runtime::PeerRuntime;
 use std::{
@@ -127,11 +127,6 @@ async fn scoped_discovery_pairing_carriers_and_loss() {
             peer_core::NetworkRole::P2pGo
         );
         assert_eq!(peer.control_route().medium, peer_core::Medium::WifiDirect);
-        #[cfg(feature = "quic")]
-        {
-            peer.attach_quic().await.unwrap();
-            assert_eq!(source.udp.load(Ordering::SeqCst), 2);
-        }
         assert_eq!(source.dial.load(Ordering::SeqCst), 1);
         assert_eq!(sink.listen.load(Ordering::SeqCst), 1);
         let other = a
@@ -251,4 +246,128 @@ async fn cancelled_os_preparation_releases_late_lease() {
         .await
         .unwrap()
         .unwrap();
+}
+
+struct UsbLease(Lease);
+
+impl LocalInterfaceLease for UsbLease {
+    fn path_kind(&self) -> PathKind {
+        PathKind::Usb
+    }
+    fn local_addr(&self) -> IpAddr {
+        self.0.local_addr()
+    }
+    fn interface_index(&self) -> u32 {
+        self.0.interface_index()
+    }
+    fn loss(&self) -> &LeaseLoss {
+        self.0.loss()
+    }
+    fn tcp_socket(&self) -> io::Result<Socket> {
+        self.0.tcp_socket()
+    }
+    fn tcp_listener(&self, port: u16) -> io::Result<TcpListener> {
+        self.0.tcp_listener(port)
+    }
+    fn udp_socket(&self, port: u16) -> io::Result<UdpSocket> {
+        self.0.udp_socket(port)
+    }
+    fn close(&self) -> io::Result<()> {
+        self.0.close()
+    }
+}
+
+#[tokio::test]
+async fn local_interface_routes_discovery_pairing_and_pipes() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let directory = tempfile::tempdir().unwrap();
+        let client_runtime = PeerRuntime::open(directory.path().join("a")).unwrap();
+        let server_runtime = PeerRuntime::open(directory.path().join("b")).unwrap();
+        let source = Arc::new(UsbLease(Lease::default()));
+        let sink = Arc::new(UsbLease(Lease::default()));
+        let client = client_runtime
+            .on_local_interface(source.clone())
+            .unwrap()
+            .client();
+        let server = server_runtime.on_local_interface(sink.clone()).unwrap();
+        let wildcard = SocketAddr::from(([0, 0, 0, 0], 0));
+        #[cfg(feature = "quic")]
+        let mut host = server.host_quic(wildcard).await.unwrap();
+        #[cfg(not(feature = "quic"))]
+        let mut host = server.host(wildcard).await.unwrap();
+        assert_eq!(host.path_kind(), PathKind::Usb);
+        assert_eq!(host.local_addr().ip(), sink.local_addr());
+        #[cfg(feature = "quic")]
+        assert_eq!(host.quic_addr(), Some(host.local_addr()));
+        let discovery = host.enable_discovery(wildcard).await.unwrap();
+        assert_eq!(discovery.ip(), sink.local_addr());
+        let candidates = client
+            .discover(discovery, Duration::from_millis(100))
+            .await
+            .unwrap();
+        assert_eq!(candidates[0].endpoint, host.local_addr());
+
+        let issuer = host.invitation_issuer();
+        let invitation = issuer.open_invitation().unwrap();
+        let outgoing = client
+            .pair(candidates[0].endpoint, invitation.code())
+            .await
+            .unwrap();
+        let incoming = host.accept().await.unwrap();
+        for peer in [&outgoing, &incoming] {
+            assert_eq!(peer.path_kind(), PathKind::Usb);
+            assert_eq!(peer.control_route().medium, peer_core::Medium::Usb);
+        }
+        let (sent, received) = tokio::join!(outgoing.open_pipe("usb"), async {
+            let Some(peer_runtime::Event::Pipe(pipe)) = incoming.next_event().await else {
+                panic!("expected a pipe offer")
+            };
+            pipe.accept().await
+        });
+        for pipe in [sent.unwrap(), received.unwrap()] {
+            assert_eq!(pipe.path_kind(), PathKind::Usb);
+            assert_eq!(pipe.carrier(), peer_runtime::Carrier::Tcp);
+        }
+
+        assert_eq!(source.0.dial.load(Ordering::SeqCst), 1);
+        assert_eq!(sink.0.listen.load(Ordering::SeqCst), 1);
+        let expected_udp = if cfg!(feature = "quic") { 2 } else { 1 };
+        assert_eq!(source.0.udp.load(Ordering::SeqCst), 1);
+        assert_eq!(sink.0.udp.load(Ordering::SeqCst), expected_udp);
+        #[cfg(feature = "quic")]
+        {
+            let direct = client
+                .connect_quic(host.quic_addr().unwrap(), server.peer_id())
+                .await
+                .unwrap();
+            let accepted = host.accept().await.unwrap();
+            for peer in [&direct, &accepted] {
+                assert_eq!(peer.path_kind(), PathKind::Usb);
+                assert_eq!(peer.control_route().carrier, peer_runtime::Carrier::Quic);
+            }
+            let another = client
+                .connect_quic(host.quic_addr().unwrap(), server.peer_id())
+                .await
+                .unwrap();
+            let next = host.accept().await.unwrap();
+            assert!(!direct.same_session(&another));
+            assert!(server.matches_route(&next));
+            assert_eq!(source.0.udp.load(Ordering::SeqCst), 2);
+        }
+
+        source.close().unwrap();
+        outgoing.wait_closed().await;
+        drop(host);
+        assert!(!sink.is_lost());
+
+        let fresh = server.host(wildcard).await.unwrap();
+        let issuer = fresh.invitation_issuer();
+        drop(fresh);
+        assert!(matches!(
+            issuer.open_invitation(),
+            Err(peer_runtime::Error::InvitationUnavailable)
+        ));
+    })
+    .await
+    .unwrap();
 }

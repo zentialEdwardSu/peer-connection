@@ -6,6 +6,60 @@ use peer_security::{
 
 use super::*;
 
+#[test]
+fn local_profile_keeps_control_and_pipe_credit_headroom() {
+    const KIB: u32 = 1024;
+    let local = Config::local(false);
+    assert_eq!(local.stream_window, 1024 * KIB);
+    assert_eq!(local.connection_receive_window(), 2048 * u64::from(KIB));
+    assert_eq!(local.connection_send_window(), 2048 * u64::from(KIB));
+    let receive = if cfg!(any(target_os = "linux", target_os = "android")) {
+        2048
+    } else {
+        1024
+    };
+    assert_eq!(local.udp_buffers.receive, Some(receive * 1024));
+    assert_eq!(local.udp_buffers.send, Some(1024 * 1024));
+    assert!(local.udp_buffers.allow_force);
+    for (connection_kib, effective_kib) in
+        [(1, 1), (64, 24), (1024, 416), (2048, 864), (4096, 1024)]
+    {
+        let config = Config {
+            receive_window: Some(connection_kib * KIB),
+            ..local
+        };
+        assert_eq!(
+            config.effective_stream_receive_window(),
+            effective_kib * KIB
+        );
+    }
+    assert_eq!(
+        Config::local(true).effective_stream_receive_window(),
+        864 * KIB
+    );
+    let single = Config {
+        max_pipes: 1,
+        ..local
+    };
+    assert_eq!(
+        single.effective_stream_receive_window(),
+        local.stream_window
+    );
+    let custom = Config {
+        stream_window: 128 * KIB,
+        ..local
+    };
+    assert_eq!(custom.effective_stream_receive_window(), 128 * KIB);
+    let automatic = Config {
+        receive_window: None,
+        ..local
+    };
+    assert_eq!(
+        automatic.effective_stream_receive_window(),
+        local.stream_window
+    );
+}
+
 struct Pair {
     client: Endpoint,
     server: Endpoint,
@@ -46,13 +100,15 @@ fn setup_with(endpoint: impl Fn(Option<ServerTls>) -> Endpoint, wrong_server: bo
     let c = identity(dir.path(), "c");
     let (trust_b, trust_a) = pair(&a, &b);
     let server = if wrong_server { &c } else { &b };
+    let client = pending_client_config(&a, &trust_b).unwrap();
     Pair {
         client: endpoint(None),
         server: endpoint(Some(ServerTls(
             pending_server_config(server, &trust_a).unwrap(),
         ))),
         client_tls: ClientTls {
-            config: pending_client_config(&a, &trust_b).unwrap(),
+            config: Arc::new(QuicClientConfig::try_from(client.clone()).unwrap()),
+            tcp: client,
             expected: b.peer_id(),
         },
         client_id: a.peer_id(),
@@ -61,21 +117,16 @@ fn setup_with(endpoint: impl Fn(Option<ServerTls>) -> Endpoint, wrong_server: bo
 }
 
 impl Pair {
-    async fn connect(&self, preface: Preface) -> Result<Connection, Error> {
+    async fn connect(&self) -> Result<Connection, Error> {
         self.client
-            .connect(
-                self.server.local_addr().unwrap(),
-                self.client_tls.clone(),
-                preface,
-            )
+            .connect(self.server.local_addr().unwrap(), self.client_tls.clone())
             .await
     }
 
-    async fn admit(&self, preface: Preface) -> (Connection, Connection) {
-        let (client, server) = tokio::join!(self.connect(preface), async {
+    async fn admit(&self) -> (Connection, Connection) {
+        let (client, server) = tokio::join!(self.connect(), async {
             let pending = self.server.accept().await.unwrap();
             assert_eq!(pending.peer_id(), self.client_id);
-            assert_eq!(pending.preface(), preface);
             pending.accept().await.unwrap()
         });
         let client = client.unwrap();
@@ -94,13 +145,36 @@ async fn open(from: &Connection, to: &Connection, name: &str) -> (Stream, Stream
 }
 
 #[tokio::test]
+async fn cleanup_preserves_the_remote_close_for_pending_pipe_reads() {
+    let peers = setup(Config::default(), false);
+    let (a, b) = peers.admit().await;
+    let (mut pipe, _remote) = open(&a, &b, "bulk").await;
+    b.close();
+    timeout(Duration::from_secs(3), a.closed()).await.unwrap();
+    // Path teardown and a blocked Pipe can wake on the same connection loss.
+    a.close();
+    let error = pipe.read_u8().await.unwrap_err();
+    assert!(
+        matches!(
+            error
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<quinn::ReadError>()),
+            Some(quinn::ReadError::ConnectionLost(
+                quinn::ConnectionError::ApplicationClosed(_)
+            ))
+        ),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
 async fn real_udp_control_and_bidirectional_pipes_isolate_a_slow_reader() {
     let config = Config {
         stream_window: MIN_WINDOW,
         ..Config::default()
     };
     let peers = setup(config, false);
-    let (mut a, mut b) = peers.admit(Preface::Direct).await;
+    let (mut a, mut b) = peers.admit().await;
     let mut a_control = a.take_control().unwrap();
     let mut b_control = b.take_control().unwrap();
     assert!(a.take_control().is_none());
@@ -156,7 +230,7 @@ async fn compact_ipv6_transfers_over_a_prebound_socket() {
         },
         false,
     );
-    let (a, b) = peers.admit(Preface::Direct).await;
+    let (a, b) = peers.admit().await;
     let (mut outgoing, mut incoming) = open(&a, &b, "data").await;
     outgoing.write_all(b"compact").await.unwrap();
     outgoing.shutdown().await.unwrap();
@@ -172,37 +246,17 @@ async fn compact_ipv6_transfers_over_a_prebound_socket() {
 #[tokio::test]
 async fn requires_tls_pin_and_explicit_control_admission() {
     let wrong = setup(Config::default(), true);
-    let (client, server) = tokio::join!(wrong.connect(Preface::Direct), wrong.server.accept());
-    assert!(client.is_err());
+    let (client, server) = tokio::join!(wrong.connect(), wrong.server.accept());
+    assert!(!client.err().unwrap().allows_tcp_fallback());
     assert!(server.is_err());
 
     let peers = setup(Config::default(), false);
-    let (client, server) = tokio::join!(
-        peers.client.connect(
-            peers.server.local_addr().unwrap(),
-            ClientTls {
-                expected: [0; 32],
-                ..peers.client_tls.clone()
-            },
-            Preface::Direct
-        ),
-        peers.server.accept()
-    );
-    assert!(matches!(client, Err(Error::Authentication)));
-    assert!(server.is_err());
-
-    let attachment = Preface::Attach(QuicAttachment {
-        session_id: [9; 16],
-        generation: 3,
-        attach_token: [7; 32],
-    });
-    let connect = peers.connect(attachment);
+    let connect = peers.connect();
     tokio::pin!(connect);
     let pending = tokio::select! {
         result = &mut connect => panic!("returned before authorization: {:?}", result.err()),
         pending = peers.server.accept() => pending.unwrap(),
     };
-    assert_eq!(pending.preface(), attachment);
     assert!(
         timeout(Duration::from_millis(60), &mut connect)
             .await
@@ -223,12 +277,12 @@ async fn pipe_admission_rejects_early_data_and_expires() {
         },
         false,
     );
-    let (a, b) = peers.admit(Preface::Direct).await;
+    let (a, b) = peers.admit().await;
     let (mut early_send, mut early_recv) = timeout(Duration::from_secs(2), a.inner.open_bi())
         .await
         .expect("early stream credit")
         .unwrap();
-    let mut early = QuicStream::Pipe.encode().unwrap();
+    let mut early = Vec::from(QuicStream::Pipe.encode());
     early.extend_from_slice(
         &Frame::new(MessageType::PipeOpen, 11, b"early".to_vec())
             .unwrap()
@@ -269,10 +323,7 @@ async fn pipe_admission_rejects_early_data_and_expires() {
         .unwrap()
         .unwrap();
     let mut stream = Stream::new((timeout_send, timeout_recv), None);
-    stream
-        .write_all(&QuicStream::Pipe.encode().unwrap())
-        .await
-        .unwrap();
+    stream.write_all(&QuicStream::Pipe.encode()).await.unwrap();
     write_frame(&mut stream, MessageType::PipeOpen, 12, b"timeout".to_vec())
         .await
         .unwrap();
@@ -303,15 +354,22 @@ async fn pipe_cancellation_releases_quota_and_both_halves_hold_the_slot() {
         },
         false,
     );
-    let (a, b) = peers.admit(Preface::Direct).await;
+    let (a, b) = peers.admit().await;
     let mut opening = Box::pin(a.open_pipe("cancelled"));
-    let mut pending = tokio::select! {
+    let pending = tokio::select! {
         result = &mut opening => panic!("cancelled pipe opened early: {:?}", result.err()),
         pending = b.accept_pipe() => pending.unwrap(),
     };
     drop(opening);
+    // Wait for the manager to see the remote reset and reclaim the stream.
+    drop(
+        timeout(Duration::from_secs(2), b.pipes.clone().acquire_owned())
+            .await
+            .unwrap()
+            .unwrap(),
+    );
     assert!(matches!(
-        timeout(Duration::from_secs(2), &mut pending.admitted).await.unwrap().unwrap(),
+        timeout(Duration::from_secs(2), pending.accept()).await.unwrap(),
         Err(Error::Io(error)) if error.kind() == io::ErrorKind::ConnectionReset
     ));
 
@@ -343,13 +401,10 @@ async fn partial_preface_does_not_block_other_pipe_admissions() {
         },
         false,
     );
-    let (a, b) = peers.admit(Preface::Direct).await;
+    let (a, b) = peers.admit().await;
     let raw = a.inner.open_bi().await.unwrap();
     let mut stalled = Stream::new(raw, None);
-    stalled
-        .write_all(&QuicStream::Pipe.encode().unwrap())
-        .await
-        .unwrap();
+    stalled.write_all(&QuicStream::Pipe.encode()).await.unwrap();
 
     let reading = b.accept_pipe();
     tokio::pin!(reading);
@@ -358,11 +413,18 @@ async fn partial_preface_does_not_block_other_pipe_admissions() {
             .await
             .is_err()
     );
-    let (_sending, _receiving) = timeout(Duration::from_millis(250), open(&a, &b, "ready"))
-        .await
-        .unwrap();
+    let (sending, receiving) = timeout(Duration::from_millis(250), async {
+        tokio::join!(a.open_pipe("ready"), async {
+            let pending = reading.await.unwrap();
+            assert_eq!(pending.name(), "ready");
+            pending.accept().await
+        })
+    })
+    .await
+    .unwrap();
+    assert!(sending.is_ok() && receiving.is_ok());
 
-    assert!(matches!(reading.await, Err(Error::Timeout)));
+    assert!(matches!(b.accept_pipe().await, Err(Error::Timeout)));
     assert_eq!(
         timeout(Duration::from_secs(1), stalled.read_u8())
             .await
@@ -377,5 +439,139 @@ async fn partial_preface_does_not_block_other_pipe_admissions() {
     });
     assert!(
         matches!(dropped, Err(Error::Io(error)) if error.kind() == io::ErrorKind::ConnectionReset)
+    );
+}
+
+#[tokio::test]
+async fn plain_udp_retains_independent_profile_and_window_settings() {
+    let config = Config {
+        udp_backend: UdpBackend::Plain,
+        udp_buffers: UdpBufferConfig {
+            receive: Some(1024 * 1024),
+            ..UdpBufferConfig::default()
+        },
+        stream_window: 512 * 1024,
+        receive_window: Some(4 * 1024 * 1024),
+        send_window: Some(2 * 1024 * 1024),
+        ..Config::local(true)
+    };
+    let peers = setup(config, false);
+    for endpoint in [&peers.client, &peers.server] {
+        let udp = endpoint.udp_report();
+        assert_eq!(udp.backend, UdpBackend::Plain);
+        assert_eq!(udp.receive.target, config.udp_buffers.receive);
+        assert!(udp.receive.effective.is_some());
+        assert_eq!(udp.send.before, udp.send.effective);
+        let applied = endpoint.config();
+        assert_eq!(applied.max_pipes, 4);
+        assert!(applied.compact_admission);
+        assert_eq!(applied.connection_receive_window(), 4 * 1024 * 1024);
+        assert_eq!(applied.connection_send_window(), 2 * 1024 * 1024);
+    }
+    let (a, b) = peers.admit().await;
+    let (mut send, mut recv) = open(&a, &b, "ordered reads").await;
+    send.write_all(b"ready and delivered").await.unwrap();
+    send.shutdown().await.unwrap();
+
+    let mut first = [0; 5];
+    let mut total = 0;
+    while total < first.len() {
+        let n = recv.read_into(&mut first[total..]).await.unwrap();
+        assert_ne!(n, 0);
+        total += n;
+    }
+    assert_eq!(&first, b"ready");
+    let mut remaining = Vec::new();
+    while let Some(bytes) = recv.read_chunk(4).await.unwrap() {
+        assert!(bytes.len() <= 4);
+        remaining.extend_from_slice(&bytes);
+    }
+    assert_eq!(remaining, b" and delivered");
+    assert_eq!(recv.read_into(&mut first).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn distinguishes_no_udp_response_from_post_auth_control_timeout() {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let silent_addr = socket.local_addr().unwrap();
+    let peers = setup(
+        Config {
+            connect_timeout: Duration::from_secs(1),
+            ..Config::default()
+        },
+        false,
+    );
+    let error = peers
+        .client
+        .connect_with_auth_deadline(
+            silent_addr,
+            peers.client_tls.clone(),
+            Instant::now() + Duration::from_millis(50),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(error.allows_tcp_fallback());
+
+    let (result, _pending) = tokio::join!(peers.connect(), peers.server.accept());
+    assert!(matches!(result, Err(Error::Timeout)));
+    assert!(!Error::Timeout.allows_tcp_fallback());
+}
+
+#[tokio::test]
+async fn simultaneous_dial_rejection_is_distinct_and_terminal() {
+    let peers = setup(Config::default(), false);
+    let (result, ()) = tokio::join!(peers.connect(), async {
+        peers.server.accept().await.unwrap().reject_simultaneous();
+    });
+    assert!(matches!(result, Err(Error::SimultaneousDial)));
+    assert!(!Error::SimultaneousDial.allows_tcp_fallback());
+}
+
+#[tokio::test]
+async fn auto_only_rebinds_on_known_socket_capability_errors() {
+    for (kind, retried) in [
+        (io::ErrorKind::Unsupported, true),
+        (io::ErrorKind::AddrInUse, false),
+        (io::ErrorKind::PermissionDenied, false),
+    ] {
+        let mut bound = None;
+        let mut calls = 0;
+        let mut factory = |address: Option<SocketAddr>| {
+            calls += 1;
+            assert_eq!(address, bound);
+            let socket = UdpSocket::bind(address.unwrap_or_else(|| ([127, 0, 0, 1], 0).into()))?;
+            bound = Some(socket.local_addr()?);
+            Ok(socket)
+        };
+        let result = prepare_udp(
+            &mut factory,
+            Config::default(),
+            &mut quinn::EndpointConfig::default(),
+            |socket| {
+                drop(socket);
+                Err(kind.into())
+            },
+        );
+        assert_eq!(calls, if retried { 2 } else { 1 });
+        if retried {
+            let (socket, report) = result.unwrap();
+            assert_eq!(report.backend, UdpBackend::Plain);
+            assert_eq!(Some(socket.local_addr().unwrap()), bound);
+        } else {
+            assert!(matches!(result, Err(Error::Io(error)) if error.kind() == kind));
+        }
+    }
+}
+
+#[tokio::test]
+async fn explicit_transport_refusal_before_tls_allows_fallback() {
+    let peers = setup(Config::default(), false);
+    let (result, ()) = tokio::join!(peers.connect(), async {
+        peers.server.inner.accept().await.unwrap().refuse();
+    });
+    assert!(matches!(result, Err(Error::Unavailable)));
+    assert!(
+        pre_authentication_error(quinn::ConnectionError::VersionMismatch).allows_tcp_fallback()
     );
 }

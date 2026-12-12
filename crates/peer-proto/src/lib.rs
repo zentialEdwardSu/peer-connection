@@ -7,14 +7,14 @@ use std::fmt;
 mod discovery;
 mod quic;
 pub use discovery::{Discovery, DiscoveryError};
-pub use quic::{MAX_UPGRADE_TTL_MS, QuicAttachment, QuicStream, QuicStreamError, Upgrade};
+pub use quic::{QuicStream, QuicStreamError};
 
 const PREFIX_LEN: usize = 4;
 const HEADER_LEN: usize = 16;
 const VERSION: u8 = 5;
 
 /// Maximum wire size of a frame, including the length prefix.
-pub const MAX_FRAME_LEN: usize = 16 * 1024;
+pub const MAX_FRAME_LEN: usize = 64 * 1024;
 /// Maximum number of payload bytes in a frame.
 pub const MAX_PAYLOAD_LEN: usize = MAX_FRAME_LEN - HEADER_LEN;
 
@@ -50,8 +50,7 @@ pub enum MessageType {
     Pair = 0x20,
     /// Report a request or connection error.
     Error = 0x21,
-    /// Negotiate attaching a QUIC connection to a TCP session.
-    Upgrade = 0x22,
+    // Message type 0x22 is reserved.
 }
 
 impl TryFrom<u8> for MessageType {
@@ -73,7 +72,6 @@ impl TryFrom<u8> for MessageType {
             0x16 => Ok(Self::PipeReset),
             0x20 => Ok(Self::Pair),
             0x21 => Ok(Self::Error),
-            0x22 => Ok(Self::Upgrade),
             kind => Err(FrameError::UnknownMessageType(kind)),
         }
     }
@@ -93,7 +91,6 @@ impl MessageType {
             Self::PipeData => size > 0,
             Self::PipeReject | Self::PipeReset | Self::Error => (2..=258).contains(&size),
             Self::Pair => matches!(size, 1 | 33 | 65 | 66),
-            Self::Upgrade => Upgrade::valid_payload_len(size),
             _ => true,
         };
         if valid_id && valid_size {
@@ -114,7 +111,6 @@ impl MessageType {
                 (body[0], body.len()),
                 (1 | 2, 65) | (3 | 4, 66) | (5 | 6, 33) | (7 | 8, 1)
             ),
-            Self::Upgrade => Upgrade::decode(body).is_ok(),
             _ => true,
         };
         if valid {
@@ -126,25 +122,11 @@ impl MessageType {
 }
 
 /// A decoded V5 frame with a bounded payload.
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Frame {
     message_type: MessageType,
     request_id: u64,
     payload: Vec<u8>,
-}
-
-impl fmt::Debug for Frame {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut frame = f.debug_struct("Frame");
-        frame
-            .field("message_type", &self.message_type)
-            .field("request_id", &self.request_id);
-        if self.message_type == MessageType::Upgrade {
-            frame.finish_non_exhaustive()
-        } else {
-            frame.field("payload", &self.payload).finish()
-        }
-    }
 }
 
 impl Frame {
@@ -195,21 +177,55 @@ impl Frame {
         self.payload
     }
 
+    /// Returns the decoded credit carried by a `PipeCredit` frame.
+    #[must_use]
+    #[allow(
+        clippy::missing_panics_doc,
+        reason = "frame construction validates credit length"
+    )]
+    pub fn pipe_credit(&self) -> Option<u32> {
+        (self.message_type == MessageType::PipeCredit)
+            .then(|| u32::from_be_bytes(self.payload[..4].try_into().expect("validated credit")))
+    }
+
+    /// Returns the status code and diagnostic from an `Error`, `PipeReject`, or `PipeReset` frame.
+    #[must_use]
+    #[allow(
+        clippy::missing_panics_doc,
+        reason = "frame construction validates status encoding"
+    )]
+    pub fn status(&self) -> Option<(u16, &str)> {
+        matches!(
+            self.message_type,
+            MessageType::Error | MessageType::PipeReject | MessageType::PipeReset
+        )
+        .then(|| {
+            let code = u16::from_be_bytes([self.payload[0], self.payload[1]]);
+            let diagnostic = std::str::from_utf8(&self.payload[2..]).expect("validated status");
+            (code, diagnostic)
+        })
+    }
+
     /// Encodes this frame with a big-endian length prefix.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let frame_len = HEADER_LEN + self.payload.len();
-        #[allow(
-            clippy::cast_possible_truncation,
-            reason = "frame length is at most 16 KiB"
-        )]
-        let length = (frame_len - PREFIX_LEN) as u32;
-        let mut bytes = Vec::with_capacity(frame_len);
+        let mut bytes = Vec::with_capacity(HEADER_LEN + self.payload.len());
+        self.encode_into(&mut bytes);
+        bytes
+    }
+
+    /// Appends the length-prefixed encoding to an existing write buffer.
+    #[allow(
+        clippy::missing_panics_doc,
+        reason = "frame construction enforces the wire length limit"
+    )]
+    pub fn encode_into(&self, bytes: &mut Vec<u8>) {
+        let length = u32::try_from(HEADER_LEN + self.payload.len() - PREFIX_LEN)
+            .expect("bounded frame length");
         bytes.extend_from_slice(&length.to_be_bytes());
         bytes.extend_from_slice(&[VERSION, 0, 0, self.message_type as u8]);
         bytes.extend_from_slice(&self.request_id.to_be_bytes());
         bytes.extend_from_slice(&self.payload);
-        bytes
     }
 }
 
@@ -259,7 +275,7 @@ enum DecodeState {
         frame_len: usize,
     },
     Payload {
-        frame_len: usize,
+        payload_len: usize,
         message_type: MessageType,
         request_id: u64,
     },
@@ -268,10 +284,10 @@ enum DecodeState {
 
 /// Incrementally decodes frames from one byte stream.
 ///
-/// The decoder stages at most one frame inline and allocates an owned payload
-/// only after a complete valid frame arrives.
+/// The decoder validates the header before staging at most one bounded payload.
 pub struct Decoder {
-    bytes: [u8; MAX_FRAME_LEN],
+    bytes: [u8; HEADER_LEN],
+    payload: Vec<u8>,
     buffered: usize,
     state: DecodeState,
 }
@@ -281,7 +297,8 @@ impl Decoder {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            bytes: [0; MAX_FRAME_LEN],
+            bytes: [0; HEADER_LEN],
+            payload: Vec::new(),
             buffered: 0,
             state: DecodeState::Prefix,
         }
@@ -362,24 +379,31 @@ impl Decoder {
                     );
                     message_type.validate_header(request_id, frame_len - HEADER_LEN)?;
                     self.state = DecodeState::Payload {
-                        frame_len,
+                        payload_len: frame_len - HEADER_LEN,
                         message_type,
                         request_id,
                     };
                 }
                 DecodeState::Payload {
-                    frame_len,
+                    payload_len,
                     message_type,
                     request_id,
                 } => {
-                    if !self.fill_to(frame_len, input) {
+                    let count = (payload_len - self.payload.len()).min(input.len());
+                    let (chunk, remaining) = input.split_at(count);
+                    if self.payload.is_empty() && count > 0 {
+                        self.payload.reserve_exact(payload_len);
+                    }
+                    self.payload.extend_from_slice(chunk);
+                    *input = remaining;
+                    if self.payload.len() < payload_len {
                         return Ok(None);
                     }
-                    message_type.validate_body(&self.bytes[HEADER_LEN..frame_len])?;
+                    message_type.validate_body(&self.payload)?;
                     let frame = Frame {
                         message_type,
                         request_id,
-                        payload: self.bytes[HEADER_LEN..frame_len].to_vec(),
+                        payload: std::mem::take(&mut self.payload),
                     };
                     self.buffered = 0;
                     self.state = DecodeState::Prefix;

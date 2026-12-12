@@ -131,28 +131,27 @@ pub(super) async fn host(runtime: &PeerRuntime, dir: &Path) -> Result {
             .as_bytes(),
     )?;
     publish(dir, "tcp", listener.local_addr().to_string().as_bytes())?;
-    let attached = listener.accept().await.ok_or("pair failed")?;
-    let old = incoming(&attached, "before", Carrier::Tcp).await?;
-    let new = incoming(&attached, "after", Carrier::Quic).await?;
-    tokio::try_join!(echo(old), echo(new))?;
-    reply(&attached, b"attached").await?;
-    let held = incoming(&attached, "held", Carrier::Quic).await?;
+    let paired = listener.accept().await.ok_or("pair failed")?;
+    let old = incoming(&paired, "before", Carrier::Tcp).await?;
+    echo(old).await?;
+    reply(&paired, b"paired").await?;
     let direct = listener.accept().await.ok_or("direct QUIC failed")?;
-    assert_eq!(attached.peer_id(), direct.peer_id());
+    assert_eq!(paired.peer_id(), direct.peer_id());
     reply(&direct, b"direct").await?;
     let mut reverse = direct.open_pipe("reverse").await?;
     assert_eq!(reverse.carrier(), Carrier::Quic);
     exchange(&mut reverse, b"server initiated").await?;
     four_receivers(&direct).await?;
+    let held = incoming(&direct, "held", Carrier::Quic).await?;
 
     let fallback = listener.accept().await.ok_or("missing TCP via relay")?;
     reply(&fallback, b"udp blocked").await?;
     let tcp = incoming(&fallback, "still tcp", Carrier::Tcp).await?;
     echo(tcp).await?;
     read(dir, "ready-to-revoke").await?;
-    assert!(runtime.revoke(attached.peer_id()).await?);
+    assert!(runtime.revoke(paired.peer_id()).await?);
     tokio::join!(
-        attached.wait_closed(),
+        paired.wait_closed(),
         direct.wait_closed(),
         fallback.wait_closed()
     );
@@ -175,52 +174,45 @@ pub(super) async fn client(runtime: &PeerRuntime, dir: &Path) -> Result {
         .try_into()
         .map_err(|_| "invalid host ID")?;
     let client = runtime.client();
-    let attached = client.pair(tcp, &code).await?;
-    let mut old = attached.open_pipe("before").await?;
+    let paired = client.pair(tcp, &code).await?;
+    let mut old = paired.open_pipe("before").await?;
     assert_eq!(old.carrier(), Carrier::Tcp);
-    attached.attach_quic().await?;
-    let mut new = attached.open_pipe("after").await?;
-    assert_eq!(new.carrier(), Carrier::Quic);
-    tokio::try_join!(
-        exchange(&mut old, b"original TCP"),
-        exchange(&mut new, b"new QUIC")
-    )?;
-    assert_eq!(attached.call(b"attached".to_vec()).await?, b"ok");
-    let mut held = attached.open_pipe("held").await?;
-    let direct = client.connect_quic(udp, server).await?;
+    exchange(&mut old, b"original TCP").await?;
+    assert_eq!(paired.call(b"paired".to_vec()).await?, b"ok");
+    let direct = client.connect(udp, server).await?;
     assert_eq!(direct.call(b"direct".to_vec()).await?, b"ok");
     echo(incoming(&direct, "reverse", Carrier::Quic).await?).await?;
     four_senders(&direct).await?;
+    let mut held = direct.open_pipe("held").await?;
 
     // On a second loopback IP, forward only TCP. Keep the matching UDP port
     // open and drop every datagram so the test exercises packet loss.
     let proxy = TcpListener::bind("127.0.0.2:0").await?;
     let addr = proxy.local_addr()?;
-    let sink = UdpSocket::bind(SocketAddr::new(addr.ip(), udp.port())).await?;
+    let sink = UdpSocket::bind(addr).await?;
     let relay = tokio::spawn(async move {
         let (mut downstream, _) = proxy.accept().await?;
         let mut upstream = TcpStream::connect(tcp).await?;
         copy_bidirectional(&mut downstream, &mut upstream).await
     });
-    let fallback = client.connect(addr, server).await?;
-    let (result, packet) = tokio::join!(fallback.attach_quic(), async {
+    let (fallback, packet) = tokio::join!(client.connect(addr, server), async {
         let mut packet = vec![0; 65_535];
         sink.recv_from(&mut packet).await
     });
+    let fallback = fallback?;
     assert!(packet?.0 > 0);
-    assert!(result.is_err());
     assert_eq!(fallback.call(b"udp blocked".to_vec()).await?, b"ok");
     let mut pipe = fallback.open_pipe("still tcp").await?;
     assert_eq!(pipe.carrier(), Carrier::Tcp);
     exchange(&mut pipe, b"fallback stayed usable").await?;
     publish(dir, "ready-to-revoke", b"ready")?;
     tokio::join!(
-        attached.wait_closed(),
+        paired.wait_closed(),
         direct.wait_closed(),
         fallback.wait_closed()
     );
     assert!(held.read_chunk().await.is_err());
-    assert!(attached.call(vec![]).await.is_err());
+    assert!(paired.call(vec![]).await.is_err());
     assert!(direct.open_pipe("revoked").await.is_err());
     assert!(client.connect_quic(udp, server).await.is_err());
     relay.await??;

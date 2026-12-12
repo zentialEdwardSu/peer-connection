@@ -42,12 +42,6 @@ pub async fn connect(
     server: PeerId,
     host: &mut Host,
 ) -> Result<(ConnectedPeer, ConnectedPeer)> {
-    #[cfg(feature = "quic")]
-    let outgoing = client
-        .client()
-        .connect_quic(host.quic_addr().ok_or("missing QUIC endpoint")?, server)
-        .await?;
-    #[cfg(not(feature = "quic"))]
     let outgoing = client.client().connect(host.local_addr(), server).await?;
     let incoming = host.accept().await.ok_or("missing pinned session")?;
     assert_eq!(outgoing.peer_id(), server);

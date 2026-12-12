@@ -58,7 +58,7 @@ static void open_pair_of_pipes(pc_v5_runtime *host, pc_v5_runtime *client,
 
 int main(int argc, char **argv)
 {
-    CHECK(argc == 3);
+    CHECK(argc == 3 || argc == 4);
     CHECK(pc_v5_abi_version() == PC_V5_ABI_VERSION);
     pc_v5_runtime *host = NULL;
     pc_v5_runtime *client = NULL;
@@ -82,7 +82,15 @@ int main(int argc, char **argv)
     CHECK(pc_v5_runtime_close(client) == PC_V5_OK);
     CHECK(pc_v5_runtime_open((const uint8_t *)argv[2], strlen(argv[2]), &client) == PC_V5_OK);
     CHECK(pc_v5_host_accept(host, 4, listener.handle) == PC_V5_OK);
-    CHECK(pc_v5_connect(client, 2, listener.data, listener.len, paired_client.data, paired_client.len) == PC_V5_OK);
+    CHECK(pc_v5_connect_with_transport(client, 2, listener.data, listener.len,
+        paired_client.data, paired_client.len, UINT32_MAX) == PC_V5_INVALID);
+    if (argc == 4) {
+        CHECK(strcmp(argv[3], "tcp") == 0);
+        CHECK(pc_v5_connect_with_transport(client, 2, listener.data, listener.len,
+            paired_client.data, paired_client.len, PC_V5_TRANSPORT_TCP_ONLY) == PC_V5_OK);
+    } else {
+        CHECK(pc_v5_connect(client, 2, listener.data, listener.len, paired_client.data, paired_client.len) == PC_V5_OK);
+    }
     pc_v5_event connected_client = completion(client, 2, PC_V5_OK, PC_V5_CONNECTED);
     pc_v5_event connected_host = completion(host, 4, PC_V5_OK, PC_V5_CONNECTED);
     bytes(&connected_client, paired_client.data, paired_client.len);

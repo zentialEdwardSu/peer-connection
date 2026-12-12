@@ -1,5 +1,8 @@
 //! Windows BLE, Wi-Fi Direct, LAN and key protection through the native bridge.
 
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod adapter_devices;
 #[cfg(any(windows, test))]
 mod ble;
 #[cfg(any(windows, test))]
@@ -9,7 +12,18 @@ mod driver;
 mod ffi;
 #[cfg(windows)]
 #[allow(unsafe_code)]
+mod ics;
+#[cfg(windows)]
+mod local;
+#[cfg(windows)]
+#[allow(unsafe_code)]
 mod net_ffi;
+#[cfg(windows)]
+pub use ffi::MobileHotspot;
+#[cfg(windows)]
+pub use local::{
+    WindowsIpv4Gateway, WindowsLocalInterface, windows_ipv4_gateways, windows_local_interfaces,
+};
 #[cfg(any(windows, test))]
 mod network;
 #[cfg(any(windows, test))]
@@ -20,7 +34,10 @@ mod wire;
 #[cfg(windows)]
 pub use ble::{BleConfig, WindowsBle};
 #[cfg(windows)]
-pub use driver::{PairingKind, PairingPrompt, PairingResponse, WindowsWireless, WirelessPolicy};
+pub use driver::{
+    DiscoveredP2pDevice, PairingKind, PairingPrompt, PairingResponse, WfdFailureStatus,
+    WindowsWireless, WirelessPolicy,
+};
 
 #[cfg(any(windows, test))]
 use std::{fmt, io};

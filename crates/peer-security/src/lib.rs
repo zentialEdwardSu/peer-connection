@@ -7,8 +7,8 @@ mod tls;
 pub use pairing::{AuthenticatedPin, Confirm, Exchange, Pairing, PendingPin, Role};
 pub use storage::{Identity, PinStore};
 pub use tls::{
-    ALPN, client_config, peer_id_from_spki, pending_client_config, pending_server_config,
-    server_config,
+    ALPN, SuiteOrder, TlsPolicy, client_config, client_config_with_policy, peer_id_from_spki,
+    pending_client_config, pending_server_config, server_config, server_config_with_policy,
 };
 
 /// SHA-256 digest of the peer's DER-encoded Ed25519 `SubjectPublicKeyInfo`.

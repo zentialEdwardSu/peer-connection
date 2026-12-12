@@ -2,10 +2,9 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fmt,
     ops::Bound::{Excluded, Unbounded},
-    time::Duration,
 };
 
-use peer_proto::{Frame, FrameError, MAX_PAYLOAD_LEN, MessageType, Upgrade};
+use peer_proto::{Frame, FrameError, MAX_PAYLOAD_LEN, MessageType};
 
 /// Network on which a carrier runs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -106,7 +105,7 @@ pub const MAX_PIPES: usize = 16;
 /// Maximum queued control frames, including notifications.
 pub const MAX_QUEUED_CONTROLS: usize = 64;
 /// Initial independent send and receive windows of an accepted pipe.
-pub const INITIAL_PIPE_CREDIT: u32 = 64 * 1024;
+pub const INITIAL_PIPE_CREDIT: u32 = 128 * 1024;
 
 const PIPE_WINDOW: usize = INITIAL_PIPE_CREDIT as usize;
 const MAX_NAME_BYTES: usize = 128;
@@ -264,34 +263,9 @@ pub enum SessionEvent {
     Disconnected,
 }
 
-/// The supplied timestamp precedes the last accepted timestamp.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ClockRegression {
-    /// The last accepted timestamp.
-    pub previous: Duration,
-    /// The timestamp supplied with the rejected input.
-    pub current: Duration,
-}
-
-impl fmt::Display for ClockRegression {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "session clock moved backwards from {:?} to {:?}",
-            self.previous, self.current
-        )
-    }
-}
-
-impl std::error::Error for ClockRegression {}
-
 /// A rejected session input.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SessionError {
-    /// Elapsed time regressed.
-    Clock(ClockRegression),
-    /// The event refers to a different link generation or interface lease.
-    StaleLink,
     /// The connection has ended.
     Disconnected,
     /// The requested operation would exceed a bounded resource.
@@ -316,9 +290,7 @@ pub enum SessionError {
 impl fmt::Display for SessionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Clock(error) => error.fmt(f),
             Self::Disconnected => f.write_str("session disconnected"),
-            Self::StaleLink => f.write_str("stale link event"),
             Self::QuotaExceeded => f.write_str("session quota exceeded"),
             Self::IdExhausted => f.write_str("session identifier space exhausted"),
             Self::InvalidCommand(reason) => write!(f, "invalid command: {reason}"),
@@ -334,7 +306,6 @@ impl fmt::Display for SessionError {
 impl std::error::Error for SessionError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Clock(error) => Some(error),
             Self::Frame(error) => Some(error),
             _ => None,
         }
@@ -430,7 +401,6 @@ impl Pipe {
 pub struct Core {
     link: LinkRoute,
     role: Role,
-    last_tick: Duration,
     connected: bool,
     next_id: Option<u64>,
     remote_highwater: u64,
@@ -474,7 +444,6 @@ impl Core {
         Self {
             link,
             role,
-            last_tick: Duration::ZERO,
             connected: true,
             next_id: Some(role.first_id()),
             remote_highwater: 0,
@@ -503,50 +472,38 @@ impl Core {
         self.link
     }
 
-    /// Handles a callback only if it was produced by this carrier and lease.
-    ///
-    /// # Errors
-    ///
-    /// Returns a stale link error without changing session state for a callback
-    /// from a different generation or lease. Other errors match the session event handler.
-    pub fn handle_link(
-        &mut self,
-        link: LinkIdentity,
-        event: Event,
-        now: Duration,
-    ) -> Result<Vec<Action>, SessionError> {
-        if link != self.link.identity {
-            return Err(SessionError::StaleLink);
-        }
-        self.handle(event, now)
-    }
-
     /// Submits a command. Calls and opens return their new wire ID.
     ///
     /// # Errors
     ///
-    /// A rejected command leaves the clock and session unchanged.
-    pub fn submit(&mut self, command: Command, now: Duration) -> Result<Option<u64>, SessionError> {
-        self.check_clock(now)?;
+    /// Returns an error if disconnected or the command cannot be admitted.
+    pub fn submit(&mut self, command: Command) -> Result<Option<u64>, SessionError> {
         if !self.connected {
             return Err(SessionError::Disconnected);
         }
         let id = self.submit_command(command)?;
-        self.last_tick = now;
         Ok(id)
     }
 
-    /// Handles a transport event on the owner's elapsed monotonic clock.
+    /// Handles a transport event.
     ///
     /// # Errors
     ///
-    /// Returns an error for a regressing clock, an invalid incoming frame,
+    /// Returns an error for an invalid incoming frame
     /// or a received frame after disconnection. The owner must end the
     /// connection on protocol violations, connection-wide peer errors, or if
     /// an automatic reply cannot fit.
-    pub fn handle(&mut self, event: Event, now: Duration) -> Result<Vec<Action>, SessionError> {
-        self.check_clock(now)?;
-        let action = match event {
+    pub fn handle(&mut self, event: Event) -> Result<Vec<Action>, SessionError> {
+        Ok(self.handle_one(event)?.into_iter().collect())
+    }
+
+    /// Handles a transport event without allocating a collection for its action.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::handle`].
+    pub fn handle_one(&mut self, event: Event) -> Result<Option<Action>, SessionError> {
+        Ok(match event {
             Event::FrameReceived(frame) if self.connected => self.receive(frame)?,
             Event::FrameReceived(_) => return Err(SessionError::Disconnected),
             Event::Disconnected if self.connected => {
@@ -558,9 +515,7 @@ impl Core {
                 Some(Action::Deliver(SessionEvent::Disconnected))
             }
             Event::Disconnected => None,
-        };
-        self.last_tick = now;
-        Ok(action.into_iter().collect())
+        })
     }
 
     /// Maximum number of bytes currently accepted by a pipe data command.
@@ -597,7 +552,7 @@ impl Core {
                     MessageType::PipeAccept => pipe.accept_pending = false,
                     MessageType::PipeCredit => {
                         pipe.receive_credit +=
-                            decode_credit(frame.payload()).expect("valid queued credit") as usize;
+                            frame.pipe_credit().expect("valid queued credit") as usize;
                     }
                     _ => {}
                 }
@@ -611,16 +566,6 @@ impl Core {
         self.control_burst = 0;
         self.retire_finished_pipe(id);
         Some(Frame::new(kind, id, payload).expect("queued pipe frame fits"))
-    }
-
-    fn check_clock(&self, now: Duration) -> Result<(), SessionError> {
-        if now < self.last_tick {
-            return Err(SessionError::Clock(ClockRegression {
-                previous: self.last_tick,
-                current: now,
-            }));
-        }
-        Ok(())
     }
 
     fn submit_command(&mut self, command: Command) -> Result<Option<u64>, SessionError> {
@@ -722,7 +667,7 @@ impl Core {
             if let Some(frame) = self.controls.iter_mut().find(|frame| {
                 frame.request_id() == id && frame.message_type() == MessageType::PipeCredit
             }) {
-                let previous = decode_credit(frame.payload()).expect("valid queued credit");
+                let previous = frame.pipe_credit().expect("valid queued credit");
                 *frame = Frame::new(
                     MessageType::PipeCredit,
                     id,
@@ -817,7 +762,6 @@ impl Core {
 
     fn receive(&mut self, frame: Frame) -> Result<Option<Action>, SessionError> {
         let id = frame.request_id();
-        let payload = frame.payload();
         let protocol = SessionError::Protocol;
         let event = match frame.message_type() {
             MessageType::Ping => {
@@ -848,10 +792,10 @@ impl Core {
                     payload: frame.into_payload(),
                 }
             }
-            MessageType::Notify if id == 0 => SessionEvent::Notify(frame.into_payload()),
-            MessageType::Notify => return Err(protocol("notification ID must be zero")),
+            MessageType::Notify => SessionEvent::Notify(frame.into_payload()),
             MessageType::Error => {
-                let (code, message) = decode_status(payload)?;
+                let (code, message) = frame.status().expect("validated error");
+                let message = message.to_owned();
                 if id == 0 {
                     return Err(SessionError::RemoteConnection { code, message });
                 }
@@ -862,10 +806,7 @@ impl Core {
             }
             MessageType::PipeOpen => {
                 self.check_remote_new_id(id)?;
-                let name = std::str::from_utf8(payload)
-                    .ok()
-                    .filter(|name| valid_name(name))
-                    .ok_or_else(|| protocol("invalid pipe name"))?;
+                let name = std::str::from_utf8(frame.payload()).expect("validated pipe name");
                 if self.pipes.len() == MAX_PIPES {
                     self.enqueue(
                         MessageType::PipeReject,
@@ -883,54 +824,19 @@ impl Core {
                 }
             }
             MessageType::Pair => return Err(protocol("pairing frame on a business session")),
-            MessageType::Upgrade => return self.receive_upgrade(id, payload),
-            kind => {
+            _ => {
                 return self
-                    .receive_pipe(kind, id, payload)
+                    .receive_pipe(frame)
                     .map(|event| event.map(Action::Deliver));
             }
         };
         Ok(Some(Action::Deliver(event)))
     }
 
-    fn receive_upgrade(&mut self, id: u64, payload: &[u8]) -> Result<Option<Action>, SessionError> {
-        if self.link_route().carrier != Carrier::Tcp {
-            return Err(SessionError::Protocol("upgrade frame outside TCP control"));
-        }
-        match Upgrade::decode(payload)? {
-            Upgrade::Request => {
-                self.enqueue(MessageType::Upgrade, id, vec![1])?;
-                Ok(None)
-            }
-            // A runtime that originates an upgrade handles its response before core dispatch.
-            Upgrade::Unavailable | Upgrade::Grant { .. } => {
-                Err(SessionError::Protocol("unsolicited upgrade response"))
-            }
-        }
-    }
-
-    fn receive_pipe(
-        &mut self,
-        kind: MessageType,
-        id: u64,
-        payload: &[u8],
-    ) -> Result<Option<SessionEvent>, SessionError> {
+    fn receive_pipe(&mut self, frame: Frame) -> Result<Option<SessionEvent>, SessionError> {
+        let id = frame.request_id();
+        let kind = frame.message_type();
         let protocol = SessionError::Protocol;
-        if id == 0 {
-            return Err(protocol("pipe ID must be nonzero"));
-        }
-        let status = match kind {
-            MessageType::PipeAccept | MessageType::PipeFin if !payload.is_empty() => {
-                return Err(protocol("accept and fin must have empty bodies"));
-            }
-            MessageType::PipeData if payload.is_empty() => return Err(protocol("empty pipe data")),
-            MessageType::PipeCredit => {
-                decode_credit(payload)?;
-                None
-            }
-            MessageType::PipeReject | MessageType::PipeReset => Some(decode_status(payload)?),
-            _ => None,
-        };
 
         if self
             .controls
@@ -960,29 +866,35 @@ impl Core {
                 SessionEvent::PipeAccepted(id)
             }
             MessageType::PipeReject if pipe.state == PipeState::Outgoing => {
-                let (code, message) = status.expect("decoded rejection");
+                let (code, message) = frame.status().expect("validated rejection");
                 self.pipes.remove(&id);
-                SessionEvent::PipeRejected { id, code, message }
+                SessionEvent::PipeRejected {
+                    id,
+                    code,
+                    message: message.to_owned(),
+                }
             }
             MessageType::PipeReset => {
-                let (code, message) = status.expect("decoded reset");
+                let (code, message) = frame.status().expect("validated reset");
                 self.pipes.remove(&id);
                 self.controls.retain(|frame| !is_pipe_control(frame, id));
-                SessionEvent::PipeReset { id, code, message }
+                SessionEvent::PipeReset {
+                    id,
+                    code,
+                    message: message.to_owned(),
+                }
             }
             MessageType::PipeData if pipe.state == PipeState::Open && !pipe.receive_closed => {
-                if pipe.accept_pending || payload.len() > pipe.receive_credit {
+                let bytes = frame.into_payload();
+                if pipe.accept_pending || bytes.len() > pipe.receive_credit {
                     return Err(protocol("pipe data exceeds receive credit"));
                 }
-                pipe.receive_credit -= payload.len();
-                pipe.unconsumed += payload.len();
-                SessionEvent::PipeData {
-                    id,
-                    bytes: payload.to_vec(),
-                }
+                pipe.receive_credit -= bytes.len();
+                pipe.unconsumed += bytes.len();
+                SessionEvent::PipeData { id, bytes }
             }
             MessageType::PipeCredit if pipe.state == PipeState::Open && !pipe.accept_pending => {
-                let credit = decode_credit(payload)? as usize;
+                let credit = frame.pipe_credit().expect("validated credit") as usize;
                 if credit > PIPE_WINDOW - pipe.send_credit {
                     return Err(protocol("pipe credit exceeds window"));
                 }
@@ -1029,25 +941,4 @@ fn encode_status(code: u16, message: &str) -> Result<Vec<u8>, SessionError> {
     payload.extend_from_slice(&code.to_be_bytes());
     payload.extend_from_slice(message.as_bytes());
     Ok(payload)
-}
-
-fn decode_status(payload: &[u8]) -> Result<(u16, String), SessionError> {
-    let invalid = || SessionError::Protocol("invalid status code or diagnostic");
-    let (code, diagnostic) = payload.split_first_chunk::<2>().ok_or_else(invalid)?;
-    let code = u16::from_be_bytes(*code);
-    if code == 0 || diagnostic.len() > MAX_DIAGNOSTIC_BYTES {
-        return Err(invalid());
-    }
-    let diagnostic = std::str::from_utf8(diagnostic).map_err(|_| invalid())?;
-    Ok((code, diagnostic.into()))
-}
-
-fn decode_credit(payload: &[u8]) -> Result<u32, SessionError> {
-    let invalid = || SessionError::Protocol("credit must be one positive u32");
-    let bytes = payload.try_into().map_err(|_| invalid())?;
-    let credit = u32::from_be_bytes(bytes);
-    if credit == 0 {
-        return Err(invalid());
-    }
-    Ok(credit)
 }

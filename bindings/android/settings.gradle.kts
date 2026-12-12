@@ -13,3 +13,4 @@ dependencyResolutionManagement {
     }
 }
 rootProject.name = "peer-android"
+include(":wifi-direct-demo")

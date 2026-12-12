@@ -78,6 +78,27 @@ Fields fixtureGc(const std::string& scenario) {
     return fields;
 }
 
+void verifyGcDualStack() {
+    struct Address { unsigned index; struct { unsigned Value; } luid; Bytes ip; };
+    const Address ipv4{7, {22}, {192, 168, 49, 2}};
+    const Address ipv6{9, {22}, {0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}};
+    auto remote6 = ipv6.ip;
+    remote6.back() = 2;
+    const Bytes remote4{192, 168, 49, 1};
+    const auto follows = [](const auto&) { return true; };
+    const auto lookup = [](auto) -> std::optional<Bytes> { return std::nullopt; };
+    GcEndpointSelector<Address> early;
+    early.consider(std::array{ipv6}, {ipv4.ip}, {remote4}, follows, std::nullopt, lookup);
+    early.consider(std::array{ipv6}, {ipv6.ip, 9}, {remote6}, follows, std::nullopt, lookup);
+    require(!early.result(false), "wait for the reported IPv4 pair to get a local address");
+    GcEndpointSelector<Address> ready;
+    ready.consider(std::array{ipv4, ipv6}, {ipv6.ip, 9}, {remote6}, follows, std::nullopt, lookup);
+    ready.consider(std::array{ipv4, ipv6}, {ipv4.ip}, {remote4}, follows, std::nullopt, lookup);
+    const auto selection = ready.result(true);
+    require(selection->local.index == 7 && selection->remote == remote4,
+            "prefer same-adapter IPv4 once both endpoint pairs are ready");
+}
+
 Fields fixtureSta(Operation& operation, bool rejected, const Fields& fields) {
     ConnectNotification notifications(fixtureAdapter, L"temp");
     auto phase = Phase::Prepared;
@@ -290,6 +311,7 @@ void verifyPairDeferrals() {
         void Complete() { ++*completions; }
     };
     struct ClockedOperation : Operation {
+        Clock::time_point deadline() const override { return Clock::time_point::max(); }
         void checkpoint() override {}
         void found(Fields) override {}
         Frame pair(Fields) override { throw Error{Internal}; }
@@ -351,6 +373,7 @@ std::unique_ptr<Platform> openPlatform(const Adapter& adapter) {
 }
 
 int main() {
+    verifyGcDualStack();
     verifyRecovery();
     verifyApReferences();
     std::fprintf(stderr, "Validating frame and open\n");
@@ -371,6 +394,10 @@ int main() {
     auto malformed = query;
     malformed[0]--;
     require(pt_wfd_submit(session, malformed.data(), static_cast<uint32_t>(malformed.size())) == Format, "bad length");
+    malformed = query;
+    malformed[6] = 0;
+    require(pt_wfd_submit(session, malformed.data(), static_cast<uint32_t>(malformed.size())) == Version,
+            "older minor header is rejected");
     malformed = query;
     malformed[8] = 63;
     require(pt_wfd_submit(session, malformed.data(), static_cast<uint32_t>(malformed.size())) == Format, "closed enum");
@@ -494,5 +521,13 @@ int main() {
         ++id;
     }
     require(pt_wfd_close(session) == Ok, "close notification and scope fixture");
+    require(pt_wfd_open(abi, adapter.data(), &session) == Ok, "open fresh group-owner session");
+    const auto previousRecoveries = recoveries.load();
+    submit(session, {StartAp, 1, 1, 0, Ok, {{Consent, {1}}, {Remaining, scalar(3000)}}});
+    poll(session, Up, Ok, 1, 1);
+    submit(session, {Release, 2, 1, 1});
+    poll(session, Done, Ok, 2, 1);
+    require(pt_wfd_close(session) == Ok && recoveries == previousRecoveries,
+            "a concurrent GO starts and releases without restoring the original WLAN");
     std::cout << "C/C++ ABI and fake Windows operation lifecycle PASS\n";
 }

@@ -1,21 +1,25 @@
 use std::{
+    collections::HashMap,
     fs, io,
     net::SocketAddr,
     num::NonZeroU16,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
-use peer_core::Role;
-use peer_security::{Identity, Pairing, PendingPin, PinStore};
+use peer_core::{Carrier, Role};
+use peer_security::{Identity, Pairing, PendingPin, PinStore, TlsPolicy};
 use rustls::{CommonState, pki_types::ServerName};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
     sync::{Mutex as AsyncMutex, Semaphore, mpsc, watch},
     task::{JoinHandle, spawn_blocking},
-    time::{Instant, timeout, timeout_at},
+    time::{Instant, timeout_at},
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
@@ -28,6 +32,8 @@ pub(crate) mod multipath;
 const NORMAL: &[u8; 5] = b"PCV5\x00";
 const PAIR: &[u8; 5] = b"PCV5\x01";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(feature = "quic")]
+const QUIC_AUTH_BUDGET: Duration = Duration::from_secs(1);
 const INVITATION_DURATION: Duration = Duration::from_secs(120);
 const INVITATION_INTERVAL: Duration = Duration::from_secs(2);
 const HANDSHAKES: usize = 32;
@@ -39,8 +45,7 @@ struct State {
     pins: PinStore,
     admissions: AsyncMutex<Admissions>,
     epoch: watch::Sender<u64>,
-    #[cfg(feature = "quic")]
-    grants: Mutex<crate::attach::AttachRegistry<std::sync::Weak<multipath::Paths>>>,
+    dials: Mutex<HashMap<DialKey, Weak<Dial>>>,
 }
 
 #[derive(Default)]
@@ -50,7 +55,79 @@ struct Admissions {
 
 /// Device identity, persistent peer trust, and active V5 connections.
 #[derive(Clone)]
-pub struct PeerRuntime(Arc<State>, SocketRoute);
+pub struct PeerRuntime(Arc<State>, SocketRoute, Arc<TransportConfig>);
+
+#[cfg(feature = "quic")]
+type ClientTls = peer_quic::ClientTls;
+#[cfg(not(feature = "quic"))]
+type ClientTls = Arc<rustls::ClientConfig>;
+
+struct TransportConfig {
+    tls_policy: TlsPolicy,
+    tcp_server: TlsAcceptor,
+    #[cfg(feature = "quic")]
+    quic_server: peer_quic::ServerTls,
+    #[cfg(feature = "quic")]
+    quic: peer_quic::Config,
+    clients: Arc<Mutex<HashMap<PeerId, ClientTls>>>,
+    #[cfg(feature = "quic")]
+    v4_endpoint: AsyncMutex<Option<CachedEndpoint>>,
+    #[cfg(feature = "quic")]
+    v6_endpoint: AsyncMutex<Option<CachedEndpoint>>,
+}
+
+#[cfg(feature = "quic")]
+struct CachedEndpoint {
+    executor: tokio::runtime::Id,
+    endpoint: peer_quic::Endpoint,
+    _eviction: watch::Sender<()>,
+}
+
+impl TransportConfig {
+    fn new(
+        identity: &Identity,
+        pins: &PinStore,
+        tls_policy: TlsPolicy,
+        #[cfg(feature = "quic")] quic: peer_quic::Config,
+    ) -> Result<Self, Error> {
+        #[cfg(feature = "quic")]
+        let quic_server = peer_quic::ServerTls::with_policy(identity, pins, tls_policy)?;
+        Ok(Self {
+            tls_policy,
+            #[cfg(feature = "quic")]
+            tcp_server: TlsAcceptor::from(quic_server.tcp_config()),
+            #[cfg(not(feature = "quic"))]
+            tcp_server: TlsAcceptor::from(peer_security::server_config_with_policy(
+                identity, pins, tls_policy,
+            )?),
+            #[cfg(feature = "quic")]
+            quic_server,
+            #[cfg(feature = "quic")]
+            quic,
+            clients: Arc::default(),
+            #[cfg(feature = "quic")]
+            v4_endpoint: AsyncMutex::default(),
+            #[cfg(feature = "quic")]
+            v6_endpoint: AsyncMutex::default(),
+        })
+    }
+
+    fn scoped(&self) -> Self {
+        Self {
+            tls_policy: self.tls_policy,
+            tcp_server: self.tcp_server.clone(),
+            #[cfg(feature = "quic")]
+            quic_server: self.quic_server.clone(),
+            #[cfg(feature = "quic")]
+            quic: self.quic,
+            clients: self.clients.clone(),
+            #[cfg(feature = "quic")]
+            v4_endpoint: AsyncMutex::default(),
+            #[cfg(feature = "quic")]
+            v6_endpoint: AsyncMutex::default(),
+        }
+    }
+}
 
 impl PeerRuntime {
     /// Opens or creates the device's durable state directory.
@@ -77,18 +154,132 @@ impl PeerRuntime {
         if self.0.compact { 2 } else { HANDSHAKES }
     }
 
+    /// Returns a runtime with the supplied TLS session policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the TLS configuration cannot be constructed.
+    pub fn with_tls_policy(&self, policy: TlsPolicy) -> Result<Self, Error> {
+        Ok(Self(
+            self.0.clone(),
+            self.1.clone(),
+            Arc::new(TransportConfig::new(
+                &self.0.identity,
+                &self.0.pins,
+                policy,
+                #[cfg(feature = "quic")]
+                self.2.quic,
+            )?),
+        ))
+    }
+
+    /// Returns a runtime with the supplied QUIC limits and UDP backend settings.
     #[cfg(feature = "quic")]
-    fn quic_endpoint(
+    #[must_use]
+    pub fn with_quic_config(&self, config: peer_quic::Config) -> Self {
+        let mut transport = self.2.scoped();
+        transport.quic = config;
+        Self(self.0.clone(), self.1.clone(), Arc::new(transport))
+    }
+
+    #[cfg(feature = "quic")]
+    async fn quic_endpoint(
         &self,
-        socket: std::net::UdpSocket,
+        address: SocketAddr,
         tls: Option<peer_quic::ServerTls>,
     ) -> Result<peer_quic::Endpoint, Error> {
-        let result = if self.0.compact {
-            peer_quic::Endpoint::compact(socket, tls)
+        let route = self.1.clone();
+        let config = self.2.quic;
+        let handle = tokio::runtime::Handle::current();
+        blocking(move || {
+            let _guard = handle.enter();
+            peer_quic::Endpoint::from_socket_factory(
+                |bound| route.bind_udp(bound.unwrap_or(address)),
+                tls,
+                config,
+            )
+            .map_err(Error::Quic)
+        })
+        .await
+    }
+
+    #[cfg(feature = "quic")]
+    async fn dial_endpoint(&self, ipv4: bool) -> Result<peer_quic::Endpoint, Error> {
+        let (cache, address) = if ipv4 {
+            (&self.2.v4_endpoint, SocketAddr::from(([0, 0, 0, 0], 0)))
         } else {
-            peer_quic::Endpoint::new(socket, tls, peer_quic::Config::default())
+            (&self.2.v6_endpoint, SocketAddr::from(([0; 8], 0)))
         };
-        Ok(result?)
+        self.1.check()?;
+        let executor = tokio::runtime::Handle::current().id();
+        let mut cached = cache.lock().await;
+        if let Some(cached) = &*cached
+            && cached.executor == executor
+        {
+            return Ok(cached.endpoint.clone());
+        }
+        let endpoint = self.quic_endpoint(address, None).await?;
+        self.1.check()?;
+        let (eviction, mut lifetime) = watch::channel(());
+        if self.1.lease_bound() {
+            let route = self.1.clone();
+            let stop = endpoint.clone();
+            let config = Arc::downgrade(&self.2);
+            tokio::spawn(async move {
+                tokio::select! {
+                    () = route.lost() => (),
+                    _ = lifetime.changed() => return,
+                }
+                stop.close();
+                if let Some(config) = config.upgrade() {
+                    let cache = if ipv4 {
+                        &config.v4_endpoint
+                    } else {
+                        &config.v6_endpoint
+                    };
+                    let mut cached = cache.lock().await;
+                    if cached
+                        .as_ref()
+                        .is_some_and(|entry| entry.executor == executor)
+                    {
+                        cached.take();
+                    }
+                }
+            });
+        }
+        *cached = Some(CachedEndpoint {
+            executor,
+            endpoint: endpoint.clone(),
+            _eviction: eviction,
+        });
+        Ok(endpoint)
+    }
+
+    fn client_tls(&self, peer: PeerId) -> Result<ClientTls, Error> {
+        let mut clients = lock(&self.2.clients);
+        if let Some(tls) = clients.get(&peer) {
+            return Ok(tls.clone());
+        }
+        #[cfg(feature = "quic")]
+        let tls = peer_quic::ClientTls::with_policy(
+            &self.0.identity,
+            &self.0.pins,
+            peer,
+            self.2.tls_policy,
+        )?;
+        #[cfg(not(feature = "quic"))]
+        let tls = peer_security::client_config_with_policy(
+            &self.0.identity,
+            &self.0.pins,
+            peer,
+            self.2.tls_policy,
+        )?;
+        // Bound cached configurations across a long-lived device's pin history.
+        if clients.len() >= 128 {
+            clients.clear();
+        }
+        clients.insert(peer, tls.clone());
+        Ok(tls)
     }
 
     /// Opens a device with an OS-wrapped persistent identity.
@@ -111,17 +302,26 @@ impl PeerRuntime {
     ) -> Result<Self, Error> {
         private_directory(directory)?;
         let (epoch, _) = watch::channel(0);
+        let identity = load_identity(&directory.join("identity"))?;
+        let pins = PinStore::open(&directory.join("pins"))?;
+        let config = TransportConfig::new(
+            &identity,
+            &pins,
+            TlsPolicy::default(),
+            #[cfg(feature = "quic")]
+            peer_quic::Config::local(compact),
+        )?;
         Ok(Self(
             Arc::new(State {
                 compact,
-                identity: load_identity(&directory.join("identity"))?,
-                pins: PinStore::open(&directory.join("pins"))?,
+                identity,
+                pins,
                 admissions: AsyncMutex::default(),
                 epoch,
-                #[cfg(feature = "quic")]
-                grants: Mutex::default(),
+                dials: Mutex::default(),
             }),
             SocketRoute::default(),
+            Arc::new(config),
         ))
     }
 
@@ -133,7 +333,13 @@ impl PeerRuntime {
     }
 
     pub(crate) fn scoped(&self, route: SocketRoute) -> Self {
-        Self(self.0.clone(), route)
+        Self(self.0.clone(), route, Arc::new(self.2.scoped()))
+    }
+
+    /// Checks whether a session uses this exact network scope.
+    #[must_use]
+    pub fn matches_route(&self, peer: &ConnectedPeer) -> bool {
+        self.1.same_route(&peer.route)
     }
 
     /// Returns the device's stable public identity.
@@ -197,38 +403,32 @@ impl PeerRuntime {
         let tasks = self.clone();
         let invitations = pairing.clone();
         #[cfg(feature = "quic")]
-        let quic_addr = if with_quic {
-            let config = peer_quic::ServerTls::new(&self.0.identity, &self.0.pins)?;
-            let socket = self.1.udp(address).await?;
-            let endpoint = self.quic_endpoint(socket, Some(config))?;
+        let (quic_addr, quic_udp) = if with_quic {
+            let endpoint = self
+                .quic_endpoint(address, Some(self.2.quic_server.clone()))
+                .await?;
             let address = endpoint.local_addr()?;
+            let udp = endpoint.udp_report();
             tokio::spawn(multipath::serve(
                 self.clone(),
                 endpoint,
                 incoming.clone(),
                 stop.clone(),
             ));
-            Some(address)
+            (Some(address), Some(udp))
         } else {
-            None
+            (None, None)
         };
         tokio::spawn(async move {
-            serve(
-                tasks,
-                listener,
-                incoming,
-                invitations,
-                stop,
-                #[cfg(feature = "quic")]
-                quic_addr,
-            )
-            .await;
+            serve(tasks, listener, incoming, invitations, stop).await;
         });
         Ok(Host {
             route: self.1.clone(),
             address,
             #[cfg(feature = "quic")]
             quic_addr,
+            #[cfg(feature = "quic")]
+            quic_udp,
             pairing,
             accepted,
             shutdown,
@@ -260,8 +460,6 @@ impl PeerRuntime {
                         !cancellation.is_closed()
                     }
                 });
-                #[cfg(feature = "quic")]
-                lock(&runtime.0.grants).revoke(peer);
             }
             Ok(result?)
         })
@@ -382,32 +580,14 @@ impl Invitations {
     }
 }
 
-/// Listens for normal pinned sessions and explicitly authorized pairing.
-pub struct Host {
-    route: SocketRoute,
-    address: SocketAddr,
-    #[cfg(feature = "quic")]
-    quic_addr: Option<SocketAddr>,
+/// A handle for issuing and invalidating invitations on a running host.
+#[derive(Clone)]
+pub struct InvitationIssuer {
     pairing: Arc<Mutex<Invitations>>,
-    accepted: mpsc::Receiver<ConnectedPeer>,
-    shutdown: watch::Sender<bool>,
-    discovery: Option<JoinHandle<()>>,
+    shutdown: watch::Receiver<bool>,
 }
 
-impl Host {
-    /// The bound TCP address.
-    #[must_use]
-    pub fn local_addr(&self) -> SocketAddr {
-        self.address
-    }
-
-    /// Returns the bound UDP address for direct QUIC and attachment, if enabled.
-    #[cfg(feature = "quic")]
-    #[must_use]
-    pub fn quic_addr(&self) -> Option<SocketAddr> {
-        self.quic_addr
-    }
-
+impl InvitationIssuer {
     /// Opens a two-minute, single-attempt invitation. An in-flight invitation
     /// is invalidated when a new invitation replaces it.
     ///
@@ -417,6 +597,9 @@ impl Host {
     /// operating system cannot provide randomness.
     pub fn open_invitation(&self) -> Result<Invitation, Error> {
         let mut invitations = lock(&self.pairing);
+        if *self.shutdown.borrow() {
+            return Err(Error::InvitationUnavailable);
+        }
         let now = Instant::now();
         if invitations
             .last_opened
@@ -435,6 +618,71 @@ impl Host {
             taken: false,
         });
         Ok(Invitation { code, expires })
+    }
+
+    /// Closes any outstanding pairing invitation.
+    pub fn close_invitation(&self) {
+        lock(&self.pairing).offer = None;
+    }
+}
+
+/// Listens for normal pinned sessions and explicitly authorized pairing.
+pub struct Host {
+    route: SocketRoute,
+    address: SocketAddr,
+    #[cfg(feature = "quic")]
+    quic_addr: Option<SocketAddr>,
+    #[cfg(feature = "quic")]
+    quic_udp: Option<peer_quic::UdpReport>,
+    pairing: Arc<Mutex<Invitations>>,
+    accepted: mpsc::Receiver<ConnectedPeer>,
+    shutdown: watch::Sender<bool>,
+    discovery: Option<JoinHandle<()>>,
+}
+
+impl Host {
+    /// The bound TCP address.
+    #[must_use]
+    pub fn local_addr(&self) -> SocketAddr {
+        self.address
+    }
+
+    /// Returns the bound UDP address for QUIC sessions, if enabled.
+    #[cfg(feature = "quic")]
+    #[must_use]
+    pub fn quic_addr(&self) -> Option<SocketAddr> {
+        self.quic_addr
+    }
+
+    /// Returns the selected UDP backend and applied socket settings for QUIC.
+    #[cfg(feature = "quic")]
+    #[must_use]
+    pub fn quic_udp_report(&self) -> Option<peer_quic::UdpReport> {
+        self.quic_udp
+    }
+
+    /// Kind of local interface on which this host listens.
+    #[must_use]
+    pub fn path_kind(&self) -> crate::PathKind {
+        self.route.path_kind()
+    }
+
+    /// Returns a handle for managing pairing while the host accepts sessions.
+    #[must_use]
+    pub fn invitation_issuer(&self) -> InvitationIssuer {
+        InvitationIssuer {
+            pairing: self.pairing.clone(),
+            shutdown: self.shutdown.subscribe(),
+        }
+    }
+
+    /// Opens a two-minute, single-attempt invitation.
+    ///
+    /// # Errors
+    /// Returns an error if the host has stopped, issuance is rate-limited,
+    /// or the operating system cannot provide randomness.
+    pub fn open_invitation(&self) -> Result<Invitation, Error> {
+        self.invitation_issuer().open_invitation()
     }
 
     /// Closes any outstanding pairing invitation.
@@ -499,6 +747,168 @@ fn generate_code() -> Result<String, Error> {
     }
 }
 
+/// Carrier preference for a new pinned session.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum TransportPolicy {
+    /// Prefer QUIC where available and use TCP when UDP cannot reach the peer.
+    #[default]
+    Auto,
+    /// Require a direct QUIC connection.
+    QuicOnly,
+    /// Require a TCP connection.
+    TcpOnly,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct DialKey {
+    scope: usize,
+    transport: usize,
+    epoch: u64,
+    peer: PeerId,
+    address: SocketAddr,
+    policy: TransportPolicy,
+}
+
+enum PinnedDial {
+    Connected(ConnectedPeer),
+    Yield,
+}
+
+type DialResult = Result<ConnectedPeer, Arc<Error>>;
+
+struct Dial {
+    result: watch::Sender<Option<DialResult>>,
+    incoming: watch::Sender<IncomingDial>,
+    tcp: AtomicBool,
+}
+
+enum IncomingDial {
+    Idle,
+    Admitting,
+    Admitted(ConnectedPeer),
+    OutboundWon,
+}
+
+struct IncomingAdmission(Arc<Dial>);
+
+impl IncomingAdmission {
+    fn offer(self, connected: ConnectedPeer) {
+        self.0
+            .incoming
+            .send_replace(IncomingDial::Admitted(connected));
+    }
+}
+
+impl Drop for IncomingAdmission {
+    fn drop(&mut self) {
+        self.0.incoming.send_if_modified(|state| {
+            if matches!(state, IncomingDial::Admitting) {
+                *state = IncomingDial::Idle;
+                return true;
+            }
+            false
+        });
+    }
+}
+
+impl Dial {
+    fn new(policy: TransportPolicy) -> Self {
+        Self {
+            result: watch::channel(None).0,
+            incoming: watch::channel(IncomingDial::Idle).0,
+            tcp: AtomicBool::new(!cfg!(feature = "quic") || policy == TransportPolicy::TcpOnly),
+        }
+    }
+
+    fn reserve_incoming(self: Arc<Self>) -> Option<IncomingAdmission> {
+        let reserved = self.incoming.send_if_modified(|state| {
+            if matches!(state, IncomingDial::Idle) {
+                *state = IncomingDial::Admitting;
+                return true;
+            }
+            false
+        });
+        reserved.then(|| IncomingAdmission(self))
+    }
+
+    async fn admitted(&self) -> Result<ConnectedPeer, Error> {
+        let mut incoming = self.incoming.subscribe();
+        let state = incoming
+            .wait_for(|state| matches!(state, IncomingDial::Admitted(_)))
+            .await
+            .map_err(|_| Error::Disconnected)?;
+        if let IncomingDial::Admitted(peer) = &*state
+            && peer.is_live()
+        {
+            return Ok(peer.clone());
+        }
+        Err(Error::Disconnected)
+    }
+
+    async fn finish(&self, outbound: Result<PinnedDial, Error>) -> Result<ConnectedPeer, Error> {
+        let outbound = match outbound {
+            Ok(PinnedDial::Yield) => return self.admitted().await,
+            Ok(PinnedDial::Connected(peer)) => Ok(peer),
+            Err(error) => Err(error),
+        };
+        let mut incoming = self.incoming.subscribe();
+        loop {
+            let mut winner = None;
+            self.incoming.send_if_modified(|state| match state {
+                IncomingDial::Idle | IncomingDial::OutboundWon => {
+                    winner = Some(None);
+                    *state = IncomingDial::OutboundWon;
+                    true
+                }
+                IncomingDial::Admitted(peer) => {
+                    winner = Some(Some(peer.clone()));
+                    false
+                }
+                IncomingDial::Admitting => false,
+            });
+            match winner {
+                Some(Some(peer)) => {
+                    return peer.is_live().then_some(peer).ok_or(Error::Disconnected);
+                }
+                Some(None) => return outbound,
+                None => {
+                    // Inbound readiness can reach the remote peer before the
+                    // local admission task publishes its ConnectedPeer.
+                    incoming
+                        .wait_for(|state| !matches!(state, IncomingDial::Admitting))
+                        .await
+                        .map_err(|_| Error::Disconnected)?;
+                }
+            }
+        }
+    }
+}
+
+impl PeerRuntime {
+    fn inbound_dial(&self, peer: PeerId, carrier: Carrier) -> Option<Arc<Dial>> {
+        let dials = lock(&self.0.dials);
+        let epoch = *self.0.epoch.borrow();
+        let transport = Arc::as_ptr(&self.2) as usize;
+        dials
+            .iter()
+            .filter(|(key, _)| {
+                key.scope == self.1.scope_id()
+                    && key.peer == peer
+                    && key.epoch == epoch
+                    && key.transport == transport
+            })
+            .filter_map(|(key, attempt)| {
+                let attempt = attempt.upgrade()?;
+                (attempt.tcp.load(Ordering::Acquire) == (carrier == Carrier::Tcp)
+                    && attempt.result.borrow().is_none()
+                    && attempt.result.receiver_count() > 0)
+                    .then_some((key.address, attempt))
+            })
+            .min_by_key(|(address, _)| *address)
+            .map(|(_, attempt)| attempt)
+    }
+}
+
 /// Opens V5 connections using a manually supplied or discovered endpoint.
 #[derive(Clone)]
 pub struct Client {
@@ -524,7 +934,7 @@ impl Client {
         }
     }
 
-    /// Opens a TLS connection to the explicitly selected pinned peer.
+    /// Opens a pinned connection with automatic carrier selection.
     ///
     /// # Errors
     ///
@@ -534,16 +944,134 @@ impl Client {
         endpoint: SocketAddr,
         peer: PeerId,
     ) -> Result<ConnectedPeer, Error> {
+        self.connect_with_policy(endpoint, peer, TransportPolicy::Auto)
+            .await
+    }
+
+    /// Opens a pinned connection using the requested carrier policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on timeout, trust failure, or a transport error.
+    pub async fn connect_with_policy(
+        &self,
+        endpoint: SocketAddr,
+        peer: PeerId,
+        policy: TransportPolicy,
+    ) -> Result<ConnectedPeer, Error> {
+        let runtime = &self.runtime;
+        runtime.1.check()?;
+        let epoch = *runtime.0.epoch.borrow();
+        if !runtime.is_pinned(peer) {
+            return Err(Error::UntrustedPeer);
+        }
+        #[cfg(not(feature = "quic"))]
+        if policy == TransportPolicy::QuicOnly {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "QUIC is disabled",
+            )));
+        }
+        let endpoint = runtime.1.destination(endpoint)?;
+        let key = DialKey {
+            scope: runtime.1.scope_id(),
+            transport: Arc::as_ptr(&runtime.2) as usize,
+            epoch,
+            peer,
+            address: endpoint,
+            policy,
+        };
+        let mut result = {
+            let mut dials = lock(&runtime.0.dials);
+            if let Some(dial) = dials
+                .get(&key)
+                .and_then(Weak::upgrade)
+                .filter(|dial| dial.result.receiver_count() > 0)
+            {
+                dial.result.subscribe()
+            } else {
+                let dial = Arc::new(Dial::new(policy));
+                let result = dial.result.subscribe();
+                dials.insert(key, Arc::downgrade(&dial));
+                let client = self.clone();
+                tokio::spawn(async move {
+                    let result = tokio::select! {
+                        biased;
+                        () = dial.result.closed() => None,
+                        result = client.run_pinned_dial(key, &dial) => Some(result.map_err(Arc::new)),
+                    };
+                    let mut dials = lock(&client.runtime.0.dials);
+                    if dials
+                        .get(&key)
+                        .is_some_and(|entry| entry.ptr_eq(&Arc::downgrade(&dial)))
+                    {
+                        dials.remove(&key);
+                    }
+                    if let Some(result) = result {
+                        dial.result.send_replace(Some(result));
+                    }
+                });
+                result
+            }
+        };
+        let value = result
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| Error::Disconnected)?
+            .clone()
+            .ok_or(Error::Disconnected)?;
+        drop(result);
+        value.map_err(Error::from_dial)
+    }
+
+    async fn run_pinned_dial(&self, key: DialKey, dial: &Dial) -> Result<ConnectedPeer, Error> {
         let mut revoked = self.runtime.0.epoch.subscribe();
         let epoch = *revoked.borrow_and_update();
+        if epoch != key.epoch {
+            return Err(Error::UntrustedPeer);
+        }
+        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
         tokio::select! {
             biased;
             () = self.runtime.1.lost() => Err(Error::Disconnected),
             _ = revoked.changed() => Err(Error::UntrustedPeer),
-            result = timeout(HANDSHAKE_TIMEOUT, self.connect_pinned(endpoint, peer, epoch)) => {
-                result.map_err(|_| Error::Timeout)?
+            () = tokio::time::sleep_until(deadline) => Err(Error::Timeout),
+            result = dial.admitted() => result,
+            result = async {
+                dial.finish(self.connect_preferred(key, dial, epoch).await).await
+            } => result,
+        }
+    }
+
+    async fn connect_preferred(
+        &self,
+        key: DialKey,
+        dial: &Dial,
+        epoch: u64,
+    ) -> Result<PinnedDial, Error> {
+        #[cfg(feature = "quic")]
+        if key.policy != TransportPolicy::TcpOnly {
+            let auth_deadline =
+                (key.policy == TransportPolicy::Auto).then(|| Instant::now() + QUIC_AUTH_BUDGET);
+            match multipath::connect_direct(
+                &self.runtime,
+                key.address,
+                key.peer,
+                epoch,
+                auth_deadline,
+            )
+            .await
+            {
+                Err(Error::Quic(error))
+                    if auth_deadline.is_some() && error.allows_tcp_fallback() => {}
+                Err(Error::Quic(peer_quic::Error::SimultaneousDial)) => {
+                    return Ok(PinnedDial::Yield);
+                }
+                result => return result.map(PinnedDial::Connected),
             }
         }
+        dial.tcp.store(true, Ordering::Release);
+        self.connect_pinned(key.address, key.peer, epoch).await
     }
 
     /// Opens a direct QUIC session with the selected, already pinned peer.
@@ -557,7 +1085,8 @@ impl Client {
         endpoint: SocketAddr,
         peer: PeerId,
     ) -> Result<ConnectedPeer, Error> {
-        multipath::connect_direct(&self.runtime, endpoint, peer).await
+        self.connect_with_policy(endpoint, peer, TransportPolicy::QuicOnly)
+            .await
     }
 
     /// Uses an out-of-band invitation code to perform offline pairing, persist
@@ -585,12 +1114,14 @@ impl Client {
         endpoint: SocketAddr,
         peer: PeerId,
         epoch: u64,
-    ) -> Result<ConnectedPeer, Error> {
+    ) -> Result<PinnedDial, Error> {
         let runtime = &self.runtime;
         if !runtime.is_pinned(peer) {
             return Err(Error::UntrustedPeer);
         }
-        let config = peer_security::client_config(&runtime.0.identity, &runtime.0.pins, peer)?;
+        let config = runtime.client_tls(peer)?;
+        #[cfg(feature = "quic")]
+        let config = config.tcp_config();
         let mut socket = runtime.1.connect(endpoint).await?;
         socket.write_all(NORMAL).await?;
         let mut tls = TlsConnector::from(config)
@@ -602,21 +1133,21 @@ impl Client {
         let cancellation = runtime.admit(epoch, peer).await?;
         let mut ready = [0; 16];
         tls.read_exact(&mut ready).await?;
+        if simultaneous_frame() == ready {
+            return Ok(PinnedDial::Yield);
+        }
         if ready_frame() != ready {
             return Err(Error::Protocol("expected authenticated server readiness"));
         }
-        Ok(session::spawn_with(
+        Ok(PinnedDial::Connected(session::spawn_with(
             peer,
             Role::Client,
             tls,
             cancellation,
             &runtime.1,
             #[cfg(feature = "quic")]
-            multipath::PathSetup::Client {
-                runtime: runtime.clone(),
-                address: endpoint,
-            },
-        ))
+            multipath::PathSetup::TcpOnly,
+        )))
     }
 
     async fn connect_pairing(
@@ -665,10 +1196,7 @@ impl Client {
             cancellation,
             &runtime.1,
             #[cfg(feature = "quic")]
-            multipath::PathSetup::Client {
-                runtime: runtime.clone(),
-                address: endpoint,
-            },
+            multipath::PathSetup::TcpOnly,
         ))
     }
 }
@@ -679,7 +1207,6 @@ async fn serve(
     incoming: mpsc::Sender<ConnectedPeer>,
     pairing: Arc<Mutex<Invitations>>,
     mut stop: watch::Receiver<bool>,
-    #[cfg(feature = "quic")] quic_addr: Option<SocketAddr>,
 ) {
     let handshakes = Arc::new(Semaphore::new(runtime.handshake_slots()));
     loop {
@@ -708,7 +1235,7 @@ async fn serve(
                 biased;
                 _ = stop.changed() => return,
                 _ = revoked.changed() => return,
-                result = timeout_at(deadline, accept(&runtime, epoch, socket, &pairing, deadline, #[cfg(feature = "quic")] quic_addr)) => result,
+                result = timeout_at(deadline, accept(&runtime, epoch, socket, &pairing, deadline)) => result,
             };
             drop(slot);
             if let Ok(Ok(connected)) = result {
@@ -724,37 +1251,18 @@ async fn accept(
     mut socket: TcpStream,
     pairing: &Arc<Mutex<Invitations>>,
     deadline: Instant,
-    #[cfg(feature = "quic")] quic_addr: Option<SocketAddr>,
 ) -> Result<ConnectedPeer, Error> {
     socket.set_nodelay(true)?;
     let mut mode = [0; 5];
     socket.read_exact(&mut mode).await?;
     match &mode {
-        NORMAL => {
-            accept_pinned(
-                runtime,
-                epoch,
-                socket,
-                #[cfg(feature = "quic")]
-                quic_addr,
-            )
-            .await
-        }
+        NORMAL => accept_pinned(runtime, epoch, socket).await,
         PAIR => {
             let invite = lock(pairing).take()?;
             let deadline = deadline.min(invite.expires);
             timeout_at(
                 deadline,
-                accept_pairing(
-                    runtime,
-                    epoch,
-                    socket,
-                    pairing.clone(),
-                    invite,
-                    deadline,
-                    #[cfg(feature = "quic")]
-                    quic_addr,
-                ),
+                accept_pairing(runtime, epoch, socket, pairing.clone(), invite, deadline),
             )
             .await
             .map_err(|_| Error::Timeout)?
@@ -767,23 +1275,34 @@ async fn accept_pinned(
     runtime: &PeerRuntime,
     epoch: u64,
     socket: TcpStream,
-    #[cfg(feature = "quic")] quic_addr: Option<SocketAddr>,
 ) -> Result<ConnectedPeer, Error> {
-    let config = peer_security::server_config(&runtime.0.identity, &runtime.0.pins)?;
-    let mut tls = TlsAcceptor::from(config).accept(socket).await?;
+    let mut tls = runtime.2.tcp_server.accept(socket).await?;
     let peer = authenticated_peer(tls.get_ref().1)?;
     let cancellation = runtime.admit(epoch, peer).await?;
+    let attempt = match runtime.inbound_dial(peer, Carrier::Tcp) {
+        Some(_) if runtime.peer_id() < peer => {
+            tls.write_all(&simultaneous_frame()).await?;
+            tls.flush().await?;
+            return Err(Error::Disconnected);
+        }
+        Some(attempt) => Some(attempt.reserve_incoming().ok_or(Error::Disconnected)?),
+        None => None,
+    };
     tls.write_all(&ready_frame()).await?;
     tls.flush().await?;
-    Ok(session::spawn_with(
+    let connected = session::spawn_with(
         peer,
         Role::Server,
         tls,
         cancellation,
         &runtime.1,
         #[cfg(feature = "quic")]
-        multipath::PathSetup::server(runtime, quic_addr),
-    ))
+        multipath::PathSetup::TcpOnly,
+    );
+    if let Some(attempt) = attempt {
+        attempt.offer(connected.clone());
+    }
+    Ok(connected)
 }
 
 async fn accept_pairing(
@@ -793,7 +1312,6 @@ async fn accept_pairing(
     invites: Arc<Mutex<Invitations>>,
     invite: Invitation,
     deadline: Instant,
-    #[cfg(feature = "quic")] quic_addr: Option<SocketAddr>,
 ) -> Result<ConnectedPeer, Error> {
     let local = runtime.peer_id();
     let expires = invite.expires;
@@ -827,7 +1345,7 @@ async fn accept_pairing(
         cancellation,
         &runtime.1,
         #[cfg(feature = "quic")]
-        multipath::PathSetup::server(runtime, quic_addr),
+        multipath::PathSetup::TcpOnly,
     ))
 }
 
@@ -906,6 +1424,12 @@ fn ready_frame() -> Vec<u8> {
         .encode()
 }
 
+fn simultaneous_frame() -> Vec<u8> {
+    peer_proto::Frame::new(peer_proto::MessageType::Ping, 0, Vec::new())
+        .expect("empty frame fits")
+        .encode()
+}
+
 async fn blocking<T: Send + 'static>(
     operation: impl FnOnce() -> Result<T, Error> + Send + 'static,
 ) -> Result<T, Error> {
@@ -936,6 +1460,7 @@ fn private_directory(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::time::timeout;
 
     fn runtime(parent: &Path, name: &str) -> PeerRuntime {
         PeerRuntime::open(parent.join(name)).unwrap()

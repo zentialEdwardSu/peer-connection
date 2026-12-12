@@ -49,6 +49,24 @@ impl Stream {
         self.send.finished = true;
     }
 
+    /// Reads available bytes into caller-owned storage. Zero marks EOF for a nonempty buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns a stream error on reset or connection loss.
+    pub async fn read_into(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.recv.read_into(buf).await
+    }
+
+    /// Reads an ordered chunk of at most the specified size.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on reset, connection loss, or a zero maximum size.
+    pub async fn read_chunk(&mut self, max_length: usize) -> io::Result<Option<bytes::Bytes>> {
+        self.recv.read_chunk(max_length).await
+    }
+
     /// Separates the receive and send directions. Each direction can close independently.
     #[must_use]
     pub fn into_parts(self) -> (RecvStream, SendStream) {
@@ -89,6 +107,38 @@ pub struct RecvStream {
     inner: quinn::RecvStream,
     finished: bool,
     _permit: Option<Arc<OwnedSemaphorePermit>>,
+}
+
+impl RecvStream {
+    /// Reads available bytes into caller-owned storage. Zero marks EOF for a nonempty buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns a stream error on reset or connection loss.
+    pub async fn read_into(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if let Some(read) = self.inner.read(buf).await? {
+            return Ok(read);
+        }
+        self.finished = true;
+        Ok(0)
+    }
+
+    /// Reads an ordered chunk of at most the specified size without copying.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on reset, connection loss, or a zero maximum size.
+    pub async fn read_chunk(&mut self, max_length: usize) -> io::Result<Option<bytes::Bytes>> {
+        if max_length == 0 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let chunk = self.inner.read_chunk(max_length, true).await?;
+        self.finished |= chunk.is_none();
+        Ok(chunk.map(|chunk| chunk.bytes))
+    }
 }
 
 impl AsyncRead for RecvStream {

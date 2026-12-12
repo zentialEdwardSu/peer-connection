@@ -12,7 +12,12 @@ peer-platform = { path = "../../crates/peer-platform" }
 zeroize = "1"
 socket2 = "0.6"
 windows-sys = { version = "0.61", features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_NetworkManagement_IpHelper",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Registry",
+    "Win32_System_Variant",
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
 ] }

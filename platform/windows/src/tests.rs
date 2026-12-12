@@ -252,7 +252,7 @@ fn wire_has_exact_header_and_rejects_invalid_tlvs() {
     assert_eq!(
         &bytes[..40],
         &[
-            51, 0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0, 4, 3, 0, 0, 0,
+            51, 0, 0, 0, 1, 0, 1, 0, 3, 0, 0, 0, 0, 0, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0, 4, 3, 0, 0, 0,
             0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         ]
     );
@@ -264,6 +264,7 @@ fn wire_has_exact_header_and_rejects_invalid_tlvs() {
     for (index, value) in [
         (0, 52),
         (4, 2),
+        (6, 0),
         (10, 1),
         (40, 17),
         (41, 255),
@@ -373,7 +374,10 @@ impl WfdApi for MockWfd {
                 self.push(&reply(
                     &frame,
                     Kind::Found,
-                    Fields::from([(Tag::Aep, b"authorized AEP".to_vec())]),
+                    Fields::from([
+                        (Tag::Aep, b"authorized AEP".to_vec()),
+                        (Tag::Name, "Android \u{2603}".as_bytes().to_vec()),
+                    ]),
                 ));
                 self.push(&reply(&frame, Kind::ScanEnd, Fields::new()));
             }
@@ -709,6 +713,30 @@ fn soft_ap_credentials_are_lease_scoped_and_loss_is_correlated() {
 }
 
 #[test]
+fn autonomous_go_uses_its_own_interface_and_returns_group_credentials() {
+    let api = Arc::new(MockWfd {
+        modes: 2,
+        ..MockWfd::default()
+    });
+    let provider = driver(
+        api.clone(),
+        Arc::new(MockNetwork::default()),
+        &[WifiRole::P2pGo],
+        true,
+    );
+    let plan = WirelessPlan::new(WifiRole::P2pGo);
+    assert!(!provider.preflight(&plan).unwrap().may_interrupt_uplink);
+    let lease = provider.prepare(&attempt(1), &plan).unwrap();
+    assert_eq!(lease.role(), WifiRole::P2pGo);
+    assert_eq!(lease.credentials().unwrap().ssid, b"DIRECT-example");
+    lease.close().unwrap();
+    assert_eq!(
+        api.operations(),
+        [Kind::Query, Kind::StartAp, Kind::Release]
+    );
+}
+
+#[test]
 fn gc_pairs_only_authorized_endpoint_and_checks_authenticated_remote() {
     let api = Arc::new(MockWfd {
         modes: 4,
@@ -726,21 +754,17 @@ fn gc_pairs_only_authorized_endpoint_and_checks_authenticated_remote() {
     plan.remote = Some(Ipv4Addr::new(192, 168, 49, 2).into());
     let error = provider.prepare(&attempt(1), &plan).err().unwrap();
     assert!(error.to_string().contains("authenticated address"));
+    let status = WindowsWireless::failure_status(&error).unwrap();
+    assert_eq!(status.code, 3);
+    assert_eq!(status.native, None);
     assert_eq!(
         api.operations(),
-        [
-            Kind::Recover,
-            Kind::Query,
-            Kind::FindGc,
-            Kind::JoinGc,
-            Kind::Answer,
-            Kind::Release
-        ]
+        [Kind::Query, Kind::JoinGc, Kind::Answer, Kind::Release]
     );
     assert_eq!(api.closes.load(Ordering::Acquire), 1);
     let operations = api.operations.lock().unwrap();
-    assert_eq!(operations[4].target, Some(operations[3].id));
-    assert_eq!(operations[4].consent, Some(1));
+    assert_eq!(operations[2].target, Some(operations[1].id));
+    assert_eq!(operations[2].consent, Some(1));
 }
 
 #[test]
@@ -758,15 +782,61 @@ fn gc_confirmation_acquires_lease_for_authenticated_peer() {
     );
     let mut plan = WirelessPlan::new(WifiRole::P2pClient);
     plan.target = Some("authorized AEP".into());
-    plan.remote = Some(Ipv4Addr::new(192, 168, 49, 1).into());
     let lease = provider.prepare(&attempt(20), &plan).unwrap();
     assert!(!lease.loss().is_lost());
+    assert_eq!(
+        lease.remote_addr(),
+        Some(Ipv4Addr::new(192, 168, 49, 1).into())
+    );
     let operations = api.operations.lock().unwrap();
-    assert_eq!(operations[4].kind, Kind::Answer);
-    assert_eq!(operations[4].consent, Some(1));
-    assert_eq!(operations[4].target, lease.lease_id());
+    assert_eq!(operations[2].kind, Kind::Answer);
+    assert_eq!(operations[2].consent, Some(1));
+    assert_eq!(operations[2].target, lease.lease_id());
     drop(operations);
     lease.close().unwrap();
+}
+
+#[test]
+fn gc_discovery_and_reconnect_skip_station_recovery() {
+    let api = Arc::new(MockWfd {
+        modes: 4,
+        ..MockWfd::default()
+    });
+    let provider = driver(
+        api.clone(),
+        Arc::new(MockNetwork::default()),
+        &[WifiRole::P2pClient],
+        true,
+    );
+    let devices = provider.discover_p2p(&attempt(1)).unwrap();
+    let device = devices
+        .iter()
+        .find(|device| device.name == "Android \u{2603}")
+        .unwrap();
+    let mut plan = WirelessPlan::new(WifiRole::P2pClient);
+    plan.target = Some(device.endpoint.clone());
+    assert!(!provider.preflight(&plan).unwrap().may_interrupt_uplink);
+    for generation in [2, 3] {
+        let lease = provider.prepare(&attempt(generation), &plan).unwrap();
+        assert_eq!(
+            lease.remote_addr(),
+            Some(Ipv4Addr::new(192, 168, 49, 1).into())
+        );
+        lease.close().unwrap();
+    }
+    assert_eq!(
+        api.operations(),
+        [
+            Kind::Query,
+            Kind::FindGc,
+            Kind::Query,
+            Kind::JoinGc,
+            Kind::Release,
+            Kind::Query,
+            Kind::JoinGc,
+            Kind::Release,
+        ],
+    );
 }
 
 #[test]

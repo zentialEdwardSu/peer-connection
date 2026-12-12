@@ -5,7 +5,8 @@ mod common;
 use common::{LOOPBACK, LoopbackLease, Result, close, connect, enroll, host, pipe};
 use peer_platform::WirelessLease;
 use peer_runtime::{
-    ConnectedPeer, Error, Event, PeerRuntime, Pipe, ResumableFile, StreamCheckpoint, TransferId,
+    Carrier, ConnectedPeer, Error, Event, PeerRuntime, Pipe, ResumableFile, StreamCheckpoint,
+    TransferId, TransportPolicy,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -299,7 +300,11 @@ async fn cancel_in_progress_dial(
 ) -> Result {
     let address = stalled.local_addr()?;
     let client = runtime.client();
-    let connecting = tokio::spawn(async move { client.connect(address, peer_id).await });
+    let connecting = tokio::spawn(async move {
+        client
+            .connect_with_policy(address, peer_id, TransportPolicy::TcpOnly)
+            .await
+    });
     let (mut downstream, _) = stalled.accept().await?;
     let mut preface = [0; 5];
     downstream.read_exact(&mut preface).await?;
@@ -480,7 +485,7 @@ async fn live_session_recovers_all_pipe_slots_after_cancellations_and_resets() -
 }
 
 #[tokio::test]
-async fn rejected_pipe_and_unavailable_upgrade_leave_control_usable_until_revocation() -> Result {
+async fn rejected_pipe_on_tcp_fallback_leaves_control_usable_until_revocation() -> Result {
     timeout(SCENARIO_LIMIT, async {
         let temp = tempfile::tempdir()?;
         let client = PeerRuntime::open(temp.path().join("client"))?;
@@ -493,8 +498,9 @@ async fn rejected_pipe_and_unavailable_upgrade_leave_control_usable_until_revoca
         );
         let remote = listener.accept().await.ok_or("missing first TCP session")?;
         let other_remote = listener.accept().await.ok_or("missing second TCP session")?;
-        #[cfg(feature = "quic")]
-        assert!(matches!(first.attach_quic().await, Err(Error::Protocol(_))));
+        for peer in [&first, &second, &remote, &other_remote] {
+            assert_eq!(peer.control_route().carrier, Carrier::Tcp);
+        }
         let (disallowed, rejected) = tokio::join!(first.open_pipe("denied"), async {
             let Some(Event::Pipe(offer)) = remote.next_event().await else {
                 return Err("expected offer to reject".into());

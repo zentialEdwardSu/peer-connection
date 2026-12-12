@@ -41,6 +41,9 @@ jobs:
       - name: Exercise compact QUIC and Linux probes
         if: runner.os == 'Linux'
         run: python tests/v5/processes.py --bin-dir target/debug --profile-kindle
+      - name: Verify Kindle same-channel join and heartbeat teardown
+        if: runner.os == 'Linux'
+        run: python3 platform/kindle/tests/group_supervisor.py -v
       - name: Exercise the TCP-only daemons and peerctl
         run: |
           cargo build --offline --locked --no-default-features -p peer-connectiond -p peerctl

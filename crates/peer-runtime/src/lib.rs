@@ -1,21 +1,27 @@
 //! Tokio SDK for authenticated V5 sessions and LAN discovery.
 
-#[cfg(feature = "quic")]
-mod attach;
 mod discovery;
 mod session;
 mod transfer;
 mod transport;
 mod wireless;
 
-use std::{io, sync::Mutex};
+use std::{
+    io,
+    sync::{Arc, Mutex},
+};
 
 pub use discovery::Candidate;
 pub use peer_core::{Carrier, StreamCheckpoint, TransferId};
-pub use peer_security::PeerId;
+pub use peer_platform::{LocalInterfaceLease, PathKind};
+#[cfg(feature = "quic")]
+pub use peer_quic::{
+    Config as QuicConfig, ConnectionStats, UdpBackend, UdpBufferConfig, UdpBufferReport, UdpReport,
+};
+pub use peer_security::{PeerId, SuiteOrder, TlsPolicy};
 pub use session::{ConnectedPeer, Event, IncomingCall, IncomingPipe, Pipe, PipeReader, PipeWriter};
 pub use transfer::ResumableFile;
-pub use transport::{Client, Host, Invitation, PeerRuntime};
+pub use transport::{Client, Host, Invitation, InvitationIssuer, PeerRuntime, TransportPolicy};
 
 /// An SDK operation failed.
 #[derive(Debug)]
@@ -33,6 +39,8 @@ pub enum Error {
     Session(peer_core::SessionError),
     /// The operation exceeded its deadline.
     Timeout,
+    /// A simultaneous caller received the shared transport failure.
+    SharedDial(Arc<Self>),
     /// A pairing invitation is unavailable, expired, or already used.
     InvitationUnavailable,
     /// The named peer is absent from the pin store.
@@ -60,6 +68,7 @@ impl std::fmt::Display for Error {
             Self::Security(e) => write!(f, "security: {e}"),
             Self::Session(e) => write!(f, "session: {e}"),
             Self::Timeout => f.write_str("operation timed out"),
+            Self::SharedDial(error) => error.fmt(f),
             Self::InvitationUnavailable => f.write_str("pairing invitation unavailable"),
             Self::UntrustedPeer => f.write_str("peer is not pinned"),
             Self::Disconnected => f.write_str("session disconnected"),
@@ -75,12 +84,28 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(e) => Some(e),
+            Self::SharedDial(error) => Some(error.as_ref()),
             #[cfg(feature = "quic")]
             Self::Quic(e) => Some(e),
             Self::Frame(e) => Some(e),
             Self::Security(e) => Some(e),
             Self::Session(e) => Some(e),
             _ => None,
+        }
+    }
+}
+
+impl Error {
+    fn from_dial(error: Arc<Self>) -> Self {
+        match Arc::try_unwrap(error) {
+            Ok(error) => error,
+            Err(shared) => match shared.as_ref() {
+                Self::Timeout => Self::Timeout,
+                Self::Disconnected => Self::Disconnected,
+                Self::UntrustedPeer => Self::UntrustedPeer,
+                Self::Protocol(message) => Self::Protocol(message),
+                _ => Self::SharedDial(shared),
+            },
         }
     }
 }

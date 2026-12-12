@@ -13,7 +13,7 @@ using Bytes = std::vector<uint8_t>;
 using Fields = std::map<uint8_t, Bytes>;
 using Adapter = std::array<uint8_t, 16>;
 using Clock = std::chrono::steady_clock;
-constexpr uint32_t abi = 0x00010000;
+constexpr uint32_t abi = 0x00010001;
 constexpr uint32_t headerSize = 40;
 constexpr uint32_t frameLimit = 4096;
 
@@ -23,7 +23,7 @@ enum Kind : uint16_t {
 };
 enum Tag : uint8_t {
     Ssid = 1, Pass, Aep, PairKind, Pin, Consent, Guid, Luid, IfIndex, Local,
-    Remote, ErrorDomain, ErrorValue, Modes, Remaining, Target,
+    Remote, ErrorDomain, ErrorValue, Modes, Remaining, Target, Name, SystemPairing,
 };
 enum Status : uint32_t {
     Ok = 0, Version = 1, Unsupported = 2, Endpoint = 3, InvalidSsid = 5, Timeout = 6,
@@ -88,6 +88,7 @@ inline bool validRequestField(uint8_t tag, const Bytes& bytes) {
         case Pin: return size >= 4 && size <= 8 &&
             std::ranges::all_of(bytes, [](auto b) { return b >= '0' && b <= '9'; });
         case Consent: return size == 1 && bytes.front() <= 1;
+        case SystemPairing: return size == 1 && bytes.front() == 1;
         case Remaining: return size == 4 && number(bytes) > 0 && number(bytes) <= 60000;
         case Target: return size == 8 && number(bytes) > 0 && number(bytes) <= INT64_MAX;
         default: return false;
@@ -97,7 +98,8 @@ inline bool validRequestField(uint8_t tag, const Bytes& bytes) {
 inline Frame decodeRequest(std::span<const uint8_t> input) {
     if (input.size() > frameLimit) throw Error{TooLarge};
     if (input.size() < headerSize || number(input.first(4)) != input.size()) throw Error{Format};
-    if (number(input.subspan(4, 2)) != 1 || number(input.subspan(6, 2)) != 0) throw Error{Version};
+    if (number(input.subspan(4, 2)) != (abi >> 16) || number(input.subspan(6, 2)) != (abi & 0xffff))
+        throw Error{Version};
     if (number(input.subspan(10, 6)) != 0) throw Error{Format};
     const auto kind = static_cast<Kind>(number(input.subspan(8, 2)));
     Frame frame{kind, number(input.subspan(16, 8)), number(input.subspan(24, 8)), number(input.subspan(32, 8))};
@@ -126,7 +128,8 @@ inline Frame decodeRequest(std::span<const uint8_t> input) {
         case JoinSta: valid = matches({Ssid, Pass, Consent, Remaining}); break;
         case StartAp: valid = matches({Consent, Remaining}); break;
         case FindGc: valid = matches({Remaining}); break;
-        case JoinGc: valid = matches({Aep, Consent, Remaining}); break;
+        case JoinGc: valid = matches({Aep, Consent, Remaining}) ||
+            matches({Aep, Consent, Remaining, SystemPairing}); break;
         case Answer: valid = matches({Consent, Target}) ||
             (matches({Pin, Consent, Target}) && number(frame.fields.at(Consent)) == 1); break;
         case Cancel: valid = matches({Target}); break;
@@ -142,8 +145,8 @@ inline Bytes encode(const Frame& frame) {
         auto data = scalar(value, bytes);
         result.insert(result.end(), data.begin(), data.end());
     };
-    append(1, 2);
-    append(0, 2);
+    append(abi >> 16, 2);
+    append(abi & 0xffff, 2);
     append(frame.kind, 2);
     append(0, 2);
     append(frame.status, 4);

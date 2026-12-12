@@ -66,8 +66,8 @@ impl From<PeerId> for String {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PairRequest {
-    /// Address of the invitation host.
-    pub endpoint: SocketAddr,
+    /// Address of the invitation host, or None for gateway discovery.
+    pub endpoint: Option<SocketAddr>,
     /// Single-use pairing code.
     pub code: String,
 }
@@ -84,6 +84,9 @@ impl Drop for PairRequest {
 pub struct DiscoverRequest {
     /// Optional numeric address of the UDP responder.
     pub target: Option<SocketAddr>,
+    /// Query the current interface's default gateway on the V5 discovery port.
+    #[serde(default)]
+    pub gateway: bool,
 }
 
 /// Short-lived invitation delivered through a protected file.
@@ -110,14 +113,34 @@ pub fn valid_code(code: &str) -> bool {
     code.len() == 6 && code.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-/// Selects transport attachment or a policy-approved physical network.
+/// Parameters for first contact over a Windows Wi-Fi Direct group.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct DirectRequest {
-    /// Authenticated, pinned peer.
-    pub peer_id: PeerId,
-    /// Request physical wireless setup.
-    pub wifi: bool,
+pub struct P2pJoin {
+    /// Windows-local association endpoint selected from p2p list.
+    pub endpoint_id: String,
+    /// V5 TCP port shown on the group owner's invitation.
+    pub port: std::num::NonZeroU16,
+    /// First contact or an already pinned peer.
+    pub auth: P2pAuth,
+}
+
+/// V5 authentication performed after native system pairing.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum P2pAuth {
+    /// Single-use invitation. Sent only on management IPC.
+    Pair(String),
+    /// Require proof of possession for this pinned identity.
+    Connect(PeerId),
+}
+
+impl Drop for P2pAuth {
+    fn drop(&mut self) {
+        if let Self::Pair(code) = self {
+            code.zeroize();
+        }
+    }
 }
 
 /// Private persistent state directory for the Kindle deployment profile.

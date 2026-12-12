@@ -8,4 +8,7 @@ mod network;
 
 pub use control::{EndpointProbe, probe_endpoint};
 pub use driver::{LinuxDriver, LinuxOptions};
-pub use network::{BoundInterface, Interface, interfaces};
+pub use network::{
+    BoundInterface, Interface, Ipv4Gateway, default_ipv4_gateway, default_ipv4_gateway_for,
+    interfaces, is_group_interface, is_usb_network_interface,
+};

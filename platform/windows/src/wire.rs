@@ -1,6 +1,6 @@
 use crate::Error;
 
-pub(crate) const ABI: u32 = 0x0001_0000;
+pub(crate) const ABI: u32 = 0x0001_0001;
 const HEADER_ABI: [u8; 4] = ABI.rotate_left(16).to_le_bytes();
 pub(crate) const HEADER: usize = 40;
 pub(crate) const LIMIT: usize = 4096;
@@ -71,6 +71,8 @@ pub(crate) enum Tag {
     Modes,
     Remaining,
     Target,
+    Name,
+    SystemPairing,
 }
 
 impl Tag {
@@ -79,17 +81,18 @@ impl Tag {
         match self {
             Self::Ssid => (1..=32).contains(&b.len()),
             Self::Pass => (8..=63).contains(&b.len()) && b.iter().all(|i| (32..=126).contains(i)),
-            Self::Aep => {
+            Self::Aep | Self::Name => {
                 (1..=1024).contains(&b.len()) && !b.contains(&0) && str::from_utf8(b).is_ok()
             }
             Self::PairKind => matches!(b, [1..=3]),
             Self::Pin => (4..=8).contains(&b.len()) && b.iter().all(u8::is_ascii_digit),
             Self::Consent => matches!(b, [0 | 1]),
+            Self::SystemPairing => matches!(b, [1]),
             Self::Guid => b.len() == 16,
             Self::Luid => b.len() == 8 && n() > 0,
             Self::IfIndex => b.len() == 4 && n() > 0,
             Self::Local | Self::Remote => matches!(b.len(), 4 | 16),
-            Self::ErrorDomain => matches!(b, [1..=4]),
+            Self::ErrorDomain => matches!(b, [1..=5]),
             Self::ErrorValue => b.len() == 4,
             Self::Modes => b.len() == 4 && n() <= 7,
             Self::Remaining => b.len() == 4 && (1..=60_000).contains(&n()),
@@ -117,7 +120,7 @@ const KINDS: [Kind; 17] = [
     Kind::Failed,
     Kind::Lost,
 ];
-const TAGS: [Tag; 16] = [
+const TAGS: [Tag; 18] = [
     Tag::Ssid,
     Tag::Pass,
     Tag::Aep,
@@ -134,6 +137,8 @@ const TAGS: [Tag; 16] = [
     Tag::Modes,
     Tag::Remaining,
     Tag::Target,
+    Tag::Name,
+    Tag::SystemPairing,
 ];
 
 #[derive(Default)]
@@ -219,8 +224,8 @@ impl Frame {
             Query, Recover, Release, ScanEnd, StartAp, Up,
         };
         use Tag::{
-            Aep, Consent, ErrorDomain, ErrorValue, Guid, IfIndex, Local, Luid, Modes, PairKind,
-            Pass, Pin, Remaining, Remote, Ssid, Target,
+            Aep, Consent, ErrorDomain, ErrorValue, Guid, IfIndex, Local, Luid, Modes, Name,
+            PairKind, Pass, Pin, Remaining, Remote, Ssid, SystemPairing, Target,
         };
         if !(1..=MAX_ID).contains(&self.id)
             || !(1..=MAX_ID).contains(&self.generation)
@@ -247,7 +252,10 @@ impl Frame {
             JoinSta => request(&[Ssid, Pass, Consent, Remaining]),
             StartAp => request(&[Consent, Remaining]),
             FindGc => request(&[Remaining]),
-            JoinGc => request(&[Aep, Consent, Remaining]),
+            JoinGc => {
+                request(&[Aep, Consent, Remaining])
+                    || request(&[Aep, Consent, Remaining, SystemPairing])
+            }
             Answer => {
                 request(&[Consent, Target])
                     || (request(&[Consent, Target, Pin]) && self.number(Consent) == Ok(1))
@@ -260,7 +268,7 @@ impl Frame {
                         || matches(&[Guid, Luid, IfIndex, Local, Remote])
                         || matches(&[Guid, Luid, IfIndex, Local, Ssid, Pass]))
             }
-            Found => request(&[Aep]) || request(&[Aep, Ssid]),
+            Found => request(&[Aep]) || request(&[Aep, Name]),
             Ceremony if self.number(PairKind) == Ok(2) => request(&[Aep, PairKind, Pin]),
             Ceremony => request(&[Aep, PairKind]),
             Done => matches(&[]),

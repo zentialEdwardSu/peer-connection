@@ -106,3 +106,29 @@ D:\peer-connection\ (branch: feat/rs)
 - **2026-12-10 · WP5 Signed Off（Linux & Kindle 适配与 ARMv7 交叉构建）**：接入 Kindle Scribe 5.20.3 真机完成只读硬件探针后解除挂起；Astra 编排 3 个 `gpt-6.2-sol` subagent 完成 `platform/linux`、`platform/kindle`、`plain_udp.rs` 旧内核 QUIC 路径、`--profile kindle` 低内存配置与 `scripts/build-kindle.sh`；Windows (99/95)、WSL Linux (113/109) 与 QEMU Cortex-A7 双进程验收全绿，PM 复验主机门禁与 4 份静态 ARMv7 ELF SHA-256 一致。现由 PM 部署至 KS 5.20.3 真机执行 **WP6**。
 - **2026-12-10 · WP6 Signed Off（KS 5.20.3 真机跨机实测全通过）**：PM 将静态 ARMv7 QUIC ELF 部署至真机 `192.168.124.20`，在真实 5GHz Wi-Fi 上完整跑通 Windows (`192.168.124.15`) ↔ Kindle Scribe 5.20.3 跨机联调：UDP 发现、SPAKE2 配对、重启互认 (620ms)、4×256KiB 并发 TCP/mTLS Pipe、Linux 4.9.77 `plain_udp` QUIC 升级 (587ms)、40×256KiB (20 MiB 双向) QUIC 校验全匹配、脱敏日志、撤销断连与优雅退出；实测 KS 空闲 RSS 3.48 MiB、压测峰值 RSS (`VmHWM`) 4.66 MiB、6 线程、17 FD（零泄漏，`screen_saver_inhibited=false`）。无损探测确认 `wlan_drv_gen4m` 拒绝 `iw interface add __p2pcl/__ap` (`-22 EINVAL`)。捕获真机默认目录问题：`/var/local` 属 `framework:javauser (02775)` 触发 `peer-ipc` `validate_ancestors` 拒绝（`/pdata` 为 `root:root 0755 ext3 rw` 168 MiB 可用）。现启动收官包 **WP7**。
 - **2026-12-10 · WP7 Signed Off（全项目 WP0–WP7 圆满收官）**：Astra 编排 3 个 `gpt-6.2-sol` subagent 完成默认目录迁至 `/pdata/peer-connection`、`packaging/kindle/` 可逆 KPM 安装包、`docs/kindle-wifi.md` 实测能力矩阵及两套静态 ARMv7 `.kpkg` 重建；Windows (99/95) 与 WSL Linux (116/112) 全仓门禁及 BusyBox 生命周期测试全绿；PM 在 KS 5.20.3 真机（`192.168.124.20`）实际解包执行 `sh ./verify.sh`（默认 `--profile kindle` 零覆盖开箱启停与 `probe`/`status` 全绿，空闲 RSS 3.48 MiB）并执行 `peer-service.sh uninstall --purge` 确认 `/pdata` 零残留清理。全部跨平台（Windows / Android / Linux-Kindle）Clean-Slate V5 Rust Nightly 重写任务完结。
+- **2026-12-10 · 广义 P2P + `PreserveUplink` 架构攻坚定稿（WP8–WP10 规划）**：针对“不在同网的高速通信且不影响设备本身联网状态”，PM 补充采集 KS `/dev/wmtWifi` 与 `iw list` 只读参数并拉起 `gpt-6.2-astra` 完成全栈架构评审。确立 **先沿现有上联交付跨网直连（IPv6 + 共口 QUIC UDP 打洞 + 端到端加密盲中继兜底），再逐机型开放近距并发无线** 的总体路线，并定义 `PreserveUplink` 硬准入守卫、逻辑会话与单路径解耦（控制权交接 + 停 Relay 不断连验收）、共口 `UdpPort`（STUN/打洞/Quinn 含 `plain_udp` 共用同一 NAT 映射）及 WP8–WP10 路线图（待用户确认启动）。
+
+---
+
+## 5. 下一阶段规划：广义 P2P 与 `PreserveUplink`（WP8–WP10，待启动）
+
+### 5.1 核心产品原则与三条源码架构修正
+- **总体策略**：优先交付**“沿现有上联跨网直连（IPv6 直连 + 共口 IPv4 UDP 打洞），失败走端到端加密盲中继（UDP / TCP-TLS）”**——立即覆盖 Windows、Android 与 Kindle Scribe 5.20.3 且 100% 不动系统网络配置；再按实测白名单逐机型开放近距并发无线（Windows 双口 / 经验证 WFD、Android 蜂窝+GO/Specifier/Aware、KS 已有 USB-net）。
+- **`PreserveUplink` 硬准入不变量**：操作前建默认路由/关联/VPN/DNS 快照 → `authorize_side_effect()` 副作用前复检 → 数据面严格逐 socket 绑定（禁止改默认路由/DNS、`bindProcessToNetwork`、自动开 ICS/热点、碰防火墙或替用户切回原 SSID）；未知影响一律 `UnknownImpact` 拒绝，事后重连原 SSID 仍算保网失败。
+- **针对当前 `5868fdc` 的 3 项必须改造**：
+  1. **长寿命共口 `UdpPort`**：取代当前 `Upgrade::Grant` 仅传端口且客户端新开 UDP socket 的做法；按 `(租约, 源地址, 地址族, generation)` 唯一 reader 复用同一 OS UDP socket 执行 STUN 反射、带短期凭据的双向打洞与 Quinn QUIC（`grease_quic_bit(false)`，RFC 9443 分流，兼容 KS `PlainUdp` 1232B 单报文）。
+  2. **逻辑 `ConnectedPeer` 与控制权交接 (`control_epoch`)**：取代当前附着 QUIC 仍把 Control 留在原 TCP 的架构，通过 `path-v1`（经可拒绝的保留 `PipeOpen` 服务名协商，不破坏旧 V5 帧规则）完成 `PathOffer` → 新路径 mTLS + `attach_token` 原子消费 → `PathReady` → 幂等 `Commit(epoch)`/`Ack` 交接控制权；**硬门禁：直连晋升后关掉整台 Relay，既有直连 Pipe 与新发起的 Call/Pipe 仍须全部成功**。
+  3. **多出口显式绑定**：首版不依赖 Quinn `server.migration`，通过新 QUIC 连接 + 显式控制交接切换路径；KS 绑定具体源地址与接口以弥补 `PlainUdp` 的 `dst_ip=None`。
+
+### 5.2 跨平台近距保联网准入摘要
+- **Windows**：有线主网 + 空闲独立 Wi-Fi 为首选并发组合（`GetBestRoute2` + LUID 绑定）；单 Wi-Fi `StartAp`/`JoinGc` 仅对按网卡/驱动/系统/信道验证的白名单开放（Mobile Hotspot 占用时跳过）；单 Wi-Fi `JoinSta` 在 `PreserveUplink` 下**硬拒绝**且禁止静默降级。
+- **Android**：蜂窝主网 + `WifiP2pManager` GO / API 29+ `WifiNetworkSpecifier`（无 `NET_CAPABILITY_INTERNET`，仅对 peer FD 绑定）；STA+STA 查 API 31+ 并发能力，STA+P2P 须按机型实测；API 29+ Wi-Fi Aware (NAN) 面向已验证的双 Android 组合。
+- **Kindle Scribe 5.20.3**：保 `wlan0` 走 IPv6/UDP 打洞或加密 Relay；只读识别已有 USB-net 作近距高速路径（绝不改 gadget/MTP/ICS/默认路由）；本固件默认禁用创建第二无线角色（绝不写 `/dev/wmtWifi` 或替换 `wpa_supplicant`）。
+
+### 5.3 工作包拆解（WP8–WP10）
+
+| 阶段 | 工作包 | 核心交付 | PM 独立验收门禁 |
+| :--- | :--- | :--- | :--- |
+| **WP8** | **Path Engine + `PreserveUplink` 守卫 + 共口 `UdpPort`** | `peer-core` 单所有者路径状态机、`peer-platform` 受保护上联快照与影响模型、`peer-runtime` 逻辑会话与单路径解耦、`peer-quic`（含 `plain_udp`）RFC 9443 共口收发 | 虚拟时钟全状态覆盖；抓包与 socket 身份证明 **STUN 反射端口 == Quinn 运行端口**（普通与 `plain_udp` 均过）；拒绝受保护单 STA 时副作用计数为 **0**；WP7 全量回归绿 |
+| **WP9** | **跨网会合、打洞、`apps/peer-relay` 盲中继与控制权交接** | 可自托管 `apps/peer-relay`（短时会合 + STUN 反射 + UDP TURN 风格/TCP-TLS 443 双盲中继）、内层异地配对、`path-v1` 候选竞速（IPv6→200ms IPv4 打洞→500–800ms Relay 预热）与 `Commit(epoch)` 控制权交接 | 离线 Linux netns 双 NAT 夹具（双反射器核实端点相关 NAT、IPv6 黑洞、封 UDP 等）；**直连后关掉整台 Relay，已有直连 Pipe 与新 Call/Pipe 均成功**；TCP-only 封 UDP 全通；全安全与抗放大负例通过 |
+| **WP10** | **平台并发白名单、100 次保网压测与 KS 真机验收** | Windows 双口/WFD 细分准入、Android 蜂窝+局域 Wi-Fi/STA 并发/Aware、KS `wlan0` 跨网 + 已有 USB-net；重建两套 ARMv7 ELF 与 `.kpkg` | 100 次循环 0 次断联/路由漂移/SSH 重置（双长连接监测）；60s×5 对照吞吐 ≥ 直连中位数 85% 且大流量离开 Relay；KS 维持 24/64 MiB RSS 门禁与 `/pdata` 真机复验 |

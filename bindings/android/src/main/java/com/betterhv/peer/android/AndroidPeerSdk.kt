@@ -53,6 +53,13 @@ sealed interface AndroidPeerEvent : AutoCloseable {
   }
 }
 
+/** Carrier requirements for a pinned V5 connection. */
+enum class AndroidTransportPolicy(internal val nativeValue: Int) {
+  AUTO(0),
+  TCP_ONLY(1),
+  QUIC_ONLY(2),
+}
+
 /** Application-facing V5 runtime with Android-owned platform adapters. */
 class AndroidPeerSdk private constructor(handle: Long) : AndroidHandle(handle) {
   suspend fun peerId(): ByteArray = io { NativeBridge.peerId(it, false) }
@@ -68,9 +75,17 @@ class AndroidPeerSdk private constructor(handle: Long) : AndroidHandle(handle) {
   suspend fun pair(endpoint: InetSocketAddress, code: String): AndroidPeer =
     ioOwned { AndroidPeer(NativeBridge.pair(it, endpoint.numeric(), code)) }
 
-  /** Opens a V5 session with the selected pinned peer. */
-  suspend fun connect(endpoint: InetSocketAddress, peerId: ByteArray, quic: Boolean = false): AndroidPeer =
-    ioOwned { AndroidPeer(NativeBridge.connect(it, endpoint.numeric(), peerId, quic)) }
+  /** Opens a V5 session with the pinned peer, preferring QUIC where available. */
+  suspend fun connect(
+    endpoint: InetSocketAddress,
+    peerId: ByteArray,
+    policy: AndroidTransportPolicy = AndroidTransportPolicy.AUTO,
+  ): AndroidPeer =
+    ioOwned { AndroidPeer(NativeBridge.connect(it, endpoint.numeric(), peerId, policy.nativeValue)) }
+
+  /** Opens the explicitly requested carrier. */
+  suspend fun connect(endpoint: InetSocketAddress, peerId: ByteArray, quic: Boolean): AndroidPeer =
+    connect(endpoint, peerId, if (quic) AndroidTransportPolicy.QUIC_ONLY else AndroidTransportPolicy.TCP_ONLY)
 
   /** Returns unverified LAN announcements for callers to select and authenticate. */
   suspend fun discover(target: InetSocketAddress, timeoutMillis: Long = 1_000): List<String> =
@@ -161,7 +176,6 @@ class AndroidPeer internal constructor(handle: Long) : AndroidHandle(handle) {
   suspend fun call(data: ByteArray, timeoutMillis: Long = 30_000): ByteArray =
     io { NativeBridge.call(it, data, timeoutMillis) }
   suspend fun notify(data: ByteArray) = io { NativeBridge.notify(it, data) }
-  suspend fun attachQuic() = io(NativeBridge::attachQuic)
 
   suspend fun nextEvent(timeoutMillis: Long = 1_000): AndroidPeerEvent? = ioOwned {
     val event = NativeBridge.poll(it, timeoutMillis) ?: return@ioOwned null
@@ -179,8 +193,25 @@ class AndroidPeer internal constructor(handle: Long) : AndroidHandle(handle) {
 }
 
 class AndroidPipe internal constructor(handle: Long) : AndroidHandle(handle) {
+  enum class Carrier { GATT, TCP, QUIC }
+
+  /** The actual carrier selected when this pipe opened. */
+  val carrier: Carrier get() = Carrier.entries[NativeBridge.pipeCarrier(liveHandle())]
+
   suspend fun read(timeoutMillis: Long = 30_000): ByteArray? = io { NativeBridge.readPipe(it, timeoutMillis) }
-  suspend fun write(data: ByteArray) = io { NativeBridge.writePipe(it, data) }
+  /** Reads into the selected byte range, returning zero at EOF or for an empty range. */
+  suspend fun readInto(
+    data: ByteArray,
+    offset: Int = 0,
+    length: Int = data.size - offset,
+    timeoutMillis: Long = 30_000,
+  ): Int = io { NativeBridge.readPipeInto(it, data, offset, length, timeoutMillis) }
+
+  suspend fun write(data: ByteArray) = write(data, 0, data.size)
+
+  /** Writes the selected range in bounded batches. Keep the range stable until the call returns. */
+  suspend fun write(data: ByteArray, offset: Int, length: Int) =
+    io { NativeBridge.writePipe(it, data, offset, length) }
   suspend fun finish() = io(NativeBridge::finishPipe)
 }
 

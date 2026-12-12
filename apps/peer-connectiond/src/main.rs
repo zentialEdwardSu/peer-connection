@@ -1,13 +1,16 @@
 //! Local owner of authenticated peer sessions and persistent trust.
 
+mod hotspot;
+mod local;
+mod p2p;
 mod platform;
 mod session;
 mod state;
-mod wifi;
+mod tuning;
 
 use std::{
     env,
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -17,7 +20,7 @@ use peer_connectiond::{
     DISCOVERY_PORT, DiscoverRequest, Invitation, PairRequest, PeerId, valid_code,
 };
 use peer_ipc::{Command, Request, Response, Server, ensure_private_dir};
-use peer_runtime::{Carrier, Error, Host, PeerRuntime};
+use peer_runtime::{Carrier, Error, Host, InvitationIssuer, PeerRuntime, TransportPolicy};
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::{sync::watch, task::JoinSet, time::timeout};
 
@@ -38,6 +41,12 @@ enum Failure {
     Rejected,
     Authentication,
     InvitationUnavailable,
+    GatewayUnavailable,
+    GatewayPeerUnavailable,
+    #[cfg(windows)]
+    HotspotSettings,
+    #[cfg(windows)]
+    HotspotBind,
 }
 
 impl Failure {
@@ -55,6 +64,12 @@ impl Failure {
             Self::Rejected => "rejected",
             Self::Authentication => "authentication",
             Self::InvitationUnavailable => "invitation_unavailable",
+            Self::GatewayUnavailable => "gateway_unavailable",
+            Self::GatewayPeerUnavailable => "gateway_peer_unavailable",
+            #[cfg(windows)]
+            Self::HotspotSettings => "hotspot_settings",
+            #[cfg(windows)]
+            Self::HotspotBind => "hotspot_bind",
         }
     }
 }
@@ -86,15 +101,17 @@ struct Options {
     tcp: SocketAddr,
     discovery: SocketAddr,
     tcp_only: bool,
+    interface: Option<IpAddr>,
 }
 
-const USAGE: &str = "usage: peer-connectiond [--profile default|kindle] [--state-dir DIR] [--tcp-listen IP:PORT] [--discovery-listen IP:PORT] [--tcp-only]";
+const USAGE: &str = "usage: peer-connectiond [--profile default|kindle] [--state-dir DIR] [--interface SOURCE_IP] [--tcp-listen IP:PORT] [--discovery-listen IP:PORT] [--tcp-only]";
 
 impl Options {
     fn parse(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<Self, &'static str> {
         let mut profile = platform::Profile::Default;
         let mut state_dir = None;
-        let mut tcp: SocketAddr = "127.0.0.1:0".parse().expect("default TCP address");
+        let mut tcp: Option<SocketAddr> = None;
+        let mut interface: Option<IpAddr> = None;
         let mut discovery = None;
         let mut tcp_only = false;
         while let Some(flag) = args.next() {
@@ -108,10 +125,18 @@ impl Options {
                 }
                 Some("--state-dir") => state_dir = Some(args.next().ok_or(USAGE)?.into()),
                 Some("--tcp-listen") => {
-                    tcp = args
-                        .next()
-                        .and_then(|value| value.to_str()?.parse().ok())
-                        .ok_or(USAGE)?;
+                    tcp = Some(
+                        args.next()
+                            .and_then(|value| value.to_str()?.parse().ok())
+                            .ok_or(USAGE)?,
+                    );
+                }
+                Some("--interface") => {
+                    interface = Some(
+                        args.next()
+                            .and_then(|v| v.to_str()?.parse().ok())
+                            .ok_or(USAGE)?,
+                    );
                 }
                 Some("--discovery-listen") => {
                     discovery = Some(
@@ -124,11 +149,16 @@ impl Options {
                 _ => return Err(USAGE),
             }
         }
-        if !valid_endpoint(SocketAddr::new(tcp.ip(), 1)) {
+        let tcp = tcp
+            .unwrap_or_else(|| SocketAddr::new(interface.unwrap_or(Ipv4Addr::LOCALHOST.into()), 0));
+        if !valid_endpoint(SocketAddr::new(tcp.ip(), 1))
+            || interface.is_some_and(|ip| ip != tcp.ip())
+        {
             return Err("TCP listen address must be a specific unicast address");
         }
         Ok(Self {
             profile,
+            interface,
             state_dir: state_dir
                 .or_else(|| {
                     (cfg!(target_os = "linux") && profile.compact())
@@ -137,7 +167,7 @@ impl Options {
                 .ok_or(USAGE)?,
             tcp,
             discovery: discovery.unwrap_or_else(|| {
-                if tcp.is_ipv4() && !tcp.ip().is_loopback() {
+                if interface.is_none() && tcp.is_ipv4() && !tcp.ip().is_loopback() {
                     SocketAddr::from((Ipv4Addr::UNSPECIFIED, DISCOVERY_PORT))
                 } else {
                     let mut listener = tcp;
@@ -178,7 +208,9 @@ struct Probe {
     platform: serde_json::Value,
     tcp: bool,
     quic: bool,
-    wireless_direct: bool,
+    #[cfg(windows)]
+    p2p_client: &'static str,
+    local_interfaces: Option<Vec<local::Interface>>,
 }
 
 #[derive(Serialize)]
@@ -190,7 +222,6 @@ struct IdentityResponse {
 struct DirectResponse {
     peer_id: PeerId,
     carrier: &'static str,
-    wireless_direct: &'static str,
 }
 
 #[derive(Serialize)]
@@ -202,6 +233,7 @@ struct Status {
     quic: Option<SocketAddr>,
     sessions: Vec<state::SessionStatus>,
     known_peers: Vec<state::KnownPeer>,
+    local_interfaces: Option<Vec<local::Interface>>,
 }
 
 #[derive(Serialize)]
@@ -247,99 +279,196 @@ fn operation(command: Command) -> Operation {
         Command::Unpair => Operation::Unpair,
         Command::Diagnostics => Operation::Diagnostics,
         Command::Shutdown => Operation::Shutdown,
+        Command::HotspotStart | Command::HotspotStop | Command::HotspotStatus => Operation::Hotspot,
+        Command::P2pList | Command::P2pJoin => Operation::P2p,
     }
 }
 
 async fn pair(app: &Arc<App>, body: &[u8]) -> Result<Vec<u8>, Failure> {
     let request: PairRequest = parse(body)?;
-    if !valid_code(&request.code) || !valid_endpoint(request.endpoint) {
+    if !valid_code(&request.code)
+        || request
+            .endpoint
+            .is_some_and(|endpoint| !valid_endpoint(endpoint))
+    {
         return Err(Failure::InvalidRequest);
     }
     let _mutation = app.mutations.try_lock().map_err(|_| Failure::Capacity)?;
-    let peer = app
-        .runtime
-        .client()
-        .pair(request.endpoint, &request.code)
-        .await?;
+    let (runtime, endpoint) = match request.endpoint {
+        Some(endpoint) => (local::outbound(app, endpoint).await, endpoint),
+        None => local::gateway_host(app).await?,
+    };
+    let peer = runtime.client().pair(endpoint, &request.code).await?;
     let id = PeerId(peer.peer_id());
-    app.start_session(peer.clone(), true, false)?;
-    app.remember(id, request.endpoint)?;
-    app.announce(&peer).await;
+    let listener = app.runtime.matches_route(&peer).then_some(app.tcp);
+    app.start_session(peer, true, &runtime, Some(endpoint), listener)?;
+    app.remember(id, endpoint, None).await?;
     response(&IdentityResponse { peer_id: id })
 }
 
-async fn connect_to(app: &Arc<App>, id: PeerId) -> Result<state::Session, Failure> {
-    let endpoint = app.endpoint(id)?;
-    let peer = app.runtime.client().connect(endpoint, id.0).await?;
-    let session = app.start_session(peer, true, false)?;
-    app.announce(&session.peer).await;
-    Ok(session)
+fn policy(app: &App) -> TransportPolicy {
+    if app.quic.is_some() {
+        TransportPolicy::Auto
+    } else {
+        TransportPolicy::TcpOnly
+    }
+}
+
+async fn connect_to(
+    app: &Arc<App>,
+    id: PeerId,
+    gateway: bool,
+    desired: TransportPolicy,
+) -> Result<state::Session, Failure> {
+    if !app.runtime.is_pinned(id.0) {
+        return Err(Failure::UnknownPeer);
+    }
+    let signal = app.dial_signal(id)?;
+    let mut cancel = signal.cancel.subscribe();
+    tokio::select! {
+        biased;
+        _ = cancel.wait_for(|cancelled| *cancelled) => Err(Failure::Disconnected),
+        session = async {
+            let _active = signal.active.lock().await;
+            connect_on_route(app, id, gateway, desired, &signal.cancel).await
+        } => session,
+    }
+}
+
+async fn connect_on_route(
+    app: &Arc<App>,
+    id: PeerId,
+    gateway: bool,
+    desired: TransportPolicy,
+    cancel: &watch::Sender<bool>,
+) -> Result<state::Session, Failure> {
+    let eligible = |s: &state::Session| match desired {
+        TransportPolicy::QuicOnly => s.peer.control_route().carrier == Carrier::Quic,
+        TransportPolicy::TcpOnly => s.peer.control_route().carrier == Carrier::Tcp,
+        TransportPolicy::Auto => true,
+    };
+    let (runtime, endpoint) = if gateway {
+        local::gateway_host(app).await?
+    } else {
+        let remembered = app.endpoint(id);
+        let gateway_scope = match remembered {
+            Ok(endpoint) => local::cached_route(app, endpoint).await,
+            Err(_) => None,
+        };
+        let required = gateway_scope
+            .as_ref()
+            .or(app.interface.map(|_| &app.runtime));
+        let matches_scope = |session: &state::Session| {
+            session.runtime.matches_route(&session.peer)
+                && required.is_none_or(|scope| scope.matches_route(&session.peer))
+        };
+        if let Some(session) = app.matching_session(id, |s| eligible(s) && matches_scope(s)) {
+            return Ok(session);
+        }
+        if let Some((scope, address)) = app
+            .matching_session(id, matches_scope)
+            .and_then(|s| s.dial_endpoint.map(|a| (s.runtime, a)))
+        {
+            (scope, address)
+        } else {
+            (
+                gateway_scope.unwrap_or_else(|| app.runtime.clone()),
+                remembered?,
+            )
+        }
+    };
+    if let Some(session) =
+        app.matching_session(id, |s| runtime.matches_route(&s.peer) && eligible(s))
+    {
+        return Ok(session);
+    }
+    let peer = runtime
+        .client()
+        .connect_with_policy(endpoint, id.0, desired)
+        .await?;
+    let _publication = app.mutations.lock().await;
+    if *cancel.borrow() {
+        return Err(Failure::Disconnected);
+    }
+    if gateway {
+        app.remember(id, endpoint, None).await?;
+    }
+    let listener = app.runtime.matches_route(&peer).then_some(app.tcp);
+    app.start_session(peer, true, &runtime, Some(endpoint), listener)
 }
 
 async fn direct(app: &Arc<App>, body: &[u8]) -> Result<Vec<u8>, Failure> {
-    let request: peer_connectiond::DirectRequest = parse(body)?;
-    let id = request.peer_id;
-    if request.wifi {
-        if !app.wifi.supported() {
-            return Err(Failure::Unsupported);
-        }
-        // Keep the mutation lock available so disconnect/unpair can cancel the
-        // wireless handshake while an OS network transition is pending.
-        let session = app.session(id).ok_or(Failure::Disconnected)?;
-        wifi::direct(app, &session.peer).await?;
-        let installed = app.session(id).ok_or(Failure::Disconnected)?;
-        let carrier = match installed.peer.control_route().carrier {
-            Carrier::Quic => "quic",
-            Carrier::Tcp => "tcp",
-            Carrier::Gatt => return Err(Failure::Transport),
-        };
-        return response(&DirectResponse {
-            peer_id: id,
-            carrier,
-            wireless_direct: "active",
-        });
+    let id: PeerId = parse(body)?;
+    if app.quic.is_none() {
+        return Err(Failure::Unsupported);
     }
-    #[cfg(not(feature = "quic"))]
-    {
-        Err(Failure::Unsupported)
-    }
-    #[cfg(feature = "quic")]
-    {
-        if app.quic.is_none() {
-            return Err(Failure::Unsupported);
+    connect_to(app, id, false, TransportPolicy::QuicOnly).await?;
+    response(&DirectResponse {
+        peer_id: id,
+        carrier: "quic",
+    })
+}
+
+async fn discover(app: &Arc<App>, body: &[u8]) -> Result<Vec<u8>, Failure> {
+    let data = if body.is_empty() {
+        DiscoverRequest {
+            target: None,
+            gateway: false,
         }
-        let _mutation = app.mutations.try_lock().map_err(|_| Failure::Capacity)?;
-        let session = match app.session(id) {
-            Some(session) if session.outbound || session.peer.has_quic_path() => session,
-            _ => connect_to(app, id).await?,
-        };
-        if !session.peer.has_quic_path() {
-            session
-                .peer
-                .attach_quic()
-                .await
-                .map_err(|error| match error {
-                    Error::Protocol("peer did not offer QUIC attachment") => Failure::Unsupported,
-                    other => other.into(),
-                })?;
-        }
-        response(&DirectResponse {
-            peer_id: id,
-            carrier: "quic",
-            wireless_direct: if app.wifi.supported() {
-                "available"
-            } else {
-                "unsupported"
-            },
-        })
+    } else {
+        parse(body)?
+    };
+    if data.gateway && data.target.is_some() {
+        return Err(Failure::InvalidRequest);
     }
+    let target = data.target.unwrap_or_else(|| {
+        if app.discovery.is_ipv4() && !app.discovery.ip().is_loopback() {
+            SocketAddr::from((Ipv4Addr::BROADCAST, app.discovery.port()))
+        } else {
+            app.discovery
+        }
+    });
+    if target.port() == 0 || target.ip().is_multicast() || target.ip().is_unspecified() {
+        return Err(Failure::InvalidRequest);
+    }
+    let found = if data.gateway {
+        local::gateway_discovery(app).await?.1
+    } else {
+        app.runtime
+            .client()
+            .discover(target, Duration::from_millis(350))
+            .await?
+    };
+    response(&DiscoveryResponse {
+        candidates: found
+            .into_iter()
+            .map(|candidate| Candidate {
+                endpoint: candidate.endpoint,
+            })
+            .collect(),
+    })
+}
+
+async fn connect(app: &Arc<App>, body: &[u8]) -> Result<Vec<u8>, Failure> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Target {
+        Known(PeerId),
+        Gateway { gateway_peer: PeerId },
+    }
+    let (id, gateway) = match parse(body)? {
+        Target::Known(id) => (id, false),
+        Target::Gateway { gateway_peer } => (gateway_peer, true),
+    };
+    connect_to(app, id, gateway, policy(app)).await?;
+    response(&IdentityResponse { peer_id: id })
 }
 
 async fn dispatch(
     app: &Arc<App>,
     command: Command,
     body: &[u8],
-    invite: Option<Result<Invitation, Failure>>,
+    issuer: Option<InvitationIssuer>,
 ) -> Result<Vec<u8>, Failure> {
     match command {
         Command::Probe => {
@@ -348,7 +477,13 @@ async fn dispatch(
                 platform: app.platform.report().await,
                 tcp: true,
                 quic: app.quic.is_some(),
-                wireless_direct: app.wifi.available().await,
+                #[cfg(windows)]
+                p2p_client: if app.gc.is_some() {
+                    "configured"
+                } else {
+                    "disabled"
+                },
+                local_interfaces: local::inventory().await.ok(),
             })
         }
         Command::Status => {
@@ -361,69 +496,50 @@ async fn dispatch(
                 quic: app.quic,
                 sessions: app.session_status(),
                 known_peers: app.known_peers(),
+                local_interfaces: local::inventory().await.ok(),
             })
         }
-        Command::Discover => {
-            let data = if body.is_empty() {
-                DiscoverRequest { target: None }
-            } else {
-                parse(body)?
-            };
-            let target = data.target.unwrap_or_else(|| {
-                if app.discovery.is_ipv4() && !app.discovery.ip().is_loopback() {
-                    SocketAddr::from((Ipv4Addr::BROADCAST, app.discovery.port()))
-                } else {
-                    app.discovery
-                }
-            });
-            if target.port() == 0 || target.ip().is_multicast() || target.ip().is_unspecified() {
-                return Err(Failure::InvalidRequest);
-            }
-            let found = app
-                .runtime
-                .client()
-                .discover(target, Duration::from_millis(350))
-                .await?;
-            response(&DiscoveryResponse {
-                candidates: found
-                    .into_iter()
-                    .map(|candidate| Candidate {
-                        endpoint: candidate.endpoint,
-                    })
-                    .collect(),
-            })
-        }
+        Command::Discover => discover(app, body).await,
         Command::Invite => {
             no_body(body)?;
-            response(&invite.ok_or(Failure::InvitationUnavailable)??)
+            let (issuer, tcp) = app
+                .hotspot
+                .invitation()
+                .await
+                .or_else(|| issuer.map(|issuer| (issuer, app.tcp)))
+                .ok_or(Failure::InvitationUnavailable)?;
+            let invite = issuer.open_invitation()?;
+            response(&Invitation {
+                peer_id: PeerId(app.runtime.peer_id()),
+                tcp,
+                code: invite.code().to_owned(),
+            })
         }
         Command::Pair => pair(app, body).await,
-        Command::Connect => {
-            let id = parse(body)?;
-            let _mutation = app.mutations.try_lock().map_err(|_| Failure::Capacity)?;
-            connect_to(app, id).await?;
-            response(&IdentityResponse { peer_id: id })
-        }
+        Command::Connect => connect(app, body).await,
         Command::Direct => direct(app, body).await,
+        Command::P2pList | Command::P2pJoin => p2p::command(app, command, body).await,
+        Command::HotspotStart | Command::HotspotStop | Command::HotspotStatus => {
+            no_body(body)?;
+            app.hotspot.command(app, command).await
+        }
         Command::Pipe => app.transact(body).await,
         Command::Disconnect => {
             let id: PeerId = parse(body)?;
             let _mutation = app.mutations.try_lock().map_err(|_| Failure::Capacity)?;
-            app.wifi.cancel(id.0);
-            let peers = app.disconnect(id);
+            let (peers, cancelled) = app.disconnect(id);
             wait_closed(&peers).await;
             response(&Changed {
-                changed: !peers.is_empty(),
+                changed: cancelled || !peers.is_empty(),
             })
         }
         Command::Unpair => {
             let id: PeerId = parse(body)?;
             let _mutation = app.mutations.try_lock().map_err(|_| Failure::Capacity)?;
-            app.wifi.cancel(id.0);
             let changed = app.runtime.revoke(id.0).await?;
-            let peers = app.disconnect(id);
+            let (peers, _) = app.disconnect(id);
             wait_closed(&peers).await;
-            app.forget(id)?;
+            app.forget(id).await?;
             response(&Changed { changed })
         }
         Command::Diagnostics => {
@@ -483,22 +599,10 @@ fn submit_request(
     requests: &mut JoinSet<()>,
 ) {
     let command = request.command;
-    let invite = if matches!(command, Command::Invite) && request.body.is_empty() {
-        Some(
-            host.open_invitation()
-                .map(|invitation| Invitation {
-                    peer_id: PeerId(app.runtime.peer_id()),
-                    tcp: app.tcp,
-                    code: invitation.code().to_owned(),
-                })
-                .map_err(Failure::from),
-        )
-    } else {
-        None
-    };
+    let issuer = matches!(command, Command::Invite).then(|| host.invitation_issuer());
     requests.spawn(async move {
         let body = zeroize::Zeroizing::new(std::mem::take(&mut request.body));
-        let result = dispatch(&app, command, &body, invite).await;
+        let result = dispatch(&app, command, &body, issuer).await;
         let shutdown = matches!(command, Command::Shutdown) && result.is_ok();
         app.note(operation(command), outcome(&result));
         let reply = match result {
@@ -512,14 +616,7 @@ fn submit_request(
     });
 }
 
-async fn run(options: Options) -> Result<(), &'static str> {
-    ensure_private_dir(&options.state_dir).map_err(|_| "cannot secure state directory")?;
-    let server = if options.profile.compact() {
-        Server::bind_compact(&options.state_dir)
-    } else {
-        Server::bind(&options.state_dir)
-    }
-    .map_err(|_| "cannot bind private IPC socket")?;
+fn open_runtime(options: &Options) -> Result<(PeerRuntime, std::path::PathBuf), &'static str> {
     let directory = options.state_dir.join("runtime");
     ensure_private_dir(&directory).map_err(|_| "cannot secure runtime directory")?;
     let runtime = if options.profile.compact() {
@@ -528,26 +625,50 @@ async fn run(options: Options) -> Result<(), &'static str> {
         PeerRuntime::open(&directory)
     }
     .map_err(|_| "cannot open peer identity and pins")?;
+    let runtime = tuning::configure(runtime, options.profile.compact())?;
+    let runtime = if let Some(source) = options.interface {
+        let lease = local::lease(source).map_err(|_| "unable to select local interface address")?;
+        runtime
+            .on_local_interface(lease)
+            .map_err(|_| "local interface lost")?
+    } else {
+        runtime
+    };
+    Ok((runtime, directory))
+}
+
+async fn run(options: Options) -> Result<(), &'static str> {
+    ensure_private_dir(&options.state_dir).map_err(|_| "cannot secure state directory")?;
+    let server = if options.profile.compact() {
+        Server::bind_compact(&options.state_dir)
+    } else {
+        Server::bind(&options.state_dir)
+    }
+    .map_err(|_| "cannot bind private IPC socket")?;
+    let (runtime, directory) = open_runtime(&options)?;
+    #[cfg(windows)]
+    let (runtime, options, _group_owner) = {
+        let mut options = options;
+        let (runtime, owner) = p2p::group_owner(runtime, &mut options).await?;
+        (runtime, options, owner)
+    };
     let mut host = bind_host(&runtime, &options).await?;
     let discovery = bind_discovery(&mut host, options.discovery).await?;
     #[cfg(feature = "quic")]
     let quic = host.quic_addr();
     #[cfg(not(feature = "quic"))]
     let quic = None;
-    let wifi = wifi::State::from_env(&options.state_dir)
-        .map_err(|_| "cannot open wireless configuration")?;
-    let app = Arc::new(
-        App::new(
-            runtime,
-            host.local_addr(),
-            discovery,
-            quic,
-            &directory,
-            wifi,
-            platform::Platform::start(options.profile),
-        )
-        .map_err(|_| "cannot open daemon state")?,
-    );
+    let mut app = App::new(
+        runtime,
+        host.local_addr(),
+        discovery,
+        quic,
+        &directory,
+        platform::Platform::start(options.profile),
+    )
+    .map_err(|_| "cannot open daemon state")?;
+    app.interface = options.interface;
+    let app = Arc::new(app);
     let (stop, mut stopping) = watch::channel(false);
     let mut clients = JoinSet::new();
     let mut requests = JoinSet::new();
@@ -572,7 +693,7 @@ async fn run(options: Options) -> Result<(), &'static str> {
             _ = requests.join_next(), if !requests.is_empty() => Work::Finished,
             accepted = host.accept() => {
                 let Some(peer) = accepted else { break Err("peer listener closed"); };
-                let result = app.start_session(peer, false, false);
+                let result = app.start_session(peer, false, &app.runtime, None, Some(app.tcp));
                 app.note(Operation::Accept, outcome(&result));
                 Work::Finished
             }
@@ -601,30 +722,74 @@ async fn run(options: Options) -> Result<(), &'static str> {
     drop(server);
     drop(host);
     clients.shutdown().await;
-    app.wifi.cancel_all();
     app.shutdown().await;
     let _ = timeout(Duration::from_secs(2), async {
         while requests.join_next().await.is_some() {}
     })
     .await;
     requests.shutdown().await;
+    app.hotspot.shutdown().await;
     result
 }
 
 fn main() -> std::process::ExitCode {
+    #[cfg(target_os = "linux")]
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("kindle-group")) {
+        use peer_platform_kindle::GroupChannel;
+        use std::os::unix::process::CommandExt;
+        let mut args = env::args_os().skip(2).collect::<Vec<_>>();
+        let heartbeat = args.last().is_some_and(|arg| arg == "--heartbeat");
+        if heartbeat {
+            args.pop();
+        }
+        let parsed = match args.as_slice() {
+            [ip] => ip
+                .to_str()
+                .and_then(|s| s.parse().ok())
+                .map(|ip| (ip, GroupChannel::Auto)),
+            [ip, mhz] => ip
+                .to_str()
+                .and_then(|s| s.parse().ok())
+                .zip(match mhz.to_str() {
+                    Some("auto") => Some(GroupChannel::Auto),
+                    Some("same") => Some(GroupChannel::Same),
+                    Some(s) => s.parse::<u16>().ok().map(GroupChannel::Frequency),
+                    None => None,
+                }),
+            _ => None,
+        };
+        let Some((owner, mhz)) = parsed else {
+            eprintln!(
+                "usage: peer-connectiond kindle-group OWNER_IPV4 [auto|same|GROUP_MHZ] [--heartbeat]"
+            );
+            return std::process::ExitCode::FAILURE;
+        };
+        let error = match env::current_exe()
+            .and_then(|exe| peer_platform_kindle::group_command(&exe, owner, mhz, heartbeat))
+        {
+            Ok(mut command) => command.exec(),
+            Err(error) => error,
+        };
+        eprintln!("kindle-group: {error}");
+        return std::process::ExitCode::FAILURE;
+    }
     if env::args_os()
         .nth(1)
         .is_some_and(|arg| arg == "--help" || arg == "-h")
     {
         println!("{USAGE}");
+        #[cfg(target_os = "linux")]
+        println!(
+            "       peer-connectiond kindle-group OWNER_IPV4 [auto|same|GROUP_MHZ] [--heartbeat]"
+        );
         return std::process::ExitCode::SUCCESS;
     }
     let result = match Options::parse(env::args_os().skip(1)) {
         Ok(options) => {
-            let mut builder = tokio::runtime::Builder::new_current_thread();
+            let mut builder = tokio::runtime::Builder::new_multi_thread();
             builder.enable_all();
             if options.profile.compact() {
-                builder.max_blocking_threads(4);
+                builder.worker_threads(2).max_blocking_threads(4);
             }
             builder
                 .build()

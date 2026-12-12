@@ -25,7 +25,7 @@ int wmain(int argc, wchar_t** argv) {
     open_t open = (open_t)GetProcAddress(module, "pt_wfd_open");
     uint8_t no_adapter[16] = {0};
     uint64_t handle = 99;
-    if (version() != 0x00010000 || open(0, no_adapter, &handle) != 1 || handle != 0 ||
+    if (version() != 0x00010001 || open(0x00010000, no_adapter, &handle) != 1 || handle != 0 ||
         open(version(), no_adapter, &handle) != 26 || handle != 0) return 4;
     FreeLibrary(module);
     puts("DLL C consumer and legacy/new exports PASS");

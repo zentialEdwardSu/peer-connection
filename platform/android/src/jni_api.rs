@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     io,
+    ops::Range,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicI64, Ordering},
@@ -11,15 +12,15 @@ use std::{
 use jni::{
     JNIEnv,
     objects::{JByteArray, JClass, JObject, JString, JValue},
-    sys::{jboolean, jbyteArray, jint, jlong, jobject, jobjectArray, jstring},
+    sys::{jboolean, jbyte, jbyteArray, jint, jlong, jobject, jobjectArray, jstring},
 };
 use peer_platform::{
     AttemptScope, BleDriver, BleEvent, BleRole, ConnectionPolicy, WifiRole, WirelessAttempt,
     WirelessPlan,
 };
 use peer_runtime::{
-    ConnectedPeer, Event, Host, IncomingCall, IncomingPipe, PeerRuntime, Pipe, PipeReader,
-    PipeWriter,
+    Carrier, ConnectedPeer, Event, Host, IncomingCall, IncomingPipe, PeerRuntime, Pipe, PipeReader,
+    PipeWriter, TransportPolicy,
 };
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
@@ -94,20 +95,21 @@ struct HostHandle {
 }
 
 struct PipeHandle {
-    reader: AsyncMutex<PipeReader>,
-    writer: AsyncMutex<PipeWriter>,
+    carrier: Carrier,
+    reader: AsyncMutex<(PipeReader, Vec<u8>)>,
+    writer: AsyncMutex<(PipeWriter, Vec<u8>)>,
     stop: watch::Sender<bool>,
 }
 
 impl PipeHandle {
-    async fn run<T>(
+    async fn run<T, E: From<peer_runtime::Error>>(
         &self,
-        operation: impl Future<Output = Result<T, peer_runtime::Error>>,
-    ) -> Result<T, peer_runtime::Error> {
+        operation: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, E> {
         let mut stop = self.stop.subscribe();
         tokio::select! {
             biased;
-            _ = stop.wait_for(|closed| *closed) => Err(peer_runtime::Error::Disconnected),
+            _ = stop.wait_for(|closed| *closed) => Err(peer_runtime::Error::Disconnected.into()),
             result = operation => result,
         }
     }
@@ -194,12 +196,14 @@ fn pipe(handle: Handle) -> io::Result<Arc<PipeHandle>> {
     }
 }
 fn save_pipe(owner: Handle, pipe: Pipe) -> io::Result<Handle> {
+    let carrier = pipe.carrier();
     let (reader, writer) = pipe.split();
     store(
         owner,
         Resource::Pipe(Arc::new(PipeHandle {
-            reader: AsyncMutex::new(reader),
-            writer: AsyncMutex::new(writer),
+            carrier,
+            reader: AsyncMutex::new((reader, Vec::new())),
+            writer: AsyncMutex::new((writer, Vec::new())),
             stop: watch::channel(false).0,
         })),
     )
@@ -260,6 +264,55 @@ fn bytes(env: &JNIEnv<'_>, value: &JByteArray<'_>, limit: usize) -> io::Result<V
     }
     env.convert_byte_array(value).map_err(message)
 }
+fn byte_range(
+    env: &JNIEnv<'_>,
+    array: &JByteArray<'_>,
+    offset: jint,
+    length: jint,
+) -> io::Result<Range<jint>> {
+    let array_len = env.get_array_length(array).map_err(message)?;
+    let end = offset
+        .checked_add(length)
+        .ok_or_else(|| invalid("JNI byte range overflow"))?;
+    if offset < 0 || length < 0 || end > array_len {
+        return Err(invalid("JNI byte range exceeds its array"));
+    }
+    Ok(offset..end)
+}
+
+#[allow(
+    unsafe_code,
+    reason = "JNI represents unsigned bytes as signed Java bytes"
+)]
+fn read_byte_range(
+    env: &JNIEnv<'_>,
+    input: &JByteArray<'_>,
+    offset: jint,
+    scratch: &mut [u8],
+) -> jni::errors::Result<()> {
+    // SAFETY: jbyte is i8. Both integer types share size, alignment and all bit patterns.
+    let signed = unsafe {
+        std::slice::from_raw_parts_mut(scratch.as_mut_ptr().cast::<jbyte>(), scratch.len())
+    };
+    env.get_byte_array_region(input, offset, signed)
+}
+
+#[allow(
+    unsafe_code,
+    reason = "JNI represents unsigned bytes as signed Java bytes"
+)]
+fn write_byte_range(
+    env: &JNIEnv<'_>,
+    output: &JByteArray<'_>,
+    offset: jint,
+    scratch: &[u8],
+) -> jni::errors::Result<()> {
+    // SAFETY: jbyte is i8. Both integer types share size, alignment and all bit patterns.
+    let signed =
+        unsafe { std::slice::from_raw_parts(scratch.as_ptr().cast::<jbyte>(), scratch.len()) };
+    env.set_byte_array_region(output, offset, signed)
+}
+
 fn optional_bytes(
     env: &JNIEnv<'_>,
     value: &JByteArray<'_>,
@@ -304,6 +357,7 @@ fn entry<T: Copy>(
     default
 }
 const PAYLOAD_LIMIT: usize = 1_048_576;
+const PIPE_BATCH: usize = 128 * 1024;
 
 #[cfg(not(feature = "quic"))]
 fn unsupported_quic() -> io::Error {
@@ -674,7 +728,7 @@ jni!(
         handle: jlong,
         endpoint: JString<'_>,
         expected: JByteArray<'_>,
-        quic: jboolean,
+        policy: jint,
     ) -> jlong,
     0,
     |env| {
@@ -683,39 +737,15 @@ jni!(
         let expected = bytes(env, &expected, 32)?
             .try_into()
             .map_err(|_| invalid("peer ID requires 32 bytes"))?;
+        let policy = match policy {
+            0 => TransportPolicy::Auto,
+            1 => TransportPolicy::TcpOnly,
+            2 => TransportPolicy::QuicOnly,
+            _ => return Err(invalid("invalid transport policy").into()),
+        };
         let client = scope.runtime.client();
-        let peer = executor()?.block_on(async {
-            if quic == 0 {
-                return client.connect(endpoint, expected).await;
-            }
-            #[cfg(feature = "quic")]
-            {
-                client.connect_quic(endpoint, expected).await
-            }
-            #[cfg(not(feature = "quic"))]
-            {
-                Err(unsupported_quic().into())
-            }
-        })?;
+        let peer = executor()?.block_on(client.connect_with_policy(endpoint, expected, policy))?;
         Ok(store(owner, Resource::Peer(peer))?)
-    }
-);
-
-jni!(
-    Java_com_betterhv_peer_android_NativeBridge_attachQuic(handle: jlong) -> (),
-    (),
-    |_env| {
-        let (_, peer) = peer(handle)?;
-        #[cfg(feature = "quic")]
-        {
-            executor()?.block_on(peer.attach_quic())?;
-            Ok(())
-        }
-        #[cfg(not(feature = "quic"))]
-        {
-            drop(peer);
-            Err(unsupported_quic().into())
-        }
     }
 );
 
@@ -862,22 +892,78 @@ jni!(
 );
 
 jni!(
+    Java_com_betterhv_peer_android_NativeBridge_pipeCarrier(handle: jlong) -> jint,
+    -1,
+    |_env| {
+        Ok(match pipe(handle)?.carrier {
+            Carrier::Gatt => 0,
+            Carrier::Tcp => 1,
+            Carrier::Quic => 2,
+        })
+    }
+);
+
+fn read_pipe<T>(
+    handle: jlong,
+    timeout: jlong,
+    limit: usize,
+    output: impl FnOnce(&[u8]) -> JResult<T>,
+) -> JResult<T> {
+    let pipe = pipe(handle)?;
+    let timeout = duration(timeout)?;
+    // The blocking future runs on this JNI thread, including the output callback.
+    executor()?.block_on(async {
+        tokio::time::timeout(
+            timeout,
+            pipe.run(async {
+                let mut read = pipe.reader.lock().await;
+                let (reader, scratch) = &mut *read;
+                let limit = limit.min(PIPE_BATCH);
+                if scratch.len() < limit {
+                    scratch.resize(limit, 0);
+                }
+                let count = reader.read_into(&mut scratch[..limit]).await?;
+                output(&scratch[..count])
+            }),
+        )
+        .await
+    })?
+}
+
+jni!(
     Java_com_betterhv_peer_android_NativeBridge_readPipe(
         handle: jlong,
         timeout: jlong,
     ) -> jbyteArray,
     std::ptr::null_mut(),
     |env| {
-        let pipe = pipe(handle)?;
-        let timeout = duration(timeout)?;
-        let chunk = executor()?.block_on(async {
-            tokio::time::timeout(timeout, async {
-                pipe.run(async { pipe.reader.lock().await.read_chunk().await })
-                    .await
-            })
-            .await
-        })??;
-        Ok(chunk.map_or(Ok(std::ptr::null_mut()), |chunk| byte_array(env, &chunk))?)
+        read_pipe(handle, timeout, PIPE_BATCH, |data| {
+            if data.is_empty() {
+                Ok(std::ptr::null_mut())
+            } else {
+                Ok(byte_array(env, data)?)
+            }
+        })
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_readPipeInto(
+        handle: jlong,
+        output: JByteArray<'_>,
+        offset: jint,
+        length: jint,
+        timeout: jlong,
+    ) -> jint,
+    0,
+    |env| {
+        let range = byte_range(env, &output, offset, length)?;
+        read_pipe(handle, timeout, usize::try_from(length)?, |data| {
+            if !data.is_empty() {
+                write_byte_range(env, &output, range.start, data)?;
+            }
+            Ok(jint::try_from(data.len())?)
+        })
     }
 );
 
@@ -885,14 +971,30 @@ jni!(
     Java_com_betterhv_peer_android_NativeBridge_writePipe(
         handle: jlong,
         input: JByteArray<'_>,
+        offset: jint,
+        length: jint,
     ) -> (),
     (),
     |env| {
         let pipe = pipe(handle)?;
-        let input = bytes(env, &input, PAYLOAD_LIMIT)?;
-        executor()?
-            .block_on(pipe.run(async { pipe.writer.lock().await.write_all(&input).await }))?;
-        Ok(())
+        let range = byte_range(env, &input, offset, length)?;
+        executor()?.block_on(pipe.run(async {
+            let mut write = pipe.writer.lock().await;
+            let (writer, scratch) = &mut *write;
+            let mut cursor = range.start;
+            while cursor < range.end {
+                let count = usize::try_from(range.end - cursor)?.min(PIPE_BATCH);
+                if scratch.len() < count {
+                    scratch.resize(count, 0);
+                }
+                let block = &mut scratch[..count];
+                // Copy this range into native storage before waiting for flow control.
+                read_byte_range(env, &input, cursor, block)?;
+                writer.write_all(block).await?;
+                cursor += jint::try_from(count)?;
+            }
+            Ok::<(), Box<dyn std::error::Error>>(())
+        }))
     }
 );
 
@@ -901,7 +1003,7 @@ jni!(
     (),
     |_env| {
         let pipe = pipe(handle)?;
-        executor()?.block_on(pipe.run(async { pipe.writer.lock().await.finish().await }))?;
+        executor()?.block_on(pipe.run(async { pipe.writer.lock().await.0.finish().await }))?;
         Ok(())
     }
 );

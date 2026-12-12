@@ -6,6 +6,7 @@
 namespace pt {
 struct Operation {
     virtual ~Operation() = default;
+    virtual Clock::time_point deadline() const = 0;
     virtual void checkpoint() = 0;
     virtual void found(Fields fields) = 0;
     virtual Frame pair(Fields ceremony) = 0;

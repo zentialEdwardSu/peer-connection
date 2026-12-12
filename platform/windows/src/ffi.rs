@@ -52,6 +52,85 @@ impl Drop for Library {
     }
 }
 
+/// Ownership token for the optional mobile hotspot export of the native bridge.
+pub struct MobileHotspot {
+    _library: Library,
+    call: unsafe extern "C" fn(u32, *mut u64, *mut u32, *mut u8, *mut c_char, u32) -> i32,
+    token: u64,
+}
+
+impl MobileHotspot {
+    /// Opens the explicit bridge path without initializing another WFD session.
+    /// # Errors
+    /// Returns an error for a missing DLL or hotspot export.
+    pub fn load(path: &Path) -> std::io::Result<Self> {
+        let library = Library::open(path)?;
+        // SAFETY: library is retained and the exported signature matches notelink_windows.h.
+        let call = unsafe {
+            let func = GetProcAddress(library.0, c"nl_mobile_hotspot".as_ptr().cast())
+                .ok_or_else(std::io::Error::last_os_error)?;
+            std::mem::transmute::<
+                unsafe extern "system" fn(),
+                unsafe extern "C" fn(u32, *mut u64, *mut u32, *mut u8, *mut c_char, u32) -> i32,
+            >(func)
+        };
+        Ok(Self {
+            _library: library,
+            call,
+            token: 0,
+        })
+    }
+
+    fn invoke(&mut self, op: u32) -> std::io::Result<()> {
+        let mut active = 0;
+        let mut guid = [0u8; 16];
+        let mut error = [0u8; 512];
+        // SAFETY: all buffers and out-parameters remain valid throughout the synchronous call.
+        let status = unsafe {
+            (self.call)(
+                op,
+                &raw mut self.token,
+                &raw mut active,
+                guid.as_mut_ptr(),
+                error.as_mut_ptr().cast(),
+                512,
+            )
+        };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::other("Windows Mobile Hotspot unavailable"))
+        }
+    }
+
+    /// Starts or reuses sharing on the current uplink.
+    /// # Errors
+    /// Returns an error if `WinRT` cannot enable sharing.
+    pub fn start(&mut self) -> std::io::Result<()> {
+        self.invoke(1)
+    }
+    /// Whether this controller started sharing.
+    #[must_use]
+    pub fn owned(&self) -> bool {
+        self.token != 0
+    }
+    /// Stops only a session started by this controller.
+    /// # Errors
+    /// Returns an error if `WinRT` cannot stop sharing.
+    pub fn stop(&mut self) -> std::io::Result<()> {
+        if self.owned() {
+            self.invoke(2)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for MobileHotspot {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
 macro_rules! exports {
     ($group:ident { $($name:ident: $signature:ty),+ $(,)? }) => {
         // Keep fields named after their exported C symbols.
@@ -460,6 +539,23 @@ fn terminated(bytes: &[u8]) -> Result<&str, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_previous_wfd_minor_while_loading_dll() {
+        let Some(path) = std::env::var_os("PEER_WINDOWS_OLD_WFD_DLL_TEST") else {
+            return;
+        };
+        let error = Dll::load(Path::new(&path))
+            .err()
+            .expect("old DLL must fail to load");
+        assert_eq!(
+            error,
+            Error::Native {
+                operation: "check WFD DLL ABI",
+                detail: "expected 0x10001, got 0x10000".into(),
+            }
+        );
+    }
 
     #[test]
     fn load_real_dll_and_round_trip_dpapi() {

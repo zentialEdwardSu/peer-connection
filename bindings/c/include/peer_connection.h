@@ -106,9 +106,24 @@ int32_t pc_v5_invite(const pc_v5_runtime *runtime, pc_v5_request request, pc_v5_
 int32_t pc_v5_host_accept(const pc_v5_runtime *runtime, pc_v5_request request, pc_v5_handle host);
 int32_t pc_v5_pair(const pc_v5_runtime *runtime, pc_v5_request request,
                    const uint8_t *address, size_t address_len, const uint8_t *code, size_t code_len);
+/* Automatic transport selection prefers QUIC when enabled and uses pinned TCP
+ * if UDP is unavailable. Authentication failures terminate the request. */
 int32_t pc_v5_connect(const pc_v5_runtime *runtime, pc_v5_request request,
                       const uint8_t *address, size_t address_len,
                       const uint8_t *peer_id, size_t peer_id_len);
+/* Explicit carrier choice for a paired connection. Unknown values return
+ * PC_V5_INVALID before a request is submitted. */
+enum pc_v5_transport {
+    PC_V5_TRANSPORT_AUTO = 0,
+    PC_V5_TRANSPORT_TCP_ONLY = 1,
+    PC_V5_TRANSPORT_QUIC_ONLY = 2
+};
+
+int32_t pc_v5_connect_with_transport(
+    const pc_v5_runtime *runtime, pc_v5_request request,
+    const uint8_t *address, size_t address_len,
+    const uint8_t *peer_id, size_t peer_id_len, uint32_t transport);
+
 
 /* Receive explicitly pulls one notification, incoming call, or pipe offer. */
 int32_t pc_v5_receive(const pc_v5_runtime *runtime, pc_v5_request request, pc_v5_handle peer);

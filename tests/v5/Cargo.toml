@@ -22,3 +22,12 @@ tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync",
 
 [lints]
 workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+peer-platform-linux = { path = "../../platform/linux" }
+
+[target.'cfg(windows)'.dev-dependencies]
+peer-platform-windows = { path = "../../platform/windows" }
+
+[target.'cfg(target_os = "android")'.dev-dependencies]
+socket2 = { version = "0.6", features = ["all"] }

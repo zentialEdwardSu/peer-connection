@@ -17,9 +17,9 @@ All multibyte integers are unsigned and big-endian.
 | 8 | 8 | ID | Request or pipe identifier, or zero as specified below. |
 | 16 | Variable | Payload | Its length is the length field minus 12. |
 
-The length field must be between 12 and 16,380 inclusive. The maximum total
-frame size is 16,384 bytes (16 KiB), including the prefix. The payload can be
-empty and is at most 16,368 bytes. A `Pong` echoes the request ID and payload of
+The length field must be between 12 and 65,532 inclusive. The maximum total
+frame size is 65,536 bytes (64 KiB), including the prefix. The payload can be
+empty and is at most 65,520 bytes. A `Pong` echoes the request ID and payload of
 its `Ping`. Receiving a `Pong` produces no response.
 
 The decoder checks the length as soon as the four prefix bytes arrive, then
@@ -38,7 +38,7 @@ EOF between frames is valid.
 | 03 Call / 04 Reply | nonzero | Opaque application request or result. Exactly one Reply or Error terminates a call. |
 | 05 Notify | zero | One-way application payload. |
 | 10 PipeOpen | nonzero | UTF-8 service name, 1 through 128 bytes. |
-| 11 PipeAccept | pipe | Empty. Both endpoints start with 65,536 bytes of send credit. |
+| 11 PipeAccept | pipe | Empty. Both endpoints start with 131,072 bytes of send credit. |
 | 12 PipeReject | pipe | Nonzero BE u16 error code, then zero through 256 bytes of UTF-8 diagnostics. |
 | 13 PipeData | pipe | Nonempty bytes within remaining send credit. |
 | 14 PipeCredit | pipe | Positive BE u32 count of bytes consumed. Cannot increase the window beyond its initial size. |
@@ -46,7 +46,7 @@ EOF between frames is valid.
 | 16 PipeReset | pipe | Same payload as PipeReject. Abort both directions. |
 | 20 Pair | zero | One-byte phase and its exact body below. Valid only on the dedicated pairing path. |
 | 21 Error | request or zero | Same encoding as PipeReject. ID zero denotes a connection error. |
-| 22 Upgrade | nonzero | TCP control only. Request (`00`), Unavailable (`01`), or Grant (`02`) as defined below. |
+| 22 | reserved | Retired. A decoder rejects this type. |
 
 Connection initiators allocate odd IDs for Call and PipeOpen, responders even.
 New IDs increase within each direction and are never recycled in that connection.
@@ -122,17 +122,14 @@ and the complete prefaces.
 | Kind (hex) | Preface size | Remaining preface fields |
 |---|---:|---|
 | 01 Direct control | 1 | None. |
-| 02 Attached control | 57 | 16-byte session ID, nonzero u64 generation, 32-byte attach token. |
+| 02 Reserved | - | Retired. A receiver rejects this kind. |
 | 03 Pipe | 1 | None. Either endpoint can open these streams after control acceptance. |
 
 After authenticating the peer and validating the control preface, the server
-sends an empty V5 Pong with ID zero on the control stream. For attached control
-it must also consume a valid grant before acknowledging. The initiator waits
-for this acknowledgement before starting application traffic. A direct QUIC
-connection exchanges Ping, Pong, Call, Reply, Notify, and Error as V5 frames
-on its control stream. An attached connection keeps application control on
-its TCP session and leaves the QUIC control stream open after acknowledgement.
-Loss of the QUIC control stream ends that QUIC connection.
+sends an empty V5 Pong with ID zero on the control stream. The initiator waits
+for acknowledgement before starting application traffic. Both peers exchange
+Ping, Pong, Call, Reply, Notify, and Error as V5 frames on this stream.
+Loss of the control stream ends its session and all associated Pipes.
 
 A native pipe occupies one bidirectional QUIC stream. Following the Pipe
 preface, the opener sends one V5 PipeOpen frame. Its name is 1 through 128
@@ -153,35 +150,21 @@ open metadata to the application before admission. After acceptance, each
 direction carries raw application bytes. QUIC flow control, FIN, and reset
 provide credit, half-close, and abort.
 
-## TCP to QUIC upgrade
+## Pinned reconnection
 
-The TCP initiator can send a Request on its authenticated TCP control
-connection. Upgrade request IDs are scoped to Upgrade messages. The server
-echoes the request ID in exactly one response. The Request implicitly targets
-QUIC. A server with QUIC unavailable returns Unavailable, including TCP-only
-implementations.
+After pairing, the default dial policy tries Direct QUIC at the discovered
+or previously authenticated address and port. A dual-carrier host binds UDP
+and TCP on the same port. When QUIC transport is unavailable before peer
+authentication, the dialer may open a fresh pinned TCP session within the
+original deadline. Authentication errors, malformed admission, revocation,
+lease loss and user cancellation terminate the attempt. The explicit QUIC-only
+and TCP-only policies each use one carrier.
 
-| Payload offset | Size | Grant field |
-|---|---:|---|
-| 0 | 1 | Opcode `02`. |
-| 1 | 1 | Target carrier `01` (QUIC). |
-| 2 | 2 | Nonzero UDP port. Use the TCP peer's address with this port. |
-| 4 | 4 | Lifetime from issuance, 1 through 10,000 milliseconds. |
-| 8 | 16 | Random TCP session ID. |
-| 24 | 8 | Nonzero generation for this upgrade attempt. |
-| 32 | 32 | Fresh random secret attach token. |
-
-The Grant payload is exactly 64 bytes. The QUIC dialer authenticates the
-same server and sends the grant's session ID, generation, and token in the
-attached control preface. The server accepts the token only once, before its
-monotonic deadline, for the exact live TCP session and the same authenticated
-client identity. The TCP connection must remain live for the attachment.
-
-Calls, replies, notifications, and existing TCP pipes continue on TCP. New
-pipes prefer the accepted QUIC attachment. If negotiation or attachment fails
-or the QUIC connection later closes, new attempts can use TCP. Failure ends
-the affected QUIC pipes, and an open with an uncertain outcome is never
-automatically repeated on TCP.
+A new connection has its own IDs, admission decisions and lifetime. Disconnect
+terminates its in-flight operations. Applications decide whether to initiate
+a new operation on a new session. Concurrent dials sharing identity, route,
+profile, endpoint and policy share their result. During simultaneous dials the
+lower peer ID keeps its outbound connection.
 
 ## UDP candidate discovery
 
@@ -209,17 +192,4 @@ Announce 50 43 44 35 | 02 00 | 12 34 | 00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D
 
 Direct control 01
 Pipe preface   03
-Attached control
-  02
-  00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F
-  11 22 33 44 55 66 77 88
-  20 21 22 23 24 25 26 27 28 29 2A 2B 2C 2D 2E 2F
-  30 31 32 33 34 35 36 37 38 39 3A 3B 3C 3D 3E 3F
-Upgrade grant
-  00 00 00 4C | 05 | 00 00 | 22 | 01 02 03 04 05 06 07 08
-  02 01 | 12 34 | 00 00 27 10
-  00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F
-  11 22 33 44 55 66 77 88
-  20 21 22 23 24 25 26 27 28 29 2A 2B 2C 2D 2E 2F
-  30 31 32 33 34 35 36 37 38 39 3A 3B 3C 3D 3E 3F
 ```

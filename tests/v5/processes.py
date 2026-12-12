@@ -1,4 +1,4 @@
-﻿"""Exercise two production daemons and fresh peerctl processes on one host (stdlib only)."""
+"""Exercise two production daemons and fresh peerctl processes on one host (stdlib only)."""
 
 import argparse
 import base64
@@ -51,13 +51,15 @@ class Device:
             return result.stdout
         return json.loads(result.stdout) if result.stdout.strip() else None
 
-    def start(self, tcp="127.0.0.1:0"):
+    def start(self, tcp="127.0.0.1:0", *, tcp_only=False):
         log = self.directory.parent / f"{self.directory.name}-{len(self.logs)}.log"
         self.logs.append(log)
         with log.open("wb") as stream:
             self.process = subprocess.Popen(
                 [self.binaries / "peer-connectiond", "--state-dir", self.directory,
-                 *(["--profile", "kindle"] if self.kindle else []), "--tcp-listen", tcp, "--discovery-listen", "127.0.0.1:0"],
+                 *(["--profile", "kindle"] if self.kindle else []),
+                 *(["--tcp-only"] if tcp_only else []),
+                 "--tcp-listen", tcp, "--discovery-listen", "127.0.0.1:0"],
                 stdout=stream, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
             )
 
@@ -115,8 +117,12 @@ def unauthenticated(device):
     return [p.read_bytes()[-32:] for p in ipc.glob("*.credential")]
 
 
+def sessions(device, identity):
+    return [item for item in device.command("status")["sessions"] if item["peer_id"] == identity]
+
+
 def active(device, identity):
-    return any(item["peer_id"] == identity for item in device.command("status")["sessions"])
+    return bool(sessions(device, identity))
 
 
 def run(binaries, tcp_only, kindle):
@@ -149,13 +155,30 @@ def run(binaries, tcp_only, kindle):
         assert len(code) == 6 and code.isdigit() and secret["peer_id"] == b_id
         assert alice.command("pair", b["tcp"], data=code + b"\n")["peer_id"] == b_id
         until(lambda: active(bob, a_id))
+        assert [item["carrier"] for item in sessions(bob, a_id)] == ["tcp"]
+        # The ordinary command reuses the inbound paired TCP session on Bob.
+        assert bob.command("connect", a_id)["peer_id"] == a_id
+        assert [item["carrier"] for item in sessions(alice, b_id)] == ["tcp"]
+        until(lambda: any(p["peer_id"] == a_id for p in bob.command("status")["known_peers"]))
         alice.command("disconnect", b_id)
         until(lambda: not active(bob, a_id))
-        assert alice.command("connect", b_id)["peer_id"] == b_id
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(lambda _: alice.command("connect", b_id), range(4)))
+        assert all(result["peer_id"] == b_id for result in results)
+        until(lambda: active(bob, a_id))
+        carrier = "tcp" if tcp_only else "quic"
+        for device, peer in ((alice, b_id), (bob, a_id)):
+            assert [item["carrier"] for item in sessions(device, peer)] == [carrier]
         if tcp_only:
             alice.command("direct", b_id, expect=False)
         else:
             assert alice.command("direct", b_id)["carrier"] == "quic"
+            for device, peer in ((alice, b_id), (bob, a_id)):
+                [session] = sessions(device, peer)
+                assert session["carrier"] == "quic"
+                udp = session["quic"]
+                assert udp["backend"] in ("native", "plain") and udp["mtu"] >= 1200
+                assert udp["receive_buffer"]["effective"] > 0 and udp["send_buffer"]["effective"] > 0
 
         # Overlap four independent CLI/IPC/pipe lifetimes in both directions.
         payloads = [b"wp4-private-pipe-body\x00" + n.to_bytes(1, "big") + os.urandom(49152)
@@ -171,12 +194,24 @@ def run(binaries, tcp_only, kindle):
             device.stop()
         # The dialer remembers the previously authenticated endpoint; restore its port.
         a2 = alice.start()
-        b2 = bob.start(b["tcp"])
+        # Keep the peer's pin and address while removing its UDP listener.
+        b2 = bob.start(b["tcp"], tcp_only=True)
         assert a2["peer_id"] == a_id and b2["peer_id"] == b_id
         assert not a2["sessions"] and not b2["sessions"]
         assert alice.command("connect", b_id)["peer_id"] == b_id
         until(lambda: active(bob, a_id))
+        for device, peer in ((alice, b_id), (bob, a_id)):
+            assert [item["carrier"] for item in sessions(device, peer)] == ["tcp"]
         assert bob.command("pipe", a_id, "echo", data=b"after-restart", raw=True) == b"after-restart"
+        # Alice restarted on a new listener. Wait for the asynchronous address
+        # announcement, then have Bob dial it after dropping the old session.
+        until(lambda: any(p["peer_id"] == a_id and p["endpoint"] == a2["tcp"]
+                          for p in bob.command("status")["known_peers"]))
+        bob.command("disconnect", a_id)
+        until(lambda: not active(alice, b_id))
+        assert bob.command("connect", a_id)["peer_id"] == a_id
+        until(lambda: active(alice, b_id))
+        assert alice.command("pipe", b_id, "echo", data=b"reverse-dial", raw=True) == b"reverse-dial"
         alice.command("unpair", b_id)
         until(lambda: not active(bob, a_id))
         alice.command("connect", b_id, expect=False)

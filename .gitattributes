@@ -1,3 +1,5 @@
 /scripts/build-kindle.sh text eol=lf
+/scripts/inspect-kindle-wifi.sh text eol=lf
+/platform/kindle/src/group.sh text eol=lf
 /packaging/kindle/**/*.sh text eol=lf
 /packaging/kindle/package/manifest.json text eol=lf

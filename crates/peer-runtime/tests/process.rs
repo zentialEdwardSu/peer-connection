@@ -49,7 +49,7 @@ fn pair_restart_transfer_and_revoke() -> Result {
 
 #[cfg(feature = "quic")]
 #[test]
-fn quic_upgrade_direct_fallback_and_revoke() -> Result {
+fn direct_quic_tcp_fallback_and_revoke() -> Result {
     run_phases(&["quic"])
 }
 

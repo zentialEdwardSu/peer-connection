@@ -11,7 +11,7 @@ const TAG_LEN: usize = 32;
 const FRAME_HEADER_LEN: usize = 5;
 const MAGIC: &[u8; 4] = b"PCIP";
 const ROLES: [Role; 3] = Role::ALL;
-const COMMANDS: [Command; 12] = [
+const COMMANDS: [Command; 17] = [
     Command::Probe,
     Command::Status,
     Command::Discover,
@@ -24,6 +24,11 @@ const COMMANDS: [Command; 12] = [
     Command::Unpair,
     Command::Shutdown,
     Command::Pipe,
+    Command::HotspotStatus,
+    Command::HotspotStart,
+    Command::HotspotStop,
+    Command::P2pList,
+    Command::P2pJoin,
 ];
 
 pub(crate) struct Transcript {

@@ -650,10 +650,13 @@ version = "0.1.0"
 name = "peer-quic"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "peer-proto",
  "peer-security",
  "quinn",
+ "rustix",
  "rustls",
+ "socket2",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -699,6 +702,8 @@ version = "0.1.0"
 dependencies = [
  "peer-core",
  "peer-platform",
+ "peer-platform-linux",
+ "peer-platform-windows",
  "peer-quic",
  "peer-runtime",
  "sha2 0.10.9",

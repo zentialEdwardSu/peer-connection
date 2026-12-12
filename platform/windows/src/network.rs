@@ -51,7 +51,7 @@ pub(crate) fn address(bytes: &[u8]) -> Result<IpAddr, crate::Error> {
     }
 }
 
-fn usable(addr: IpAddr) -> bool {
+pub(crate) fn usable(addr: IpAddr) -> bool {
     if addr.is_unspecified() || addr.is_loopback() || addr.is_multicast() {
         return false;
     }
@@ -69,6 +69,7 @@ pub(crate) trait Network: Send + Sync {
 pub(crate) struct Lease {
     pub(crate) network: Arc<dyn Network>,
     pub(crate) interface: Interface,
+    pub(crate) remote: Option<IpAddr>,
     pub(crate) role: WifiRole,
     pub(crate) credentials: Mutex<Option<WifiCredentials>>,
     pub(crate) token: Arc<crate::session::LeaseToken>,
@@ -79,11 +80,8 @@ pub(crate) struct Lease {
 impl Lease {
     fn socket(&self, port: u16, stream: bool) -> io::Result<Socket> {
         self.check()?;
-        let socket = self
-            .network
-            .bind(self.interface, self.interface.socket_addr(port), stream)?;
-        self.check()?;
-        Ok(socket)
+        self.network
+            .bind(self.interface, self.interface.socket_addr(port), stream)
     }
 
     pub(crate) fn check(&self) -> io::Result<()> {
@@ -108,6 +106,10 @@ impl WirelessLease for Lease {
         self.interface.address
     }
 
+    fn remote_addr(&self) -> Option<IpAddr> {
+        self.remote
+    }
+
     fn interface_index(&self) -> u32 {
         self.interface.index
     }
@@ -121,7 +123,9 @@ impl WirelessLease for Lease {
     }
 
     fn tcp_socket(&self) -> io::Result<Socket> {
-        self.socket(0, true)
+        let socket = self.socket(0, true)?;
+        self.check()?;
+        Ok(socket)
     }
 
     fn tcp_listener(&self, port: u16) -> io::Result<TcpListener> {
@@ -132,7 +136,9 @@ impl WirelessLease for Lease {
     }
 
     fn udp_socket(&self, port: u16) -> io::Result<UdpSocket> {
-        self.socket(port, false).map(Into::into)
+        let socket = self.socket(port, false)?;
+        self.check()?;
+        Ok(socket.into())
     }
 
     fn credentials(&self) -> Option<WifiCredentials> {

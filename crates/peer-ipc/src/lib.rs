@@ -107,6 +107,16 @@ pub enum Command {
     Shutdown = 11,
     /// Exchange application data.
     Pipe = 12,
+    /// Inspect the mobile hotspot and its V5 listener.
+    HotspotStatus = 13,
+    /// Attach V5 to the shared hotspot, starting it if necessary.
+    HotspotStart = 14,
+    /// Release the hotspot listener and any daemon-owned sharing session.
+    HotspotStop = 15,
+    /// Discover nearby native Wi-Fi Direct endpoints on the configured radio.
+    P2pList = 16,
+    /// Join a selected group and establish the first authenticated V5 path.
+    P2pJoin = 17,
 }
 
 impl Command {
@@ -114,13 +124,21 @@ impl Command {
     #[must_use]
     pub const fn role(self) -> Role {
         match self {
-            Self::Probe | Self::Status | Self::Discover | Self::Diagnostics => Role::Read,
+            Self::Probe
+            | Self::Status
+            | Self::Discover
+            | Self::Diagnostics
+            | Self::HotspotStatus => Role::Read,
             Self::Invite
             | Self::Pair
             | Self::Connect
             | Self::Direct
             | Self::Disconnect
             | Self::Unpair
+            | Self::HotspotStart
+            | Self::P2pList
+            | Self::P2pJoin
+            | Self::HotspotStop
             | Self::Shutdown => Role::Manage,
             Self::Pipe => Role::Data,
         }

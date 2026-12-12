@@ -1,4 +1,7 @@
-use std::{fmt, sync::Arc};
+use std::{
+    fmt,
+    sync::{Arc, OnceLock},
+};
 
 use ring::digest;
 use rustls::{
@@ -38,6 +41,64 @@ pub fn peer_id_from_spki(spki: &[u8]) -> Result<PeerId, Error> {
         .map_err(|_| Error::InvalidSpki)
 }
 
+/// Order of TLS 1.3 cipher suites offered by the ring provider.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SuiteOrder {
+    /// AES-256-GCM, AES-128-GCM, then ChaCha20-Poly1305.
+    Baseline,
+    /// Prefer ChaCha20-Poly1305 on ARM32 and AES-128-GCM on `x86_64` and `AArch64`.
+    #[default]
+    Architecture,
+}
+
+/// TLS suite ordering and server negotiation policy for controlled comparisons.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TlsPolicy {
+    /// Local cipher suite order.
+    pub order: SuiteOrder,
+    /// When enabled, the server selects the first mutually supported suite in its own order.
+    pub prefer_server: bool,
+}
+
+impl Default for TlsPolicy {
+    fn default() -> Self {
+        Self {
+            order: SuiteOrder::Architecture,
+            prefer_server: cfg!(target_arch = "arm"),
+        }
+    }
+}
+
+#[allow(deprecated)] // V5 uses the ring provider.
+fn provider(order: SuiteOrder) -> Arc<CryptoProvider> {
+    use rustls::CipherSuite::{TLS13_AES_128_GCM_SHA256, TLS13_CHACHA20_POLY1305_SHA256};
+    static BASELINE: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+    static ARCHITECTURE: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+    match order {
+        SuiteOrder::Baseline => {
+            BASELINE.get_or_init(|| Arc::new(rustls::crypto::ring::default_provider()))
+        }
+        SuiteOrder::Architecture => ARCHITECTURE.get_or_init(|| {
+            let mut config = (*provider(SuiteOrder::Baseline)).clone();
+            let preferred = if cfg!(target_arch = "arm") {
+                [TLS13_CHACHA20_POLY1305_SHA256, TLS13_AES_128_GCM_SHA256]
+            } else if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+                [TLS13_AES_128_GCM_SHA256, TLS13_CHACHA20_POLY1305_SHA256]
+            } else {
+                return provider(SuiteOrder::Baseline);
+            };
+            config.cipher_suites.sort_by_key(|suite| {
+                preferred
+                    .iter()
+                    .position(|&id| id == suite.suite())
+                    .unwrap_or(preferred.len())
+            });
+            Arc::new(config)
+        }),
+    }
+    .clone()
+}
+
 enum Trust {
     Pending(PeerId),
     Persistent {
@@ -60,12 +121,10 @@ impl fmt::Debug for Verifier {
 }
 
 impl Verifier {
-    // The V5 transport contract uses the rustls ring provider.
-    #[allow(deprecated)]
-    fn new(trust: Trust) -> Arc<Self> {
+    fn new(trust: Trust, order: SuiteOrder) -> Arc<Self> {
         Arc::new(Self {
             trust,
-            provider: Arc::new(rustls::crypto::ring::default_provider()),
+            provider: provider(order),
         })
     }
 
@@ -218,6 +277,20 @@ pub fn client_config(
     store: &PinStore,
     expected: PeerId,
 ) -> Result<Arc<ClientConfig>, Error> {
+    client_config_with_policy(identity, store, expected, TlsPolicy::default())
+}
+
+/// Builds a pinned client configuration with a selected cipher suite order.
+///
+/// # Errors
+///
+/// Returns an error for an unknown peer or failed TLS configuration.
+pub fn client_config_with_policy(
+    identity: &Identity,
+    store: &PinStore,
+    expected: PeerId,
+    policy: TlsPolicy,
+) -> Result<Arc<ClientConfig>, Error> {
     if !store.contains(expected) {
         return Err(Error::UnknownPeer);
     }
@@ -227,6 +300,7 @@ pub fn client_config(
             pins: store.clone(),
             expected: Some(expected),
         },
+        policy,
     )
 }
 
@@ -236,12 +310,26 @@ pub fn client_config(
 ///
 /// Returns an error if TLS configuration fails.
 pub fn server_config(identity: &Identity, store: &PinStore) -> Result<Arc<ServerConfig>, Error> {
+    server_config_with_policy(identity, store, TlsPolicy::default())
+}
+
+/// Builds a pinned server configuration with the selected cipher suite policy.
+///
+/// # Errors
+///
+/// Returns an error if TLS configuration fails.
+pub fn server_config_with_policy(
+    identity: &Identity,
+    store: &PinStore,
+    policy: TlsPolicy,
+) -> Result<Arc<ServerConfig>, Error> {
     server(
         identity,
         Trust::Persistent {
             pins: store.clone(),
             expected: None,
         },
+        policy,
     )
 }
 
@@ -256,7 +344,11 @@ pub fn pending_client_config(
     identity: &Identity,
     pending: &PendingPin,
 ) -> Result<Arc<ClientConfig>, Error> {
-    client(identity, Trust::Pending(pending.peer_id()))
+    client(
+        identity,
+        Trust::Pending(pending.peer_id()),
+        TlsPolicy::default(),
+    )
 }
 
 /// Build an inbound one-time proof configuration from a PAKE-confirmed pin.
@@ -270,11 +362,19 @@ pub fn pending_server_config(
     identity: &Identity,
     pending: &PendingPin,
 ) -> Result<Arc<ServerConfig>, Error> {
-    server(identity, Trust::Pending(pending.peer_id()))
+    server(
+        identity,
+        Trust::Pending(pending.peer_id()),
+        TlsPolicy::default(),
+    )
 }
 
-fn client(identity: &Identity, trust: Trust) -> Result<Arc<ClientConfig>, Error> {
-    let verifier = Verifier::new(trust);
+fn client(
+    identity: &Identity,
+    trust: Trust,
+    policy: TlsPolicy,
+) -> Result<Arc<ClientConfig>, Error> {
+    let verifier = Verifier::new(trust, policy.order);
     let mut config = ClientConfig::builder_with_provider(Arc::clone(&verifier.provider))
         .with_protocol_versions(&[&TLS13])?
         .dangerous()
@@ -288,13 +388,18 @@ fn client(identity: &Identity, trust: Trust) -> Result<Arc<ClientConfig>, Error>
     Ok(Arc::new(config))
 }
 
-fn server(identity: &Identity, trust: Trust) -> Result<Arc<ServerConfig>, Error> {
-    let verifier = Verifier::new(trust);
+fn server(
+    identity: &Identity,
+    trust: Trust,
+    policy: TlsPolicy,
+) -> Result<Arc<ServerConfig>, Error> {
+    let verifier = Verifier::new(trust, policy.order);
     let mut config = ServerConfig::builder_with_provider(Arc::clone(&verifier.provider))
         .with_protocol_versions(&[&TLS13])?
         .with_client_cert_verifier(verifier)
         .with_cert_resolver(Arc::new(ServerKey(Arc::clone(&identity.certified_key))));
     config.alpn_protocols = vec![ALPN.to_vec()];
+    config.ignore_client_order = policy.prefer_server;
     config.session_storage = Arc::new(NoServerSessionStorage {});
     config.send_tls13_tickets = 0;
     config.max_early_data_size = 0;
@@ -442,25 +547,15 @@ mod tests {
         assert!(handshake(client, good_server).is_err());
     }
 
-    #[test]
     #[allow(deprecated)] // read_hs is also available on earlier rustls 0.23 releases.
-    fn same_configs_authenticate_quic_tls() {
-        let (_, a, b, _) = setup();
-        let trust_a = PendingPin(a.peer_id());
-        let trust_b = PendingPin(b.peer_id());
-        let mut client = quic::ClientConnection::new(
-            pending_client_config(&a, &trust_b).unwrap(),
-            quic::Version::V1,
-            name(),
-            vec![],
-        )
-        .unwrap();
-        let mut server = quic::ServerConnection::new(
-            pending_server_config(&b, &trust_a).unwrap(),
-            quic::Version::V1,
-            vec![],
-        )
-        .unwrap();
+    fn quic_handshake(
+        client_config: Arc<ClientConfig>,
+        server_config: Arc<ServerConfig>,
+    ) -> (quic::ClientConnection, quic::ServerConnection) {
+        let mut client =
+            quic::ClientConnection::new(client_config, quic::Version::V1, name(), vec![]).unwrap();
+        let mut server =
+            quic::ServerConnection::new(server_config, quic::Version::V1, vec![]).unwrap();
         for _ in 0..8 {
             let mut bytes = Vec::new();
             client.write_hs(&mut bytes);
@@ -473,9 +568,76 @@ mod tests {
                 client.read_hs(&bytes).unwrap();
             }
             if !client.is_handshaking() && !server.is_handshaking() {
-                break;
+                return (client, server);
             }
         }
+        panic!("QUIC TLS handshake did not finish");
+    }
+
+    #[test]
+    fn tls_and_quic_use_the_selected_cipher_order_and_role_preference() {
+        use SuiteOrder::{Architecture, Baseline};
+        use rustls::CipherSuite::{
+            TLS13_AES_128_GCM_SHA256, TLS13_AES_256_GCM_SHA384, TLS13_CHACHA20_POLY1305_SHA256,
+        };
+
+        let (dir, a, b, _) = setup();
+        let pins_a = PinStore::open(&dir.path().join("pins-a")).unwrap();
+        pins_a.commit(AuthenticatedPin(b.peer_id())).unwrap();
+        let pins_b = PinStore::open(&dir.path().join("pins-b")).unwrap();
+        pins_b.commit(AuthenticatedPin(a.peer_id())).unwrap();
+        let baseline = TLS13_AES_256_GCM_SHA384;
+        let architecture = if cfg!(target_arch = "arm") {
+            TLS13_CHACHA20_POLY1305_SHA256
+        } else if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+            TLS13_AES_128_GCM_SHA256
+        } else {
+            baseline
+        };
+        for (client_order, server_order, prefer_server, expected) in [
+            (Baseline, Baseline, false, baseline),
+            (Architecture, Baseline, false, architecture),
+            (Baseline, Architecture, false, baseline),
+            (Baseline, Architecture, true, architecture),
+            (Architecture, Baseline, true, baseline),
+        ] {
+            let client = client_config_with_policy(
+                &a,
+                &pins_a,
+                b.peer_id(),
+                TlsPolicy {
+                    order: client_order,
+                    prefer_server: false,
+                },
+            )
+            .unwrap();
+            let server = server_config_with_policy(
+                &b,
+                &pins_b,
+                TlsPolicy {
+                    order: server_order,
+                    prefer_server,
+                },
+            )
+            .unwrap();
+            let (ca, cb) = handshake(client.clone(), server.clone()).unwrap();
+            assert_eq!(ca.negotiated_cipher_suite().unwrap().suite(), expected);
+            assert_eq!(cb.negotiated_cipher_suite().unwrap().suite(), expected);
+            let (ca, cb) = quic_handshake(client, server);
+            assert_eq!(ca.negotiated_cipher_suite().unwrap().suite(), expected);
+            assert_eq!(cb.negotiated_cipher_suite().unwrap().suite(), expected);
+        }
+    }
+
+    #[test]
+    fn same_configs_authenticate_quic_tls() {
+        let (_, a, b, _) = setup();
+        let trust_a = PendingPin(a.peer_id());
+        let trust_b = PendingPin(b.peer_id());
+        let (client, server) = quic_handshake(
+            pending_client_config(&a, &trust_b).unwrap(),
+            pending_server_config(&b, &trust_a).unwrap(),
+        );
         assert_eq!(
             trust_a.authenticate(&server).unwrap().peer_id(),
             a.peer_id()

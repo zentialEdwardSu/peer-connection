@@ -10,6 +10,7 @@ use std::{
 
 use context::{BUSY, CLOSED, INVALID, Kind, LIMIT, OK, Outcome, PANIC, Resource, Runtime, lock};
 use peer_proto::MAX_PAYLOAD_LEN;
+use peer_runtime::TransportPolicy;
 use tokio::sync::Mutex as AsyncMutex;
 
 /// Opaque runtime token for C callers.
@@ -151,7 +152,11 @@ entrypoint!(pc_v5_listen(context: *const PcV5Runtime, id: u64, address: *const u
     let context = runtime!(context);
     let runtime = context.peer.clone();
     context.submit(id, None, async move {
-        Ok(match runtime.host(address).await {
+        #[cfg(feature = "quic")]
+        let listener = runtime.host_quic(address).await;
+        #[cfg(not(feature = "quic"))]
+        let listener = runtime.host(address).await;
+        Ok(match listener {
             Ok(host) => {
                 let address = host.local_addr().to_string().into_bytes();
                 Outcome::resource(Kind::Listening, Resource::Host(AsyncMutex::new(host)), address)
@@ -175,14 +180,46 @@ entrypoint!(pc_v5_pair(context: *const PcV5Runtime, id: u64, address: *const u8,
 });
 
 entrypoint!(pc_v5_connect(context: *const PcV5Runtime, id: u64, address: *const u8, len: usize, peer_id: *const u8, peer_id_len: usize) {
-    let address = endpoint(address, len)?;
-    let peer_id = copy(peer_id, peer_id_len)?.try_into().map_err(|_| INVALID)?;
-    let context = runtime!(context);
+    submit_connect(
+        runtime!(context),
+        id,
+        endpoint(address, len)?,
+        copy(peer_id, peer_id_len)?.try_into().map_err(|_| INVALID)?,
+        TransportPolicy::Auto,
+    )
+});
+
+entrypoint!(pc_v5_connect_with_transport(context: *const PcV5Runtime, id: u64, address: *const u8, len: usize, peer_id: *const u8, peer_id_len: usize, transport: u32) {
+    let policy = match transport {
+        0 => TransportPolicy::Auto,
+        1 => TransportPolicy::TcpOnly,
+        2 => TransportPolicy::QuicOnly,
+        _ => return Err(INVALID),
+    };
+    submit_connect(
+        runtime!(context),
+        id,
+        endpoint(address, len)?,
+        copy(peer_id, peer_id_len)?.try_into().map_err(|_| INVALID)?,
+        policy,
+    )
+});
+
+fn submit_connect(
+    context: &Runtime,
+    id: u64,
+    address: SocketAddr,
+    peer_id: peer_runtime::PeerId,
+    policy: TransportPolicy,
+) -> Result<(), i32> {
     let client = context.peer.client();
     context.submit(id, None, async move {
-        Ok(client.connect(address, peer_id).await.map_or_else(Outcome::error, Outcome::peer))
+        Ok(client
+            .connect_with_policy(address, peer_id, policy)
+            .await
+            .map_or_else(Outcome::error, Outcome::peer))
     })
-});
+}
 
 macro_rules! resource_operation {
     ($name:ident, $variant:ident($($part:ident),+)

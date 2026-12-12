@@ -16,6 +16,9 @@ import java.util.concurrent.TimeoutException;
 /** Runs the real Kotlin bridge and Rust shared library on a desktop JDK. */
 public final class HostJniSmoke {
     private static final long TIMEOUT_MS = 5_000;
+    private static final int AUTO = 0;
+    private static final int TCP = 1;
+    private static final int QUIC = 2;
 
     public static void main(String[] args) throws Exception {
         Path directory = Files.createTempDirectory("v5-host-jni");
@@ -33,8 +36,9 @@ public final class HostJniSmoke {
             check(!Arrays.equals(hostIdentity, clientIdentity), "independent identities");
             verifyWirelessRequestReuse(server);
 
-            long listener = NativeBridge.host(server, "127.0.0.1:0", false);
+            long listener = NativeBridge.host(server, "127.0.0.1:0", true);
             String endpoint = NativeBridge.hostAddress(listener, false);
+            check(endpoint.equals(NativeBridge.hostAddress(listener, true)), "TCP and QUIC listen on the same endpoint");
             String invitation = NativeBridge.invite(listener);
             long paired = NativeBridge.pair(client, endpoint, invitation);
             long accepted = NativeBridge.accept(listener, TIMEOUT_MS);
@@ -48,7 +52,7 @@ public final class HostJniSmoke {
             clientPlatform = new AndroidPlatform();
             client = NativeBridge.open(directory.resolve("client").toString(), clientPlatform, 0);
             check(Arrays.equals(clientIdentity, NativeBridge.peerId(client, false)), "persistent client identity");
-            long clientPeer = NativeBridge.connect(client, endpoint, hostIdentity, false);
+            long clientPeer = NativeBridge.connect(client, endpoint, hostIdentity, TCP);
             long serverPeer = NativeBridge.accept(listener, TIMEOUT_MS);
 
             Future<byte[]> reply = io.submit(() -> NativeBridge.call(clientPeer, bytes("request"), TIMEOUT_MS));
@@ -63,16 +67,27 @@ public final class HostJniSmoke {
             check(offer != null && offer.getKind() == 2 && "jni-smoke".equals(offer.getName()), "pipe offer");
             long hostPipe = NativeBridge.acceptPipe(offer.getToken());
             long clientPipe = pipe.get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
-            NativeBridge.writePipe(clientPipe, bytes("upstream"));
+            writePipe(clientPipe, bytes("upstream"));
             NativeBridge.finishPipe(clientPipe);
             check(Arrays.equals(NativeBridge.readPipe(hostPipe, TIMEOUT_MS), bytes("upstream")), "pipe bytes");
             check(NativeBridge.readPipe(hostPipe, TIMEOUT_MS) == null, "pipe EOF");
-            NativeBridge.writePipe(hostPipe, bytes("downstream"));
+            writePipe(hostPipe, bytes("downstream"));
             check(Arrays.equals(NativeBridge.readPipe(clientPipe, TIMEOUT_MS), bytes("downstream")), "remaining pipe half");
             NativeBridge.close(clientPipe);
             NativeBridge.close(hostPipe);
 
             verifyPipeCloseCancelsIo(io, clientPeer, serverPeer);
+            verifyRangedPipe(io, clientPeer, serverPeer, TCP);
+            NativeBridge.close(clientPeer);
+            verifyPinnedCarrier(io, client, listener, hostIdentity, AUTO, QUIC);
+            verifyPinnedCarrier(io, client, listener, hostIdentity, QUIC, QUIC);
+
+            long tcpListener = NativeBridge.host(server, "127.0.0.1:0", false);
+            try {
+                verifyPinnedCarrier(io, client, tcpListener, hostIdentity, AUTO, TCP);
+            } finally {
+                NativeBridge.close(tcpListener);
+            }
 
             NativeBridge.close(server);
             check(serverPlatform.isClosed(), "server platform close callback");
@@ -106,6 +121,80 @@ public final class HostJniSmoke {
         expectPreparationFailure(runtime, request, next, "cancelled or unavailable");
     }
 
+    private static void verifyPinnedCarrier(
+            ExecutorService io, long runtime, long listener, byte[] identity,
+            int policy, int expectedCarrier) throws Exception {
+        String endpoint = NativeBridge.hostAddress(listener, false);
+        long client = NativeBridge.connect(runtime, endpoint, identity, policy);
+        long host = NativeBridge.accept(listener, TIMEOUT_MS);
+        try {
+            verifyRangedPipe(io, client, host, expectedCarrier);
+        } finally {
+            NativeBridge.close(client);
+            NativeBridge.close(host);
+        }
+    }
+
+    private static void verifyRangedPipe(ExecutorService io, long client, long host, int expectedCarrier)
+            throws Exception {
+        Future<Long> opening = io.submit(() -> NativeBridge.openPipe(client, "ranged", TIMEOUT_MS));
+        NativePeerEvent offer = NativeBridge.poll(host, TIMEOUT_MS);
+        check(offer != null && offer.getKind() == 2 && "ranged".equals(offer.getName()), "ranged pipe offer");
+        long hostPipe = NativeBridge.acceptPipe(offer.getToken());
+        long clientPipe = opening.get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        try {
+            check(NativeBridge.pipeCarrier(hostPipe) == expectedCarrier
+                    && NativeBridge.pipeCarrier(clientPipe) == expectedCarrier,
+                  "both ends selected the expected carrier " + expectedCarrier);
+            int offset = 7;
+            int payloadLength = 512 * 1024 + 31;
+            byte[] input = new byte[offset + payloadLength + 5];
+            for (int i = 0; i < input.length; i++) {
+                input[i] = (byte) (i * 31 + 17);
+            }
+            byte[] scratch = new byte[64 * 1024 + 11];
+            expectRangeFailure(() -> NativeBridge.readPipeInto(hostPipe, scratch, -1, 3, TIMEOUT_MS));
+            expectRangeFailure(() -> NativeBridge.writePipe(clientPipe, input, 7, Integer.MAX_VALUE));
+            check(NativeBridge.readPipeInto(hostPipe, scratch, scratch.length, 0, TIMEOUT_MS) == 0,
+                  "empty read range");
+            Future<?> sending = io.submit(() -> {
+                NativeBridge.writePipe(clientPipe, input, offset, payloadLength);
+                NativeBridge.finishPipe(clientPipe);
+            });
+            int total = 0;
+            while (true) {
+                Arrays.fill(scratch, (byte) 0x69);
+                int count = NativeBridge.readPipeInto(hostPipe, scratch, 3, scratch.length - 5, TIMEOUT_MS);
+                check(scratch[0] == 0x69 && scratch[2] == 0x69 && scratch[3 + count] == 0x69,
+                      "read preserves bytes outside the returned range");
+                if (count == 0) break;
+                check(total + count <= payloadLength, "read did not include bytes outside the write range");
+                for (int i = 0; i < count; i++) {
+                    check(scratch[3 + i] == input[offset + total + i], "ranged payload at " + (total + i));
+                }
+                total += count;
+            }
+            check(total == payloadLength, "ranged transfer complete at FIN");
+            sending.get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        } finally {
+            NativeBridge.close(clientPipe);
+            NativeBridge.close(hostPipe);
+        }
+    }
+
+    private static void expectRangeFailure(Runnable operation) {
+        try {
+            operation.run();
+            throw new AssertionError("invalid range succeeded");
+        } catch (Exception error) {
+            check(error instanceof IOException, "invalid range becomes IOException");
+        }
+    }
+
+    private static void writePipe(long handle, byte[] bytes) {
+        NativeBridge.writePipe(handle, bytes, 0, bytes.length);
+    }
+
     private static void expectPreparationFailure(long runtime, long request, long generation, String message) {
         try {
             NativeBridge.prepare(runtime, request, generation, -1, null, null, null);
@@ -128,7 +217,7 @@ public final class HostJniSmoke {
             Future<?> writing = io.submit(() -> {
                 byte[] chunk = new byte[1_048_576];
                 for (int i = 0; i < 16; ++i) {
-                    NativeBridge.writePipe(clientPipe, chunk);
+                    writePipe(clientPipe, chunk);
                 }
             });
             checkPending(reading, "read must wait without incoming data");

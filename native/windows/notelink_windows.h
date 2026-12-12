@@ -42,3 +42,9 @@ NL_API int32_t nl_protect(const uint8_t* input, int32_t input_length, uint8_t* o
 NL_API int32_t nl_unprotect(const uint8_t* input, int32_t input_length, uint8_t* output, int32_t output_capacity);
 NL_API int32_t nl_last_error(char* output, int32_t capacity);
 NL_API void nl_shutdown();
+
+/* 0 queries status, 1 starts/reuses, and 2 stops only with the owning token.
+ * Active sharing returns the canonical private interface GUID when available.
+ * On a discovery failure after start, token still reports the new ownership. */
+NL_API int32_t nl_mobile_hotspot(uint32_t operation, uint64_t* token, uint32_t* active,
+    uint8_t* guid, char* error, uint32_t capacity);

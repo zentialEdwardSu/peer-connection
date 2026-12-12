@@ -50,7 +50,7 @@ fn serve(mut stream: TcpStream) -> TestResult {
         }
         let mut input = &buffer[..count];
         while let Some(frame) = decoder.decode(&mut input)? {
-            for action in core.handle(Event::FrameReceived(frame), Duration::ZERO)? {
+            for action in core.handle(Event::FrameReceived(frame))? {
                 let Action::SendFrame(reply) = action else {
                     panic!("unexpected application event during ping: {action:?}");
                 };

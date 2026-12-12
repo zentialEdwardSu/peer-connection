@@ -3,7 +3,11 @@
 #[cfg(target_os = "linux")]
 mod ace;
 #[cfg(target_os = "linux")]
+mod group;
+#[cfg(target_os = "linux")]
 mod lipc;
+#[cfg(target_os = "linux")]
+pub use group::{GroupChannel, group_command};
 mod power;
 
 use peer_platform::{BleDriver, BleEvent, BleRole};

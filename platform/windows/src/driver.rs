@@ -1,6 +1,6 @@
 use crate::{
     Error,
-    network::{Interface, Lease, Network, address},
+    network::{Interface, Lease, Network, address, usable},
     session::{Reply, Session, WfdApi},
     wire::{Fields, Frame, Kind, Tag},
 };
@@ -53,6 +53,11 @@ pub trait WirelessPolicy: Send + Sync {
     /// Returns whether this plan may change the current Windows uplink.
     fn allow_uplink_change(&self, plan: &WirelessPlan) -> bool;
 
+    /// Lets Windows handle user interaction for first-time pairing.
+    fn use_system_pairing(&self) -> bool {
+        false
+    }
+
     /// Resolves a pairing prompt within the time supplied by the driver.
     fn pair(&self, _prompt: PairingPrompt<'_>) -> PairingResponse {
         PairingResponse::Reject
@@ -71,7 +76,67 @@ pub struct WindowsWireless {
     session: Mutex<Option<Arc<Session>>>,
 }
 
+/// A Wi-Fi Direct association endpoint reported by Windows discovery.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DiscoveredP2pDevice {
+    /// Association endpoint ID to use as the plan target.
+    pub endpoint: String,
+    /// Device name reported by Windows, or empty when unavailable.
+    pub name: String,
+}
+
+/// Numeric native status attached to a Wi-Fi Direct request failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WfdFailureStatus {
+    /// Bridge status.
+    pub code: u32,
+    /// Optional native error domain and value. Domain 4 is a Windows pairing result,
+    /// and domain 5 identifies an endpoint validation failure.
+    pub native: Option<(u64, u64)>,
+}
+
 impl WindowsWireless {
+    /// Returns the numeric status from a Windows Wi-Fi Direct request error.
+    #[must_use]
+    pub fn failure_status(error: &io::Error) -> Option<WfdFailureStatus> {
+        match error.get_ref()?.downcast_ref::<Error>()? {
+            Error::Status { code, native, .. } => Some(WfdFailureStatus {
+                code: *code,
+                native: *native,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Scans for Wi-Fi Direct devices through Windows device discovery.
+    ///
+    /// # Errors
+    /// Returns an error if discovery is unavailable, busy, or cancelled.
+    pub fn discover_p2p(&self, attempt: &WirelessAttempt) -> io::Result<Vec<DiscoveredP2pDevice>> {
+        if !self.verified_modes.contains(&WifiRole::P2pClient) {
+            return Err(Error::status("select host-verified Windows Wi-Fi Direct", 2).into());
+        }
+        let mut slot = self.session_slot(attempt)?;
+        if slot
+            .as_ref()
+            .is_some_and(|session| session.has_live_lease())
+        {
+            return Err(
+                Error::status("discover Windows Wi-Fi Direct while a lease is active", 12).into(),
+            );
+        }
+        let session = match &mut *slot {
+            Some(session) => session,
+            slot @ None => slot.insert(Arc::new(Session::open(self.api.clone(), &self.adapter)?)),
+        };
+        session.quiesce(&|| attempt.check())?;
+        let caps = session.control(Kind::Query, attempt.generation(), &|| attempt.check())?;
+        if caps.event.number(Tag::Modes)? & mode(WifiRole::P2pClient).mask == 0 {
+            return Err(Error::status("select supported Windows Wi-Fi Direct", 2).into());
+        }
+        Ok(discover(session, attempt)?)
+    }
+
     pub(crate) fn new(
         api: Arc<dyn WfdApi>,
         network: Arc<dyn Network>,
@@ -81,7 +146,6 @@ impl WindowsWireless {
     ) -> io::Result<Self> {
         let mut roles = Vec::new();
         for role in verified_modes {
-            mode(role)?;
             if !roles.contains(&role) {
                 roles.push(role);
             }
@@ -138,17 +202,13 @@ impl WindowsWireless {
         if caps.event.number(Tag::Modes)? & selected.mask == 0 {
             return Err(Error::status("select supported Windows WLAN mode", 2));
         }
-        if selected.kind == Kind::JoinGc {
-            let target = plan
-                .target
-                .as_deref()
-                .ok_or_else(|| Error::status("select Windows Wi-Fi Direct endpoint", 2))?;
-            discover(session, attempt, target)?;
-        }
         if !self.policy.allow_uplink_change(plan) {
             return Err(Error::status("authorize Windows uplink change", 7));
         }
-        let fields = join_fields(attempt, plan, selected.kind)?;
+        let mut fields = join_fields(attempt, plan, selected.kind)?;
+        if selected.kind == Kind::JoinGc && self.policy.use_system_pairing() {
+            fields.insert(Tag::SystemPairing, vec![1]);
+        }
         let reply = session.request(selected.kind, generation, fields, &check, |event, id| {
             self.pair(session, attempt, plan, event, id)
         })?;
@@ -229,16 +289,23 @@ impl WindowsWireless {
         let invalid = || Error::status("validate Windows WLAN lease", 26);
         let token = reply.lease.ok_or_else(invalid)?;
         let interface = Interface::parse(&reply.event)?;
-        if plan.role == WifiRole::P2pClient {
+        let remote = if plan.role == WifiRole::P2pClient {
             let remote = address(reply.event.get(Tag::Remote)?)?;
-            if plan.remote != Some(remote) || remote.is_ipv4() != interface.address.is_ipv4() {
+            if !usable(remote)
+                || remote == interface.address
+                || plan.remote.is_some_and(|expected| expected != remote)
+                || remote.is_ipv4() != interface.address.is_ipv4()
+            {
                 return Err(Error::status(
                     "match Wi-Fi Direct peer to authenticated address",
                     3,
                 ));
             }
-        }
-        let credentials = if plan.role == WifiRole::SoftAp {
+            Some(remote)
+        } else {
+            None
+        };
+        let credentials = if matches!(plan.role, WifiRole::SoftAp | WifiRole::P2pGo) {
             Some(WifiCredentials {
                 ssid: reply.event.get(Tag::Ssid)?.to_vec(),
                 passphrase: reply.event.get(Tag::Pass)?.to_vec(),
@@ -250,6 +317,7 @@ impl WindowsWireless {
             role: plan.role,
             network: self.network.clone(),
             interface,
+            remote,
             token,
             credentials: Mutex::new(credentials),
             session: Mutex::new(Some(session)),
@@ -271,7 +339,7 @@ impl WirelessDriver for WindowsWireless {
     fn preflight(&self, plan: &WirelessPlan) -> io::Result<WirelessImpact> {
         self.verify_plan(plan)?;
         Ok(WirelessImpact {
-            may_interrupt_uplink: true,
+            may_interrupt_uplink: matches!(plan.role, WifiRole::LegacySta | WifiRole::SoftAp),
             credentials_ready: ready(plan),
             authorized: self.policy.allow_uplink_change(plan),
         })
@@ -302,9 +370,13 @@ impl WirelessDriver for WindowsWireless {
         }
         let session = slot.as_ref().expect("session opened");
         attempt.authorize_side_effect()?;
-        let result = session
-            .recover(attempt.generation(), &|| attempt.check())
-            .and_then(|()| self.prepare_on(session, attempt, plan, mode(plan.role)?))
+        let recovery = if matches!(plan.role, WifiRole::P2pClient | WifiRole::P2pGo) {
+            session.quiesce(&|| attempt.check())
+        } else {
+            session.recover(attempt.generation(), &|| attempt.check())
+        };
+        let result = recovery
+            .and_then(|()| self.prepare_on(session, attempt, plan, mode(plan.role)))
             .and_then(|lease| {
                 attempt.check()?;
                 Ok(lease)
@@ -347,14 +419,13 @@ struct Mode {
     mask: u64,
 }
 
-fn mode(role: WifiRole) -> Result<Mode, Error> {
+fn mode(role: WifiRole) -> Mode {
     let (kind, mask) = match role {
         WifiRole::LegacySta => (Kind::JoinSta, 1),
-        WifiRole::SoftAp => (Kind::StartAp, 2),
+        WifiRole::SoftAp | WifiRole::P2pGo => (Kind::StartAp, 2),
         WifiRole::P2pClient => (Kind::JoinGc, 4),
-        WifiRole::P2pGo => return Err(Error::status("select Windows WLAN mode", 2)),
     };
-    Ok(Mode { kind, mask })
+    Mode { kind, mask }
 }
 
 fn ready(plan: &WirelessPlan) -> bool {
@@ -367,38 +438,44 @@ fn ready(plan: &WirelessPlan) -> bool {
                     (8..=63).contains(&v.len()) && v.iter().all(|c| (32..=126).contains(c))
                 })
         }
-        WifiRole::P2pClient => {
-            plan.remote.is_some()
-                && plan
-                    .target
-                    .as_ref()
-                    .is_some_and(|v| (1..=1024).contains(&v.len()) && !v.contains('\0'))
-        }
-        WifiRole::SoftAp => true,
-        WifiRole::P2pGo => false,
+        WifiRole::P2pClient => plan
+            .target
+            .as_ref()
+            .is_some_and(|v| (1..=1024).contains(&v.len()) && !v.contains('\0')),
+        WifiRole::SoftAp | WifiRole::P2pGo => true,
     }
 }
 
-fn discover(session: &Session, attempt: &WirelessAttempt, target: &str) -> Result<(), Error> {
-    let mut matched = false;
+fn discover(
+    session: &Session,
+    attempt: &WirelessAttempt,
+) -> Result<Vec<DiscoveredP2pDevice>, Error> {
+    let mut devices: Vec<DiscoveredP2pDevice> = Vec::new();
     session.request(
         Kind::FindGc,
         attempt.generation(),
         remaining(attempt)?,
         &|| attempt.check(),
         |event, _| {
-            matched |= event.get(Tag::Aep)? == target.as_bytes();
+            let endpoint = str::from_utf8(event.get(Tag::Aep)?).expect("validated AEP");
+            let name = event.fields.get(&Tag::Name).map_or("", |bytes| {
+                str::from_utf8(bytes).expect("validated device name")
+            });
+            if let Some(existing) = devices
+                .iter_mut()
+                .find(|device| device.endpoint == endpoint)
+            {
+                name.clone_into(&mut existing.name);
+            } else {
+                devices.push(DiscoveredP2pDevice {
+                    endpoint: endpoint.to_owned(),
+                    name: name.to_owned(),
+                });
+            }
             Ok(())
         },
     )?;
-    if matched {
-        Ok(())
-    } else {
-        Err(Error::status(
-            "discover authorized Windows Wi-Fi Direct endpoint",
-            2,
-        ))
-    }
+    Ok(devices)
 }
 
 fn remaining(attempt: &WirelessAttempt) -> Result<Fields, Error> {

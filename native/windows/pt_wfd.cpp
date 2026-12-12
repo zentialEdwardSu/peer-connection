@@ -129,6 +129,8 @@ private:
     public:
         ActiveOperation(Context& context, const Pending& pending) : context_(context), pending_(pending) {}
 
+        Clock::time_point deadline() const override { return pending_.deadline; }
+
         void checkpoint() override {
             std::lock_guard lock(context_.mutex_);
             check();
@@ -309,7 +311,9 @@ private:
                     }
                     case JoinSta: case StartAp: case JoinGc: {
                         if (lease) throw Error{Busy};
-                        if (!recovered) throw Error{Approval};
+                        // Only a station join changes the saved infrastructure profile.
+                        // An independent GO/GC must leave any STA recovery journal alone.
+                        if (request.kind == JoinSta && !recovered) throw Error{Approval};
                         ActiveOperation operation(*this, *pending);
                         operation.checkpoint();
                         try {

@@ -9,6 +9,7 @@
 #include <windows.h>
 #include <bcrypt.h>
 #include <iphlpapi.h>
+#include <objbase.h>
 #include <sddl.h>
 #include <wlanapi.h>
 #include "pt_wfd_wlan_notification.hpp"
@@ -27,6 +28,7 @@
 #include <set>
 #include <sstream>
 #include <thread>
+#include <utility>
 
 namespace pt {
 namespace {
@@ -346,6 +348,18 @@ std::optional<Bytes> interfaceGuid(const NET_LUID& luid) {
     return wireGuid(guid);
 }
 
+std::wstring networkDeviceId(const GUID& guid) {
+    std::array<wchar_t, 39> text{};
+    if (!StringFromGUID2(guid, text.data(), static_cast<int>(text.size()))) return {};
+    std::wstring path = LR"(SYSTEM\CurrentControlSet\Control\Network\{4D36E972-E325-11CE-BFC1-08002BE10318}\)";
+    path.append(text.data()).append(LR"(\Connection)");
+    std::array<wchar_t, 512> device{};
+    DWORD bytes = sizeof(device);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, path.c_str(), L"PnPInstanceId", RRF_RT_REG_SZ,
+                     nullptr, device.data(), &bytes) != ERROR_SUCCESS) return {};
+    return device.data();
+}
+
 Fields endpoints(const InterfaceAddress& address) {
     return endpointFields(address, interfaceGuid);
 }
@@ -379,8 +393,6 @@ std::wstring temporaryProfile(const Intent& intent, const Bytes& password) {
 struct PlatformInbox {
     std::mutex mutex;
     std::deque<WiFiDirectConnectionRequest> requests;
-    std::deque<hstring> found;
-    bool enumerationComplete = false;
     bool closed = false;
 };
 
@@ -404,6 +416,7 @@ public:
         physical.InterfaceLuid = luid_;
         if (GetIfEntry2(&physical) != NO_ERROR || !physical.InterfaceAndOperStatusFlags.HardwareInterface)
             throw Error{Interface};
+        deviceId_ = networkDeviceId(guid_);
     }
 
     uint32_t capabilities() override {
@@ -419,7 +432,9 @@ public:
 
     void recover() override {
         release();
-        recoverPending(journal_, [this](auto record) { restoreSta(record); }, unpair);
+        // Older versions journaled a GC pairing intent before Windows created the
+        // association. That record cannot prove ownership of any current pairing.
+        recoverPending(journal_, [this](auto record) { restoreSta(record); }, [](const Intent&) {});
     }
 
     Fields start(const Frame& request, Operation& operation) override {
@@ -436,59 +451,100 @@ public:
     }
 
     void scan(Operation& operation) override {
+        for (const auto& [id, device] : scanGc(operation)) {
+            const auto encoded = to_string(hstring(id));
+            Bytes endpoint(encoded.begin(), encoded.end());
+            if (!validRequestField(Aep, endpoint)) continue;
+            const auto displayName = to_string(device.Name());
+            Bytes name(displayName.begin(), displayName.end());
+            Fields fields{{Aep, std::move(endpoint)}};
+            if (!name.empty() && name.size() <= 1024 && validUtf8(name))
+                fields.emplace(Name, std::move(name));
+            operation.found(std::move(fields));
+        }
+    }
+
+private:
+    static std::map<std::wstring, DeviceInformation> scanGc(
+        Operation& operation, const std::wstring& target = {}) {
         auto watcher = DeviceInformation::CreateWatcher(
             WiFiDirectDevice::GetDeviceSelector(WiFiDirectDeviceSelectorType::AssociationEndpoint), nullptr,
             DeviceInformationKind::AssociationEndpoint);
-        auto inbox = std::make_shared<PlatformInbox>();
-        const auto added = watcher.Added(auto_revoke, [inbox](auto const&, DeviceInformation const& value) {
+        struct ScanInbox {
+            std::mutex mutex;
+            std::map<std::wstring, DeviceInformation> devices;
+            bool stopped = false;
+        };
+        auto inbox = std::make_shared<ScanInbox>();
+        const auto added = watcher.Added(auto_revoke, [inbox, target](auto const&, DeviceInformation const& value) {
             std::lock_guard lock(inbox->mutex);
-            if (inbox->found.size() < 64) inbox->found.push_back(value.Id());
+            if (!target.empty() && value.Id() != hstring(target)) return;
+            if (inbox->devices.size() < 60)
+                inbox->devices.insert_or_assign(std::wstring(value.Id()), value);
         });
-        const auto completed = watcher.EnumerationCompleted(auto_revoke, [inbox](auto const&, auto const&) {
+        const auto updated = watcher.Updated(auto_revoke, [inbox](auto const&, DeviceInformationUpdate const& value) {
             std::lock_guard lock(inbox->mutex);
-            inbox->enumerationComplete = true;
+            if (auto it = inbox->devices.find(std::wstring(value.Id())); it != inbox->devices.end())
+                it->second.Update(value);
         });
+        const auto removed = watcher.Removed(auto_revoke, [inbox](auto const&, DeviceInformationUpdate const& value) {
+            std::lock_guard lock(inbox->mutex);
+            inbox->devices.erase(std::wstring(value.Id()));
+        });
+        const auto stopped = watcher.Stopped(auto_revoke, [inbox](auto const&, auto const&) {
+            std::lock_guard lock(inbox->mutex);
+            inbox->stopped = true;
+        });
+        const auto stop = [&] {
+            const auto status = watcher.Status();
+            if (status == DeviceWatcherStatus::Started || status == DeviceWatcherStatus::EnumerationCompleted)
+                watcher.Stop();
+        };
         watcher.Start();
+        // EnumerationCompleted signals the initial snapshot. Radio discovery can
+        // deliver additional Added events while the watcher is running.
+        const auto scanLimit = target.empty() ? 8s : 12s;
+        const auto scanEnd = std::min(Clock::now() + scanLimit, operation.deadline() - 150ms);
+        std::map<std::wstring, DeviceInformation> found;
         try {
             for (;;) {
                 operation.checkpoint();
-                std::deque<hstring> found;
                 bool done = false;
                 {
                     std::lock_guard lock(inbox->mutex);
-                    found.swap(inbox->found);
-                    done = inbox->enumerationComplete;
-                }
-                for (const auto& id : found) {
-                    const auto encoded = to_string(id);
-                    if (encoded.size() <= 1024) operation.found({{Aep, Bytes(encoded.begin(), encoded.end())}});
+                    if (inbox->stopped) throw Error{Unreachable};
+                    done = Clock::now() >= scanEnd || (!target.empty() && !inbox->devices.empty());
+                    if (done) found.swap(inbox->devices);
                 }
                 if (done) break;
                 std::this_thread::sleep_for(20ms);
             }
         } catch (...) {
-            watcher.Stop();
+            try { stop(); } catch (...) {}
             throw;
         }
-        watcher.Stop();
+        stop();
+        return found;
     }
 
+public:
     void refresh() override {
         if (activeKind_ == JoinSta &&
             (!intent_ || !isTemporaryTarget(*intent_) || !addressPresent())) throw Error{GroupLost};
         if (activeKind_ == StartAp) {
             if (!publisher_ || publisher_.Status() != WiFiDirectAdvertisementPublisherStatus::Started ||
-                !addressPresent()) throw Error{GroupLost};
+                !addressPresent() || !uplinkUnchanged()) throw Error{GroupLost};
             serviceClients();
         }
         if (activeKind_ == JoinGc &&
             (!device_ || device_.ConnectionStatus() != WiFiDirectConnectionStatus::Connected ||
-             !addressPresent())) throw Error{GroupLost};
+             !addressPresent() || !uplinkUnchanged())) throw Error{GroupLost};
     }
 
     void release() override {
         activeKind_.reset();
         address_.reset();
+        originalUplink_.reset();
         if (inbox_) {
             std::lock_guard lock(inbox_->mutex);
             inbox_->closed = true;
@@ -505,7 +561,7 @@ public:
             clients_->close([](const auto& operation) { operation.Cancel(); });
             clients_.reset();
         }
-        device_ = nullptr;
+        if (auto device = std::exchange(device_, WiFiDirectDevice{nullptr})) device.Close();
         if (pendingPair_) {
             const auto deadline = Clock::now() + cleanupBudget;
             quiescePairing([&] { return pendingPair_.Status() == AsyncStatus::Started; },
@@ -516,8 +572,7 @@ public:
             pendingPair_ = nullptr;
         }
         if (intent_) {
-            if (intent_->type == IntentType::Sta) restoreSta(*intent_);
-            else unpair(*intent_);
+            restoreSta(*intent_);
             journal_.clear();
             intent_.reset();
         }
@@ -685,6 +740,7 @@ private:
     }
 
     Fields startAp(Operation& operation) {
+        if (const auto current = currentSta(true)) originalUplink_ = *current;
         const auto existing = interfaceAddresses();
         auto id = nonce();
         const auto ssid = L"DIRECT-BH-" + id.substr(0, 16);
@@ -703,7 +759,9 @@ private:
         ad.IsAutonomousGroupOwnerEnabled(true);
         ad.LegacySettings().IsEnabled(true);
         ad.LegacySettings().Ssid(ssid);
-        ad.LegacySettings().Passphrase(Windows::Security::Credentials::PasswordCredential(L"", L"", pass));
+        Windows::Security::Credentials::PasswordCredential credential;
+        credential.Password(pass);
+        ad.LegacySettings().Passphrase(credential);
         operation.checkpoint();
         publisher_.Start();
         for (;;) {
@@ -716,7 +774,7 @@ private:
                 std::optional<InterfaceAddress> selected;
                 for (auto& address : addresses) {
                     if (address.ip.size() != 4 || address.luid.Value == luid_.Value ||
-                        !followsAdapter(address.index, index_)) continue;
+                        !followsGroupAdapter(address)) continue;
                     if (std::ranges::any_of(existing, [&](const auto& old) {
                         return old.luid.Value == address.luid.Value && old.ip == address.ip;
                     })) continue;
@@ -724,6 +782,7 @@ private:
                     selected = address;
                 }
                 if (selected) {
+                    if (!uplinkUnchanged()) throw Error{GroupLost};
                     address_ = selected;
                     auto fields = endpoints(*selected);
                     const auto encodedSsid = to_string(ssid);
@@ -764,38 +823,48 @@ private:
     Fields joinGc(const Frame& request, Operation& operation) {
         const auto& aep = request.fields.at(Aep);
         const auto target = to_hstring(std::string_view(reinterpret_cast<const char*>(aep.data()), aep.size()));
-        auto selected = await(DeviceInformation::CreateFromIdAsync(target, nullptr,
-                              DeviceInformationKind::AssociationEndpoint), &operation);
-        if (!selected || selected.Id() != target || selected.Pairing().IsPaired() || !selected.Pairing().CanPair())
-            throw Error{Approval};
-        const auto pairing = selected.Pairing().Custom();
-        auto inbox = std::make_shared<PairingInbox<DevicePairingRequestedEventArgs, Deferral>>();
-        auto token = pairing.PairingRequested(auto_revoke, [inbox](auto const&, DevicePairingRequestedEventArgs args) {
-            auto deferral = args.GetDeferral();
-            inbox->publish(std::move(args), std::move(deferral));
-        });
-        Intent intent{IntentType::Gc, nonce(), {}, std::wstring(target), {}};
-        try {
-            operation.checkpoint();
-            if (selected.Pairing().IsPaired()) throw Error{Approval};
-            journal_.write(intent);
-            intent_ = intent;
-            pendingPair_ = pairing.PairAsync(DevicePairingKinds::ConfirmOnly | DevicePairingKinds::DisplayPin |
-                                             DevicePairingKinds::ProvidePin);
-        } catch (...) {
-            inbox->close();
-            throw;
+        if (const auto current = currentSta(true)) originalUplink_ = *current;
+        auto discovered = scanGc(operation, std::wstring(target));
+        if (discovered.empty()) throw Error{Endpoint};
+        const auto& selected = discovered.begin()->second;
+        const WiFiDirectConnectionParameters parameters;
+        parameters.GroupOwnerIntent(0);
+        parameters.PreferredPairingProcedure(WiFiDirectPairingProcedure::Invitation);
+        operation.checkpoint();
+        if (!uplinkUnchanged()) throw Error{GroupLost};
+        const auto alreadyPaired = selected.Pairing().IsPaired();
+        if (!alreadyPaired) {
+            if (!selected.Pairing().CanPair()) throw Error{Approval};
+            if (request.fields.contains(SystemPairing)) {
+                pendingPair_ = selected.Pairing().PairAsync(DevicePairingProtectionLevel::Default, parameters);
+                const auto status = await(pendingPair_, &operation).Status();
+                pendingPair_ = nullptr;
+                if (status == DevicePairingResultStatus::Failed) {
+                    parameters.PreferenceOrderedConfigurationMethods().Append(WiFiDirectConfigurationMethod::PushButton);
+                    pairGc(selected, operation, aep, parameters, true);
+                } else {
+                    checkPairResult(status);
+                }
+            } else {
+                pairGc(selected, operation, aep, parameters);
+            }
         }
-        const auto result = pendingPair_;
-        finishPairing(*inbox, operation, [&] { return result.Status() == AsyncStatus::Started; },
-            [&] { return result.GetResults().Status() == DevicePairingResultStatus::Paired; },
-            [&] { result.Cancel(); }, [&](const auto& args) {
-                replyToPairing(operation, aep, args);
-            }, [] { std::this_thread::sleep_for(20ms); });
-        token.revoke();
-        pendingPair_ = nullptr;
-        device_ = await(WiFiDirectDevice::FromIdAsync(target), &operation);
+        device_ = await(WiFiDirectDevice::FromIdAsync(target, parameters), &operation);
+        if (!device_ && alreadyPaired) {
+            // A newly recreated group can advertise before the saved association can reconnect.
+            const auto ready = Clock::now() + 1s;
+            while (Clock::now() < ready) {
+                operation.checkpoint();
+                std::this_thread::sleep_for(50ms);
+            }
+            if (!uplinkUnchanged()) throw Error{GroupLost};
+            auto refreshed = scanGc(operation, std::wstring(target));
+            if (!refreshed.empty() && refreshed.begin()->second.Pairing().IsPaired())
+                device_ = await(WiFiDirectDevice::FromIdAsync(target, parameters), &operation);
+        }
         if (!device_) throw Error{Unreachable};
+        const auto ipv6Ready = Clock::now() + 5s;
+        const auto endpointDeadline = std::min(Clock::now() + 12s, operation.deadline() - 150ms);
         while (true) {
             operation.checkpoint();
             const auto candidates = interfaceAddresses();
@@ -809,10 +878,12 @@ private:
                 const auto adapter = information ? information.NetworkAdapter() : nullptr;
                 const auto adapterGuid = adapter ? std::optional{wireGuid(adapter.NetworkAdapterId())} : std::nullopt;
                 selector.consider(candidates, local, remote, [&](const auto& candidate) {
-                    return followsAdapter(candidate.index, index_);
+                    return followsGroupAdapter(candidate);
                 }, adapterGuid, interfaceGuid);
             }
-            if (auto selected = selector.result(pairs.Size() != 0)) {
+            const auto now = Clock::now();
+            if (auto selected = selector.result(now >= endpointDeadline, now >= ipv6Ready)) {
+                if (!uplinkUnchanged()) throw Error{GroupLost};
                 address_ = selected->local;
                 auto fields = endpoints(selected->local);
                 fields.emplace(Remote, std::move(selected->remote));
@@ -820,6 +891,74 @@ private:
             }
             std::this_thread::sleep_for(50ms);
         }
+    }
+
+    bool uplinkUnchanged() {
+        const auto current = currentSta(true);
+        if (!originalUplink_ || !current) return !originalUplink_ && !current;
+        const auto& expected = originalUplink_->wlanAssociationAttributes;
+        const auto& actual = current->wlanAssociationAttributes;
+        return originalUplink_->isState == current->isState &&
+            originalUplink_->wlanConnectionMode == current->wlanConnectionMode &&
+            std::wstring_view(originalUplink_->strProfileName) == current->strProfileName &&
+            expected.dot11Ssid.uSSIDLength == actual.dot11Ssid.uSSIDLength &&
+            std::equal(expected.dot11Ssid.ucSSID,
+                       expected.dot11Ssid.ucSSID + expected.dot11Ssid.uSSIDLength, actual.dot11Ssid.ucSSID) &&
+            std::ranges::equal(expected.dot11Bssid, actual.dot11Bssid);
+    }
+
+    static bool checkPairResult(DevicePairingResultStatus status) {
+        if (status != DevicePairingResultStatus::Paired && status != DevicePairingResultStatus::AlreadyPaired)
+            throw Error{Auth, 4, static_cast<uint32_t>(status)};
+        return true;
+    }
+
+    void pairGc(const DeviceInformation& selected, Operation& operation, const Bytes& aep,
+                const WiFiDirectConnectionParameters& parameters, bool systemConfirm = false) {
+        const auto pairing = selected.Pairing().Custom();
+        auto inbox = std::make_shared<PairingInbox<DevicePairingRequestedEventArgs, Deferral>>();
+        auto token = pairing.PairingRequested(auto_revoke, [inbox](auto const&, DevicePairingRequestedEventArgs args) {
+            auto deferral = args.GetDeferral();
+            inbox->publish(std::move(args), std::move(deferral));
+        });
+        try {
+            operation.checkpoint();
+            const auto kinds = systemConfirm ?
+                WiFiDirectConnectionParameters::GetDevicePairingKinds(WiFiDirectConfigurationMethod::PushButton) &
+                    DevicePairingKinds::ConfirmOnly :
+                DevicePairingKinds::ConfirmOnly | DevicePairingKinds::DisplayPin | DevicePairingKinds::ProvidePin;
+            if (kinds == DevicePairingKinds::None) throw Error{Unsupported};
+            pendingPair_ = pairing.PairAsync(kinds, DevicePairingProtectionLevel::Default, parameters);
+        } catch (...) {
+            inbox->close();
+            throw;
+        }
+        const auto result = pendingPair_;
+        finishPairing(*inbox, operation, [&] { return result.Status() == AsyncStatus::Started; },
+            [&] { return checkPairResult(result.GetResults().Status()); },
+            [&] { result.Cancel(); }, [&](const auto& args) {
+                if (systemConfirm && args.PairingKind() == DevicePairingKinds::ConfirmOnly) {
+                    // Windows still presents the required desktop consent dialog.
+                    args.Accept();
+                } else {
+                    replyToPairing(operation, aep, args);
+                }
+            }, [] { std::this_thread::sleep_for(20ms); });
+        token.revoke();
+        pendingPair_ = nullptr;
+    }
+
+    bool followsGroupAdapter(const InterfaceAddress& candidate) const {
+        if (followsAdapter(candidate.index, index_)) return true;
+        // Some WLAN drivers expose separate NDIS ports on a single PCI device without
+        // an IF stack edge from the Wi-Fi Direct port to the infrastructure port.
+        if (deviceId_.empty()) return false;
+        MIB_IF_ROW2 row{};
+        row.InterfaceLuid = candidate.luid;
+        if (GetIfEntry2(&row) != NO_ERROR || row.Type != IF_TYPE_IEEE80211) return false;
+        const auto candidateDevice = networkDeviceId(row.InterfaceGuid);
+        return !candidateDevice.empty() && CompareStringOrdinal(deviceId_.c_str(), -1,
+            candidateDevice.c_str(), -1, TRUE) == CSTR_EQUAL;
     }
 
     static void replyToPairing(Operation& operation, const Bytes& aep, const DevicePairingRequestedEventArgs& args) {
@@ -842,21 +981,6 @@ private:
         } else args.Accept();
     }
 
-    static void unpair(const Intent& intent) {
-        DeviceInformation target{nullptr};
-        try {
-            target = await(DeviceInformation::CreateFromIdAsync(intent.target, nullptr,
-                           DeviceInformationKind::AssociationEndpoint), nullptr);
-        } catch (const Error& error) {
-            if (error.status == Interface && error.native == HRESULT_FROM_WIN32(ERROR_NOT_FOUND)) return;
-            throw;
-        }
-        if (!target) return;
-        const auto result = await(target.Pairing().UnpairAsync(), nullptr).Status();
-        if (result != DeviceUnpairingResultStatus::Unpaired &&
-            result != DeviceUnpairingResultStatus::AlreadyUnpaired) throw Error{Auth};
-    }
-
     bool addressPresent() {
         return address_ && std::ranges::any_of(interfaceAddresses(), [&](const auto& state) {
             return state.luid.Value == address_->luid.Value && state.ip == address_->ip;
@@ -864,6 +988,7 @@ private:
     }
 
     GUID guid_{};
+    std::wstring deviceId_;
     std::wstring key_;
     std::wstring sid_;
     AdapterLock lock_;
@@ -875,6 +1000,7 @@ private:
     std::optional<Kind> activeKind_;
     std::optional<Intent> intent_;
     std::optional<InterfaceAddress> address_;
+    std::optional<WLAN_CONNECTION_ATTRIBUTES> originalUplink_;
     std::shared_ptr<PlatformInbox> inbox_;
     WiFiDirectAdvertisementPublisher publisher_{nullptr};
     WiFiDirectConnectionListener listener_{nullptr};

@@ -18,6 +18,7 @@ internal class GoGroup(
   val interfaceName: String?,
   val deviceAddress: String?,
   val deviceName: String?,
+  val frequencyMhz: Int = 0,
 )
 
 internal class GoEndpoint(

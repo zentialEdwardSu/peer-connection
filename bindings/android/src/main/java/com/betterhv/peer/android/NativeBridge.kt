@@ -19,8 +19,7 @@ internal object NativeBridge {
   @JvmStatic external fun accept(handle: Long, timeout: Long): Long
   @JvmStatic external fun peerId(handle: Long, remote: Boolean): ByteArray
   @JvmStatic external fun pair(handle: Long, endpoint: String, code: String): Long
-  @JvmStatic external fun connect(handle: Long, endpoint: String, expected: ByteArray, quic: Boolean): Long
-  @JvmStatic external fun attachQuic(handle: Long)
+  @JvmStatic external fun connect(handle: Long, endpoint: String, expected: ByteArray, policy: Int): Long
   @JvmStatic external fun revoke(handle: Long, expected: ByteArray): Boolean
   @JvmStatic external fun call(handle: Long, data: ByteArray, timeout: Long): ByteArray
   @JvmStatic external fun notify(handle: Long, data: ByteArray)
@@ -28,8 +27,10 @@ internal object NativeBridge {
   @JvmStatic external fun reply(handle: Long, data: ByteArray)
   @JvmStatic external fun openPipe(handle: Long, name: String, timeout: Long): Long
   @JvmStatic external fun acceptPipe(handle: Long): Long
+  @JvmStatic external fun pipeCarrier(handle: Long): Int
   @JvmStatic external fun readPipe(handle: Long, timeout: Long): ByteArray?
-  @JvmStatic external fun writePipe(handle: Long, data: ByteArray)
+  @JvmStatic external fun readPipeInto(handle: Long, data: ByteArray, offset: Int, length: Int, timeout: Long): Int
+  @JvmStatic external fun writePipe(handle: Long, data: ByteArray, offset: Int, length: Int)
   @JvmStatic external fun finishPipe(handle: Long)
 
   @JvmStatic external fun approved(handle: Long, id: Long, generation: Long, approved: Boolean)

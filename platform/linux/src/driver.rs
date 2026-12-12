@@ -568,21 +568,7 @@ impl Lease {
             .transaction
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.loss.is_lost() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "wireless lease is lost",
-            ));
-        }
-        let result = self.binding.socket(kind, port);
-        if !self.binding.present().unwrap_or(false) {
-            self.loss.mark_lost();
-            return Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "wireless lease interface or address disappeared",
-            ));
-        }
-        result
+        self.binding.socket(kind, port, &self.loss)
     }
 }
 
@@ -646,11 +632,7 @@ fn wait_binding(
             let interface = interface(name)?;
             if let Some(source) = source(&interface, remote) {
                 attempt.check()?;
-                return Ok(Binding {
-                    name: interface.name,
-                    index: interface.index,
-                    source,
-                });
+                return Ok(Binding::new(interface.name, interface.index, source));
             }
         }
         thread::sleep(

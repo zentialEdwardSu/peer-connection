@@ -461,11 +461,7 @@ fn lease_loss_is_sticky_and_close_is_idempotent() {
         guard: Some(lock(std::process::id() ^ 0x4000_0000).unwrap()),
     };
     let lease = Lease::new(
-        Binding {
-            name: "lo".into(),
-            index,
-            source: (Ipv4Addr::LOCALHOST, 0).into(),
-        },
+        Binding::new("lo".into(), index, (Ipv4Addr::LOCALHOST, 0).into()),
         WifiRole::LegacySta,
         Some(9),
         None,

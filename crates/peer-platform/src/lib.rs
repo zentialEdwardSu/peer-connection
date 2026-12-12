@@ -11,6 +11,73 @@ use std::{
 pub use socket2::Socket;
 use tokio::sync::watch;
 
+/// Local network path used by a peer connection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PathKind {
+    /// Ordinary local network.
+    #[default]
+    Lan,
+    /// Access-point and infrastructure-client link.
+    Hotspot,
+    /// IP networking over USB.
+    Usb,
+    /// Native Wi-Fi Direct link.
+    DirectWifi,
+}
+
+impl PathKind {
+    /// Stable name for status and discovery.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Lan => "lan",
+            Self::Hotspot => "hotspot",
+            Self::Usb => "usb",
+            Self::DirectWifi => "direct_wifi",
+        }
+    }
+}
+
+/// One local IP interface. Socket factories bind to its OS network and address.
+pub trait LocalInterfaceLease: Send + Sync {
+    /// Kind of local link backed by this lease.
+    fn path_kind(&self) -> PathKind;
+    /// Local source address.
+    fn local_addr(&self) -> IpAddr;
+    /// Interface index for scoped addresses.
+    fn interface_index(&self) -> u32;
+    /// Native lease identifier, if exposed by the OS adapter.
+    fn lease_id(&self) -> Option<u64> {
+        None
+    }
+    /// Returns whether the lease has ever been lost or explicitly closed.
+    fn is_lost(&self) -> bool {
+        self.loss().is_lost()
+    }
+    /// Persistent loss state and notifications.
+    fn loss(&self) -> &LeaseLoss;
+    /// Returns an unconnected, source-bound stream socket.
+    ///
+    /// # Errors
+    /// Returns an error for a lost lease or OS error.
+    fn tcp_socket(&self) -> io::Result<Socket>;
+    /// Returns a listening socket on the lease interface.
+    ///
+    /// # Errors
+    /// Returns an error for a lost lease or OS error.
+    fn tcp_listener(&self, port: u16) -> io::Result<TcpListener>;
+    /// Returns a datagram socket on the lease interface.
+    ///
+    /// # Errors
+    /// Returns an error for a lost lease or OS error.
+    fn udp_socket(&self, port: u16) -> io::Result<UdpSocket>;
+    /// Idempotently releases the lease, restores OS state and signals loss.
+    ///
+    /// # Errors
+    /// Returns an error for OS cleanup failure.
+    fn close(&self) -> io::Result<()>;
+}
+
 /// Local Wi-Fi topology role, independent of TLS initiation and TCP/QUIC.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WifiRole {
@@ -309,6 +376,10 @@ impl LeaseLoss {
 
 /// One owned platform network. Factories must bind to its OS network and local address.
 pub trait WirelessLease: Send + Sync {
+    /// Peer address reported by the OS for an established point-to-point group.
+    fn remote_addr(&self) -> Option<IpAddr> {
+        None
+    }
     /// Returns generated group credentials if the lease publishes a network.
     fn credentials(&self) -> Option<WifiCredentials> {
         None

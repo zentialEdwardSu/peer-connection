@@ -7,10 +7,10 @@ if(MSVC)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
 
-add_library(notelink_windows SHARED notelink_windows.cpp pt_wfd.cpp pt_wfd_platform.cpp)
+add_library(notelink_windows SHARED notelink_windows.cpp notelink_hotspot.cpp pt_wfd.cpp pt_wfd_platform.cpp)
 target_compile_features(notelink_windows PRIVATE cxx_std_20)
 target_compile_definitions(notelink_windows PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX NOTELINK_WINDOWS_EXPORTS)
-target_link_libraries(notelink_windows PRIVATE windowsapp crypt32 ole32 wlanapi iphlpapi ws2_32 bcrypt advapi32)
+target_link_libraries(notelink_windows PRIVATE windowsapp crypt32 ole32 oleaut32 wlanapi iphlpapi ws2_32 bcrypt advapi32)
 set_target_properties(notelink_windows PROPERTIES OUTPUT_NAME "notelink_windows")
 
 include(CTest)
