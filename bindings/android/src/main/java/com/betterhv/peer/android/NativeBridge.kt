@@ -53,6 +53,8 @@ internal object NativeBridge {
   @JvmStatic external fun bleEchoRound(handle: Long, generation: Long, forceMtu23: Boolean, challenge: ByteArray): String
   @JvmStatic external fun bleEchoPeripheral(handle: Long, generation: Long, forceMtu23: Boolean, rounds: Int,
     progress: Consumer<String>)
+  @JvmStatic external fun bleBootstrapCentral(handle: Long, generation: Long, mode: String, mtu: Int, rounds: Int,
+    filesDirectory: String, progress: Consumer<String>)
   @JvmStatic external fun pollBle(handle: Long, timeout: Long): AndroidBleEvent?
 }
 

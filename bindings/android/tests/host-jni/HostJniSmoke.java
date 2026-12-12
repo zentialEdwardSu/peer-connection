@@ -37,6 +37,7 @@ public final class HostJniSmoke {
             verifyWirelessRequestReuse(server);
             verifyBleBridge();
             BleEchoSmoke.verify(io);
+            BleBootstrapSmoke.verify(directory, io);
 
             long listener = NativeBridge.host(server, "127.0.0.1:0", true);
             String endpoint = NativeBridge.hostAddress(listener, false);

@@ -11,6 +11,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
+import com.betterhv.peer.android.AndroidBleBootstrapDiagnostic
 import com.betterhv.peer.android.AndroidBleEchoDiagnostic
 import com.betterhv.peer.android.AndroidBleRole
 import kotlinx.coroutines.CancellationException
@@ -21,11 +22,13 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
-/** Debug-only central and peripheral BLE interoperability diagnostic. */
+/** Debug-only BLE interoperability diagnostics. */
 class BleEchoDiagnosticActivity : Activity() {
+  private data class BootstrapOptions(val mode: AndroidBleBootstrapDiagnostic.Mode, val cap247: Boolean)
+
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
   private var job: Job? = null
-  private var diagnostic: AndroidBleEchoDiagnostic? = null
+  private var diagnostic: AutoCloseable? = null
   private lateinit var peripheral: Switch
   private lateinit var forced: Switch
   private lateinit var start: Button
@@ -34,25 +37,55 @@ class BleEchoDiagnosticActivity : Activity() {
   private lateinit var scroller: ScrollView
   private var pendingRole: AndroidBleRole? = null
   private var rounds = 30
+  private var bootstrap: BootstrapOptions? = null
   private var destroyed = false
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
+    var inputError: String? = null
+    var autoStart = false
+    var force23 = false
+    try {
+      val protocol = extra("protocol", "echo")
+      require(protocol == "echo" || protocol == "bootstrap") { "protocol must be echo or bootstrap" }
+      if (protocol == "bootstrap") {
+        require(extra("role", "central") == "central") { "BLE bootstrap requires the central role" }
+        val mode = when (extra("bootstrap_mode", "")) {
+          "pair" -> AndroidBleBootstrapDiagnostic.Mode.PAIR
+          "resume" -> AndroidBleBootstrapDiagnostic.Mode.RESUME
+          else -> throw IllegalArgumentException("bootstrap_mode must be pair or resume")
+        }
+        rounds = extra("rounds", 1)
+        require(rounds in 1..30) { "BLE bootstrap rounds must be in 1..30" }
+        force23 = extra("force_mtu_23", false)
+        val cap247 = extra("force_mtu_247", false)
+        require(!force23 || !cap247) { "Select one BLE bootstrap MTU cap" }
+        autoStart = extra("auto_start", false)
+        bootstrap = BootstrapOptions(mode, cap247)
+      } else {
+        rounds = intent.getIntExtra("rounds", 30).coerceIn(1, 30)
+        force23 = intent.getBooleanExtra("force_mtu_23", false)
+        autoStart = intent.getBooleanExtra("auto_start", false)
+      }
+    } catch (invalid: IllegalArgumentException) {
+      inputError = invalid.message ?: "Invalid BLE diagnostic options"
+    }
     val layout = LinearLayout(this).apply {
       orientation = LinearLayout.VERTICAL
       setPadding(32, 32, 32, 32)
     }
     peripheral = Switch(this).apply {
       text = "Run as peripheral (advertise and echo)"
-      isChecked = savedInstanceState?.getBoolean("peripheral") ?: (intent.getStringExtra("role") == "peripheral")
+      isChecked = bootstrap == null &&
+        (savedInstanceState?.getBoolean("peripheral") ?: (intent.getStringExtra("role") == "peripheral"))
     }
     forced = Switch(this).apply {
-      text = "Force ATT MTU 23 fragmentation"
-      isChecked = savedInstanceState?.getBoolean("force_mtu_23") ?: intent.getBooleanExtra("force_mtu_23", false)
+      text = if (bootstrap?.cap247 == true) "Cap ATT MTU at 247" else "Force ATT MTU 23 fragmentation"
+      isChecked = bootstrap?.cap247 == true || (savedInstanceState?.getBoolean("force_mtu_23") ?: force23)
     }
-    rounds = intent.getIntExtra("rounds", 30).coerceIn(1, 30)
     start = Button(this).apply {
-      text = "Run $rounds BLE echo rounds"
+      text = bootstrap?.let { "Run $rounds BLE bootstrap ${it.mode.name.lowercase()} rounds" }
+        ?: "Run $rounds BLE echo rounds"
       setOnClickListener { requestOrRun() }
     }
     cancel = Button(this).apply {
@@ -62,14 +95,26 @@ class BleEchoDiagnosticActivity : Activity() {
     }
     log = TextView(this).apply { setTextIsSelectable(true) }
     scroller = ScrollView(this).apply { addView(log) }
-    layout.addView(peripheral)
+    if (bootstrap == null) layout.addView(peripheral)
     layout.addView(forced)
     layout.addView(start)
     layout.addView(cancel)
     layout.addView(scroller, LinearLayout.LayoutParams(-1, 0, 1f))
     setContentView(layout)
     window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-    if (savedInstanceState == null && intent.getBooleanExtra("auto_start", false)) requestOrRun()
+    setControls(busy = inputError != null, canCancel = false)
+    if (inputError != null) {
+      line("FAIL $inputError")
+    } else if (savedInstanceState == null && autoStart) {
+      requestOrRun()
+    }
+  }
+
+  @Suppress("DEPRECATION")
+  private inline fun <reified T : Any> extra(name: String, default: T): T {
+    val extras = intent.extras ?: return default
+    if (!extras.containsKey(name)) return default
+    return extras.get(name) as? T ?: throw IllegalArgumentException("Invalid $name extra")
   }
 
   override fun onSaveInstanceState(outState: Bundle) {
@@ -124,6 +169,11 @@ class BleEchoDiagnosticActivity : Activity() {
     log.text = ""
     setControls(busy = true, canCancel = true)
     job = scope.launch {
+      val options = bootstrap
+      if (options != null) {
+        runBootstrap(options, forceMtu23)
+        return@launch
+      }
       var passed = 0
       try {
         val client = AndroidBleEchoDiagnostic.open(this@BleEchoDiagnosticActivity)
@@ -148,18 +198,54 @@ class BleEchoDiagnosticActivity : Activity() {
       } catch (failure: Exception) {
         line("FAIL diagnostic stopped: ${failure.message}")
       } finally {
-        diagnostic?.close()
-        diagnostic = null
-        if (!destroyed) setControls(busy = false, canCancel = false)
+        finishRun()
       }
     }
+  }
+
+  private suspend fun runBootstrap(options: BootstrapOptions, forceMtu23: Boolean) {
+    val mode = options.mode.name.lowercase()
+    val mtu = when {
+      options.cap247 -> AndroidBleBootstrapDiagnostic.Mtu.CAP_247
+      forceMtu23 -> AndroidBleBootstrapDiagnostic.Mtu.FORCE_23
+      else -> AndroidBleBootstrapDiagnostic.Mtu.NEGOTIATED
+    }
+    var completed = 0
+    var passed = 0
+    var summary = false
+    try {
+      val client = AndroidBleBootstrapDiagnostic.open(this)
+      diagnostic = client
+      client.run(options.mode, mtu, rounds) { result ->
+        if (result.startsWith("round=")) {
+          completed++
+          if (result.contains(" result=pass ")) passed++
+        }
+        if (result.startsWith("summary ")) summary = true
+        line(result)
+      }
+    } catch (cancelled: CancellationException) {
+      line("cancelled mode=$mode")
+      throw cancelled
+    } catch (failure: Exception) {
+      line("FAIL bootstrap stopped mode=$mode")
+    } finally {
+      if (!summary) line("summary completed=$completed passed=$passed requested=$rounds mode=$mode")
+      finishRun()
+    }
+  }
+
+  private fun finishRun() {
+    diagnostic?.close()
+    diagnostic = null
+    if (!destroyed) setControls(busy = false, canCancel = false)
   }
 
   private fun setControls(busy: Boolean, canCancel: Boolean) {
     start.isEnabled = !busy
     cancel.isEnabled = canCancel
     peripheral.isEnabled = !busy
-    forced.isEnabled = !busy
+    forced.isEnabled = !busy && bootstrap?.cap247 != true
   }
 
   private fun line(message: String) {

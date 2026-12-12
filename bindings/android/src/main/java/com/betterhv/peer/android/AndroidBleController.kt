@@ -15,7 +15,11 @@ import kotlinx.coroutines.runBlocking
 
 internal class BleUnavailableException(message: String) : BleLinkException(message)
 
-internal class AndroidBleController(private val context: Context, private val scope: CoroutineScope) : AutoCloseable {
+internal class AndroidBleController(
+  private val context: Context,
+  private val scope: CoroutineScope,
+  private val unsubscribeOnDisconnect: Boolean = false,
+) : AutoCloseable {
   private class Link(val id: Long) {
     var client: BleProtocolClient? = null
     var job: Job? = null
@@ -214,6 +218,10 @@ internal class AndroidBleController(private val context: Context, private val sc
     if (session.role == AndroidBleRole.PERIPHERAL) {
       session.server?.disconnect(id)
     } else {
+      if (unsubscribeOnDisconnect) {
+        // A B4 round ends after the final Control write. Give the peripheral an explicit CCCD disable.
+        runCatching { runBlocking { link.client?.unsubscribe() } }
+      }
       finishLink(session, link)
       link.job?.cancel()
       link.client?.close()

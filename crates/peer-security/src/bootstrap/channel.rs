@@ -10,7 +10,7 @@ use ring::{aead, digest, hmac};
 use rustls::{ClientConfig, Connection, ServerConfig};
 use zeroize::{Zeroize, Zeroizing};
 
-use super::{BootstrapError, BootstrapRole, CAPABILITY_MASK, VERSION_FLAGS};
+use super::{BootstrapError, BootstrapRole, CAPABILITY_MASK, Purpose, VERSION_FLAGS, diagnostic};
 use crate::{
     AuthenticatedPin, Identity, PeerId, PendingPin, noise::NoiseTransport, pending_client_config,
     pending_server_config, storage::NoisePin,
@@ -89,7 +89,7 @@ impl Cipher {
     fn guard(&self) -> Option<&NoisePin> {
         match self {
             Self::Spake { .. } => None,
-            Self::Noise(transport) => Some(transport.pin()),
+            Self::Noise(transport) => transport.pin(),
         }
     }
 
@@ -130,6 +130,7 @@ struct Session {
     next_a: u16,
     next_b: u16,
     phase: Phase,
+    purpose: Purpose,
 }
 
 /// A one-shot encrypted application channel after BLE handshake authentication.
@@ -143,6 +144,7 @@ impl BootstrapChannel {
         revocation_epoch: u64,
         transcript: [u8; 32],
         session_key: &[u8],
+        purpose: Purpose,
     ) -> Result<Self, BootstrapError> {
         let prk = HkdfSha256::extract(&transcript, session_key);
         let derive = |label, size| {
@@ -170,6 +172,7 @@ impl BootstrapChannel {
             binding,
             cipher,
             4,
+            purpose,
         ))
     }
 
@@ -182,12 +185,18 @@ impl BootstrapChannel {
         remote_peer: PeerId,
         revocation_epoch: u64,
     ) -> Self {
+        let purpose = if transport.pin().is_some() {
+            Purpose::Production
+        } else {
+            Purpose::Diagnostic
+        };
         Self::new(
             (role, local_peer, Some(remote_peer), revocation_epoch),
             transcript,
             binding,
             Cipher::Noise(transport),
             2,
+            purpose,
         )
     }
 
@@ -197,6 +206,7 @@ impl BootstrapChannel {
         binding: Zeroizing<[u8; 32]>,
         cipher: Cipher,
         sequence: u16,
+        purpose: Purpose,
     ) -> Self {
         let mut plan = digest::Context::new(&digest::SHA256);
         plan.update(PLAN_DOMAIN);
@@ -213,6 +223,7 @@ impl BootstrapChannel {
             next_a: sequence,
             next_b: sequence,
             phase: Phase::Request,
+            purpose,
         }))
     }
 
@@ -392,6 +403,7 @@ impl BootstrapChannel {
             .concat(),
             binding: session.binding,
             noise_pin: session.cipher.guard().cloned(),
+            purpose: session.purpose,
         };
         pending.validate(pending.revocation_epoch)?;
         Ok(pending)
@@ -561,7 +573,10 @@ impl Session {
             };
         }
         let identity: PeerId = bytes.try_into().map_err(|_| BootstrapError::Malformed)?;
-        if flag != 1 || (identity == self.local_peer) != (sender == self.role) {
+        if flag != 1
+            || (identity == self.local_peer) != (sender == self.role)
+            || (self.purpose == Purpose::Diagnostic && identity != diagnostic::peer_id(sender))
+        {
             return Err(BootstrapError::Authentication);
         }
         if sender != self.role {
@@ -598,7 +613,7 @@ fn ensure_live(deadline: Instant) -> Result<(), BootstrapError> {
     Ok(())
 }
 
-/// Accepted BLE handoff awaiting a fresh, peer-bound V5 TLS connection.
+/// Accepted BLE handoff metadata and, for production, a fresh peer-bound V5 TLS connection.
 pub struct PendingBootstrap {
     role: BootstrapRole,
     local_peer: PeerId,
@@ -611,10 +626,11 @@ pub struct PendingBootstrap {
     proof_context: Vec<u8>,
     binding: Zeroizing<[u8; 32]>,
     noise_pin: Option<NoisePin>,
+    purpose: Purpose,
 }
 
 impl PendingBootstrap {
-    /// Return the remote TLS identity authenticated by the BLE channel.
+    /// Return the remote identity authenticated by the BLE channel.
     #[must_use]
     pub fn peer_id(&self) -> PeerId {
         self.remote_peer
@@ -681,17 +697,24 @@ impl PendingBootstrap {
         live_action()
     }
 
+    fn validate_tls(&self, current_epoch: u64) -> Result<(), BootstrapError> {
+        if self.purpose == Purpose::Diagnostic {
+            return Err(BootstrapError::Authentication);
+        }
+        self.validate(current_epoch)
+    }
+
     /// Build an initiator TLS configuration pinned to the encrypted handoff identity.
     ///
     /// # Errors
     ///
-    /// Returns an error for expiry, revocation, a role or identity mismatch, or TLS setup failure.
+    /// Returns an error for diagnostics, expiry, revocation, a role or identity mismatch, or TLS setup failure.
     pub fn client_config(
         &self,
         identity: &Identity,
         current_epoch: u64,
     ) -> Result<Arc<ClientConfig>, BootstrapError> {
-        self.validate(current_epoch)?;
+        self.validate_tls(current_epoch)?;
         if self.role != BootstrapRole::Initiator || identity.peer_id() != self.local_peer {
             return Err(BootstrapError::Authentication);
         }
@@ -703,13 +726,13 @@ impl PendingBootstrap {
     ///
     /// # Errors
     ///
-    /// Returns an error for expiry, revocation, a role or identity mismatch, or TLS setup failure.
+    /// Returns an error for diagnostics, expiry, revocation, a role or identity mismatch, or TLS setup failure.
     pub fn server_config(
         &self,
         identity: &Identity,
         current_epoch: u64,
     ) -> Result<Arc<ServerConfig>, BootstrapError> {
-        self.validate(current_epoch)?;
+        self.validate_tls(current_epoch)?;
         if self.role != BootstrapRole::Responder || identity.peer_id() != self.local_peer {
             return Err(BootstrapError::Authentication);
         }
@@ -721,13 +744,13 @@ impl PendingBootstrap {
     ///
     /// # Errors
     ///
-    /// Returns an error for expiry, revocation, or a connection that fails V5 TLS authentication.
+    /// Returns an error for diagnostics, expiry, revocation, or failed V5 TLS authentication.
     pub fn into_tls_proof(
         self,
         current_epoch: u64,
         connection: &Connection,
     ) -> Result<BootstrapProof, BootstrapError> {
-        self.validate(current_epoch)?;
+        self.validate_tls(current_epoch)?;
         if !matches!(
             (self.role, connection),
             (BootstrapRole::Initiator, Connection::Client(_))

@@ -37,41 +37,8 @@ class AndroidBleEchoDiagnostic private constructor(handle: Long) : AndroidHandle
   suspend fun runPeripheral(forceMtu23: Boolean, rounds: Int, onProgress: (String) -> Unit) {
     require(rounds in 1..30) { "BLE echo rounds must be in 1..30" }
     val generation = generations.incrementAndGet()
-    try {
-      coroutineScope {
-        // Buffer the bounded session's progress without blocking the native callback.
-        val progress = Channel<String>(rounds * 4 + 4)
-        launch(Dispatchers.IO) {
-          try {
-            suspendCancellableCoroutine<Unit> { continuation ->
-              continuation.invokeOnCancellation { close() }
-              if (continuation.isActive) {
-                try {
-                  NativeBridge.bleEchoPeripheral(liveHandle(), generation, forceMtu23, rounds) { line ->
-                    if (continuation.isActive && progress.trySend(line).isFailure) {
-                      progress.close(IllegalStateException("BLE echo progress buffer overflow"))
-                    }
-                  }
-                } catch (failure: Throwable) {
-                  continuation.resumeWithException(failure)
-                  return@suspendCancellableCoroutine
-                }
-                continuation.resume(Unit)
-              }
-            }
-            progress.close()
-          } catch (failure: Throwable) {
-            progress.close(failure)
-          }
-        }
-        for (line in progress) {
-          ensureActive()
-          onProgress(line)
-        }
-      }
-    } catch (cancelled: CancellationException) {
-      close()
-      throw cancelled
+    runBleDiagnosticProgress(rounds, "BLE echo", ::close, onProgress) { progress ->
+      NativeBridge.bleEchoPeripheral(liveHandle(), generation, forceMtu23, rounds, progress)
     }
   }
 
@@ -80,21 +47,70 @@ class AndroidBleEchoDiagnostic private constructor(handle: Long) : AndroidHandle
     fun open(context: Context): AndroidBleEchoDiagnostic =
       openPlatform(AndroidBleOnlyPlatform(context.applicationContext))
 
-    internal fun openPlatform(platform: AutoCloseable): AndroidBleEchoDiagnostic {
-      return try {
-        AndroidBleEchoDiagnostic(NativeBridge.openBle(platform))
-      } catch (failure: Throwable) {
-        platform.close()
-        throw failure
+    internal fun openPlatform(platform: AutoCloseable): AndroidBleEchoDiagnostic =
+      AndroidBleEchoDiagnostic(openBleDiagnosticHandle(platform))
+  }
+}
+
+internal fun openBleDiagnosticHandle(platform: AutoCloseable): Long = try {
+  NativeBridge.openBle(platform)
+} catch (failure: Throwable) {
+  platform.close()
+  throw failure
+}
+
+internal suspend fun runBleDiagnosticProgress(
+  rounds: Int,
+  diagnostic: String,
+  close: () -> Unit,
+  onProgress: (String) -> Unit,
+  operation: ((String) -> Unit) -> Unit,
+) {
+  try {
+    coroutineScope {
+      // Buffer the bounded session's progress without blocking the native callback.
+      val progress = Channel<String>(rounds * 4 + 4)
+      launch(Dispatchers.IO) {
+        try {
+          suspendCancellableCoroutine<Unit> { continuation ->
+            continuation.invokeOnCancellation { close() }
+            if (continuation.isActive) {
+              try {
+                operation { line ->
+                  if (continuation.isActive && progress.trySend(line).isFailure) {
+                    progress.close(IllegalStateException("$diagnostic progress buffer overflow"))
+                  }
+                }
+              } catch (failure: Throwable) {
+                continuation.resumeWithException(failure)
+                return@suspendCancellableCoroutine
+              }
+              continuation.resume(Unit)
+            }
+          }
+          progress.close()
+        } catch (failure: Throwable) {
+          progress.close(failure)
+        }
+      }
+      for (line in progress) {
+        ensureActive()
+        onProgress(line)
       }
     }
+  } catch (cancelled: CancellationException) {
+    close()
+    throw cancelled
   }
 }
 
 /** JNI calls this adapter directly for the diagnostic's BLE-only handle. */
-internal class AndroidBleOnlyPlatform(context: Context) : AutoCloseable {
+internal class AndroidBleOnlyPlatform(
+  context: Context,
+  unsubscribeOnDisconnect: Boolean = false,
+) : AutoCloseable {
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-  private val ble = AndroidBleController(context, scope)
+  private val ble = AndroidBleController(context, scope, unsubscribeOnDisconnect)
 
   fun bleStart(handle: Long, generation: Long, role: Int, hint: ByteArray?) =
     ble.start(handle, generation, AndroidBleRole.entries[role], hint)

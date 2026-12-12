@@ -16,6 +16,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 
 class BleUnsupportedException(message: String = "Peer does not expose the Transport control characteristic") :
@@ -58,7 +59,7 @@ class BleProtocolClient private constructor(
   private var mtuListener: ((Int) -> Unit)? = null
   @Volatile private var closed = false
 
-  private enum class Op { NONE, CONNECT, MTU, SERVICES, DESCRIPTOR, WRITE }
+  private enum class Op { NONE, CONNECT, MTU, SERVICES, DESCRIPTOR, WRITE, UNSUBSCRIBE }
 
   val maxRecordBytes: Int get() = attValueLimit(negotiatedMtu)
 
@@ -95,10 +96,17 @@ class BleProtocolClient private constructor(
     }
 
     override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
-      if (current(gatt) && pendingKind == Op.DESCRIPTOR && descriptor.uuid == profile.cccdUuid &&
-        descriptor.characteristic === control) {
-        subscribed = status == BluetoothGatt.GATT_SUCCESS
-        complete(Op.DESCRIPTOR, status)
+      if (!current(gatt) || descriptor.uuid != profile.cccdUuid || descriptor.characteristic !== control) return
+      when (pendingKind) {
+        Op.DESCRIPTOR -> {
+          subscribed = status == BluetoothGatt.GATT_SUCCESS
+          complete(Op.DESCRIPTOR, status)
+        }
+        Op.UNSUBSCRIBE -> {
+          if (status == BluetoothGatt.GATT_SUCCESS) subscribed = false
+          complete(Op.UNSUBSCRIBE, status)
+        }
+        else -> Unit
       }
     }
 
@@ -277,6 +285,22 @@ class BleProtocolClient private constructor(
   suspend fun receive(): ByteArray? = incoming.receive()
 
   @SuppressLint("MissingPermission")
+  internal suspend fun unsubscribe(): Unit = withTimeout(UNSUBSCRIBE_TIMEOUT_MILLIS) {
+    writeLock.withLock {
+      val active = gatt ?: return@withLock
+      val characteristic = control ?: return@withLock
+      if (!subscribed) return@withLock
+      val descriptor = characteristic.getDescriptor(profile.cccdUuid)
+        ?: throw BleLinkException("Control characteristic has no CCCD")
+      val status = await(Op.UNSUBSCRIBE, UNSUBSCRIBE_TIMEOUT_MILLIS) {
+        writeDescriptor(active, descriptor, BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE)
+      }
+      if (status != BluetoothGatt.GATT_SUCCESS) throw GattStatusException("unsubscribe", status)
+      active.setCharacteristicNotification(characteristic, false)
+    }
+  }
+
+  @SuppressLint("MissingPermission")
   override fun close() = closeWithFailure(null)
 
   @SuppressLint("MissingPermission")
@@ -303,6 +327,7 @@ class BleProtocolClient private constructor(
     private const val MTU_TIMEOUT_MILLIS = 1_500L
     private const val SERVICE_TIMEOUT_MILLIS = 6_000L
     private const val DESCRIPTOR_TIMEOUT_MILLIS = 3_000L
+    private const val UNSUBSCRIBE_TIMEOUT_MILLIS = 1_000L
     private const val WRITE_TIMEOUT_MILLIS = 2_000L
     private const val WRITE_ATTEMPTS = 6
     private const val BUSY_BACKOFF_MILLIS = 8L

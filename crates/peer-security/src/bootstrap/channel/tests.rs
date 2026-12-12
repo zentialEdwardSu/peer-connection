@@ -12,7 +12,16 @@ const HANDOFF: [u8; 16] = [7; 16];
 
 fn channels(a: PeerId, b: PeerId) -> (BootstrapChannel, BootstrapChannel) {
     let channel = |role, local, epoch| {
-        BootstrapChannel::from_spake(role, local, (7, 7), epoch, [23; 32], &[29; 16]).unwrap()
+        BootstrapChannel::from_spake(
+            role,
+            local,
+            (7, 7),
+            epoch,
+            [23; 32],
+            &[29; 16],
+            Purpose::Production,
+        )
+        .unwrap()
     };
     (
         channel(BootstrapRole::Initiator, a, A_EPOCH),
@@ -288,6 +297,36 @@ fn accepted_handoff_proves_the_exact_tls_exporter_and_peers() {
     pins_b.commit(client_pin).unwrap();
     assert!(pins_a.contains(id_b.peer_id()));
     assert!(pins_b.contains(id_a.peer_id()));
+}
+
+#[test]
+fn diagnostic_handoff_disallows_every_tls_promotion() {
+    let (_dir, id_a, id_b) = identities();
+    let (mut a, mut b) = pending(id_a.peer_id(), id_b.peer_id());
+    let (mut ca, mut cb) = new_connection(&a, &b, &id_a, &id_b);
+    handshake(&mut ca, &mut cb);
+
+    // Use otherwise valid TLS inputs so each rejection is specifically due to the purpose.
+    a.purpose = Purpose::Diagnostic;
+    b.purpose = Purpose::Diagnostic;
+    assert!(a.validate(A_EPOCH).is_ok());
+    assert!(b.validate(B_EPOCH).is_ok());
+    assert!(matches!(
+        a.client_config(&id_a, A_EPOCH),
+        Err(BootstrapError::Authentication)
+    ));
+    assert!(matches!(
+        b.server_config(&id_b, B_EPOCH),
+        Err(BootstrapError::Authentication)
+    ));
+    assert!(matches!(
+        a.into_tls_proof(A_EPOCH, &ca),
+        Err(BootstrapError::Authentication)
+    ));
+    assert!(matches!(
+        b.into_tls_proof(B_EPOCH, &cb),
+        Err(BootstrapError::Authentication)
+    ));
 }
 
 #[test]

@@ -6,6 +6,30 @@ use super::*;
 use crate::{AuthenticatedPin, client_config, server_config};
 
 #[test]
+fn diagnostic_psk_cannot_authenticate_with_the_production_prologue() {
+    let psk = Zeroizing::new([0xB4; 32]);
+    let (_, init) = NoiseInitiator::start_diagnostic(&psk).unwrap();
+    let production = prologue(
+        peer_id(BootstrapRole::Initiator),
+        peer_id(BootstrapRole::Responder),
+    );
+    let mut state = SymmetricState::new(&production, &psk).unwrap();
+    let (remote, payload) = handshake_parts(&init).unwrap();
+    assert!(matches!(
+        receive_init(&mut state, remote, payload),
+        Err(NoiseError::Authentication)
+    ));
+
+    let mut state = SymmetricState::new(&production, &psk).unwrap();
+    let private = generate_ephemeral().unwrap();
+    let init = send_init(&mut state, &private, &[]).unwrap();
+    assert!(matches!(
+        NoiseResponder::reply_diagnostic(&psk, &init),
+        Err(NoiseError::Authentication)
+    ));
+}
+
+#[test]
 #[allow(deprecated)] // ring's fixed entropy is only used with published, disposable keys.
 fn cacophony_nnpsk0_25519_chachapoly_sha256() {
     // https://github.com/centromere/cacophony/blob/master/vectors/cacophony.txt

@@ -2,6 +2,7 @@ use std::{
     collections::HashMap,
     io,
     ops::Range,
+    path::Path,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicI64, Ordering},
@@ -18,6 +19,7 @@ use peer_platform::{
     AttemptScope, BleCandidate, BleDriver, BleEvent, BleFailure, BleGeneration, BleLinkId,
     BleStartState, CandidateId, ConnectionPolicy, WifiRole, WirelessAttempt, WirelessPlan,
 };
+use peer_runtime::bootstrap::diagnostic::{Mode, Mtu};
 use peer_runtime::{
     Carrier, ConnectedPeer, Event, Host, IncomingCall, IncomingPipe, InvitationIssuer, PeerRuntime,
     Pipe, PipeReader, PipeWriter, TransportPolicy,
@@ -104,7 +106,7 @@ struct PipeHandle {
 
 struct BleHandle {
     platform: Arc<AndroidPlatform>,
-    peripheral: Mutex<()>,
+    diagnostic: Mutex<()>,
     closed: AtomicBool,
 }
 
@@ -1197,7 +1199,7 @@ jni!(
                 owner: id,
                 resource: Resource::Ble(Arc::new(BleHandle {
                     platform,
-                    peripheral: Mutex::default(),
+                    diagnostic: Mutex::default(),
                     closed: AtomicBool::default(),
                 })),
             },
@@ -1497,7 +1499,7 @@ jni!(
             return Err(invalid("peripheral echo requires a BLE-only handle").into());
         };
         let _operation = ble
-            .peripheral
+            .diagnostic
             .try_lock()
             .map_err(|_| message("peripheral echo already running"))?;
         let rounds = u32::try_from(rounds).map_err(message)?;
@@ -1505,37 +1507,110 @@ jni!(
             return Err(invalid("missing BLE echo progress callback").into());
         }
 
-        let mut thrown = None;
-        let result = crate::ble_diagnostic::run_peripheral(
-            &*ble.platform,
-            BleGeneration(as_u64(generation)),
-            force_mtu_23 != 0,
-            rounds,
-            &ble.closed,
-            |line| {
-                let result = (|| {
-                    let line = env.auto_local(env.new_string(line)?);
-                    env.call_method(
-                        &progress,
-                        "accept",
-                        "(Ljava/lang/Object;)V",
-                        &[JValue::Object(line.as_ref())],
-                    )?
-                    .v()
-                })();
-                if matches!(result, Err(jni::errors::Error::JavaException)) {
-                    // Clear the exception while the runner disconnects and stops the generation.
-                    let exception = env.exception_occurred();
-                    env.exception_clear().map_err(message)?;
-                    thrown = Some(exception.map_err(message)?);
-                }
-                result.map_err(message)
-            },
-        );
-        if let Some(exception) = thrown {
-            env.throw(exception)?;
-        }
-        result?;
-        Ok(())
+        with_ble_progress(env, &progress, |report| {
+            crate::ble_diagnostic::run_peripheral(
+                &*ble.platform,
+                BleGeneration(as_u64(generation)),
+                force_mtu_23 != 0,
+                rounds,
+                &ble.closed,
+                report,
+            )
+        })
     }
 );
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_bleBootstrapCentral(
+        handle: jlong,
+        generation: jlong,
+        mode: JString<'_>,
+        mtu: jint,
+        rounds: jint,
+        files_directory: JString<'_>,
+        progress: JObject<'_>,
+    ) -> (),
+    (),
+    |env| {
+        let Resource::Ble(ble) = lookup(handle)?.1 else {
+            return Err(invalid("bootstrap central requires a BLE-only handle").into());
+        };
+        let _operation = ble
+            .diagnostic
+            .try_lock()
+            .map_err(|_| message("BLE diagnostic already running"))?;
+        let mode = match string(env, &mode)?.as_str() {
+            "pair" => Mode::Pair,
+            "resume" => Mode::Resume,
+            _ => return Err(invalid("invalid BLE bootstrap mode").into()),
+        };
+        let mtu = match mtu {
+            0 => Mtu::Negotiated,
+            23 => Mtu::Force23,
+            247 => Mtu::Cap247,
+            _ => return Err(invalid("invalid BLE bootstrap MTU mode").into()),
+        };
+        let rounds = u8::try_from(rounds)
+            .ok()
+            .filter(|rounds| (1..=30).contains(rounds))
+            .ok_or_else(|| invalid("BLE bootstrap requires 1 through 30 rounds"))?;
+        let generation = generation
+            .checked_add(i64::from(rounds - 1))
+            .filter(|_| generation > 0)
+            .map(|_| as_u64(generation))
+            .ok_or_else(|| invalid("invalid BLE bootstrap generation"))?;
+        if progress.is_null() {
+            return Err(invalid("missing BLE bootstrap progress callback").into());
+        }
+        let directory = string(env, &files_directory)?;
+        let session = crate::ble_diagnostic::central_bootstrap::Session {
+            first_generation: BleGeneration(generation),
+            mode,
+            mtu,
+            rounds,
+        };
+        with_ble_progress(env, &progress, |report| {
+            session.run(
+                &*ble.platform,
+                Path::new(&directory),
+                &|| ble.closed.load(Ordering::Acquire),
+                report,
+            )
+        })
+    }
+);
+
+fn with_ble_progress(
+    env: &mut JNIEnv<'_>,
+    progress: &JObject<'_>,
+    run: impl FnOnce(&mut dyn FnMut(String) -> io::Result<()>) -> io::Result<()>,
+) -> JResult<()> {
+    let mut thrown = None;
+    let result = run(&mut |line| {
+        if thrown.is_some() {
+            return Err(message("BLE progress callback failed"));
+        }
+        let result = (|| {
+            let line = env.auto_local(env.new_string(line)?);
+            env.call_method(
+                progress,
+                "accept",
+                "(Ljava/lang/Object;)V",
+                &[JValue::Object(line.as_ref())],
+            )?
+            .v()
+        })();
+        if matches!(result, Err(jni::errors::Error::JavaException)) {
+            // Clear the exception while the runner disconnects and stops the generation.
+            let exception = env.exception_occurred();
+            env.exception_clear().map_err(message)?;
+            thrown = Some(exception.map_err(message)?);
+        }
+        result.map_err(message)
+    });
+    if let Some(exception) = thrown {
+        env.throw(exception)?;
+    }
+    result?;
+    Ok(())
+}

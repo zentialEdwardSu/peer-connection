@@ -1,6 +1,8 @@
 //! Local owner of authenticated peer sessions and persistent trust.
 
 #[cfg(windows)]
+mod ble_bootstrap;
+#[cfg(windows)]
 mod ble_echo;
 mod hotspot;
 mod local;
@@ -746,6 +748,10 @@ async fn run(options: Options) -> Result<(), &'static str> {
 
 fn main() -> std::process::ExitCode {
     #[cfg(windows)]
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("ble-bootstrap")) {
+        return ble_bootstrap::command(env::args_os().skip(2));
+    }
+    #[cfg(windows)]
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("ble-echo")) {
         return ble_echo::command(env::args_os().skip(2));
     }
@@ -796,6 +802,8 @@ fn main() -> std::process::ExitCode {
         println!("{USAGE}");
         #[cfg(windows)]
         println!("{}", ble_echo::USAGE);
+        #[cfg(windows)]
+        println!("{}", ble_bootstrap::USAGE);
         #[cfg(target_os = "linux")]
         println!(
             "       peer-connectiond kindle-group OWNER_IPV4 [auto|same|GROUP_MHZ] [--heartbeat]"

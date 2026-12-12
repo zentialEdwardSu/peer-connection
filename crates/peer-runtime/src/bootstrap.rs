@@ -14,6 +14,9 @@ use peer_security::{
     noise::{NoiseError, NoiseResponder},
 };
 
+mod ble;
+pub mod diagnostic;
+
 const RESUME_REQUEST_SEQUENCE: u16 = 2;
 
 /// An authenticated bootstrap record failed validation or protection.

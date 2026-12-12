@@ -6,6 +6,7 @@ use std::{
 use peer_platform::{BleDriver, BleEvent, BleGeneration, BleLinkId};
 use peer_proto::bootstrap::{self, Reassembler, Record, RecordKind};
 
+pub(crate) mod central_bootstrap;
 mod peripheral;
 pub(crate) use peripheral::run as run_peripheral;
 
