@@ -35,12 +35,14 @@ Kindle scans only. Windows and Android can also issue directed invitations when 
 .\peer-demo.exe connect --network p2p --mode recover --adapter <GUID>
 ```
 
-Replace angle-bracket placeholders. Use `devices` to identify the adapter or subnet if automatic selection is ambiguous. The timeout range is 5,000–120,000 ms. Joining Android as a legacy station may interrupt your existing WLAN. The CLI requests confirmation before switching an active adapter. `--allow-uplink-change false` forbids switching and `true` still requests confirmation. If cleanup cannot be confirmed, run recovery as the same Windows user with the original adapter GUID and state directory. A network you changed yourself takes precedence.
+Replace angle-bracket placeholders. When several interfaces match, run `devices` and pass `--interface` for LAN or `--adapter` for P2P. The timeout range is 5,000–120,000 ms. Joining Android as a legacy station may interrupt your existing WLAN. The CLI requests confirmation before switching an active adapter. `--allow-uplink-change false` forbids switching and `true` still requests confirmation. If cleanup cannot be confirmed, run recovery as the same Windows user with the original adapter GUID and state directory. A network you changed yourself takes precedence.
 
 | Where | Commands |
 | --- | --- |
 | Discovery | `list`, `select N`, `accept N`, `reject N`, `back`, `quit` |
-| Session | `text <message>`, `compose` with `.end` on a separate line, `file "<path>"`, `accept N`, `reject N`, `status`, `cancel`, `quit` |
+| Session | `text <message>`, `file "<path>"`, `accept N`, `reject N`, `status`, `cancel`, `quit` |
+
+Use `text` for a single line and `status` for the current connection. The peers commands read the SDK’s paired IDs and resume status directly. The demo no longer reads or updates `peers.bin`.
 
 Use Ctrl+C for orderly interruption. Exit codes include 0 success, 2 arguments, 3 interface or permissions, 4 trust, 5 timeout or lost connection, 6 transfer failure, 7 cleanup unconfirmed, 8 user network change and 130 interruption. The default private directory is `%LOCALAPPDATA%\PeerConnectionDemo\runtime\`. Keep its DPAPI-protected state with the same account. `--state-dir` selects an alternate private directory.
 
