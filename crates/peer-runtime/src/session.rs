@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex as SyncMutex},
+    sync::{Arc, Mutex as SyncMutex, OnceLock},
 };
 
 use peer_core::{
@@ -29,6 +29,19 @@ const CREDIT_BATCH: usize = 32 * 1024;
 type Answer<T> = oneshot::Sender<Result<T, Error>>;
 type Requests = mpsc::Sender<Request>;
 
+/// First observed terminal condition for an established session.
+#[derive(Clone, Debug)]
+pub enum CloseReason {
+    /// This endpoint requested shutdown.
+    Local,
+    /// The session's authorization or route was withdrawn.
+    Revoked,
+    /// The transport ended between complete frames.
+    EndOfStream,
+    /// The session, wire decoder or transport reported an error.
+    Failed(Arc<Error>),
+}
+
 /// An authenticated peer on a V5 connection.
 #[derive(Clone)]
 pub struct ConnectedPeer {
@@ -43,6 +56,7 @@ pub struct ConnectedPeer {
     actor_ready: Arc<Notify>,
     events: Arc<Mutex<mpsc::Receiver<Event>>>,
     closed: watch::Receiver<bool>,
+    reason: Arc<OnceLock<CloseReason>>,
     revoked: watch::Receiver<bool>,
     stop: watch::Sender<bool>,
 }
@@ -244,6 +258,12 @@ impl ConnectedPeer {
     pub async fn wait_closed(&self) {
         let mut closed = self.closed.clone();
         let _ = closed.wait_for(|value| *value).await;
+    }
+
+    /// Returns the terminal condition shared by all handles after [`Self::wait_closed`].
+    #[must_use]
+    pub fn close_reason(&self) -> Option<&CloseReason> {
+        self.reason.get()
     }
 }
 
@@ -901,6 +921,8 @@ where
     let (events, event_queue) = mpsc::channel(APPLICATION_QUEUE);
     let (abandonment, abandon_queue) = mpsc::channel(APPLICATION_QUEUE);
     let (closed, closure) = watch::channel(false);
+    let reason = Arc::new(OnceLock::new());
+    let terminal = reason.clone();
     let (stop, shutdown) = watch::channel(false);
     let revocation = revoked.clone();
     let path_kind = route.path_kind();
@@ -946,19 +968,25 @@ where
     #[cfg(feature = "quic")]
     let actor_paths = paths.clone();
     tokio::spawn(async move {
-        {
+        let outcome = {
             let (read, write) = tokio::io::split(stream);
             let (decoded, incoming) = mpsc::channel(INBOUND_QUEUE);
             let (outgoing, to_write) = mpsc::channel(OUTBOUND_QUEUE);
             tokio::select! {
                 biased;
-                () = stopped(revoked, shutdown) => (),
-                () = run_io(read, write, decoded, to_write, actor.run(request_queue, abandon_queue, incoming, outgoing)) => (),
+                () = stopped(revoked.clone(), shutdown) => {
+                    if *revoked.borrow() { CloseReason::Revoked } else { CloseReason::Local }
+                }
+                result = run_io(read, write, decoded, to_write, actor.run(request_queue, abandon_queue, incoming, outgoing)) => match result {
+                    Ok(()) => CloseReason::EndOfStream,
+                    Err(error) => CloseReason::Failed(Arc::new(error)),
+                },
             }
-        }
-        closed.send_replace(true);
+        };
+        let _ = terminal.set(outcome);
         #[cfg(feature = "quic")]
         actor_paths.close();
+        closed.send_replace(true);
     });
     ConnectedPeer {
         route: route.identity(),
@@ -972,6 +1000,7 @@ where
         events: Arc::new(Mutex::new(event_queue)),
         call_slots: Arc::new(Semaphore::new(peer_core::MAX_PENDING_CALLS)),
         closed: closure,
+        reason,
         revoked: revocation,
         stop,
     }
@@ -1050,19 +1079,21 @@ pub(crate) async fn cancellation(receiver: &mut watch::Receiver<bool>) {
 async fn run_io(
     read: impl AsyncRead + Unpin,
     write: impl AsyncWrite + Unpin,
-    decoded: mpsc::Sender<Frame>,
+    decoded: mpsc::Sender<Result<Frame, Error>>,
     to_write: mpsc::Receiver<Frame>,
     actor: impl Future<Output = Result<(), Error>>,
-) {
+) -> Result<(), Error> {
     tokio::select! {
-        () = read_frames(read, decoded) => (),
-        _ = write_frames(write, to_write) => (),
-        _ = actor => (),
+        result = actor => result,
+        result = write_frames(write, to_write) => result,
+        () = read_frames(read, decoded) => unreachable!(),
     }
 }
 
-async fn read_frames(stream: impl AsyncRead + Unpin, incoming: mpsc::Sender<Frame>) {
-    let _ = decode_frames(stream, &incoming).await;
+async fn read_frames(stream: impl AsyncRead + Unpin, incoming: mpsc::Sender<Result<Frame, Error>>) {
+    if let Err(error) = decode_frames(stream, &incoming).await {
+        let _ = incoming.send(Err(error)).await;
+    }
     // Dropping the sender lets the actor drain the final decoded frames.
     drop(incoming);
     std::future::pending::<()>().await;
@@ -1070,7 +1101,7 @@ async fn read_frames(stream: impl AsyncRead + Unpin, incoming: mpsc::Sender<Fram
 
 async fn decode_frames(
     mut stream: impl AsyncRead + Unpin,
-    incoming: &mpsc::Sender<Frame>,
+    incoming: &mpsc::Sender<Result<Frame, Error>>,
 ) -> Result<(), Error> {
     let mut decoder = Decoder::new();
     let mut buffer = vec![0_u8; 32 * 1024];
@@ -1084,7 +1115,7 @@ async fn decode_frames(
         while !remaining.is_empty() {
             if let Some(frame) = decoder.decode(&mut remaining)? {
                 incoming
-                    .send(frame)
+                    .send(Ok(frame))
                     .await
                     .map_err(|_| Error::Disconnected)?;
             }
@@ -1131,7 +1162,7 @@ impl Actor {
         mut self,
         mut requests: mpsc::Receiver<Request>,
         mut abandon: mpsc::Receiver<(u64, DropKind)>,
-        mut incoming: mpsc::Receiver<Frame>,
+        mut incoming: mpsc::Receiver<Result<Frame, Error>>,
         outgoing: mpsc::Sender<Frame>,
     ) -> Result<(), Error> {
         let mut next = None;
@@ -1164,8 +1195,8 @@ impl Actor {
                         .send(self.pending_notification.take().expect("pending notification"));
                 }
                 frame = incoming.recv(), if self.pending_notification.is_none() && self.direct.len() < INBOUND_QUEUE => {
-                    let frame = frame.ok_or(Error::Disconnected)?;
-                    self.deliver_frame(frame)?;
+                    let Some(frame) = frame else { return Ok(()) };
+                    self.deliver_frame(frame?)?;
                 }
                 () = actor_ready.notified() => {}
                 req = requests.recv() => {
@@ -1882,6 +1913,35 @@ mod tests {
             assert_eq!(reset.message_type(), MessageType::PipeReset);
             assert_eq!(reset.request_id(), open.request_id());
             assert_eq!(reset.status().unwrap().0, ABANDONED);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn close_reasons_survive_all_peer_clones() {
+        timeout(TEST_TIMEOUT, async {
+            for truncated in [false, true] {
+                let (stream, mut remote) = duplex(4096);
+                let (_, revoked) = watch::channel(false);
+                let local = spawn([1; 32], Role::Server, stream, revoked);
+                if truncated {
+                    remote.write_all(&[0, 0]).await.unwrap();
+                }
+                remote.shutdown().await.unwrap();
+                local.wait_closed().await;
+                match local.clone().close_reason().unwrap() {
+                    CloseReason::Failed(error) if truncated => {
+                        assert!(matches!(**error, Error::Frame(_)))
+                    }
+                    CloseReason::EndOfStream if !truncated => (),
+                    other => panic!("unexpected close reason: {other:?}"),
+                }
+            }
+            let (local, _remote) = loopback();
+            local.close();
+            local.wait_closed().await;
+            assert!(matches!(local.close_reason(), Some(CloseReason::Local)));
         })
         .await
         .unwrap();
