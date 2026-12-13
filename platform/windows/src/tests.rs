@@ -762,7 +762,7 @@ fn station_control_checks_host_cancellation_before_recovery_admission() {
         .legacy_sta_preflight_with_cancel(&preflight, || true)
         .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::Interrupted);
-    assert!(api.operations().is_empty());
+    assert_eq!(api.operations(), []);
 
     let recovery = attempt(29);
     let error = radio
