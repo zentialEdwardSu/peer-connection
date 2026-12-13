@@ -81,6 +81,18 @@ For the next run, launch the Android command with `--es handoff_mode resume --es
 
 Treat `pair=incomplete`, an error, or a disconnect before both success lines as an interrupted run. Each local database writes its pin and wrapped PSK atomically. The two databases have independent commit points, so either device can retain its local pin after the session fails. Keep both state directories and identify the intended public PeerIds before making changes. Explicitly remove any pins from the interrupted operation on their respective devices. Use `peerctl --state-dir STATE unpair PEER_ID` against the daemon on Windows or Kindle. Use the Android debug Activity with `--es handoff_mode revoke --es role central --es peer_id PEER_ID --es interface IPV4`. Close the daemon or demo host again and retry Pair with a fresh invitation after both stores are clear for those peers.
 
+## Cleaning up a staged Android invitation
+
+For an explicit `pair` launch, the debug Activity discards its staged `no_backup/c4_pair_code.tmp` if options are invalid or permission is denied. The older `lan_pair` mode uses its own `c3_pair_code.tmp`. A process kill, an unrecognized mode, or a file error can still leave an invitation behind.
+
+Before removing a leftover C4 file, confirm that the attempt has ended, that no other Pair attempt is active on the same device and app, and that no one has staged an invitation for a later run. If you cannot confirm all three conditions, leave the file in place. With those conditions met, remove only that file using the same ADB serial and debug package used to stage the invitation.
+
+```powershell
+adb -s $serial shell run-as $pkg rm -f no_backup/c4_pair_code.tmp
+```
+
+Stage a fresh invitation only after the command succeeds.
+
 ## Kindle supervised lease against a prepared GO
 
 Use a Kindle Scribe 2024 with the supported 5.20.3 firmware and an associated original WLAN. Prepare the GO independently and optionally run a TCP listener on the GO address for the probe. The example uses Bash on the operator workstation and the existing WLAN SSH connection. Enter the SSID and passphrase or 64-digit hexadecimal PSK at the prompts.

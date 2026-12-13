@@ -276,17 +276,7 @@ fn wait(
                 format!("{stage} ended or timed out"),
             ));
         };
-        let scope = match &event {
-            BleEvent::Started { generation, .. }
-            | BleEvent::CandidateFound { generation, .. }
-            | BleEvent::LinkReady { generation, .. }
-            | BleEvent::MtuChanged { generation, .. }
-            | BleEvent::RecordReceived { generation, .. }
-            | BleEvent::LinkClosed { generation, .. }
-            | BleEvent::Failed { generation, .. }
-            | BleEvent::Stopped { generation } => *generation,
-        };
-        if scope != generation {
+        if event.generation() != generation {
             continue;
         }
         return match event {

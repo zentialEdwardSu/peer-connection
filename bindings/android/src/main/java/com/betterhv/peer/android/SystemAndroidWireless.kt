@@ -110,7 +110,10 @@ internal class AndroidWirelessAdmission(
   }
 }
 
-internal class SystemAndroidWireless(private val context: Context) : AndroidWirelessBackend {
+internal class SystemAndroidWireless(
+  private val context: Context,
+  private val goNetworkNameLabel: GoNetworkNameLabel?,
+) : AndroidWirelessBackend {
   private val recovery: GoCleanupRecovery = GoCleanupRecovery(::retryCleanup)
 
   companion object {
@@ -150,7 +153,7 @@ internal class SystemAndroidWireless(private val context: Context) : AndroidWire
       release()
       throw failure
     }
-    return controller.ensureHostedGroup(attempt, ::hasPermission, release, recovery)
+    return controller.ensureHostedGroup(attempt, ::hasPermission, release, recovery, goNetworkNameLabel)
   }
 
   override suspend fun station(

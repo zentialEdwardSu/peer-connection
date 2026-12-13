@@ -256,9 +256,9 @@ impl Frame {
             Progress, Query, Recover, RecoverSta, Release, ScanEnd, StaCheck, StartAp, Up,
         };
         use Tag::{
-            Aep, Consent, ErrorDomain, ErrorValue, FrequencyMhz, Guid, IfIndex, Local, Luid, Modes,
-            Name, PairKind, Pass, PhaseCode, Pin, Remaining, Remote, Ssid, StaAllowDisruption,
-            StaAssociation, StaRecoveryOutcome, StaUplinkChanged, SystemPairing, Target,
+            Aep, Consent, ErrorDomain, ErrorValue, FrequencyMhz, Modes, Name, PairKind, Pass,
+            PhaseCode, Pin, Remaining, Remote, Ssid, StaAllowDisruption, StaAssociation,
+            StaRecoveryOutcome, StaUplinkChanged, SystemPairing, Target,
         };
         if !(1..=MAX_ID).contains(&self.id)
             || !(1..=MAX_ID).contains(&self.generation)
@@ -267,28 +267,19 @@ impl Frame {
         {
             return false;
         }
-        let matches = |tags: &[Tag]| {
-            self.fields.len() == tags.len() && tags.iter().all(|tag| self.fields.contains_key(tag))
-        };
-        let request = |tags: &[Tag]| self.lease == 0 && matches(tags);
+        let request = |tags: &[Tag]| self.lease == 0 && self.has_exact_fields(tags);
         let matches_outcome = |allowed: &[Tag]| {
             self.fields.keys().all(|tag| {
                 allowed.contains(tag) || matches!(tag, StaRecoveryOutcome | StaUplinkChanged)
             })
         };
-        if matches!(self.kind, Failed | Lost) {
-            return (self.kind != Lost || self.lease > 0)
-                && matches!(self.status, 1..=3 | 5..=9 | 11..=15 | 18 | 20 | 21 | 24 | 26)
-                && self.fields.contains_key(&ErrorDomain) == self.fields.contains_key(&ErrorValue)
-                && matches_outcome(&[ErrorDomain, ErrorValue]);
-        }
-        if self.status != 0 {
+        if self.status != 0 && !matches!(self.kind, Failed | Lost) {
             return false;
         }
         match self.kind {
             Query | Recover | RecoverSta | ScanEnd => request(&[]),
             StaCheck => request(&[]) || request(&[StaAllowDisruption]),
-            Release => self.lease > 0 && matches(&[]),
+            Release => self.lease > 0 && self.fields.is_empty(),
             JoinSta => {
                 request(&[Ssid, Pass, Consent, Remaining])
                     || (self.valid_offer()
@@ -338,32 +329,46 @@ impl Frame {
             }
             Cancel => request(&[Target]),
             Caps => request(&[Modes]),
-            Up => {
-                self.lease > 0
-                    && (matches(&[Guid, Luid, IfIndex, Local])
-                        || matches(&[Guid, Luid, IfIndex, Local, Remote])
-                        || ((matches(&[Guid, Luid, IfIndex, Local, Remote, FrequencyMhz])
-                            || matches(&[
-                                Guid,
-                                Luid,
-                                IfIndex,
-                                Local,
-                                Remote,
-                                FrequencyMhz,
-                                StaUplinkChanged,
-                            ]))
-                            && self.get(Local).is_ok_and(|ip| ip.len() == 4)
-                            && self.get(Remote).is_ok_and(|ip| ip.len() == 4))
-                        || matches(&[Guid, Luid, IfIndex, Local, Ssid, Pass])
-                        || matches(&[Guid, Luid, IfIndex, Local, Ssid, Pass, FrequencyMhz]))
-            }
+            Up => self.valid_up(),
             Found => request(&[Aep]) || request(&[Aep, Name]),
             Progress => request(&[PhaseCode]),
             Ceremony if self.number(PairKind) == Ok(2) => request(&[Aep, PairKind, Pin]),
             Ceremony => request(&[Aep, PairKind]),
             Done => matches_outcome(&[]) || request(&[StaAssociation]),
-            Failed | Lost => false,
+            Failed | Lost => {
+                (self.kind != Lost || self.lease > 0)
+                    && matches!(self.status, 1..=3 | 5..=9 | 11..=15 | 18 | 20 | 21 | 24 | 26)
+                    && self.fields.contains_key(&ErrorDomain)
+                        == self.fields.contains_key(&ErrorValue)
+                    && matches_outcome(&[ErrorDomain, ErrorValue])
+            }
         }
+    }
+
+    fn has_exact_fields(&self, tags: &[Tag]) -> bool {
+        self.fields.len() == tags.len() && tags.iter().all(|tag| self.fields.contains_key(tag))
+    }
+
+    fn valid_up(&self) -> bool {
+        use Tag::{FrequencyMhz, Guid, IfIndex, Local, Luid, Pass, Remote, Ssid, StaUplinkChanged};
+        let matches = |tags: &[Tag]| self.has_exact_fields(tags);
+        self.lease > 0
+            && (matches(&[Guid, Luid, IfIndex, Local])
+                || matches(&[Guid, Luid, IfIndex, Local, Remote])
+                || ((matches(&[Guid, Luid, IfIndex, Local, Remote, FrequencyMhz])
+                    || matches(&[
+                        Guid,
+                        Luid,
+                        IfIndex,
+                        Local,
+                        Remote,
+                        FrequencyMhz,
+                        StaUplinkChanged,
+                    ]))
+                    && self.get(Local).is_ok_and(|ip| ip.len() == 4)
+                    && self.get(Remote).is_ok_and(|ip| ip.len() == 4))
+                || matches(&[Guid, Luid, IfIndex, Local, Ssid, Pass])
+                || matches(&[Guid, Luid, IfIndex, Local, Ssid, Pass, FrequencyMhz]))
     }
 
     fn valid_offer(&self) -> bool {

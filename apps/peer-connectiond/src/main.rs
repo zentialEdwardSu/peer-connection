@@ -2,6 +2,8 @@
 
 #[cfg(windows)]
 mod ble_bootstrap;
+#[cfg(any(windows, target_os = "linux"))]
+mod ble_diagnostic_options;
 #[cfg(windows)]
 mod ble_echo;
 #[cfg(any(windows, target_os = "linux"))]
@@ -675,16 +677,20 @@ fn open_runtime(options: &Options) -> Result<(PeerRuntime, std::path::PathBuf), 
     Ok((runtime, directory))
 }
 
-async fn run(options: Options) -> Result<(), &'static str> {
-    #[cfg(target_os = "linux")]
-    let mut options = options;
+fn bind_ipc(options: &Options) -> Result<Server, &'static str> {
     ensure_private_dir(&options.state_dir).map_err(|_| "cannot secure state directory")?;
-    let server = if options.profile.compact() {
+    if options.profile.compact() {
         Server::bind_compact(&options.state_dir)
     } else {
         Server::bind(&options.state_dir)
     }
-    .map_err(|_| "cannot bind private IPC socket")?;
+    .map_err(|_| "cannot bind private IPC socket")
+}
+
+async fn run(options: Options) -> Result<(), &'static str> {
+    #[cfg(target_os = "linux")]
+    let mut options = options;
+    let server = bind_ipc(&options)?;
     let (runtime, directory) = open_runtime(&options)?;
     let platform = platform::Platform::for_daemon(options.profile)
         .inspect_err(|error| eprintln!("Windows bridge configuration failed: {error}"))

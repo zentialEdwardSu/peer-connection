@@ -700,7 +700,7 @@ fn strict_station_rejects_ordinary_plans_and_old_bridges_without_joining() {
         assert!(radio.preflight(&invalid).is_err());
         assert!(radio.prepare(&attempt(21), &invalid).is_err());
     }
-    assert!(api.operations().is_empty());
+    assert_eq!(api.operations(), []);
     let error = radio.legacy_sta_preflight(&attempt(22)).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::Unsupported);
     let error = radio.recover_legacy_sta(&attempt(23)).unwrap_err();

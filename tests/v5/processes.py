@@ -14,8 +14,8 @@ import tempfile
 import time
 
 
-def until(check, timeout=25):
-    deadline = time.monotonic() + timeout
+def until(check):
+    deadline = time.monotonic() + 25
     while time.monotonic() < deadline:
         result = check()
         if result:

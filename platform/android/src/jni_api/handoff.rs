@@ -127,13 +127,15 @@ jni!(
             .ok_or_else(|| invalid("invalid BLE generation"))?;
         let directory = string(env, &directory)?;
         let settings = Settings::parse(&string(env, &settings)?)?;
-        if !settings.p2p
-            && (network == 0 || index <= 0 || progress.is_null() || ble.lan_loss.is_lost())
-        {
-            return Err(invalid("missing active Android Wi-Fi lease").into());
-        }
-        if settings.p2p && (progress.is_null() || ble.lan_loss.is_lost()) {
-            return Err(invalid("missing active Android P2P handoff context").into());
+        let unavailable = progress.is_null() || ble.lan_loss.is_lost();
+        match settings.route {
+            HandoffRoute::Lan if network == 0 || index <= 0 || unavailable => {
+                return Err(invalid("missing active Android Wi-Fi lease").into());
+            }
+            HandoffRoute::P2p if unavailable => {
+                return Err(invalid("missing active Android P2P handoff context").into());
+            }
+            HandoffRoute::Lan | HandoffRoute::P2p => {}
         }
         let pairing_code = if matches!(settings.mode, HandoffMode::Pair | HandoffMode::LanPair) {
             let mut code = Zeroizing::new([0; 6]);
@@ -158,7 +160,7 @@ jni!(
             None
         };
         let runtime = PeerRuntime::open_protected(Path::new(&directory), &*ble.platform)?;
-        if settings.p2p {
+        if settings.route == HandoffRoute::P2p {
             let executor = executor()?;
             return with_ble_progress(env, &progress, |report| {
                 let p2p = P2p {
@@ -440,10 +442,16 @@ enum HandoffMode {
     Revoke,
 }
 
+#[derive(PartialEq, Eq)]
+enum HandoffRoute {
+    Lan,
+    P2p,
+}
+
 struct Settings {
     mode: HandoffMode,
     responder: bool,
-    p2p: bool,
+    route: HandoffRoute,
     remote: Option<SocketAddrV4>,
     port: u16,
     warm: bool,
@@ -496,10 +504,10 @@ impl Settings {
                 .parse()
                 .ok()
                 .filter(|n| (100..=120_000).contains(n))?;
-            let p2p = match parts.next() {
-                None | Some("lan") => false,
+            let route = match parts.next() {
+                None | Some("lan") => HandoffRoute::Lan,
                 Some("p2p") if matches!(mode, HandoffMode::Pair | HandoffMode::Resume) && !warm => {
-                    true
+                    HandoffRoute::P2p
                 }
                 _ => return None,
             };
@@ -522,7 +530,7 @@ impl Settings {
             Some(Self {
                 mode,
                 responder,
-                p2p,
+                route,
                 remote,
                 port,
                 warm,

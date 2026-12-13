@@ -16,6 +16,8 @@ use peer_platform_kindle::{
 use peer_runtime::bootstrap::diagnostic::{Mode, Mtu, Secrets, central_round, echo_central_round};
 use tokio::signal::unix::{SignalKind, signal};
 
+use super::ble_diagnostic_options::{self, absolute_path};
+
 pub(super) const USAGE: &str = "usage: peer-connectiond ble-kindle-test --helper ABSOLUTE_PATH --mode echo|pair|resume --mtu 23|247|negotiated --rounds 1..30 [--secret-file ABSOLUTE_PATH]";
 
 struct Options {
@@ -46,23 +48,10 @@ impl Options {
                     });
                 }
                 Some("--mtu") if mtu.is_none() => {
-                    mtu = Some(match value.to_str()? {
-                        "23" => Mtu::Force23,
-                        "247" => Mtu::Cap247,
-                        "negotiated" => Mtu::Negotiated,
-                        _ => return None,
-                    });
+                    mtu = Some(ble_diagnostic_options::mtu(value.to_str()?)?);
                 }
                 Some("--rounds") if rounds.is_none() => {
-                    let count = value.to_str()?;
-                    if count.starts_with('0') || !count.bytes().all(|byte| byte.is_ascii_digit()) {
-                        return None;
-                    }
-                    let number = count.parse().ok()?;
-                    if !(1..=30).contains(&number) {
-                        return None;
-                    }
-                    rounds = Some(number);
+                    rounds = Some(ble_diagnostic_options::rounds(value.to_str()?)?);
                 }
                 Some("--secret-file") if secret_file.is_none() => {
                     secret_file = Some(absolute_path(value)?);
@@ -82,11 +71,6 @@ impl Options {
             secret_file,
         })
     }
-}
-
-fn absolute_path(value: OsString) -> Option<PathBuf> {
-    let path = PathBuf::from(value);
-    path.is_absolute().then_some(path)
 }
 
 pub(super) fn command(mut args: impl Iterator<Item = OsString>) -> ExitCode {

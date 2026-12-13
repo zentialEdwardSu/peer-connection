@@ -101,6 +101,23 @@ pub enum BleEvent {
     Stopped { generation: BleGeneration },
 }
 
+impl BleEvent {
+    /// Returns the generation that originated this notification.
+    #[must_use]
+    pub const fn generation(&self) -> BleGeneration {
+        match self {
+            Self::Started { generation, .. }
+            | Self::CandidateFound { generation, .. }
+            | Self::LinkReady { generation, .. }
+            | Self::MtuChanged { generation, .. }
+            | Self::RecordReceived { generation, .. }
+            | Self::LinkClosed { generation, .. }
+            | Self::Failed { generation, .. }
+            | Self::Stopped { generation } => *generation,
+        }
+    }
+}
+
 /// Blocking BLE operations to run on a worker.
 ///
 /// Drivers scope native callbacks to their originating generation and link. They discard

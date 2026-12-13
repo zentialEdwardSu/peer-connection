@@ -32,12 +32,13 @@ internal class AndroidPlatform(
   unsubscribeOnDisconnect: Boolean = false,
   private val uplinkPreserved: () -> Boolean = { true },
   private val wirelessStage: (String) -> Unit = {},
+  goNetworkNameLabel: GoNetworkNameLabel? = null,
 ) : AutoCloseable {
   private data class Request(val id: Long, val generation: Long)
 
   private val context = context.applicationContext
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-  private val backend = SystemAndroidWireless(this.context)
+  private val backend = SystemAndroidWireless(this.context, goNetworkNameLabel)
   private val approvals = ConcurrentHashMap<Request, Job>()
   private val jobs = ConcurrentHashMap<Request, Job>()
   private val leases = ConcurrentHashMap<Request, WirelessBinding>()

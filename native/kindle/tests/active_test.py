@@ -726,14 +726,14 @@ assert round_result["unsubscribe_ms"] >= 100, round_result
 gatt_trace(["connect", *db_events, "request-mtu", "subscribe", "write",
             "unsubscribe", "unsubscribe-callback", *disconnect])
 
-result = run(gatt_mode, "scan-other", (*fixed, "--scan-timeout-ms", "100"), error="did not find")
-assert result["rounds"][0]["bdaddr"] is None, result
-check_connection(result["rounds"][0], attempts=0, callback=(None, None))
-gatt_trace(scan_events, scanned=True)
-
-result = run(gatt_mode, "scan-stop-missing", (*fixed, "--scan-timeout-ms", "100"), error="stop callback timed out")
-assert result["rounds"][0]["bdaddr"] is None, result
-gatt_trace(scan_events, scanned=True)
+for scenario, error in (("scan-other", "did not find"),
+                        ("scan-stop-missing", "stop callback timed out")):
+    result = run(gatt_mode, scenario, (*fixed, "--scan-timeout-ms", "100"), error=error)
+    round_result, = result["rounds"]
+    assert round_result["bdaddr"] is None, result
+    if scenario == "scan-other":
+        check_connection(round_result, attempts=0, callback=(None, None))
+    gatt_trace(scan_events, scanned=True)
 
 for mode, options in (
     (register_mode, ("--hold-ms", "5001")),

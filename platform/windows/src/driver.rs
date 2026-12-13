@@ -640,18 +640,17 @@ impl WirelessDriver for WindowsWireless {
         if sta.is_none() && (plan.role != WifiRole::P2pClient || !offered_gc(plan)) {
             attempt.authorize_side_effect()?;
         }
-        let result = match sta {
-            Some(allow_uplink_change) => session.quiesce(&|| attempt.check()).and_then(|()| {
-                self.prepare_legacy_sta(session, attempt, plan, allow_uplink_change)
-            }),
-            None => {
-                let recovery = if matches!(plan.role, WifiRole::P2pClient | WifiRole::P2pGo) {
-                    session.quiesce(&|| attempt.check())
-                } else {
-                    session.recover(attempt.generation(), &|| attempt.check())
-                };
-                recovery.and_then(|()| self.prepare_on(session, attempt, plan, mode(plan.role)))
-            }
+        let result = if let Some(allow_uplink_change) = sta {
+            session
+                .quiesce(&|| attempt.check())
+                .and_then(|()| self.prepare_legacy_sta(session, attempt, plan, allow_uplink_change))
+        } else {
+            let recovery = if matches!(plan.role, WifiRole::P2pClient | WifiRole::P2pGo) {
+                session.quiesce(&|| attempt.check())
+            } else {
+                session.recover(attempt.generation(), &|| attempt.check())
+            };
+            recovery.and_then(|()| self.prepare_on(session, attempt, plan, mode(plan.role)))
         };
         let result = result.and_then(|lease| {
             attempt.check()?;

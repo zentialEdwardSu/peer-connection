@@ -20,6 +20,11 @@ For a Kindle Scribe 2024 on 5.20.3, use **Show Kindle group credentials** to rea
 
 SDK clients can explicitly select `AndroidTransportPolicy.TCP_ONLY` or `AndroidTransportPolicy.QUIC_ONLY`. For repeated pipe transfers, `AndroidPipe.readInto` and ranged `write` reuse the same caller buffer.
 
+## Authenticated BLE handoff
+
+The debug APK's BLE diagnostic activity also supports first pairing and pinned resume over an existing IPv4 LAN or a newly created Wi-Fi Direct group. The LAN procedure covers Windows and Kindle with Android. The P2P procedure includes Candidate B, where Android hosts the group and Windows uses a temporary Wi-Fi station connection. With permissions already granted, Candidate B expects zero Wi-Fi join confirmation prompts on Android. [C4-A LAN acceptance](../../../docs/ble-c4a-acceptance.md) · [C4-B P2P acceptance](../../../docs/ble-c4-p2p-handoff.md#c4-b-fix3-链路-2--candidate-b)
+
+If a Pair attempt ends before the activity consumes its staged invitation, follow the cleanup conditions before staging the next invitation. [Cleaning up a staged Android invitation](../../../docs/ble-c4a-acceptance.md#cleaning-up-a-staged-android-invitation)
 
 ## BLE echo diagnostic
 

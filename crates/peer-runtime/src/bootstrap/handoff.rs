@@ -170,8 +170,9 @@ impl AcceptedHandoff {
             .map_err(|_| Error::UntrustedPeer)
     }
 
-    fn matches(&self, peer: &ConnectedPeer, policy: TransportPolicy) -> bool {
-        self.runtime.can_reuse(peer, self.pending.peer_id(), policy)
+    fn matches(&self, peer: &ConnectedPeer) -> bool {
+        self.runtime
+            .can_reuse(peer, self.pending.peer_id(), TransportPolicy::Auto)
     }
 
     /// Selects a compliant live session or dials the authenticated endpoint with Auto.
@@ -184,9 +185,7 @@ impl AcceptedHandoff {
         self.check()?;
         let start = Instant::now();
         let deadline = self.evidence.deadline.into();
-        let reused = warm
-            .as_ref()
-            .is_some_and(|peer| self.matches(peer, TransportPolicy::Auto));
+        let reused = warm.as_ref().is_some_and(|peer| self.matches(peer));
         let peer = if let Some(peer) = warm.filter(|_| reused) {
             peer
         } else {
@@ -205,7 +204,6 @@ impl AcceptedHandoff {
         let peer = &session.0;
         let connect = start.elapsed();
         let rpc_start = Instant::now();
-        let ready = self.evidence.started.elapsed();
         let probe = timeout_at(deadline, async {
             self.runtime
                 .with_bootstrap_admission(|| self.check())
@@ -229,15 +227,7 @@ impl AcceptedHandoff {
         .map_err(|_| Error::Timeout)?;
         probe?;
         self.evidence
-            .transfer(
-                peer,
-                true,
-                reused,
-                bytes,
-                connect,
-                rpc_start.elapsed(),
-                ready,
-            )
+            .transfer(peer, true, reused, bytes, connect, rpc_start)
             .await
     }
 
@@ -259,17 +249,15 @@ impl AcceptedHandoff {
             return Err(Error::Protocol("listener changed after BLE offer"));
         }
         let start = Instant::now();
-        let reused = warm
-            .as_ref()
-            .is_some_and(|peer| self.matches(peer, TransportPolicy::Auto));
+        let reused = warm.as_ref().is_some_and(|peer| self.matches(peer));
         let deadline = self.evidence.deadline.into();
-        let (peer, connect, rpc, ready) = timeout_at(deadline, async {
+        let (peer, connect, rpc_start) = timeout_at(deadline, async {
             let peer = if let Some(peer) = warm.filter(|_| reused) {
                 peer
             } else {
                 loop {
                     let peer = host.accept().await.ok_or(Error::Disconnected)?;
-                    if self.matches(&peer, TransportPolicy::Auto) {
+                    if self.matches(&peer) {
                         break peer;
                     }
                     peer.close();
@@ -279,16 +267,13 @@ impl AcceptedHandoff {
             let peer = &session.0;
             let connect = start.elapsed();
             let rpc_start = Instant::now();
-            let ready = self.evidence.started.elapsed();
             let Some(Event::Call(call)) = peer.next_event().await else {
                 return Err(Error::Protocol("missing V5 handoff RPC"));
             };
             self.runtime
                 .with_bootstrap_admission(|| {
                     self.check()?;
-                    if call.payload() != self.evidence.request()
-                        || !self.matches(peer, TransportPolicy::Auto)
-                    {
+                    if call.payload() != self.evidence.request() || !self.matches(peer) {
                         return Err(Error::Protocol("V5 handoff association rejected"));
                     }
                     Ok(())
@@ -299,12 +284,12 @@ impl AcceptedHandoff {
             if peer.call(REVERSE.to_vec()).await? != REVERSE {
                 return Err(Error::Protocol("reverse verification RPC mismatch"));
             }
-            Ok((session, connect, rpc_start.elapsed(), ready))
+            Ok((session, connect, rpc_start))
         })
         .await
         .map_err(|_| Error::Timeout)??;
         self.evidence
-            .transfer(&peer.0, false, reused, bytes, connect, rpc, ready)
+            .transfer(&peer.0, false, reused, bytes, connect, rpc_start)
             .await
     }
 }
@@ -370,8 +355,7 @@ impl VerificationEvidence {
     ) -> Result<Report, Error> {
         let peer = VerificationSession(peer);
         let peer = &peer.0;
-        let start = Instant::now();
-        let ready = self.started.elapsed();
+        let rpc_start = Instant::now();
         timeout_at(self.deadline.into(), async {
             if initiator {
                 if peer.call(self.request()).await? != ACK {
@@ -402,16 +386,8 @@ impl VerificationEvidence {
         })
         .await
         .map_err(|_| Error::Timeout)??;
-        self.transfer(
-            peer,
-            initiator,
-            false,
-            bytes,
-            connect,
-            start.elapsed(),
-            ready,
-        )
-        .await
+        self.transfer(peer, initiator, false, bytes, connect, rpc_start)
+            .await
     }
 
     async fn transfer(
@@ -421,11 +397,10 @@ impl VerificationEvidence {
         reused: bool,
         bytes: u64,
         connect: Duration,
-        rpc: Duration,
-        ready: Duration,
+        rpc_start: Instant,
     ) -> Result<Report, Error> {
         let start = Instant::now();
-        let (carrier, ()) = timeout_at(self.deadline.into(), async {
+        let carrier = timeout_at(self.deadline.into(), async {
             let pipe = if initiator {
                 peer.open_pipe(PIPE).await?
             } else {
@@ -455,7 +430,7 @@ impl VerificationEvidence {
                 // TCP/QUIC writers enqueue replies. Let the initiator receive it before shutdown.
                 peer.wait_closed().await;
             }
-            Ok((carrier, ()))
+            Ok(carrier)
         })
         .await
         .map_err(|_| Error::Timeout)??;
@@ -463,12 +438,12 @@ impl VerificationEvidence {
             reused,
             carrier,
             frequency: self.frequency,
-            ready,
+            ready: rpc_start.saturating_duration_since(self.started),
             cold: self.cold,
             handshake: self.handshake,
             handoff: self.handoff,
             connect,
-            rpc,
+            rpc: start.saturating_duration_since(rpc_start),
             bytes,
             pipe: start.elapsed(),
             id: self.id,

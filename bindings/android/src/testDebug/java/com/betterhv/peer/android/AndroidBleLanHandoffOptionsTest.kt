@@ -5,6 +5,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -18,10 +19,14 @@ class AndroidBleLanHandoffOptionsTest {
     val auto = AndroidBleLanHandoff.ClientMode.AUTO
     val gc = AndroidBleLanHandoff.ClientMode.NATIVE_GC
     val specifier = AndroidBleLanHandoff.ClientMode.SPECIFIER
+    val station = AndroidWifiRole.STATION.capabilityFlag
     assertEquals(8, auto.select(10))
     assertEquals(8, auto.select(8))
     assertEquals(8, gc.select(10))
     assertEquals(2, specifier.select(10))
+    // An Android device that supports only the consent-based Specifier must fail Auto mode.
+    assertThrows(IllegalArgumentException::class.java) { auto.select(station) }
+    assertEquals(station, specifier.select(station))
     assertThrows(IllegalArgumentException::class.java) { gc.select(2) }
     assertThrows(IllegalArgumentException::class.java) { specifier.select(8) }
     assertThrows(IllegalArgumentException::class.java) { auto.select(0) }
@@ -38,23 +43,36 @@ class AndroidBleLanHandoffOptionsTest {
     }
   }
 
-  @Test fun autoNeverFallsBackToSpecifierOnStationOnlyDevices() {
-    val station = AndroidWifiRole.STATION.capabilityFlag
-    assertThrows(IllegalArgumentException::class.java) {
-      AndroidBleLanHandoff.ClientMode.AUTO.select(station)
+  @Test fun networkNameLabelIsAvailableForP2pPeripheralPairAndResume() {
+    val p2p = AndroidBleLanHandoff.NetworkMode.P2P
+    val peripheral = AndroidBleRole.PERIPHERAL
+    for ((mode, peerId) in listOf(AndroidBleLanHandoff.Mode.PAIR to null, AndroidBleLanHandoff.Mode.RESUME to peer)) {
+      val options = AndroidBleLanHandoff.Options(mode, peripheral, peerId, "",
+        network = p2p, networkNameLabel = "NoteLink")
+      assertEquals("NoteLink", options.networkNameLabel?.value)
+      assertEquals("${mode.argument} peripheral - 0 false false 0 8 90000 p2p", options.nativeSettings())
     }
-    assertEquals(station, AndroidBleLanHandoff.ClientMode.SPECIFIER.select(station))
   }
 
-  @Test fun groupOwnerUsesSeparateRandomDrawsForPublicNameAndPassphrase() {
-    val draws = mutableListOf<Int>()
-    val (ssid, passphrase) = newGoCredentials { bytes ->
-      draws.add(bytes.size)
-      bytes.fill(draws.size.toByte())
+  @Test fun networkNameLabelRejectsLanCentralRevokeAndInvalidLabels() {
+    val pair = AndroidBleLanHandoff.Mode.PAIR
+    val p2p = AndroidBleLanHandoff.NetworkMode.P2P
+    val peripheral = AndroidBleRole.PERIPHERAL
+    assertThrows(IllegalArgumentException::class.java) {
+      AndroidBleLanHandoff.Options(pair, peripheral, null, source, networkNameLabel = "NoteLink")
     }
-    assertEquals(listOf(8, 16), draws)
-    assertEquals("DIRECT-BH-" + "01".repeat(8), ssid)
-    assertEquals("02".repeat(16), passphrase)
+    assertThrows(IllegalArgumentException::class.java) {
+      AndroidBleLanHandoff.Options(pair, AndroidBleRole.CENTRAL, null, "",
+        network = p2p, networkNameLabel = "NoteLink")
+    }
+    assertThrows(IllegalArgumentException::class.java) {
+      AndroidBleLanHandoff.Options(AndroidBleLanHandoff.Mode.REVOKE, peripheral, peer, "",
+        network = p2p, networkNameLabel = "NoteLink")
+    }
+    assertThrows(IllegalArgumentException::class.java) {
+      AndroidBleLanHandoff.Options(pair, peripheral, null, "",
+        network = p2p, networkNameLabel = "Note Link")
+    }
   }
 
   @Test fun provisioningRequiresAnExplicitCentralHostAndEncodesNoSecrets() {
@@ -178,5 +196,53 @@ class AndroidBleLanHandoffOptionsTest {
       assertEquals("Invalid LAN pairing code file", failure.message)
       assertFalse(file.exists())
     }
+  }
+
+  @Test fun earlyAbortDiscardsOnlyTheInvitationForTheClaimedMode() {
+    val c4 = directory.newFile("c4_pair_code.tmp")
+    val c3 = directory.newFile("c3_pair_code.tmp")
+    val unrelated = directory.newFile("identity")
+    val pair = checkNotNull(AndroidBleLanHandoff.claimStagedPairCode(directory.root, AndroidBleLanHandoff.Mode.PAIR))
+    val lan = checkNotNull(AndroidBleLanHandoff.claimStagedPairCode(directory.root, AndroidBleLanHandoff.Mode.LAN_PAIR))
+
+    pair.discard()
+    assertFalse(c4.exists())
+    assertTrue(c3.exists())
+    assertTrue(unrelated.exists())
+
+    c4.createNewFile()
+    lan.discard()
+    assertFalse(c3.exists())
+    assertTrue(c4.exists())
+    assertTrue(unrelated.exists())
+  }
+
+  @Test fun otherModesAndAnOldClaimCannotDiscardANewInvitation() {
+    val mode = AndroidBleLanHandoff.Mode.PAIR
+    val file = directory.newFile("c4_pair_code.tmp").apply { writeText("123456") }
+    val first = checkNotNull(AndroidBleLanHandoff.claimStagedPairCode(directory.root, mode))
+    assertNull(AndroidBleLanHandoff.claimStagedPairCode(directory.root, mode))
+    for (other in listOf(AndroidBleLanHandoff.Mode.RESUME, AndroidBleLanHandoff.Mode.PROVISION,
+      AndroidBleLanHandoff.Mode.REVOKE)) {
+      assertNull(AndroidBleLanHandoff.claimStagedPairCode(directory.root, other))
+    }
+
+    assertArrayEquals("123456".encodeToByteArray(), consumeLanPairCode(file))
+    file.writeText("654321")
+    first.close()
+    val next = checkNotNull(AndroidBleLanHandoff.claimStagedPairCode(directory.root, mode))
+    first.close()
+    first.discard()
+    assertNull(AndroidBleLanHandoff.claimStagedPairCode(directory.root, mode))
+    assertTrue(file.exists())
+    next.discard()
+    assertFalse(file.exists())
+  }
+
+  @Test fun discardingAMissingInvitationReleasesTheClaim() {
+    val mode = AndroidBleLanHandoff.Mode.PAIR
+    val claim = checkNotNull(AndroidBleLanHandoff.claimStagedPairCode(directory.root, mode))
+    claim.discard()
+    checkNotNull(AndroidBleLanHandoff.claimStagedPairCode(directory.root, mode)).close()
   }
 }

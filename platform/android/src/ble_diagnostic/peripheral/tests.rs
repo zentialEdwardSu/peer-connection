@@ -179,12 +179,12 @@ fn expected_echo(link: BleLinkId, mtu: u16) -> impl Iterator<Item = (BleLinkId, 
         .map(move |bytes| (link, bytes))
 }
 
-fn exercise(driver: &MockDriver, force_23: bool, rounds: u32) -> (io::Result<()>, Vec<String>) {
+fn exercise(driver: &MockDriver, rounds: u32) -> (io::Result<()>, Vec<String>) {
     let mut lines = Vec::new();
     let result = run(
         driver,
         GENERATION,
-        force_23,
+        false,
         rounds,
         &AtomicBool::new(false),
         |line| {
@@ -279,7 +279,7 @@ fn negotiated_mtu_updates_and_concurrent_and_stale_links_do_not_start_rounds() {
         ])
         .chain(good_exchange(NEXT_LINK, 247)),
     );
-    let (result, lines) = exercise(&driver, false, 2);
+    let (result, lines) = exercise(&driver, 2);
     result.unwrap();
     assert_eq!(lines.len(), 6);
     assert!(lines[1].ends_with("negotiated_mtu=23 software_mtu=23"));
@@ -308,7 +308,7 @@ fn round_fails_if_link_closes_before_ack() {
             .chain(record_events(FIRST_LINK, 247, &challenge()))
             .chain([closed(FIRST_LINK)]),
     );
-    let (result, lines) = exercise(&driver, false, 1);
+    let (result, lines) = exercise(&driver, 1);
     assert!(result.is_err());
     assert!(lines[2].starts_with("round=1 result=fail "));
     assert!(lines[2].contains("ack_fragments=0 "));
@@ -334,7 +334,7 @@ fn invalid_challenge_disconnects_and_drains_links_before_next_round() {
             ])
             .chain(good_exchange(NEXT_LINK, 247)),
     );
-    let (result, lines) = exercise(&driver, false, 2);
+    let (result, lines) = exercise(&driver, 2);
     assert!(result.is_err());
     assert!(lines[2].starts_with("round=1 result=fail "));
     assert!(lines[2].ends_with("reason=unexpected BLE echo record"));
@@ -363,7 +363,7 @@ fn rejects_nonempty_ack() {
             .chain(record_events(FIRST_LINK, 247, &bad_ack))
             .chain([closed(FIRST_LINK)]),
     );
-    let (result, lines) = exercise(&driver, false, 1);
+    let (result, lines) = exercise(&driver, 1);
     assert!(result.is_err());
     assert!(lines[2].starts_with("round=1 result=fail "));
     assert!(lines[2].ends_with("reason=unexpected BLE echo record"));

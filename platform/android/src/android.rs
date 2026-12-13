@@ -165,7 +165,7 @@ fn role_id(role: WifiRole) -> io::Result<i32> {
         WifiRole::P2pGo => Ok(0),
         WifiRole::LegacySta => Ok(1),
         WifiRole::P2pClient => Ok(2),
-        _ => Err(invalid("unsupported Android Wi-Fi role")),
+        WifiRole::SoftAp => Err(invalid("unsupported Android Wi-Fi role")),
     }
 }
 
@@ -364,39 +364,7 @@ impl AndroidPlatform {
                 },
             );
         }
-        let millis = i64::try_from(
-            attempt
-                .deadline()
-                .saturating_duration_since(Instant::now())
-                .as_millis(),
-        )
-        .unwrap_or(i64::MAX);
-        let begin = self.java(|env, java| {
-            let ip = optional_array(env, plan.remote.map(ip_bytes).as_deref())?;
-            let ssid = optional_array(env, plan.ssid.as_deref())?;
-            let password = optional_array(env, plan.passphrase.as_deref())?;
-            env.call_method(
-                java,
-                "requestWireless",
-                "(JJJIJI[B[B[B)V",
-                &[
-                    JValue::Long(self.handle),
-                    request_values(request)[0],
-                    request_values(request)[1],
-                    JValue::Int(role),
-                    JValue::Long(millis),
-                    JValue::Int(
-                        plan.frequency_mhz
-                            .and_then(|mhz| i32::try_from(mhz).ok())
-                            .unwrap_or(0),
-                    ),
-                    JValue::Object(&ip),
-                    JValue::Object(&ssid),
-                    JValue::Object(&password),
-                ],
-            )?
-            .v()
-        });
+        let begin = self.request_wireless(request, role, attempt.deadline(), plan);
         let result = begin.and_then(|()| {
             wait_for(&rx, || {
                 self.open()?;
@@ -443,6 +411,48 @@ impl AndroidPlatform {
                 )))
             }
         }
+    }
+
+    fn request_wireless(
+        &self,
+        request: Request,
+        role: i32,
+        deadline: Instant,
+        plan: &WirelessPlan,
+    ) -> io::Result<()> {
+        let millis = i64::try_from(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis(),
+        )
+        .unwrap_or(i64::MAX);
+        let [request_id, generation] = request_values(request);
+        self.java(|env, java| {
+            let ip = optional_array(env, plan.remote.map(ip_bytes).as_deref())?;
+            let ssid = optional_array(env, plan.ssid.as_deref())?;
+            let password = optional_array(env, plan.passphrase.as_deref())?;
+            env.call_method(
+                java,
+                "requestWireless",
+                "(JJJIJI[B[B[B)V",
+                &[
+                    JValue::Long(self.handle),
+                    request_id,
+                    generation,
+                    JValue::Int(role),
+                    JValue::Long(millis),
+                    JValue::Int(
+                        plan.frequency_mhz
+                            .and_then(|mhz| i32::try_from(mhz).ok())
+                            .unwrap_or(0),
+                    ),
+                    JValue::Object(&ip),
+                    JValue::Object(&ssid),
+                    JValue::Object(&password),
+                ],
+            )?
+            .v()
+        })
     }
 
     fn approval(&self, plan: &WirelessPlan, attempt: &WirelessAttempt) -> io::Result<bool> {

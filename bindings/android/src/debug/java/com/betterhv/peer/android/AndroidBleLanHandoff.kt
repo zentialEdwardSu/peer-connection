@@ -23,11 +23,34 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /** Debug entry point for the app's existing, protected V5 identity and pins. */
 object AndroidBleLanHandoff {
-  enum class Mode(internal val argument: String) {
-    PAIR("pair"), PROVISION("provision"), RESUME("resume"), LAN_PAIR("lan_pair"), REVOKE("revoke");
+  enum class Mode(internal val argument: String, internal val stagedCodeName: String? = null) {
+    PAIR("pair", "c4_pair_code.tmp"), PROVISION("provision"), RESUME("resume"),
+    LAN_PAIR("lan_pair", "c3_pair_code.tmp"), REVOKE("revoke");
 
     val usesBle: Boolean get() = this == RESUME || this == PAIR
-    internal val consumesCode: Boolean get() = this == PAIR || this == LAN_PAIR
+    val consumesCode: Boolean get() = stagedCodeName != null
+  }
+
+  private val stagedCodeClaims = mutableMapOf<File, StagedPairCode>()
+
+  /** Keeps concurrent diagnostic activities from operating on the same staged invitation. */
+  fun claimStagedPairCode(directory: File, mode: Mode): StagedPairCode? {
+    val file = mode.stagedCodeName?.let { File(directory, it) } ?: return null
+    return synchronized(stagedCodeClaims) {
+      if (file in stagedCodeClaims) null else StagedPairCode(file).also { stagedCodeClaims[file] = it }
+    }
+  }
+
+  class StagedPairCode internal constructor(private val file: File) : AutoCloseable {
+    fun discard() {
+      synchronized(stagedCodeClaims) {
+        if (stagedCodeClaims.remove(file, this)) Files.deleteIfExists(file.toPath())
+      }
+    }
+
+    override fun close() {
+      synchronized(stagedCodeClaims) { stagedCodeClaims.remove(file, this) }
+    }
   }
 
   enum class NetworkMode { LAN, P2P }
@@ -60,16 +83,24 @@ object AndroidBleLanHandoff {
     internal val timeoutMs: Int = 90_000,
     val network: NetworkMode = NetworkMode.LAN,
     internal val clientMode: ClientMode? = null,
+    networkNameLabel: String? = null,
   ) {
     internal val peer = peerId?.let(::parsePeer)
     internal val source = if (network == NetworkMode.LAN) parseIpv4(sourceIpv4) else ByteArray(0)
+    internal val networkNameLabel: GoNetworkNameLabel?
 
     init {
       if (network == NetworkMode.P2P) {
         require(mode.usesBle && sourceIpv4.isEmpty() && !prewarm) { "P2P requires pair or resume without a LAN interface" }
       }
       val central = role == AndroidBleRole.CENTRAL
-      require(clientMode == null || network == NetworkMode.P2P && central && mode.usesBle) {
+      if (networkNameLabel != null) {
+        require(network == NetworkMode.P2P && !central) {
+          "network_name requires P2P Peripheral pair or resume"
+        }
+      }
+      this.networkNameLabel = networkNameLabel?.let(::GoNetworkNameLabel)
+      require(clientMode == null || network == NetworkMode.P2P && central) {
         "client_mode requires P2P Central pair or resume"
       }
       val requiresHost = when (mode) {
@@ -100,25 +131,20 @@ object AndroidBleLanHandoff {
   }
 
   /**
-   * Runs a LAN operation against the same app-private [directory] used for the Wi-Fi Direct demo.
+   * Runs a LAN or P2P operation against the Wi-Fi Direct demo's app-private [directory].
    * Pairing consumes the selected mode's private one-time invitation file.
    */
   suspend fun run(context: Context, directory: File, options: Options, onProgress: (String) -> Unit) {
     val app = context.applicationContext
-    var stagedCode = when (options.mode) {
-      Mode.PAIR -> File(app.noBackupFilesDir, "c4_pair_code.tmp")
-      Mode.LAN_PAIR -> File(app.noBackupFilesDir, "c3_pair_code.tmp")
-      else -> null
+    var stagedCode = options.mode.stagedCodeName?.let { File(app.noBackupFilesDir, it) }
+    fun takeInput(): ByteArray {
+      val file = stagedCode ?: return checkNotNull(options.peer)
+      stagedCode = null
+      return consumeLanPairCode(file)
     }
     try {
       if (options.network == NetworkMode.P2P) {
-        val code = stagedCode
-        stagedCode = null
-        try {
-          runP2p(app, directory, options, code, onProgress)
-        } finally {
-          code?.let { withContext(NonCancellable + Dispatchers.IO) { Files.deleteIfExists(it.toPath()) } }
-        }
+        runP2p(app, directory, options, ::takeInput, onProgress)
         return
       }
       val platform = AndroidBleOnlyPlatform(app, unsubscribeOnDisconnect = options.role == AndroidBleRole.CENTRAL,
@@ -127,9 +153,7 @@ object AndroidBleLanHandoff {
       try {
         // Signal cancellation without blocking the main thread, which delivers the advertiser stop callback.
         runBleDiagnosticProgress(1, "BLE LAN handoff", { BleHandoffBridge.bleHandoffLanLost(handle) }, onProgress) { progress ->
-          val codeFile = stagedCode
-          stagedCode = null
-          val input = codeFile?.let(::consumeLanPairCode) ?: checkNotNull(options.peer)
+          val input = takeInput()
           try {
             val manager = checkNotNull(app.getSystemService(ConnectivityManager::class.java))
             val source = InetAddress.getByAddress(options.source) as Inet4Address
@@ -139,7 +163,7 @@ object AndroidBleLanHandoff {
                 lease.prefix, lease.index, lease.network.networkHandle, options.nativeSettings(), progress)
             }
           } finally {
-            if (codeFile != null) input.fill(0)
+            if (options.mode.consumesCode) input.fill(0)
           }
         }
       } finally {
@@ -151,7 +175,7 @@ object AndroidBleLanHandoff {
   }
 
   private suspend fun runP2p(
-    app: Context, directory: File, options: Options, codeFile: File?, onProgress: (String) -> Unit,
+    app: Context, directory: File, options: Options, takeInput: () -> ByteArray, onProgress: (String) -> Unit,
   ) = coroutineScope {
     val central = options.role == AndroidBleRole.CENTRAL
     val manager = checkNotNull(app.getSystemService(ConnectivityManager::class.java))
@@ -164,7 +188,7 @@ object AndroidBleLanHandoff {
       matches && uplink.preserved()
     }, AndroidIdentityProtection(DEFAULT_WRAPPING_KEY_ALIAS), preserveUplink = true,
       awaitRadioStop = true, unsubscribeOnDisconnect = central, uplinkPreserved = uplink::preserved,
-      wirelessStage = { radioStages.trySend(it) })
+      wirelessStage = { radioStages.trySend(it) }, goNetworkNameLabel = options.networkNameLabel)
     val handle = try {
       val flags = if (central) (options.clientMode ?: ClientMode.AUTO).select(platform.handoffClientFlags())
         else AndroidWifiRole.GROUP_OWNER.capabilityFlag
@@ -182,12 +206,12 @@ object AndroidBleLanHandoff {
           if (line.startsWith("result=pass ") || line.startsWith("pair=complete ")) completion.add(line)
           else onProgress(line)
         }) { progress ->
-          val input = codeFile?.let(::consumeLanPairCode) ?: checkNotNull(options.peer)
+          val input = takeInput()
           try {
             BleHandoffBridge.bleHandoff(handle, 1, directory.absolutePath, input, options.source,
               0, 0, 0, options.nativeSettings(), progress)
           } finally {
-            if (codeFile != null) input.fill(0)
+            if (options.mode.consumesCode) input.fill(0)
           }
         }
         withTimeout(10_000) { platform.awaitWirelessIdle() }

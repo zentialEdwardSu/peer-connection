@@ -45,12 +45,6 @@ void central() {
         [&] { ++cancellations; }, [&] { ++checks; }));
     check(checks == 5 && cancellations == 1);
     check(nl_ble::retire_async([] { return false; }, [] { return false; }, [] {}, [] {}));
-
-    nl_ble::inbox events;
-    events.start(1);
-    check(events.push(1, {nl_ble::candidate, 1, {}}));
-    events.start(2);
-    check(!events.push(1, {nl_ble::record, 1, {42}}) && !events.front());
 }
 
 void discovery() {

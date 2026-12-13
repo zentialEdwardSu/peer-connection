@@ -191,9 +191,25 @@ class AndroidPeerSdk private constructor(handle: Long) : AndroidHandle(handle) {
       wrappingKeyAlias: String = DEFAULT_WRAPPING_KEY_ALIAS,
       verifiedWifiRoles: Set<AndroidWifiRole> = emptySet(),
       consent: suspend (WirelessApproval) -> Boolean = { false },
+    ): AndroidPeerSdk = open(context, directory, wrappingKeyAlias, verifiedWifiRoles,
+      goNetworkNameLabel = null, consent = consent)
+
+    /**
+     * Opens one SDK with an optional label for Android Wi-Fi Direct groups it hosts.
+     * The label accepts 1 to 13 ASCII letters, digits, underscores, or hyphens.
+     */
+    suspend fun open(
+      context: Context,
+      directory: File = File(context.noBackupFilesDir, "peer-v5"),
+      wrappingKeyAlias: String = DEFAULT_WRAPPING_KEY_ALIAS,
+      verifiedWifiRoles: Set<AndroidWifiRole> = emptySet(),
+      goNetworkNameLabel: String?,
+      consent: suspend (WirelessApproval) -> Boolean = { false },
     ): AndroidPeerSdk = ownedIo {
       require(wrappingKeyAlias.isNotBlank())
-      val adapter = AndroidPlatform(context, consent, AndroidIdentityProtection(wrappingKeyAlias))
+      val label = goNetworkNameLabel?.let(::GoNetworkNameLabel)
+      val adapter = AndroidPlatform(context, consent, AndroidIdentityProtection(wrappingKeyAlias),
+        goNetworkNameLabel = label)
       try {
         val flags = verifiedWifiRoles.fold(0) { mask, role -> mask or role.capabilityFlag }
         AndroidPeerSdk(NativeBridge.open(directory.absolutePath, adapter, flags))

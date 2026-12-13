@@ -13,6 +13,8 @@ use peer_platform::BleGeneration;
 use peer_platform_windows::WindowsPlatform;
 use peer_runtime::bootstrap::diagnostic::{Mode, Mtu, Secrets, peripheral};
 
+use super::ble_diagnostic_options::{self, absolute_path};
+
 pub(crate) const USAGE: &str = "peer-connectiond ble-bootstrap --dll <absolute-path> --mode pair|resume --mtu 23|247|negotiated --rounds 1..30 --secret-file <absolute-path>";
 const ADVERTISING: BleGeneration = BleGeneration(1);
 
@@ -43,23 +45,10 @@ impl Options {
                     });
                 }
                 Some("--mtu") if mtu.is_none() => {
-                    mtu = Some(match value.to_str()? {
-                        "23" => Mtu::Force23,
-                        "247" => Mtu::Cap247,
-                        "negotiated" => Mtu::Negotiated,
-                        _ => return None,
-                    });
+                    mtu = Some(ble_diagnostic_options::mtu(value.to_str()?)?);
                 }
                 Some("--rounds") if rounds.is_none() => {
-                    let count = value.to_str()?;
-                    if count.starts_with('0') || !count.bytes().all(|byte| byte.is_ascii_digit()) {
-                        return None;
-                    }
-                    let number: u8 = count.parse().ok()?;
-                    if !(1..=30).contains(&number) {
-                        return None;
-                    }
-                    rounds = Some(number);
+                    rounds = Some(ble_diagnostic_options::rounds(value.to_str()?)?);
                 }
                 Some("--secret-file") if secret_file.is_none() => {
                     secret_file = Some(absolute_path(value)?);
@@ -75,11 +64,6 @@ impl Options {
             secret_file: secret_file?,
         })
     }
-}
-
-fn absolute_path(value: OsString) -> Option<PathBuf> {
-    let path = PathBuf::from(value);
-    path.is_absolute().then_some(path)
 }
 
 pub(crate) fn command(mut args: impl Iterator<Item = OsString>) -> ExitCode {

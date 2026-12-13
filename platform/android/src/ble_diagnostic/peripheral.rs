@@ -192,17 +192,7 @@ impl Session<'_> {
             let event = self.driver.next_event(self.remaining(deadline, stage)?)?;
             self.check_open()?;
             let event = event.ok_or_else(|| timed_out(stage))?;
-            let scope = match &event {
-                BleEvent::Started { generation, .. }
-                | BleEvent::CandidateFound { generation, .. }
-                | BleEvent::LinkReady { generation, .. }
-                | BleEvent::MtuChanged { generation, .. }
-                | BleEvent::RecordReceived { generation, .. }
-                | BleEvent::LinkClosed { generation, .. }
-                | BleEvent::Failed { generation, .. }
-                | BleEvent::Stopped { generation } => *generation,
-            };
-            if scope != self.generation {
+            if event.generation() != self.generation {
                 continue;
             }
             match event {

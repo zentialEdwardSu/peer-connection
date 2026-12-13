@@ -1,6 +1,104 @@
-﻿# Peer Connection V5
+# Peer Connection V5
 
-A Rust 2024 SDK for pairing two devices, exchanging calls and notifications, and streaming data over authenticated TCP or QUIC. The wire format, discovery records, and QUIC stream prefixes are specified in [protocol-v5.md](docs/protocol-v5.md).
+Peer Connection is a Rust 2024 SDK for authenticated calls, notifications, and duplex byte streams between two devices. Use the existing IPv4 LAN when both devices can reach each other. Otherwise, use BLE to exchange a short-lived offer for a direct Wi-Fi group. Application data travels over TCP or QUIC.
+
+[Compatibility](#compatibility) · [Connection methods](#connection-methods) · [Measurements](#hardware-measurements) · [Rust SDK](#rust-sdk) · [Build and test](#build-and-test) · [Wire protocol](docs/protocol-v5.md)
+
+## Compatibility
+
+The M1.2-C4 hardware run at `8822295` passed **36 of 36 applicable cases**. The devices were Windows 11 with one Realtek 8922AE Wi-Fi adapter, a Xiaomi 2407FRK8EC running Android 16 with HyperOS, and a Kindle Scribe 2024 running firmware 5.20.3. The optional Android group label was added after this run.
+
+| Pair | Direct LAN | BLE discovery | First pair | Code-free resume | Direct Wi-Fi group owner → client | Original WLAN during direct Wi-Fi |
+| --- | --- | --- | --- | --- | --- | --- |
+| Windows ↔ Android | Pass | Pass | Pass | Pass | Android → Windows temporary station, ch 44 | Android stayed connected. Windows switched with consent and restored its profile. |
+| Kindle ↔ Android | Pass | Pass | Pass | Pass | Android → Kindle `p2p0`, ch 44 | Both stayed connected on ch 44. |
+| Kindle ↔ Windows | Pass | Pass | Pass | Pass | Windows → Kindle `p2p0`, ch 149 | Both stayed connected to their original WLANs on ch 44. |
+
+Android and Kindle retained their original WLANs in every applicable run. The independent Kindle ping lost 0% of packets. The Windows ↔ Android path recorded **zero phone Wi-Fi confirmation dialogs** (`dialogs=0`) and matching pre- and post-run WLAN state on normal restoration. Initial OS permission grants and the private first-pair invitation still apply. The Android result covers the tested Xiaomi model and software. WA-09, using an idle second Windows Wi-Fi adapter, remains untested.
+
+## Connection methods
+
+### First pair and code-free resume
+
+Start the BLE Peripheral first. Once it reports `advertising=Ready`, start the Central. Use `peer-connectiond ble-handoff` on Windows and Kindle, and the [debug-only BLE activity](bindings/android/wifi-direct-demo/README.md) on Android.
+
+1. For `pair`, enter the same fresh six-digit invitation privately on both devices. SPAKE2 authenticates the BLE exchange. The encrypted offer supplies the endpoint and first-pair identity. The Central waits for confirmed BLE shutdown before associating with a new group or dialing V5.
+2. The first V5 session uses the `PCV5\x02` TCP preface and mutual TLS. The TLS exporter proof (RFC 8446 §7.5) binds the session to the handoff. Each peer atomically stores its local pin and PSK after verification. Wait for both success reports and save the public peer IDs. See [interrupted pairing](docs/ble-c4a-acceptance.md#recovering-an-interrupted-pair) if only one side finishes.
+3. For `resume`, reuse each device's private state and specify the other device's peer ID. Noise PSK authenticates BLE without an invitation. V5 prefers QUIC and can fall back to TCP within the deadline if UDP is unavailable. Authentication failures and revoked pins terminate the attempt.
+
+### Shared IPv4 LAN
+
+Keep both devices on their current network. Bind the V5 listeners and outbound sockets to the selected LAN interface. For Windows ↔ Android, Windows advertises and Android scans. With Kindle, Windows or Android advertises and Kindle scans. The [LAN walkthrough](docs/ble-c4a-acceptance.md) includes private invitation staging, addresses, and resume commands.
+
+### Direct Wi-Fi
+
+The Peripheral hosts the group and provides fresh credentials inside the authenticated BLE offer. Once BLE shutdown is confirmed, the Central joins using the offered channel and address. TCP and UDP stay on the verified interface. Loss of the lease ends the transfer.
+
+**Windows ↔ Android (Candidate B).** Android runs `UpgradeGo` as the Peripheral. Windows is the Central and calls `joinSta` with an in-memory temporary profile. It does not save a persistent `DIRECT-*` profile. Choose the physical adapter by GUID. An associated adapter requires a verifiable original profile and explicit `--allow-uplink-change true`. The default is `false`. Use USB ADB or another independent control path when switching the only Wi-Fi adapter.
+
+Load the [PowerShell helpers and path variables](docs/ble-c4-p2p-handoff.md#c4-b-fix3-链路-2--candidate-b) first. Use separate terminals and wait for Android advertising readiness before each Windows command.
+
+```powershell
+# First pair
+Start-AndroidPair -Role peripheral -TimeoutMs 120000
+Start-WAWindows -Mode pair -AllowUplinkChange
+
+# A later connection, using the peer IDs from the first run
+Start-AndroidResume -Role peripheral -PeerId $WindowsId -TimeoutMs 120000
+Start-WAWindows -Mode resume -PeerId $AndroidId -AllowUplinkChange
+```
+
+Windows restores the original WLAN on release, including when the Android group disappears first. A manual switch to another network takes precedence. After a process kill, the next legacy station launch checks the journal before starting BLE. To recover explicitly, run the following under the same account with the same adapter.
+
+```powershell
+& $Daemon ble-handoff --mode recover --network p2p --role central --adapter $Adapter --dll $Dll
+```
+
+Treat `recovery_pending` and `restore_failed` as incomplete cleanup. A bare disconnect without a new association event can look like group loss. See the [recovery and override checks](docs/ble-c4-p2p-handoff.md#统一真机验收-wa-01-至-wa-13). For native group client diagnostics, BLE handoff accepts `--client-mode native_gc`. The [standalone demo procedure](docs/windows-android-wifi-direct.md) uses `peerctl p2p` and the OS picker.
+
+**Kindle ↔ Android.** Android hosts on its original WLAN frequency. The tested Kindle joined on channel 44 over a supervised `p2p0` interface. **Kindle ↔ Windows.** Windows hosted on channel 149 (5745 MHz) while the Kindle kept `wlan0` on channel 44. Keep the original SSH connection and heartbeat running. The [three-pair command table](docs/ble-c4-p2p-handoff.md#三条主链路) links each Peripheral to its Central command.
+
+### Optional Android group name
+
+In the demo, append `--es network_name NoteLink` to a P2P Peripheral `pair` or `resume` activity launch. The label is public and accepts 1–13 ASCII letters, digits, underscores, or hyphens. Keep private data out of it.
+
+In Kotlin, set the label when opening the SDK. Supply the group owner role only on verified hardware and pass your application's approval handler. Opening the SDK alone does not create a group.
+
+```kotlin
+val sdk = AndroidPeerSdk.open(
+    context,
+    verifiedWifiRoles = setOf(AndroidWifiRole.GROUP_OWNER),
+    goNetworkNameLabel = "NoteLink",
+    consent = ::approveWirelessRequest,
+)
+```
+
+| Setting | Generated SSID |
+| --- | --- |
+| Omitted | `DIRECT-BH-<16hex>` |
+| Label supplied | `DIRECT-<2hex>-<label>-<8hex>` |
+
+The label leaves room for fresh random characters within 32 bytes. Both formats use an independently generated passphrase. The Android BLE handoff supplies the authenticated frequency, owner address, and uplink policy for `GROUP_CLIENT`. The general `AndroidPeerSdk.prepareWireless` API cannot currently prepare that role.
+
+## Hardware measurements
+
+### Direct Wi-Fi
+
+One full-duplex QUIC Pipe transferred **100 MiB in each direction**. Both peers verified SHA-256 and FIN. Aggregate throughput divides 200 MiB by the transfer time. The figures exclude discovery and association.
+
+| Pair | 5 GHz channel | Transfer time | Aggregate throughput |
+| --- | --- | ---: | ---: |
+| Windows ↔ Android | 44 · 5220 MHz | 6.055 s | 33.03 MiB/s |
+| Windows ↔ Android, best repeat | 44 · 5220 MHz | 3.387 s | 59.05 MiB/s |
+| Kindle ↔ Android | 44 · 5220 MHz | 32.095 s | 6.23 MiB/s |
+| Kindle ↔ Windows | 149 · 5745 MHz | 76.021 s | 2.63 MiB/s |
+
+Kindle BLE cold-start medians ranged from 1.10 to 1.32 s against a 2 s limit. A Windows ↔ Android 8 MiB resume recorded a V5 connection time of 22 ms and Pipe times of 589–1154 ms. These clocks measure different stages.
+
+### Infrastructure LAN
+
+The [V5 performance audit](docs/v5-protocol-performance-audit.zh-CN.md#4-分平台收益尺度与实验设计) records Windows ↔ Kindle duplex QUIC at **43.71 Mbit/s** in one run and **5.62 Mbit/s** in a later comparison. Those historical results use megabits per second. The audit's raw TCP and iperf3 controls measure the underlying network separately. It gives no comparable V5 LAN throughput for the two Android pairs.
+
 
 ## Rust SDK
 
@@ -8,28 +106,18 @@ Open a `PeerRuntime` per device identity directory. The host opens a TCP listene
 
 Applications can pass an OS key protector to `PeerRuntime::open_protected`. Windows provides DPAPI. The Android SDK wraps its Ed25519 identity with an Android Keystore AES-GCM key. The identity directory also contains the pin database and must be private to the user or application.
 
-## Platform integration
-
-### Nearby Wi-Fi with the original WLAN in use
-
-| Peers | Group owner and client | Hardware result |
-| --- | --- | --- |
-| Windows ↔ Android | Android creates the group. Windows selects its Wi-Fi Direct endpoint and joins as a native group client. | TCP and QUIC each passed a 4 KiB echo over the group interface. Pinned reconnect passed after recreating the group. Both original WLAN connections stayed live. [Pair and reconnect](docs/windows-android-wifi-direct.md) |
-| Android ↔ Kindle Scribe 2024 | Android owns the group. On firmware 5.20.3, the Kindle joins on a separate `p2p0` while its original WLAN stays on 44. | One QUIC Pipe carried 8 MiB each way on group channel 44 (21.88 Mbit/s aggregate) and channel 6 (6.82 Mbit/s). Both SHA-256 digests matched in each run and the original Wi-Fi SSH stayed live. [Hardware results](docs/kindle-wifi-driver-investigation.md#android-group-on-channel-6) |
-| Windows ↔ Kindle Scribe 2024 | Windows Realtek 8922AE GO on 149, original WLANs on 44. The supervised Scribe 5.20.3 path uses short passive scans on its group interface. | TCP and QUIC passed. One Pipe carried 8 MiB each way with matching SHA-256 and a continuous original SSH heartbeat. The runner automatically found channel 149. With the updated SDK, two duplex runs reached 12.86 and 13.58 Mbit/s aggregate. [Cross-channel and LAN results](docs/kindle-wifi-driver-investigation.md#automatic-group-frequency-and-windows-throughput) |
-
-The Windows ↔ Android procedure is available through the demo and `peerctl p2p`. On Scribe 5.20.3 the Kindle runner searches the uplink channel first, then searches eligible frequencies for the credentialed group. Supply `--group-mhz` to pin a particular frequency. The original SSH connection supervises either search. The site had one infrastructure WLAN. Testing with two different original WLANs remains open. [Connect a Kindle to a group](docs/kindle-wifi.md#connect-a-kindle-to-a-group)
+### Components
 
 | Location | Responsibility |
 | --- | --- |
 | `crates/peer-proto`, `crates/peer-core` | Wire codecs and deterministic session state |
 | `crates/peer-security`, `crates/peer-quic`, `crates/peer-runtime` | Pairing, pinning, TLS, native QUIC streams, and the Tokio SDK |
 | `crates/peer-platform` | Wi-Fi capabilities and policy, request authorization, lease-bound TCP and UDP sockets, BLE events, and key protection |
-| `native/windows`, `platform/windows` | MSVC DLL and Rust driver for Windows Wi-Fi Direct, BLE peripheral, interface binding, and DPAPI |
+| `native/windows`, `platform/windows` | MSVC DLL and Rust driver for Wi-Fi Direct, temporary WLAN association and recovery, BLE Central and Peripheral, interface binding, and DPAPI |
 | `platform/android`, `bindings/android` | Rust JNI bridge and standalone Android library for Wi-Fi preparation, network-bound sockets, BLE, Keystore, and the Kotlin SDK |
 | `platform/linux`, `platform/kindle` | Scoped Linux sockets, supplicant control, restore journal, Kindle LIPC, power and ACE probes |
 | `bindings/c` | Rust shared library, public C header, and compiled consumer test |
-| `crates/peer-ipc`, `apps/peer-connectiond`, `apps/peerctl` | Authenticated local IPC, single-owner local daemon, and CLI/diagnostics (`probe`, `status`, `discover`, `invite`, `pair`, `connect`, `direct`, `pipe`, `disconnect`, `unpair`, `diagnostics`) |
+| `crates/peer-ipc`, `apps/peer-connectiond`, `apps/peerctl` | Authenticated local IPC, single-owner daemon, and CLI. The daemon also provides `ble-handoff` on Windows and Linux, plus `ble-bootstrap` and `ble-echo` on Windows. |
 | `tests/v5` | Software E2E, fault injection, resumable transfer, and multi-process daemon/CLI harnesses |
 
 Pass ordered wireless proposals to `PeerRuntime::prepare_wireless`. A driver checks feasibility before the runtime applies policy. The driver authorizes the selected OS action once for the live request and generation. A returned scoped runtime uses the leased interface for discovery, TCP, and QUIC. Lease loss ends the affected hosts and sessions. Use `on_lease` for an externally owned lease. On Windows the application supplies verified Wi-Fi roles for the chosen adapter.
@@ -91,7 +179,13 @@ cmake --build target/c-consumer --config Debug
 ctest --test-dir target/c-consumer -C Debug --output-on-failure
 ```
 
-The Android build starts in `bindings/android`. Install the configured Android SDK platform, an Android NDK, Cargo NDK, and the Rust targets `aarch64-linux-android` and `x86_64-linux-android`. Run `bash gradlew assembleRelease` (Windows: `gradlew.bat assembleRelease`). The AAR packages the Rust libraries for arm64-v8a and x86_64. For Kotlin compilation and JVM tests on an SDK-only host, use `gradlew -Ppeer.android.skipNative testDebugUnitTest assembleDebug`; this verification build omits the native libraries.
+The Android build starts in `bindings/android`. Install the configured Android SDK platform, an Android NDK, Cargo NDK, and the Rust targets `aarch64-linux-android` and `x86_64-linux-android`. Run `bash gradlew assembleRelease` or `.\gradlew.bat assembleRelease` in PowerShell. The AAR packages the Rust libraries for arm64-v8a and x86_64.
+
+To run JVM tests and compile the demo on an SDK-only host, use the command below in PowerShell. In Bash, replace `.\gradlew.bat` with `bash gradlew`. This check skips native libraries. Build with native libraries enabled for device testing.
+
+```powershell
+.\gradlew.bat '-Ppeer.android.skipNative' testDebugUnitTest :wifi-direct-demo:compileDebugKotlin
+```
 
 A host app targeting Android 17 (API 37) or above must declare `android.permission.ACCESS_LOCAL_NETWORK` in its own manifest for raw LAN sockets. Use `TransportPermissions.missingLocalNetworkPermissions(context)` to decide when to request it. [Android local network permissions](https://developer.android.com/privacy-and-security/local-network-permission)
 

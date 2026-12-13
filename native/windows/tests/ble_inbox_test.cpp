@@ -14,8 +14,9 @@ bool scope_and_order() {
         if (!event || event->kind != kind || event->link != 30) return false;
         queue.pop();
     }
+    if (!queue.push(1, {candidate, 1, {}})) return false;
     queue.start(2);
-    if (queue.push(1, {record, 30, {3}})) return false;
+    if (queue.front() || queue.push(1, {record, 30, {3}})) return false;
     queue.fail(1, failed, 30);
     if (queue.front() || !queue.push(2, {ready, 31, {23, 0}})) return false;
     return queue.front()->link == 31;

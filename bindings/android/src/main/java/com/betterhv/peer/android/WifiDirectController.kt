@@ -22,11 +22,25 @@ import java.security.SecureRandom
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
-internal fun newGoCredentials(randomBytes: (ByteArray) -> Unit): Pair<String, String> {
+@JvmInline
+internal value class GoNetworkNameLabel(val value: String) {
+  init {
+    require(value.length in 1..13 && value.all {
+      it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it == '_' || it == '-'
+    }) { "GO network name label must contain 1 to 13 ASCII letters, digits, underscores, or hyphens" }
+  }
+}
+
+internal fun newGoCredentials(
+  randomBytes: (ByteArray) -> Unit,
+  networkNameLabel: GoNetworkNameLabel? = null,
+): Pair<String, String> {
   fun hex(size: Int) = ByteArray(size).also(randomBytes).let { bytes ->
     try { bytes.joinToString("") { "%02x".format(it) } } finally { bytes.fill(0) }
   }
-  return "DIRECT-BH-${hex(8)}" to hex(16)
+  val ssid = if (networkNameLabel == null) "DIRECT-BH-${hex(8)}"
+    else "DIRECT-${hex(1)}-${networkNameLabel.value}-${hex(4)}"
+  return ssid to hex(16)
 }
 
 internal class WifiDirectController(context: Context) : AutoCloseable {
@@ -64,9 +78,10 @@ internal class WifiDirectController(context: Context) : AutoCloseable {
     permission: () -> Boolean,
     released: () -> Unit,
     recovery: GoCleanupRecovery,
+    networkNameLabel: GoNetworkNameLabel?,
   ): WirelessBinding {
     val service = upgradeGoService()
-    val (ssid, passphrase) = newGoCredentials(SecureRandom()::nextBytes)
+    val (ssid, passphrase) = newGoCredentials(SecureRandom()::nextBytes, networkNameLabel)
     return UpgradeGo(service, CoroutineScope(Dispatchers.IO + SupervisorJob()), permission, released, recovery).host(
       ssid, passphrase, Build.MODEL.equals("N10Pro", ignoreCase = true),
       attempt.remainingMillis, attempt::authorizeSideEffect,

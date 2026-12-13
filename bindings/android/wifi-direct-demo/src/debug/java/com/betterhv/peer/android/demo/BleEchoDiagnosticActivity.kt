@@ -16,6 +16,7 @@ import com.betterhv.peer.android.AndroidBleEchoDiagnostic
 import com.betterhv.peer.android.AndroidBleLanHandoff
 import com.betterhv.peer.android.AndroidBleRole
 import java.io.File
+import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -45,6 +46,7 @@ class BleEchoDiagnosticActivity : Activity() {
   private var rounds = 30
   private var bootstrap: BootstrapOptions? = null
   private var handoff: AndroidBleLanHandoff.Options? = null
+  private var stagedPairCode: AndroidBleLanHandoff.StagedPairCode? = null
   private var destroyed = false
 
   override fun onCreate(savedInstanceState: Bundle?) {
@@ -56,7 +58,10 @@ class BleEchoDiagnosticActivity : Activity() {
       val protocol = extra("protocol", "echo")
       require(protocol in setOf("echo", "bootstrap", "ble-handoff")) { "Invalid protocol" }
       if (protocol == "ble-handoff") {
-        handoff = handoffOptions()
+        val mode = readHandoffMode()
+        require(claimPairCode(mode)) { "Another Pair attempt owns the staged invitation" }
+        handoff = handoffOptions(mode)
+        pendingRole = savedInstanceState?.getString("pending_role")?.let { AndroidBleRole.valueOf(it) }
         autoStart = extra("auto_start", false)
       } else if (protocol == "bootstrap") {
         val role = readRole()
@@ -113,9 +118,9 @@ class BleEchoDiagnosticActivity : Activity() {
     layout.addView(scroller, LinearLayout.LayoutParams(-1, 0, 1f))
     setContentView(layout)
     window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-    setControls(busy = inputError != null, canCancel = false)
+    setControls(busy = inputError != null || pendingRole != null, canCancel = false)
     if (inputError != null) {
-      line("result=fail reason=invalid_options detail=$inputError")
+      line("result=fail reason=invalid_options detail=$inputError${discardStagedPairCode()}")
     } else if (savedInstanceState == null && autoStart) {
       requestOrRun()
     }
@@ -127,18 +132,19 @@ class BleEchoDiagnosticActivity : Activity() {
     else -> throw IllegalArgumentException("role must be central or peripheral")
   }
 
-  private fun handoffOptions(): AndroidBleLanHandoff.Options {
+  private fun readHandoffMode(): AndroidBleLanHandoff.Mode = when (extra("handoff_mode", "")) {
+    "pair" -> AndroidBleLanHandoff.Mode.PAIR
+    "provision" -> AndroidBleLanHandoff.Mode.PROVISION
+    "resume" -> AndroidBleLanHandoff.Mode.RESUME
+    "lan_pair" -> AndroidBleLanHandoff.Mode.LAN_PAIR
+    "revoke" -> AndroidBleLanHandoff.Mode.REVOKE
+    else -> throw IllegalArgumentException("handoff_mode must be pair, provision, resume, lan_pair or revoke")
+  }
+
+  private fun handoffOptions(mode: AndroidBleLanHandoff.Mode): AndroidBleLanHandoff.Options {
     val keys = setOf("protocol", "handoff_mode", "role", "peer_id", "interface", "network", "host", "port", "prewarm",
-      "udp_unavailable", "mtu", "mib", "timeout_ms", "auto_start", "client_mode")
+      "udp_unavailable", "mtu", "mib", "timeout_ms", "auto_start", "client_mode", "network_name")
     require(intent.extras?.keySet()?.all { it in keys } == true) { "Unexpected BLE handoff extra" }
-    val mode = when (extra("handoff_mode", "")) {
-      "pair" -> AndroidBleLanHandoff.Mode.PAIR
-      "provision" -> AndroidBleLanHandoff.Mode.PROVISION
-      "resume" -> AndroidBleLanHandoff.Mode.RESUME
-      "lan_pair" -> AndroidBleLanHandoff.Mode.LAN_PAIR
-      "revoke" -> AndroidBleLanHandoff.Mode.REVOKE
-      else -> throw IllegalArgumentException("handoff_mode must be pair, provision, resume, lan_pair or revoke")
-    }
     val mtu = when (extra("mtu", 0)) {
       0 -> AndroidBleBootstrapDiagnostic.Mtu.NEGOTIATED
       23 -> AndroidBleBootstrapDiagnostic.Mtu.FORCE_23
@@ -161,7 +167,8 @@ class BleEchoDiagnosticActivity : Activity() {
       host = if (intent.hasExtra("host")) extra("host", "") else null,
       port = extra("port", 0), prewarm = extra("prewarm", false), udpUnavailable = extra("udp_unavailable", false),
       mtu = mtu, mib = extra("mib", 8), timeoutMs = extra("timeout_ms", 90_000), network = network,
-      clientMode = clientMode)
+      clientMode = clientMode,
+      networkNameLabel = if (intent.hasExtra("network_name")) extra("network_name", "") else null)
   }
 
   @Suppress("DEPRECATION")
@@ -175,10 +182,35 @@ class BleEchoDiagnosticActivity : Activity() {
     super.onSaveInstanceState(outState)
     outState.putBoolean("peripheral", peripheral.isChecked)
     outState.putBoolean("force_mtu_23", forced.isChecked)
+    outState.putString("pending_role", pendingRole?.name)
+  }
+
+  private fun claimPairCode(mode: AndroidBleLanHandoff.Mode): Boolean {
+    if (!mode.consumesCode || stagedPairCode != null) return true
+    stagedPairCode = AndroidBleLanHandoff.claimStagedPairCode(noBackupFilesDir, mode)
+    return stagedPairCode != null
+  }
+
+  private fun discardStagedPairCode(): String {
+    val claim = stagedPairCode ?: return ""
+    stagedPairCode = null
+    return try {
+      claim.discard()
+      ""
+    } catch (_: IOException) {
+      " invitation_cleanup_failed=true"
+    } catch (_: SecurityException) {
+      " invitation_cleanup_failed=true"
+    }
   }
 
   private fun requestOrRun() {
     if (destroyed || job?.isCompleted == false || pendingRole != null) return
+    val mode = handoff?.mode
+    if (mode != null && !claimPairCode(mode)) {
+      line("result=fail reason=pair_busy")
+      return
+    }
     val role = handoff?.role ?: bootstrap?.role
       ?: if (peripheral.isChecked) AndroidBleRole.PERIPHERAL else AndroidBleRole.CENTRAL
     val needed = if (handoff?.mode?.usesBle == false) emptyList() else runtimePermissions(role)
@@ -219,13 +251,16 @@ class BleEchoDiagnosticActivity : Activity() {
       runRounds(role)
     } else {
       val denied = permissions.filterIndexed { index, _ -> results.getOrNull(index) != PackageManager.PERMISSION_GRANTED }
-      line("result=fail reason=permission_denied role=${role.name.lowercase()} permissions=${denied.joinToString(",")}")
+      val cleanup = discardStagedPairCode()
+      line("result=fail reason=permission_denied role=${role.name.lowercase()} permissions=${denied.joinToString(",")}$cleanup")
       setControls(busy = false, canCancel = false)
     }
   }
 
   private fun runRounds(role: AndroidBleRole) {
     val forceMtu23 = forced.isChecked
+    val pairCodeClaim = stagedPairCode
+    stagedPairCode = null
     log.text = ""
     setControls(busy = true, canCancel = true)
     job = scope.launch {
@@ -264,7 +299,7 @@ class BleEchoDiagnosticActivity : Activity() {
       } finally {
         finishRun()
       }
-    }
+    }.also { it.invokeOnCompletion { pairCodeClaim?.close() } }
   }
 
   private suspend fun runHandoff(options: AndroidBleLanHandoff.Options) {
@@ -349,6 +384,8 @@ class BleEchoDiagnosticActivity : Activity() {
 
   override fun onDestroy() {
     destroyed = true
+    stagedPairCode?.close()
+    stagedPairCode = null
     stop()
     scope.cancel()
     super.onDestroy()

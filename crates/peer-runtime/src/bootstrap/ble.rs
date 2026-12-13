@@ -254,7 +254,7 @@ impl<'a> Activity<'a> {
             let Some(event) = platform(event, "BLE event polling failed")? else {
                 return Ok(None);
             };
-            if generation(&event) != self.generation {
+            if event.generation() != self.generation {
                 continue;
             }
             return match event {
@@ -278,19 +278,6 @@ impl<'a> Activity<'a> {
 impl Drop for Activity<'_> {
     fn drop(&mut self) {
         let _ = self.stop();
-    }
-}
-
-fn generation(event: &BleEvent) -> BleGeneration {
-    match *event {
-        BleEvent::Started { generation, .. }
-        | BleEvent::CandidateFound { generation, .. }
-        | BleEvent::LinkReady { generation, .. }
-        | BleEvent::MtuChanged { generation, .. }
-        | BleEvent::RecordReceived { generation, .. }
-        | BleEvent::LinkClosed { generation, .. }
-        | BleEvent::Failed { generation, .. }
-        | BleEvent::Stopped { generation } => generation,
     }
 }
 
