@@ -416,8 +416,8 @@ fn recover_station(opts: &Options) -> Result<(), peer_runtime::Error> {
         peer_platform::WifiRole::LegacySta,
     )?
     .with_legacy_sta_handoff(false);
-    let (executor, cancelled) = handoff_executor()?;
-    let status = legacy_sta_startup(opts, &executor, &cancelled, &driver)?;
+    let (_executor, cancelled) = handoff_executor()?;
+    let status = legacy_sta_startup(opts, &cancelled, &driver)?;
     if status.recovery.is_none() {
         println!("result=pass operation=windows_sta_recovery journal=absent");
     } else {
@@ -544,39 +544,30 @@ fn handoff_executor() -> io::Result<(tokio::runtime::Runtime, Arc<AtomicBool>)> 
 #[cfg(windows)]
 fn legacy_sta_startup(
     opts: &Options,
-    executor: &tokio::runtime::Runtime,
-    cancelled: &Arc<AtomicBool>,
+    cancelled: &AtomicBool,
     driver: &WindowsWireless,
 ) -> Result<LegacyStaStatus, peer_runtime::Error> {
     use peer_runtime::Error;
     let attempt = peer_platform::WirelessAttempt::new(1, 1, Instant::now() + opts.timeout);
-    if cancelled.load(Ordering::Acquire) {
+    let is_cancelled = || cancelled.load(Ordering::Acquire);
+    if is_cancelled() {
         return Err(Error::Disconnected);
     }
-    let signal = cancelled.clone();
-    let watched = attempt.clone();
-    let stop = executor.spawn(async move {
-        while !signal.load(Ordering::Acquire) {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        watched.cancel();
-    });
-    let result = (|| {
-        let result = driver.recover_legacy_sta(&attempt);
-        let status = driver.legacy_sta_status();
-        if result.is_err() || status.recovery.is_some() {
-            println!("stage=windows_sta_recovery {}", legacy_sta_fields(status));
-        }
-        let recovered = result?;
-        if !recovery_confirmed(recovered) {
-            return Err(Error::Protocol(
-                "Windows station recovery requires attention",
-            ));
-        }
-        if opts.mode == Mode::Recover {
-            return Ok(recovered);
-        }
-        let result = driver.legacy_sta_preflight(&attempt);
+    let recovery = driver.recover_legacy_sta_with_cancel(&attempt, is_cancelled);
+    let status = driver.legacy_sta_status();
+    if recovery.is_err() || status.recovery.is_some() {
+        println!("stage=windows_sta_recovery {}", legacy_sta_fields(status));
+    }
+    let recovered = recovery?;
+    if !recovered.cleanup_outcome(true, false).is_clean() {
+        return Err(Error::Protocol(
+            "Windows station recovery requires attention",
+        ));
+    }
+    let status = if opts.mode == Mode::Recover {
+        recovered
+    } else {
+        let result = driver.legacy_sta_preflight_with_cancel(&attempt, is_cancelled);
         let association = driver.legacy_sta_status().association;
         let association = match association {
             Some(LegacyStaAssociation::Idle) => "idle",
@@ -586,19 +577,13 @@ fn legacy_sta_startup(
         println!(
             "stage=windows_sta_preflight client=legacy_sta windows_sta_association={association}"
         );
-        let preflight = result?;
-        if preflight.association.is_none() {
-            return Err(Error::Protocol(
-                "Windows station preflight was not verified",
-            ));
-        }
-        Ok(preflight)
-    })();
-    stop.abort();
-    result.and_then(|status| {
-        attempt.check()?;
-        Ok(status)
-    })
+        result?
+    };
+    if is_cancelled() {
+        attempt.cancel();
+    }
+    attempt.check()?;
+    Ok(status)
 }
 
 #[cfg(windows)]
@@ -625,31 +610,10 @@ fn legacy_sta_fields(status: LegacyStaStatus) -> String {
 }
 
 #[cfg(windows)]
-fn recovery_confirmed(status: LegacyStaStatus) -> bool {
-    // A crash before submission can leave an intent with an untouched original
-    // profile. An unknown displacement history must not become a clean pass.
-    legacy_sta_clean(status)
-        || matches!(
-            (status.uplink_changed, status.recovery),
-            (None, None) | (Some(false), Some(LegacyStaRecovery::Restored))
-        )
-}
-
-#[cfg(windows)]
-fn legacy_sta_clean(status: LegacyStaStatus) -> bool {
-    matches!(
-        (status.uplink_changed, status.recovery),
-        (Some(true), Some(LegacyStaRecovery::Restored))
-            | (Some(false), Some(LegacyStaRecovery::PreviouslyDisconnected))
-    )
-}
-
-#[cfg(windows)]
 fn windows_wireless(
     opts: &Options,
     platform: &peer_platform_windows::WindowsPlatform,
-    executor: &tokio::runtime::Runtime,
-    cancelled: &Arc<AtomicBool>,
+    cancelled: &AtomicBool,
 ) -> Result<Arc<WindowsWireless>, peer_runtime::Error> {
     use peer_platform::WifiRole;
     let aep = opts
@@ -676,7 +640,7 @@ fn windows_wireless(
     }) = opts.wireless.client_mode
     {
         let driver = driver.with_legacy_sta_handoff(allow_uplink_change);
-        legacy_sta_startup(opts, executor, cancelled, &driver)?;
+        legacy_sta_startup(opts, cancelled, &driver)?;
         driver
     } else {
         driver.with_handoff_diagnostics(aep, |line| println!("{line}"))
@@ -702,7 +666,7 @@ fn run_p2p(
     #[cfg(windows)]
     let platform = peer_platform_windows::WindowsPlatform::load_for_ble_handoff(path)?;
     #[cfg(windows)]
-    let wireless = windows_wireless(opts, &platform, executor, &cancelled)?;
+    let wireless = windows_wireless(opts, &platform, &cancelled)?;
     let invitation = (opts.mode == Mode::Pair)
         .then(|| read_private_invitation(opts.timeout, heartbeat))
         .transpose()?;
@@ -838,7 +802,7 @@ fn station_cleanup(
     }
     let status = driver.legacy_sta_status();
     let fields = legacy_sta_fields(status);
-    let unconfirmed = verified && !legacy_sta_clean(status);
+    let unconfirmed = verified && !status.cleanup_outcome(true, true).is_clean();
     if (!verified && ble_stopped) || unconfirmed {
         println!("stage=windows_sta_cleanup client=legacy_sta ble_stopped=true {fields}");
     }
@@ -1143,46 +1107,24 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn only_measured_safe_station_outcomes_can_pass() {
+    fn station_diagnostics_report_recovery_evidence() {
         use super::LegacyStaRecovery::*;
-        use super::{LegacyStaStatus, legacy_sta_clean, legacy_sta_fields, recovery_confirmed};
+        use super::{LegacyStaStatus, legacy_sta_fields};
         let status = |changed, recovery| LegacyStaStatus {
             uplink_changed: changed,
             recovery,
             ..LegacyStaStatus::default()
         };
         let restored = status(Some(true), Some(Restored));
-        assert!(legacy_sta_clean(restored));
         assert_eq!(
             legacy_sta_fields(restored),
             "windows_sta_preserved=false windows_uplink_changed=true windows_sta_restored=true recovery_pending=false windows_restore_status=restored"
         );
         let idle = status(Some(false), Some(PreviouslyDisconnected));
-        assert!(legacy_sta_clean(idle));
         assert_eq!(
             legacy_sta_fields(idle),
             "windows_sta_preserved=true windows_uplink_changed=false windows_sta_restored=not_required recovery_pending=false windows_restore_status=previously_disconnected"
         );
-        for outcome in [Pending, RestoreFailed, UserOverride] {
-            assert!(!legacy_sta_clean(status(Some(true), Some(outcome))));
-        }
-        assert!(!legacy_sta_clean(status(None, Some(Restored))));
-        assert!(!legacy_sta_clean(status(Some(false), Some(Restored))));
-        // Startup can find a prepared intent before Windows actually switched.
-        assert!(recovery_confirmed(status(Some(false), Some(Restored))));
-        assert!(recovery_confirmed(idle));
-        assert!(recovery_confirmed(restored));
-        assert!(recovery_confirmed(status(None, None)));
-        assert!(!recovery_confirmed(status(None, Some(Restored))));
-        assert!(!recovery_confirmed(status(Some(true), None)));
-        assert!(!recovery_confirmed(status(
-            Some(true),
-            Some(PreviouslyDisconnected)
-        )));
-        assert!(!legacy_sta_clean(status(
-            Some(true),
-            Some(PreviouslyDisconnected)
-        )));
         assert!(
             legacy_sta_fields(status(Some(true), Some(Pending)))
                 .ends_with("recovery_pending=true windows_restore_status=recovery_pending")
