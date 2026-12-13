@@ -1,0 +1,28 @@
+[package]
+name = "peer-demo"
+version.workspace = true
+edition.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+demo-core = { path = "../core" }
+peer-platform = { path = "../../crates/peer-platform" }
+peer-platform-windows = { path = "../../platform/windows" }
+peer-runtime = { path = "../../crates/peer-runtime" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+zeroize = "1"
+windows-sys = { version = "0.61", features = [
+    "Win32_NetworkManagement_WiFi",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+] }
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
