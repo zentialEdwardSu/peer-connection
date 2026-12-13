@@ -1,10 +1,10 @@
 use crate::{
     app::{Failure, Result},
-    args::{Network, hex},
+    args::Network,
     console::{self, Console},
-    presentation::{DiscoveryCommand, discovery_command, plain},
-    state::Book,
+    presentation::{DiscoveryCommand, discovery_command},
 };
+use hex::encode_upper;
 use peer_platform::{
     BleDiscovery, BleDriver, BleEvent, BleGeneration, BleLinkId, BleStartState, CandidateId,
     D1Authentication as Authentication, D1CandidateMatches, D1Hint, LocalInterfaceLease,
@@ -12,13 +12,14 @@ use peer_platform::{
 };
 use peer_runtime::{PeerId, PeerRuntime};
 use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 const ROW_TTL: Duration = Duration::from_secs(15);
 const ROUND: Duration = Duration::from_secs(60);
+const POLL: Duration = Duration::from_millis(30);
+const COMMANDS: &str = "list, select <number>, accept <number>, reject <number>, back, quit";
 
 #[derive(Default)]
 pub struct Numbers {
@@ -49,8 +50,8 @@ pub enum Action {
     Exit,
 }
 
-#[derive(Clone)]
 struct Row {
+    number: u64,
     candidate: CandidateId,
     generation: BleGeneration,
     hint: D1Hint,
@@ -66,17 +67,10 @@ struct Incoming {
     until: Instant,
 }
 
-impl Row {
-    fn authentication(&self) -> Authentication {
-        self.matches.authentication(Instant::now())
-    }
-}
-
 pub struct Discovery<'a> {
     pub network: Network,
     pub runtime: &'a PeerRuntime,
-    pub book: &'a Book,
-    pub terminal: &'a Arc<Mutex<Console>>,
+    pub terminal: &'a mut Console,
     pub numbers: &'a mut Numbers,
     pub driver: Arc<dyn BleDriver>,
     pub station_ready: bool,
@@ -85,24 +79,27 @@ pub struct Discovery<'a> {
 
 impl Discovery<'_> {
     pub fn run(&mut self) -> Result<Action> {
+        let runtime = self.runtime;
         let flags = D1Hint::connectable_flags(false, self.network == Network::P2p);
-        let mut hint = self
-            .runtime
-            .discovery_hint(flags, [0; 4], 0, None)
-            .map_err(Failure::authentication_io)?;
+        let make_hint = |nonce, page, target| {
+            runtime
+                .discovery_hint(flags, nonce, page, target)
+                .map_err(Failure::authentication_io)
+        };
+        let mut hint = make_hint([0; 4], 0, None)?;
         let mut radio = Some(self.start(hint)?);
         let mut round = Instant::now();
         let mut page_since = round;
         let mut page = 0;
         let pages = D1Hint::resume_page_count(
-            self.runtime
+            runtime
                 .paired_peers()
                 .iter()
                 .filter(|(_, resumable)| *resumable)
                 .count(),
         );
-        let mut rows = BTreeMap::new();
-        let mut previous_scan = BTreeMap::new();
+        let mut rows: Vec<Row> = Vec::new();
+        let mut previous_scan = Vec::new();
         let mut incoming: Option<Incoming> = None;
         let mut invite: Option<(Instant, Option<PeerId>)> = None;
         self.status(&format!(
@@ -110,56 +107,52 @@ impl Discovery<'_> {
             self.network.as_str(),
             hint.short_nonce()
         ));
-        self.status("list, select <number>, accept <number>, reject <number>, back, quit");
+        self.status(COMMANDS);
 
         let result = (|| loop {
             let active = radio.as_mut().expect("active discovery");
             if console::cancelled() {
-                break Err(Failure::cancelled());
+                return Err(Failure::cancelled());
             }
             if self.lan.is_some_and(|lease| lease.loss().is_lost()) {
-                break Err(Failure::new(5, "The selected LAN interface was lost."));
+                return Err(Failure::new(5, "The selected LAN interface was lost."));
             }
             let now = Instant::now();
-            rows.retain(|_, candidate: &mut Row| now.duration_since(candidate.seen) < ROW_TTL);
+            rows.retain(|row| now.duration_since(row.seen) < ROW_TTL);
 
             if let Some(pending) = incoming.filter(|pending| now >= pending.until) {
                 self.status(&format!("Incoming connection #{} expired.", pending.row));
-                if let Err(error) = self.reset_advertiser(active, hint) {
-                    break Err(error);
-                }
+                self.reset_advertiser(active, hint)?;
                 incoming = None;
             }
             if incoming.is_none() {
-                match active.next_event(Duration::from_millis(30)) {
+                match active.next_event(POLL) {
                     Ok(Some(BleEvent::CandidateFound {
                         generation,
                         candidate,
                     })) => {
-                        let observed = active.candidate_hint(generation, candidate.id);
                         self.observe(
                             &mut rows,
                             &previous_scan,
                             generation,
                             candidate.id,
-                            observed,
+                            active.candidate_hint(generation, candidate.id),
                             hint,
                         )?;
                     }
                     Ok(Some(BleEvent::LinkReady {
                         generation, link, ..
                     })) => {
-                        let pending = Incoming {
-                            row: self.numbers.row(),
+                        let row = self.numbers.row();
+                        incoming = Some(Incoming {
+                            row,
                             generation,
                             link,
                             until: now + ROW_TTL,
-                        };
+                        });
                         self.status(&format!(
-                            "Incoming connection #{} · accept {} or reject {}",
-                            pending.row, pending.row, pending.row
+                            "Incoming connection #{row} · accept {row} or reject {row}"
                         ));
-                        incoming = Some(pending);
                     }
                     Ok(Some(
                         BleEvent::Failed { .. }
@@ -169,7 +162,7 @@ impl Discovery<'_> {
                         },
                     ))
                     | Err(_) => {
-                        break Err(Failure::new(
+                        return Err(Failure::new(
                             3,
                             "BLE discovery is unavailable on this adapter.",
                         ));
@@ -177,28 +170,18 @@ impl Discovery<'_> {
                     _ => {}
                 }
             }
-            if incoming.is_none() {
-                if invite.is_some_and(|(until, _)| now >= until) {
-                    invite = None;
-                    page = 0;
-                    page_since = now;
-                    hint = self
-                        .runtime
-                        .discovery_hint(flags, hint.nonce(), 0, None)
-                        .map_err(Failure::authentication_io)?;
-                    self.status("The directed invitation expired. Discovery resumed.");
-                    if let Err(error) = self.advertise(active, hint) {
-                        break Err(error);
-                    }
-                }
-                if invite.is_none() && now.duration_since(round) >= ROUND {
-                    if let Err(error) = active.shutdown() {
-                        break Err(Failure::discovery_cleanup(&error));
-                    }
-                    hint = self
-                        .runtime
-                        .discovery_hint(flags, [0; 4], 0, None)
-                        .map_err(Failure::authentication_io)?;
+            let invite_expired =
+                incoming.is_none() && invite.is_some_and(|(until, _)| now >= until);
+            if invite_expired {
+                invite = None;
+                self.status("The directed invitation expired. Discovery resumed.");
+            }
+            if incoming.is_none() && invite.is_none() {
+                if now.duration_since(round) >= ROUND {
+                    active
+                        .shutdown()
+                        .map_err(|error| Failure::discovery_cleanup(&error))?;
+                    hint = make_hint([0; 4], 0, None)?;
                     radio = Some(self.start(hint)?);
                     round = Instant::now();
                     page_since = round;
@@ -210,32 +193,27 @@ impl Discovery<'_> {
                     ));
                     continue;
                 }
-                if invite.is_none()
-                    && pages > 1
-                    && now.duration_since(page_since) >= D1Hint::PAGE_INTERVAL
+                if invite_expired
+                    || pages > 1 && now.duration_since(page_since) >= D1Hint::PAGE_INTERVAL
                 {
-                    page = (page + 1) % pages;
-                    hint = self
-                        .runtime
-                        .discovery_hint(flags, hint.nonce(), page, None)
-                        .map_err(Failure::authentication_io)?;
-                    if let Err(error) = self.advertise(active, hint) {
-                        break Err(error);
-                    }
+                    page = if invite_expired {
+                        0
+                    } else {
+                        (page + 1) % pages
+                    };
+                    hint = make_hint(hint.nonce(), page, None)?;
+                    self.advertise(active, hint)?;
                     page_since = now;
                 }
             }
 
             let wait = if incoming.is_some() {
-                Duration::from_millis(30)
+                POLL
             } else {
                 Duration::ZERO
             };
-            let polled = self.terminal.lock().unwrap().poll(wait);
-            let line = match polled {
-                Ok(Some(line)) => line,
-                Ok(None) => continue,
-                Err(error) => break Err(Failure::input(error)),
+            let Some(line) = self.terminal.poll(wait)? else {
+                continue;
             };
             match discovery_command(&line) {
                 Some(DiscoveryCommand::List) => {
@@ -244,8 +222,8 @@ impl Discovery<'_> {
                             "No nearby devices yet. Windows is available for incoming connections.",
                         );
                     }
-                    for (number, row) in &rows {
-                        self.print_row(*number, row, &rows);
+                    for row in &rows {
+                        self.print_row(row, &rows);
                     }
                     if let Some(pending) = incoming {
                         self.status(&format!(
@@ -281,9 +259,7 @@ impl Discovery<'_> {
                 Some(DiscoveryCommand::Reject(id))
                     if incoming.is_some_and(|link| link.row == id) =>
                 {
-                    if let Err(error) = self.reset_advertiser(active, hint) {
-                        break Err(error);
-                    }
+                    self.reset_advertiser(active, hint)?;
                     incoming = None;
                     self.status("Incoming connection rejected.");
                 }
@@ -291,11 +267,11 @@ impl Discovery<'_> {
                     self.status("Accept or reject the pending incoming connection first.")
                 }
                 Some(DiscoveryCommand::Select(id)) => {
-                    let Some(row) = rows.get(&id) else {
+                    let Some(row) = rows.iter().find(|row| row.number == id) else {
                         self.status("That entry expired. Type list to see current entries.");
                         continue;
                     };
-                    let peer = match row.authentication() {
+                    let peer = match row.matches.authentication(Instant::now()) {
                         Authentication::Resume(peer) => Some(peer),
                         Authentication::Pair => None,
                         Authentication::Wait => {
@@ -309,55 +285,51 @@ impl Discovery<'_> {
                             continue;
                         }
                     };
-                    if self.network == Network::Lan {
-                        let remote = row.hint.short_nonce();
-                        if rows
-                            .values()
-                            .filter(|other| other.hint.short_nonce() == remote)
-                            .count()
-                            != 1
-                        {
-                            self.status("Two peers share that invitation marker. Wait for the next discovery round.");
-                            continue;
+                    if self.network == Network::P2p {
+                        if !self.station_ready {
+                            return Ok(Action::PrepareStation);
                         }
-                        hint = self
-                            .runtime
-                            .discovery_hint(flags, hint.nonce(), 0, Some((remote, peer)))
-                            .map_err(Failure::authentication_io)?;
-                        if let Err(error) = self.advertise(active, hint) {
-                            break Err(error);
-                        }
-                        invite = Some((Instant::now() + ROW_TTL, peer));
-                        self.status(
-                            "Invitation sent. The other device must accept and connect back.",
-                        );
-                    } else if !self.station_ready {
-                        break Ok(Action::PrepareStation);
-                    } else {
                         active.stop_advertising().map_err(|_| {
                             Failure::new(
                                 7,
                                 "Could not confirm advertising stopped before outbound takeover.",
                             )
                         })?;
-                        let selected = radio.take().expect("owned discovery").select_outgoing(row.generation, row.candidate, row.hint)
-                            .map_err(|_| Failure::new(5, "The advertised service changed before connection. Start discovery again."))?;
-                        break Ok(Action::Selected(Selection {
+                        let selected = radio
+                            .take()
+                            .expect("owned discovery")
+                            .select_outgoing(row.generation, row.candidate, row.hint)
+                            .map_err(|_| {
+                                Failure::new(
+                                    5,
+                                    "The advertised service changed before connection. Start discovery again.",
+                                )
+                            })?;
+                        return Ok(Action::Selected(Selection {
                             ble: selected,
                             peer,
                             remote: Some("android"),
                         }));
                     }
+                    let remote = row.hint.short_nonce();
+                    if shared_marker(remote, &rows) {
+                        self.status(
+                            "Two peers share that invitation marker. Wait for the next discovery round.",
+                        );
+                        continue;
+                    }
+                    hint = make_hint(hint.nonce(), 0, Some((remote, peer)))?;
+                    self.advertise(active, hint)?;
+                    invite = Some((Instant::now() + ROW_TTL, peer));
+                    self.status("Invitation sent. The other device must accept and connect back.");
                 }
-                _ => self.status(
-                    "Use list, select <number>, accept <number>, reject <number>, back, or quit.",
-                ),
+                _ => self.status(COMMANDS),
             }
         })();
-        if let Some(mut radio) = radio
-            && let Err(error) = radio.shutdown()
-        {
-            return Err(Failure::discovery_cleanup(&error));
+        if let Some(mut radio) = radio {
+            radio
+                .shutdown()
+                .map_err(|error| Failure::discovery_cleanup(&error))?;
         }
         result
     }
@@ -366,7 +338,7 @@ impl Discovery<'_> {
         let scan = self.numbers.generation();
         let adv = self.numbers.generation();
         BleDiscovery::start(self.driver.clone(), scan, Some((adv, hint))).map_err(|_| {
-            // The coordinator attempts both stops on error; repeat explicitly to surface unconfirmed cleanup.
+            // Confirm both stops after a partially successful start.
             let scan_stop = self.driver.stop(scan);
             let adv_stop = self.driver.stop(adv);
             if scan_stop.is_err() || adv_stop.is_err() {
@@ -392,19 +364,17 @@ impl Discovery<'_> {
 
     fn observe(
         &mut self,
-        rows: &mut BTreeMap<u64, Row>,
-        previous_scan: &BTreeMap<u64, Row>,
+        rows: &mut Vec<Row>,
+        previous_scan: &[Row],
         generation: BleGeneration,
         candidate: CandidateId,
         observed: Option<D1Hint>,
         local: D1Hint,
     ) -> Result<()> {
-        let existing = rows.iter().find_map(|(n, row)| {
-            (row.generation == generation && row.candidate == candidate).then_some(*n)
-        });
+        let existing = rows.iter().position(|row| row.candidate == candidate);
         let Some(hint) = observed.filter(|hint| eligible(*hint, local, self.network)) else {
-            if let Some(number) = existing {
-                rows.remove(&number);
+            if let Some(index) = existing {
+                rows.remove(index);
             }
             return Ok(());
         };
@@ -413,17 +383,21 @@ impl Discovery<'_> {
             .runtime
             .discovery_matches(hint)
             .map_err(Failure::authentication_io)?;
-        let previous = existing.and_then(|number| rows.get(&number));
+        if rows.len() == 32 && existing.is_none() {
+            return Ok(());
+        }
+        let previous = existing.map(|index| &rows[index]);
         let history = previous
             .filter(|row| row.matches.same_round(hint))
             .or_else(|| {
-                previous_scan
-                    .values()
-                    .find(|row| row.seen.elapsed() < ROW_TTL && row.matches.same_round(hint))
+                previous_scan.iter().find(|row| {
+                    now.duration_since(row.seen) < ROW_TTL && row.matches.same_round(hint)
+                })
             });
         let matches =
             D1CandidateMatches::observe(history.map(|row| row.matches), hint, &current, now);
         let row = Row {
+            number: previous.map_or_else(|| self.numbers.row(), |row| row.number),
             candidate,
             generation,
             hint,
@@ -432,63 +406,53 @@ impl Discovery<'_> {
         };
         let update = previous.is_none_or(|old| {
             old.hint.nonce() != hint.nonce()
-                || old.authentication() != row.authentication()
+                || old.matches.authentication(now) != matches.authentication(now)
                 || old.hint.directed_target() != hint.directed_target()
         });
-        if rows.len() == 32 && existing.is_none() {
-            return Ok(());
+        let index = existing.unwrap_or(rows.len());
+        if existing.is_some() {
+            rows[index] = row;
+        } else {
+            rows.push(row);
         }
-        let id = existing.unwrap_or_else(|| self.numbers.row());
-        rows.insert(id, row);
         if update {
-            self.print_row(id, &rows[&id], rows);
+            self.print_row(&rows[index], rows);
         }
         Ok(())
     }
 
-    fn print_row(&self, id: u64, entry: &Row, rows: &BTreeMap<u64, Row>) {
+    fn print_row(&self, entry: &Row, rows: &[Row]) {
         let short = entry.hint.short_nonce();
-        let mark = if rows
-            .values()
-            .filter(|row| row.hint.short_nonce() == short)
-            .count()
-            > 1
-        {
-            hex(&entry.hint.nonce()).to_uppercase()
+        let mark = if shared_marker(short, rows) {
+            encode_upper(entry.hint.nonce())
         } else {
             format!("{short:04X}")
-        };
-        let age = if entry.seen.elapsed() >= Duration::from_secs(8) {
-            " · last seen several seconds ago"
-        } else {
-            ""
         };
         let invite = if entry.hint.directed_target().is_some() {
             " · inviting you"
         } else {
             ""
         };
-        let action = match entry.authentication() {
-            Authentication::Resume(peer) => {
-                let name = self
-                    .book
-                    .get(&hex(&peer))
-                    .and_then(|entry| entry.alias.as_deref())
-                    .map_or_else(|| "paired device".to_owned(), plain);
-                format!("possibly {name} · reconnect")
-            }
-            Authentication::Pair => "nearby device · first pairing".to_owned(),
-            Authentication::Wait => "nearby device · identifying".to_owned(),
-            Authentication::Unavailable => {
-                "nearby device · no safe authentication option".to_owned()
-            }
+        let action = match entry.matches.authentication(Instant::now()) {
+            Authentication::Resume(_) => "possibly paired device · reconnect",
+            Authentication::Pair => "nearby device · first pairing",
+            Authentication::Wait => "nearby device · identifying",
+            Authentication::Unavailable => "nearby device · no safe authentication option",
         };
-        self.status(&format!("  {id}  {mark}  {action}{invite}{age}"));
+        self.status(&format!("  {}  {mark}  {action}{invite}", entry.number));
     }
 
-    fn status(&self, text: &str) {
-        self.terminal.lock().unwrap().status(text);
+    fn status(&self, message: &str) {
+        self.terminal.status(message);
     }
+}
+
+fn shared_marker(short: u16, rows: &[Row]) -> bool {
+    rows.iter()
+        .filter(|row| row.hint.short_nonce() == short)
+        .take(2)
+        .count()
+        == 2
 }
 
 fn eligible(hint: D1Hint, local: D1Hint, network: Network) -> bool {
