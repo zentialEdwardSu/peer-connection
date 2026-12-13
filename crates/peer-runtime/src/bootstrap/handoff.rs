@@ -1,7 +1,7 @@
 //! One-shot LAN handoff from a stopped BLE activity to a pinned V5 session.
 
 use std::{
-    fmt,
+    fmt::{self, Write as _},
     net::{IpAddr, Ipv4Addr, SocketAddrV4},
     time::{Duration, Instant},
 };
@@ -130,11 +130,8 @@ impl TrustSnapshot {
 pub struct AcceptedHandoff {
     runtime: PeerRuntime,
     pending: PendingBootstrap,
-    endpoint: SocketAddrV4,
     trust: TrustSnapshot,
-    cold: Duration,
-    handshake: Duration,
-    handoff: Duration,
+    evidence: VerificationEvidence,
 }
 
 pub(super) struct VerificationSession(pub ConnectedPeer);
@@ -147,23 +144,17 @@ impl Drop for VerificationSession {
 
 impl AcceptedHandoff {
     pub(super) fn new(
-        lan: &LanScope,
+        runtime: &PeerRuntime,
         pending: PendingBootstrap,
-        endpoint: SocketAddrV4,
         trust: TrustSnapshot,
-        cold: Duration,
-        handshake: Duration,
-        handoff: Duration,
+        evidence: VerificationEvidence,
     ) -> Result<Self, Error> {
-        let runtime = lan.runtime.clone();
+        let runtime = runtime.clone();
         let accepted = Self {
             runtime,
             pending,
-            endpoint,
             trust,
-            cold,
-            handshake,
-            handoff,
+            evidence,
         };
         accepted.check()?;
         Ok(accepted)
@@ -171,7 +162,7 @@ impl AcceptedHandoff {
 
     fn check(&self) -> Result<(), Error> {
         self.trust.check(&self.runtime, self.pending.peer_id())?;
-        if Instant::now() >= self.pending.deadline() {
+        if Instant::now() >= self.evidence.deadline {
             return Err(Error::Timeout);
         }
         self.pending
@@ -183,15 +174,6 @@ impl AcceptedHandoff {
         self.runtime.can_reuse(peer, self.pending.peer_id(), policy)
     }
 
-    fn request(&self) -> Vec<u8> {
-        [
-            SERVICE,
-            &self.pending.handoff_id(),
-            &self.pending.plan_digest(),
-        ]
-        .concat()
-    }
-
     /// Selects a compliant live session or dials the authenticated endpoint with Auto.
     /// Consumes the handoff, confirms it with the remote V5 session and runs the transfer.
     ///
@@ -201,7 +183,7 @@ impl AcceptedHandoff {
         validate_bytes(bytes)?;
         self.check()?;
         let start = Instant::now();
-        let deadline = self.pending.deadline().into();
+        let deadline = self.evidence.deadline.into();
         let reused = warm
             .as_ref()
             .is_some_and(|peer| self.matches(peer, TransportPolicy::Auto));
@@ -211,7 +193,7 @@ impl AcceptedHandoff {
             timeout_at(
                 deadline,
                 self.runtime.client().connect_with_policy(
-                    self.endpoint.into(),
+                    self.evidence.endpoint.into(),
                     self.pending.peer_id(),
                     TransportPolicy::Auto,
                 ),
@@ -223,11 +205,12 @@ impl AcceptedHandoff {
         let peer = &session.0;
         let connect = start.elapsed();
         let rpc_start = Instant::now();
+        let ready = self.evidence.started.elapsed();
         let probe = timeout_at(deadline, async {
             self.runtime
                 .with_bootstrap_admission(|| self.check())
                 .await?;
-            let ack = peer.call(self.request()).await?;
+            let ack = peer.call(self.evidence.request()).await?;
             self.runtime
                 .with_bootstrap_admission(|| self.check())
                 .await?;
@@ -245,7 +228,16 @@ impl AcceptedHandoff {
         .await
         .map_err(|_| Error::Timeout)?;
         probe?;
-        self.transfer(peer, true, reused, bytes, connect, rpc_start.elapsed())
+        self.evidence
+            .transfer(
+                peer,
+                true,
+                reused,
+                bytes,
+                connect,
+                rpc_start.elapsed(),
+                ready,
+            )
             .await
     }
 
@@ -261,15 +253,17 @@ impl AcceptedHandoff {
     ) -> Result<Report, Error> {
         validate_bytes(bytes)?;
         self.check()?;
-        if !host.matches_runtime(&self.runtime) || host.local_addr() != self.endpoint.into() {
+        if !host.matches_runtime(&self.runtime)
+            || host.local_addr() != self.evidence.endpoint.into()
+        {
             return Err(Error::Protocol("listener changed after BLE offer"));
         }
         let start = Instant::now();
         let reused = warm
             .as_ref()
             .is_some_and(|peer| self.matches(peer, TransportPolicy::Auto));
-        let deadline = self.pending.deadline().into();
-        let (peer, connect, rpc) = timeout_at(deadline, async {
+        let deadline = self.evidence.deadline.into();
+        let (peer, connect, rpc, ready) = timeout_at(deadline, async {
             let peer = if let Some(peer) = warm.filter(|_| reused) {
                 peer
             } else {
@@ -285,14 +279,15 @@ impl AcceptedHandoff {
             let peer = &session.0;
             let connect = start.elapsed();
             let rpc_start = Instant::now();
+            let ready = self.evidence.started.elapsed();
             let Some(Event::Call(call)) = peer.next_event().await else {
                 return Err(Error::Protocol("missing V5 handoff RPC"));
             };
             self.runtime
                 .with_bootstrap_admission(|| {
                     self.check()?;
-                    if call.payload() != self.request()
-                        || !self.matches(&peer, TransportPolicy::Auto)
+                    if call.payload() != self.evidence.request()
+                        || !self.matches(peer, TransportPolicy::Auto)
                     {
                         return Err(Error::Protocol("V5 handoff association rejected"));
                     }
@@ -304,12 +299,119 @@ impl AcceptedHandoff {
             if peer.call(REVERSE.to_vec()).await? != REVERSE {
                 return Err(Error::Protocol("reverse verification RPC mismatch"));
             }
-            Ok((session, connect, rpc_start.elapsed()))
+            Ok((session, connect, rpc_start.elapsed(), ready))
         })
         .await
         .map_err(|_| Error::Timeout)??;
-        self.transfer(&peer.0, false, reused, bytes, connect, rpc)
+        self.evidence
+            .transfer(&peer.0, false, reused, bytes, connect, rpc, ready)
             .await
+    }
+}
+
+pub(super) struct VerificationEvidence {
+    pub(super) endpoint: SocketAddrV4,
+    peer: PeerId,
+    id: [u8; 16],
+    transcript: [u8; 32],
+    plan: [u8; 32],
+    started: Instant,
+    deadline: Instant,
+    frequency: Option<(u32, peer_proto::bootstrap::WifiBand, u16)>,
+    cold: Duration,
+    handshake: Duration,
+    handoff: Duration,
+}
+
+impl VerificationEvidence {
+    pub(super) fn new(
+        pending: &PendingBootstrap,
+        endpoint: SocketAddrV4,
+        started: Instant,
+        deadline: Instant,
+        cold: Duration,
+        handshake: Duration,
+        handoff: Duration,
+    ) -> Self {
+        Self {
+            endpoint,
+            peer: pending.peer_id(),
+            id: pending.handoff_id(),
+            transcript: pending.transcript(),
+            plan: pending.plan_digest(),
+            started,
+            deadline: deadline.min(pending.deadline()),
+            frequency: None,
+            cold,
+            handshake,
+            handoff,
+        }
+    }
+
+    pub(super) fn set_frequency(
+        &mut self,
+        mhz: u32,
+        band: peer_proto::bootstrap::WifiBand,
+        channel: u16,
+    ) {
+        self.frequency = Some((mhz, band, channel));
+    }
+
+    fn request(&self) -> Vec<u8> {
+        [SERVICE, &self.id, &self.plan].concat()
+    }
+
+    pub(super) async fn verify_first(
+        self,
+        peer: ConnectedPeer,
+        initiator: bool,
+        bytes: u64,
+        connect: Duration,
+    ) -> Result<Report, Error> {
+        let peer = VerificationSession(peer);
+        let peer = &peer.0;
+        let start = Instant::now();
+        let ready = self.started.elapsed();
+        timeout_at(self.deadline.into(), async {
+            if initiator {
+                if peer.call(self.request()).await? != ACK {
+                    return Err(Error::Protocol("first pairing acknowledgement mismatch"));
+                }
+                let Some(Event::Call(call)) = peer.next_event().await else {
+                    return Err(Error::Protocol("missing first pairing reverse RPC"));
+                };
+                if call.payload() != REVERSE {
+                    return Err(Error::Protocol("invalid first pairing reverse RPC"));
+                }
+                call.reply(REVERSE.to_vec()).await?;
+            } else {
+                let Some(Event::Call(call)) = peer.next_event().await else {
+                    return Err(Error::Protocol("missing first pairing RPC"));
+                };
+                if call.payload() != self.request() {
+                    return Err(Error::Protocol("first pairing association rejected"));
+                }
+                call.reply(ACK.to_vec()).await?;
+                if peer.call(REVERSE.to_vec()).await? != REVERSE {
+                    return Err(Error::Protocol(
+                        "first pairing reverse acknowledgement mismatch",
+                    ));
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| Error::Timeout)??;
+        self.transfer(
+            peer,
+            initiator,
+            false,
+            bytes,
+            connect,
+            start.elapsed(),
+            ready,
+        )
+        .await
     }
 
     async fn transfer(
@@ -320,9 +422,10 @@ impl AcceptedHandoff {
         bytes: u64,
         connect: Duration,
         rpc: Duration,
+        ready: Duration,
     ) -> Result<Report, Error> {
         let start = Instant::now();
-        let (carrier, ()) = tokio::time::timeout(Duration::from_secs(300), async {
+        let (carrier, ()) = timeout_at(self.deadline.into(), async {
             let pipe = if initiator {
                 peer.open_pipe(PIPE).await?
             } else {
@@ -335,7 +438,7 @@ impl AcceptedHandoff {
                 offer.accept().await?
             };
             let carrier = pipe.carrier();
-            verify_pipe(pipe, self.pending.handoff_id(), initiator, bytes).await?;
+            verify_pipe(pipe, self.id, initiator, bytes).await?;
             // Each side confirms that it reached FIN and verified the full digest.
             if initiator {
                 if peer.call(COMPLETE.to_vec()).await? != COMPLETE {
@@ -359,6 +462,8 @@ impl AcceptedHandoff {
         Ok(Report {
             reused,
             carrier,
+            frequency: self.frequency,
+            ready,
             cold: self.cold,
             handshake: self.handshake,
             handoff: self.handoff,
@@ -366,17 +471,20 @@ impl AcceptedHandoff {
             rpc,
             bytes,
             pipe: start.elapsed(),
-            id: self.pending.handoff_id(),
-            transcript: self.pending.transcript(),
+            id: self.id,
+            transcript: self.transcript,
             endpoint: self.endpoint,
+            peer: self.peer,
         })
     }
 }
 
-/// Fixed-size, redacted telemetry for a successful C3 verification.
+/// Fixed-size, redacted telemetry for a successful LAN handoff verification.
 pub struct Report {
     reused: bool,
     carrier: Carrier,
+    frequency: Option<(u32, peer_proto::bootstrap::WifiBand, u16)>,
+    ready: Duration,
     cold: Duration,
     handshake: Duration,
     handoff: Duration,
@@ -387,6 +495,7 @@ pub struct Report {
     id: [u8; 16],
     transcript: [u8; 32],
     endpoint: SocketAddrV4,
+    peer: PeerId,
 }
 
 impl Report {
@@ -395,22 +504,35 @@ impl Report {
     pub const fn endpoint(&self) -> SocketAddrV4 {
         self.endpoint
     }
+
+    /// The public identity verified on this session.
+    #[must_use]
+    pub const fn peer_id(&self) -> PeerId {
+        self.peer
+    }
 }
 
 impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let prefix = |data: &[u8]| {
-            data[..4]
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>()
+            let mut hex = String::with_capacity(8);
+            for byte in &data[..4] {
+                write!(hex, "{byte:02x}").expect("writing to a string");
+            }
+            hex
+        };
+        let route = if self.frequency.is_some() {
+            "p2p"
+        } else {
+            "lan"
         };
         write!(
             f,
-            "result=pass ble_authenticated=true ble_stopped=true route=lan session_reused={} carrier={:?} cold_start_ms={} handshake_ms={} handoff_ms={} v5_connect_ms={} rpc_ms={} rpc_bidi_verified=true pipe_bytes={} pipe_ms={} sha256_verified=true fin_verified=true handoff_id_prefix={} transcript_prefix={}",
+            "result=pass ble_authenticated=true ble_stopped=true route={route} session_reused={} carrier={:?} cold_start_ms={} end_to_end_ready_ms={} handshake_ms={} handoff_ms={} v5_connect_ms={} rpc_ms={} rpc_bidi_verified=true pipe_bytes={} pipe_ms={} sha256_verified=true fin_verified=true handoff_id_prefix={} transcript_prefix={}",
             self.reused,
             self.carrier,
             self.cold.as_millis(),
+            self.ready.as_millis(),
             self.handshake.as_millis(),
             self.handoff.as_millis(),
             self.connect.as_millis(),
@@ -419,11 +541,18 @@ impl fmt::Display for Report {
             self.pipe.as_millis(),
             prefix(&self.id),
             prefix(&self.transcript)
-        )
+        )?;
+        if let Some((mhz, band, channel)) = self.frequency {
+            write!(
+                f,
+                " operating_frequency_mhz={mhz} band={band:?} channel={channel}"
+            )?;
+        }
+        Ok(())
     }
 }
 
-fn validate_bytes(bytes: u64) -> Result<(), Error> {
+pub(super) fn validate_bytes(bytes: u64) -> Result<(), Error> {
     if !(1..=100 * 1024 * 1024).contains(&bytes) {
         return Err(Error::Protocol(
             "handoff verification size outside supported range",
@@ -434,13 +563,13 @@ fn validate_bytes(bytes: u64) -> Result<(), Error> {
 
 async fn verify_pipe(pipe: Pipe, seed: [u8; 16], initiator: bool, bytes: u64) -> Result<(), Error> {
     let (mut reader, mut writer) = pipe.split();
-    let send = pattern(seed, initiator);
+    let payload = pattern(seed, initiator);
     let expected = pattern(seed, !initiator);
     let writer = async {
         let mut left = bytes;
         while left != 0 {
-            let count = usize::try_from(left.min(send.len() as u64)).unwrap_or(send.len());
-            writer.write_all(&send[..count]).await?;
+            let count = usize::try_from(left.min(payload.len() as u64)).unwrap_or(payload.len());
+            writer.write_all(&payload[..count]).await?;
             left -= count as u64;
         }
         writer.finish().await

@@ -14,7 +14,7 @@ mod group;
 #[cfg(target_os = "linux")]
 mod lipc;
 #[cfg(target_os = "linux")]
-pub use group::{GroupChannel, group_command};
+pub use group::{GroupChannel, KindleGroupDriver, group_command};
 mod power;
 
 use peer_platform::{BleDriver, BleEvent, BleGeneration, BleLinkId, BleRole, CandidateId};

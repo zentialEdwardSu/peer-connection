@@ -17,9 +17,17 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import java.net.NetworkInterface
+import java.net.Inet4Address
 import java.security.SecureRandom
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+
+internal fun newGoCredentials(randomBytes: (ByteArray) -> Unit): Pair<String, String> {
+  fun hex(size: Int) = ByteArray(size).also(randomBytes).let { bytes ->
+    try { bytes.joinToString("") { "%02x".format(it) } } finally { bytes.fill(0) }
+  }
+  return "DIRECT-BH-${hex(8)}" to hex(16)
+}
 
 internal class WifiDirectController(context: Context) : AutoCloseable {
   private val app = context.applicationContext
@@ -58,9 +66,9 @@ internal class WifiDirectController(context: Context) : AutoCloseable {
     recovery: GoCleanupRecovery,
   ): WirelessBinding {
     val service = upgradeGoService()
-    val nonce = ByteArray(16).also(SecureRandom()::nextBytes).joinToString("") { "%02x".format(it) }
+    val (ssid, passphrase) = newGoCredentials(SecureRandom()::nextBytes)
     return UpgradeGo(service, CoroutineScope(Dispatchers.IO + SupervisorJob()), permission, released, recovery).host(
-      "DIRECT-BH-${nonce.take(16)}", nonce, Build.MODEL.equals("N10Pro", ignoreCase = true),
+      ssid, passphrase, Build.MODEL.equals("N10Pro", ignoreCase = true),
       attempt.remainingMillis, attempt::authorizeSideEffect,
     ) { _, _ -> }
   }
@@ -112,11 +120,70 @@ internal class WifiDirectController(context: Context) : AutoCloseable {
           links?.interfaceName == networkInterface.name && links.linkAddresses.any { it.address == address }
         }
       }
-      return GoEndpoint(address, networkInterface.index, name, network?.networkHandle ?: 0L)
+      val prefix = networkInterface.interfaceAddresses.singleOrNull { it.address == address }
+        ?.networkPrefixLength?.toInt() ?: 0
+      return GoEndpoint(address, networkInterface.index, name, network?.networkHandle ?: 0L, prefix)
     }
 
     override suspend fun remove() = action { manager.removeGroup(channel, it) }
 
+    override fun close() = this@WifiDirectController.close()
+  }
+
+  @SuppressLint("MissingPermission")
+  internal fun upgradeGcService(
+    originalInterfaces: List<P2pIpv4>,
+    originalNetworks: Set<Long>,
+  ): GcService = object : GcService {
+    override suspend fun observe(): GcObservation {
+      val group = requestGroupInfo()?.let {
+        val owner = it.owner?.deviceAddress?.lowercase()
+          ?.takeUnless { device -> device == "02:00:00:00:00:00" || device == "00:00:00:00:00:00" }
+        GcGroup(it.isGroupOwner, it.networkName, it.frequency, it.`interface`, owner)
+      }
+      val info = requestConnectionInfo()
+      return GcObservation(group, info.groupFormed, info.isGroupOwner, info.groupOwnerAddress)
+    }
+
+    @Suppress("DEPRECATION")
+    override suspend fun endpoint(group: GcGroup, remote: Inet4Address): GcEndpoint? {
+      val ipv4 = P2pIpv4.current().filter { candidate ->
+        candidate.name == group.interfaceName && candidate.index > 0 && candidate.covers(remote) &&
+          originalInterfaces.none {
+            it.name == candidate.name || it.index == candidate.index || it.address == candidate.address
+          }
+      }.singleOrNull() ?: return null
+      val connectivity = app.getSystemService(ConnectivityManager::class.java) ?: return null
+      val network = connectivity.allNetworks.filter { candidate ->
+        val links = connectivity.getLinkProperties(candidate)
+        candidate.networkHandle !in originalNetworks && links?.interfaceName == ipv4.name &&
+          links.linkAddresses.any { it.address == ipv4.address && it.prefixLength == ipv4.prefix }
+      }.singleOrNull()
+      return GcEndpoint(ipv4, network?.networkHandle ?: 0L)
+    }
+
+    override suspend fun connect(
+      target: GcTarget, passphrase: String, authorize: () -> Unit, submitted: () -> Unit,
+    ) {
+      val config = try {
+        WifiP2pConfig.Builder().setNetworkName(target.ssid).setPassphrase(passphrase)
+          .setGroupOperatingFrequency(target.frequencyMhz).enablePersistentMode(false).build()
+      } catch (_: IllegalArgumentException) {
+        androidWirelessError(WirelessError.ERROR_INVALID_ENDPOINT, "Invalid Wi-Fi Direct configuration")
+      }
+      try {
+        action {
+          authorize()
+          manager.connect(channel, config, it)
+          submitted()
+        }
+      } catch (_: WifiP2pOperationException) {
+        throw GcConnectRejected()
+      }
+    }
+
+    override suspend fun cancelConnect() = action { manager.cancelConnect(channel, it) }
+    override suspend fun removeGroup() = action { manager.removeGroup(channel, it) }
     override fun close() = this@WifiDirectController.close()
   }
 

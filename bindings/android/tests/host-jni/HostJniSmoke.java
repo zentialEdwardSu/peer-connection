@@ -128,6 +128,7 @@ public final class HostJniSmoke {
 
     private static void verifyBleHandoffBridge(Path directory) {
         verifyResumeWithoutConfirmedStop(directory);
+        verifyP2pResumeWithoutPin(directory);
         AndroidPlatform radio = new AndroidPlatform();
         long handle = NativeBridge.openBle(radio, true);
         byte[] source = {(byte) 192, (byte) 168, 1, 10};
@@ -136,7 +137,7 @@ public final class HostJniSmoke {
         var lines = new ArrayList<String>();
         try {
             try {
-                NativeBridge.bleHandoff(handle, 1, store, unpinned, source, 24, 1, 1,
+                BleHandoffBridge.bleHandoff(handle, 1, store, unpinned, source, 24, 1, 1,
                         "resume central - 0 false false 247 8 5000", lines::add);
                 throw new AssertionError("Expected the unpinned handoff to fail");
             } catch (Exception failure) {
@@ -152,9 +153,9 @@ public final class HostJniSmoke {
                     "pairing host is outside the selected LAN", lines);
             verifyLanPairFailure(handle, store, source, bytes("012345"), "192.168.1.20:18080",
                     "LAN pairing failed", lines);
-            NativeBridge.bleHandoffLanLost(handle);
+            BleHandoffBridge.bleHandoffLanLost(handle);
             try {
-                NativeBridge.bleHandoff(handle, 2, store, unpinned, source, 24, 1, 1,
+                BleHandoffBridge.bleHandoff(handle, 2, store, unpinned, source, 24, 1, 1,
                         "provision peripheral - 18080 false false 0 8 5000", lines::add);
                 throw new AssertionError("Expected the lost Wi-Fi lease to prevent provisioning");
             } catch (Exception failure) {
@@ -168,13 +169,33 @@ public final class HostJniSmoke {
         check(radio.isClosed(), "LAN handoff handle closes the BLE adapter");
     }
 
+    private static void verifyP2pResumeWithoutPin(Path directory) {
+        AndroidPlatform radio = new AndroidPlatform();
+        long handle = BleHandoffBridge.openP2p(radio, 8);
+        var lines = new ArrayList<String>();
+        try {
+            BleHandoffBridge.bleHandoff(handle, 1, directory.resolve("p2p-resume").toString(), new byte[32],
+                    new byte[0], 0, 0, 0, "resume central - 0 false false 247 8 5000 p2p", lines::add);
+            throw new AssertionError("Expected unpinned P2P resume to fail");
+        } catch (Exception failure) {
+            check(failure instanceof IOException && failure.getMessage().equals("Wi-Fi Direct handoff stopped"),
+                    "Unpinned P2P resume returns a redacted failure");
+            check(lines.equals(java.util.List.of("result=fail mode=ble-handoff route=p2p reason=untrusted_or_revoked")),
+                    "P2P resume accepts a P2P context without LAN arguments");
+            check(radio.bleStarts() == 0, "An unpinned P2P peer cannot start BLE");
+        } finally {
+            NativeBridge.close(handle);
+        }
+        check(radio.isClosed(), "P2P handoff handle closes its adapter");
+    }
+
     private static void verifyResumeWithoutConfirmedStop(Path directory) {
         AndroidPlatform radio = new AndroidPlatform();
         long handle = NativeBridge.openBle(radio, false);
         byte[] source = {(byte) 192, (byte) 168, 1, 10};
         var lines = new ArrayList<String>();
         try {
-            NativeBridge.bleHandoff(handle, 1, directory.resolve("legacy-stop").toString(),
+            BleHandoffBridge.bleHandoff(handle, 1, directory.resolve("legacy-stop").toString(),
                     new byte[32], source, 24, 1, 1, "resume central - 0 false false 247 8 5000", lines::add);
             throw new AssertionError("Expected Android Resume without confirmed stop to fail");
         } catch (Exception failure) {
@@ -190,7 +211,7 @@ public final class HostJniSmoke {
     private static void verifyLanPairFailure(long handle, String store, byte[] source, byte[] code,
             String endpoint, String expected, ArrayList<String> lines) {
         try {
-            NativeBridge.bleHandoff(handle, 1, store, code, source, 24, 1, 1,
+            BleHandoffBridge.bleHandoff(handle, 1, store, code, source, 24, 1, 1,
                     "lan_pair central " + endpoint + " 0 false false 0 8 5000", lines::add);
             throw new AssertionError("Expected LAN pairing to fail on the desktop adapter");
         } catch (Exception failure) {
@@ -225,7 +246,7 @@ public final class HostJniSmoke {
         for (boolean changed : new boolean[] {true, false}) {
             long handle = NativeBridge.openBle(new AndroidPlatform());
             try {
-                NativeBridge.bleHandoff(handle, 1, directory.toString(), pinnedPeer, source, 24, 1, 1,
+                BleHandoffBridge.bleHandoff(handle, 1, directory.toString(), pinnedPeer, source, 24, 1, 1,
                         "revoke central - 0 false false 0 8 5000", lines::add);
                 check(lines.equals(java.util.List.of("revoke=complete changed=" + changed)),
                         "LAN revocation persists across protected store reopen");
@@ -236,7 +257,7 @@ public final class HostJniSmoke {
         }
         long handle = NativeBridge.openBle(new AndroidPlatform(), true);
         try {
-            NativeBridge.bleHandoff(handle, 1, directory.toString(), pinnedPeer, source, 24, 1, 1,
+            BleHandoffBridge.bleHandoff(handle, 1, directory.toString(), pinnedPeer, source, 24, 1, 1,
                     "resume central - 0 false false 0 8 5000", lines::add);
             throw new AssertionError("Expected the revoked pin to block Resume");
         } catch (Exception failure) {

@@ -1,5 +1,5 @@
 use crate::wire::{Frame, Tag};
-use peer_platform::{LeaseLoss, Socket, WifiCredentials, WifiRole, WirelessLease};
+use peer_platform::{LeaseLoss, PathKind, Socket, WifiCredentials, WifiRole, WirelessLease};
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, TcpListener, UdpSocket},
@@ -63,6 +63,7 @@ pub(crate) fn usable(addr: IpAddr) -> bool {
 
 pub(crate) trait Network: Send + Sync {
     fn check(&self, interface: Interface) -> io::Result<()>;
+    fn check_direct_route(&self, interface: Interface, remote: Ipv4Addr) -> io::Result<()>;
     fn bind(&self, interface: Interface, addr: SocketAddr, stream: bool) -> io::Result<Socket>;
 }
 
@@ -70,7 +71,9 @@ pub(crate) struct Lease {
     pub(crate) network: Arc<dyn Network>,
     pub(crate) interface: Interface,
     pub(crate) remote: Option<IpAddr>,
+    pub(crate) frequency_mhz: Option<u32>,
     pub(crate) role: WifiRole,
+    pub(crate) strict_sta: bool,
     pub(crate) credentials: Mutex<Option<WifiCredentials>>,
     pub(crate) token: Arc<crate::session::LeaseToken>,
     // Drop the token first so its retirement can reach the native session.
@@ -91,19 +94,55 @@ impl Lease {
                 "Windows wireless lease lost",
             ));
         }
-        self.network
-            .check(self.interface)
+        self.verify_interface()
             .inspect_err(|_| self.token.loss.mark_lost())
+    }
+
+    fn verify_interface(&self) -> io::Result<()> {
+        self.network.check(self.interface)?;
+        if self.strict_sta {
+            let Some(IpAddr::V4(remote)) = self.remote else {
+                return Err(io::ErrorKind::AddrNotAvailable.into());
+            };
+            self.network.check_direct_route(self.interface, remote)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_sockets(&self) -> io::Result<()> {
+        let tcp = self
+            .network
+            .bind(self.interface, self.interface.socket_addr(0), true)?;
+        let udp = self
+            .network
+            .bind(self.interface, self.interface.socket_addr(0), false)?;
+        drop((tcp, udp));
+        self.check()
     }
 }
 
 impl WirelessLease for Lease {
+    fn path_kind(&self) -> PathKind {
+        match self.role {
+            WifiRole::LegacySta if self.strict_sta => PathKind::DirectWifi,
+            WifiRole::LegacySta => PathKind::Lan,
+            WifiRole::SoftAp => PathKind::Hotspot,
+            WifiRole::P2pGo | WifiRole::P2pClient => PathKind::DirectWifi,
+        }
+    }
+
     fn role(&self) -> WifiRole {
         self.role
     }
 
     fn local_addr(&self) -> IpAddr {
         self.interface.address
+    }
+
+    fn operating_frequency_mhz(&self) -> Option<u32> {
+        (!self.token.loss.is_lost())
+            .then_some(self.frequency_mhz)
+            .flatten()
     }
 
     fn remote_addr(&self) -> Option<IpAddr> {

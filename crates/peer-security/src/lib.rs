@@ -7,7 +7,7 @@ mod storage;
 mod tls;
 
 pub use pairing::{AuthenticatedPin, Confirm, Exchange, Pairing, PendingPin, Role};
-pub use storage::{Identity, PinStore};
+pub use storage::{FirstPinSnapshot, Identity, PinStore};
 pub use tls::{
     ALPN, SuiteOrder, TlsPolicy, client_config, client_config_with_policy, peer_id_from_spki,
     pending_client_config, pending_server_config, server_config, server_config_with_policy,
@@ -43,6 +43,9 @@ pub enum Error {
     /// The requested peer is not in the pin store.
     #[error("unknown peer pin")]
     UnknownPeer,
+    /// An existing pin or a concurrent update prevents the first commit.
+    #[error("first pin commit conflicts with current trust")]
+    FirstPinConflict,
     /// The pin database is malformed.
     #[error("invalid pin store")]
     InvalidStore,

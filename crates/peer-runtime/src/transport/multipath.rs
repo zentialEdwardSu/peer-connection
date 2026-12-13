@@ -114,7 +114,16 @@ pub(super) async fn connect_direct(
 ) -> Result<ConnectedPeer, Error> {
     let address = runtime.1.destination(endpoint)?;
     let config = runtime.client_tls(peer)?;
-    let endpoint = runtime.dial_endpoint(address.is_ipv4()).await?;
+    let endpoint = match runtime.dial_endpoint(address.is_ipv4()).await {
+        Err(Error::Quic(peer_quic::Error::Io(_)))
+            if auth_deadline.is_some()
+                && runtime.1.path_kind() == peer_platform::PathKind::DirectWifi =>
+        {
+            runtime.check_route()?;
+            return Err(Error::Quic(peer_quic::Error::Unavailable));
+        }
+        result => result?,
+    };
     let connection = if let Some(deadline) = auth_deadline {
         endpoint
             .connect_with_auth_deadline(address, config, deadline)
@@ -151,6 +160,7 @@ pub(super) async fn serve(
     runtime: PeerRuntime,
     endpoint: Endpoint,
     incoming: mpsc::Sender<ConnectedPeer>,
+    expected: Option<PeerId>,
     mut stop: watch::Receiver<bool>,
 ) {
     let mut workers = JoinSet::new();
@@ -172,7 +182,7 @@ pub(super) async fn serve(
                         let _ = tokio::select! {
                             biased;
                             _ = revoked.changed() => continue,
-                            result = timeout(HANDSHAKE_TIMEOUT, admit(&runtime, epoch, &incoming, pending)) => result,
+                            result = timeout(HANDSHAKE_TIMEOUT, admit(&runtime, epoch, &incoming, pending, expected)) => result,
                         };
                     }
                     Err(peer_quic::Error::Closed) => return,
@@ -192,8 +202,13 @@ async fn admit(
     epoch: u64,
     incoming: &mpsc::Sender<ConnectedPeer>,
     pending: PendingConnection,
+    expected: Option<PeerId>,
 ) -> Result<(), Error> {
     let peer = pending.peer_id();
+    if expected.is_some_and(|expected| expected != peer) {
+        pending.reject();
+        return Err(Error::UntrustedPeer);
+    }
     let Ok(delivery) = incoming.try_reserve() else {
         pending.reject();
         return Ok(());

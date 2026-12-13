@@ -20,11 +20,7 @@ struct WirelessInterface(Arc<dyn WirelessLease>);
 
 impl LocalInterfaceLease for WirelessInterface {
     fn path_kind(&self) -> PathKind {
-        match self.0.role() {
-            WifiRole::P2pGo | WifiRole::P2pClient => PathKind::DirectWifi,
-            WifiRole::SoftAp => PathKind::Hotspot,
-            WifiRole::LegacySta => PathKind::Lan,
-        }
+        self.0.path_kind()
     }
 
     fn local_addr(&self) -> IpAddr {
@@ -65,6 +61,16 @@ struct HeldLease {
     wireless: Option<Arc<dyn WirelessLease>>,
     owned: bool,
     generation: u64,
+}
+
+struct CancelPreparation(Option<WirelessAttempt>);
+
+impl Drop for CancelPreparation {
+    fn drop(&mut self) {
+        if let Some(attempt) = &self.0 {
+            attempt.cancel();
+        }
+    }
 }
 
 impl Drop for HeldLease {
@@ -155,54 +161,9 @@ impl PeerRuntime {
         policy: ConnectionPolicy,
         attempt: WirelessAttempt,
     ) -> Result<Self, Error> {
-        struct Cancel(Option<WirelessAttempt>);
-        impl Drop for Cancel {
-            fn drop(&mut self) {
-                if let Some(attempt) = &self.0 {
-                    attempt.cancel();
-                }
-            }
-        }
         let deadline = attempt.deadline();
-        let mut guard = Cancel(Some(attempt.clone()));
-        let task = tokio::task::spawn_blocking(move || {
-            let caps = driver.capabilities();
-            for plan in &plans {
-                attempt.check()?;
-                if !caps.roles.contains(&plan.role) {
-                    continue;
-                }
-                let impact = match driver.preflight(plan) {
-                    Err(e) if e.kind() == io::ErrorKind::Unsupported => continue,
-                    result => result?,
-                };
-                if !policy.permits(&caps, plan, impact) {
-                    continue;
-                }
-                attempt.check()?;
-                let lease = driver.prepare(&attempt, plan)?;
-                let held = Arc::new(HeldLease {
-                    lease: Arc::new(WirelessInterface(lease.clone())),
-                    wireless: Some(lease.clone()),
-                    owned: true,
-                    generation: attempt.generation(),
-                });
-                attempt.check()?;
-                if !attempt.was_authorized() || lease.role() != plan.role {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "wireless driver returned an unauthorized or mismatched lease",
-                    ));
-                }
-                let route = SocketRoute(Some(held));
-                route.check()?;
-                return Ok(route);
-            }
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "no permitted wireless plan",
-            ))
-        });
+        let mut guard = CancelPreparation(Some(attempt.clone()));
+        let task = prepare_on_worker(driver, plans, policy, attempt);
         let route = tokio::time::timeout_at(deadline.into(), task)
             .await
             .map_err(|_| Error::Timeout)?
@@ -210,11 +171,107 @@ impl PeerRuntime {
         guard.0.take();
         Ok(self.scoped(route))
     }
+
+    /// Wait for preparation and cleanup before allowing handoff diagnostics to read OS state.
+    pub(crate) async fn prepare_wireless_drained(
+        &self,
+        driver: Arc<dyn WirelessDriver>,
+        plan: WirelessPlan,
+        policy: ConnectionPolicy,
+        attempt: WirelessAttempt,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self, Error> {
+        if cancelled() {
+            attempt.cancel();
+            return Err(Error::Disconnected);
+        }
+        let mut guard = CancelPreparation(Some(attempt.clone()));
+        let mut task = prepare_on_worker(driver, vec![plan], policy, attempt.clone());
+        let interrupted = tokio::select! {
+            biased;
+            () = async {
+                while !cancelled() {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            } => Error::Disconnected,
+            () = tokio::time::sleep_until(attempt.deadline().into()) => Error::Timeout,
+            result = &mut task => {
+                let route = result.map_err(io::Error::other)??;
+                guard.0.take();
+                return Ok(self.scoped(route));
+            }
+        };
+        attempt.cancel();
+        if let Ok(route) = task.await.map_err(io::Error::other)? {
+            // The worker may have finished just before cancellation won the select.
+            tokio::task::spawn_blocking(move || {
+                route.0.as_ref().expect("prepared lease").lease.close()
+            })
+            .await
+            .map_err(io::Error::other)??;
+        }
+        Err(interrupted)
+    }
+}
+
+fn prepare_on_worker(
+    driver: Arc<dyn WirelessDriver>,
+    plans: Vec<WirelessPlan>,
+    policy: ConnectionPolicy,
+    attempt: WirelessAttempt,
+) -> tokio::task::JoinHandle<io::Result<SocketRoute>> {
+    tokio::task::spawn_blocking(move || {
+        let caps = driver.capabilities();
+        for plan in &plans {
+            attempt.check()?;
+            if !caps.roles.contains(&plan.role) {
+                continue;
+            }
+            let impact = match driver.preflight(plan) {
+                Err(e) if e.kind() == io::ErrorKind::Unsupported => continue,
+                result => result?,
+            };
+            if !policy.permits(&caps, plan, impact) {
+                continue;
+            }
+            attempt.check()?;
+            let lease = driver.prepare(&attempt, plan)?;
+            let valid = attempt.check().and_then(|()| {
+                if !attempt.was_authorized() || lease.role() != plan.role {
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "wireless driver returned an unauthorized or mismatched lease",
+                    ))
+                } else if lease.loss().is_lost() {
+                    Err(lost())
+                } else {
+                    Ok(())
+                }
+            });
+            if let Err(error) = valid {
+                lease.close()?;
+                return Err(error);
+            }
+            let held = Arc::new(HeldLease {
+                lease: Arc::new(WirelessInterface(lease.clone())),
+                wireless: Some(lease.clone()),
+                owned: true,
+                generation: attempt.generation(),
+            });
+            return Ok(SocketRoute(Some(held)));
+        }
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "no permitted wireless plan",
+        ))
+    })
 }
 
 impl SocketRoute {
     pub(crate) fn lan_source(&self) -> Option<IpAddr> {
-        self.0.as_ref().filter(|held| held.lease.path_kind() == PathKind::Lan)
+        self.0
+            .as_ref()
+            .filter(|held| held.lease.path_kind() == PathKind::Lan)
             .map(|held| held.lease.local_addr())
     }
 

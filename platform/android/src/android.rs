@@ -4,7 +4,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, UdpSocket},
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
     time::{Duration, Instant},
@@ -36,6 +36,7 @@ pub struct AndroidPlatform {
     active: Arc<Mutex<HashMap<Request, LeaseLoss>>>,
     ble: Arc<BleQueue>,
     await_radio_stop: bool,
+    preserve_uplink: bool,
     ble_operations: Mutex<()>,
     closed: AtomicBool,
 }
@@ -44,6 +45,8 @@ struct Pending {
     attempt: WirelessAttempt,
     result: SyncSender<io::Result<LeaseInfo>>,
     role: WifiRole,
+    expected_remote: Option<IpAddr>,
+    expected_frequency: Option<u32>,
 }
 
 impl Pending {
@@ -51,16 +54,43 @@ impl Pending {
         if self.attempt.check().is_err() || !self.attempt.was_authorized() {
             return false;
         }
-        let result = result.and_then(|info| {
-            if self.role == WifiRole::LegacySta && info.network == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::AddrNotAvailable,
-                    "Android station has no Network handle",
-                ));
-            }
-            Ok(info)
-        });
+        let result = result.and_then(|info| self.validate(info));
         self.result.try_send(result).is_ok()
+    }
+
+    fn validate(&self, info: LeaseInfo) -> io::Result<LeaseInfo> {
+        let unavailable = || {
+            io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "invalid Android wireless route",
+            )
+        };
+        if info.interface == 0 || info.addr.is_unspecified() || info.addr.is_loopback() {
+            return Err(unavailable());
+        }
+        if self.role == WifiRole::LegacySta && info.network == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "Android station has no Network handle",
+            ));
+        }
+        if info.network == 0 && (!info.addr.is_ipv4() || !(1..=32).contains(&info.prefix)) {
+            return Err(unavailable());
+        }
+        if self.role == WifiRole::P2pClient {
+            let (IpAddr::V4(local), Some(IpAddr::V4(owner))) = (info.addr, info.remote) else {
+                return Err(unavailable());
+            };
+            if info.remote != self.expected_remote
+                || info.frequency_mhz.is_none()
+                || info.frequency_mhz != self.expected_frequency
+                || !local.is_private()
+                || !sockets::is_connected_peer(local, owner, info.prefix)
+            {
+                return Err(unavailable());
+            }
+        }
+        Ok(info)
     }
 }
 
@@ -82,6 +112,9 @@ pub(crate) struct LeaseInfo {
     pub addr: IpAddr,
     pub interface: u32,
     pub network: u64,
+    pub frequency_mhz: Option<u32>,
+    pub prefix: u8,
+    pub remote: Option<IpAddr>,
     pub ssid: Option<Vec<u8>>,
     pub password: Option<zeroize::Zeroizing<Vec<u8>>>,
 }
@@ -91,8 +124,11 @@ struct AndroidLease {
     role: WifiRole,
     request: Request,
     info: LeaseInfo,
+    remote: Option<IpAddr>,
+    credentials: Mutex<Option<WifiCredentials>>,
     loss: LeaseLoss,
     closed: AtomicBool,
+    reported_bindings: AtomicU8,
 }
 
 pub(crate) fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -128,6 +164,7 @@ fn role_id(role: WifiRole) -> io::Result<i32> {
     match role {
         WifiRole::P2pGo => Ok(0),
         WifiRole::LegacySta => Ok(1),
+        WifiRole::P2pClient => Ok(2),
         _ => Err(invalid("unsupported Android Wi-Fi role")),
     }
 }
@@ -156,16 +193,22 @@ impl AndroidPlatform {
         flags: i32,
         await_radio_stop: bool,
     ) -> Self {
-        let roles = [(1, WifiRole::P2pGo), (2, WifiRole::LegacySta)]
-            .into_iter()
-            .filter_map(|(flag, role)| (flags & flag != 0).then_some(role))
-            .collect();
+        let roles = [
+            (1, WifiRole::P2pGo),
+            (2, WifiRole::LegacySta),
+            (8, WifiRole::P2pClient),
+        ]
+        .into_iter()
+        .filter_map(|(flag, role)| (flags & flag != 0).then_some(role))
+        .collect();
+        let preserve_uplink = flags & 4 != 0;
         Self {
             vm,
             java,
             handle,
             wifi: WifiCapabilities {
                 roles,
+                can_keep_uplink: preserve_uplink,
                 ..WifiCapabilities::default()
             },
             approval: Mutex::default(),
@@ -173,6 +216,7 @@ impl AndroidPlatform {
             active: Arc::default(),
             ble: Arc::default(),
             await_radio_stop,
+            preserve_uplink,
             ble_operations: Mutex::default(),
             closed: AtomicBool::default(),
         }
@@ -220,6 +264,17 @@ impl AndroidPlatform {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "unverified Android Wi-Fi role or band",
+            ));
+        }
+        if plan.role == WifiRole::P2pClient
+            && (!self.preserve_uplink
+                || !matches!(plan.remote, Some(IpAddr::V4(owner)) if owner.is_private())
+                || !plan
+                    .frequency_mhz
+                    .is_some_and(|mhz| (1..=7_125).contains(&mhz)))
+        {
+            return Err(invalid(
+                "native Android P2P requires an authenticated IPv4 owner and frequency",
             ));
         }
         Ok(())
@@ -280,7 +335,7 @@ impl AndroidPlatform {
     ) -> io::Result<Arc<AndroidLease>> {
         self.check_plan(plan)?;
         attempt.check()?;
-        if plan.role == WifiRole::LegacySta
+        if matches!(plan.role, WifiRole::LegacySta | WifiRole::P2pClient)
             && (plan.remote.is_none() || plan.ssid.is_none() || plan.passphrase.is_none())
         {
             return Err(invalid(
@@ -304,6 +359,8 @@ impl AndroidPlatform {
                     attempt: attempt.clone(),
                     result,
                     role: plan.role,
+                    expected_remote: plan.remote,
+                    expected_frequency: plan.frequency_mhz,
                 },
             );
         }
@@ -321,13 +378,18 @@ impl AndroidPlatform {
             env.call_method(
                 java,
                 "requestWireless",
-                "(JJJIJ[B[B[B)V",
+                "(JJJIJI[B[B[B)V",
                 &[
                     JValue::Long(self.handle),
                     request_values(request)[0],
                     request_values(request)[1],
                     JValue::Int(role),
                     JValue::Long(millis),
+                    JValue::Int(
+                        plan.frequency_mhz
+                            .and_then(|mhz| i32::try_from(mhz).ok())
+                            .unwrap_or(0),
+                    ),
                     JValue::Object(&ip),
                     JValue::Object(&ssid),
                     JValue::Object(&password),
@@ -343,14 +405,36 @@ impl AndroidPlatform {
         });
         lock(&self.pending).remove(&request);
         match result {
-            Ok(info) if !loss.is_lost() => Ok(Arc::new(AndroidLease {
-                platform: Arc::clone(self),
-                role: plan.role,
-                request,
-                info,
-                loss,
-                closed: AtomicBool::default(),
-            })),
+            Ok(mut info) if !loss.is_lost() && plan.remote != Some(info.addr) => {
+                let credentials =
+                    info.ssid
+                        .take()
+                        .zip(info.password.take())
+                        .map(|(ssid, mut passphrase)| WifiCredentials {
+                            ssid,
+                            passphrase: std::mem::take(&mut *passphrase),
+                        });
+                let remote = if plan.role == WifiRole::P2pClient {
+                    info.remote
+                } else {
+                    plan.remote
+                };
+                let lease = Arc::new(AndroidLease {
+                    platform: Arc::clone(self),
+                    role: plan.role,
+                    request,
+                    info,
+                    remote,
+                    credentials: Mutex::new(credentials),
+                    loss,
+                    closed: AtomicBool::default(),
+                    reported_bindings: AtomicU8::default(),
+                });
+                if plan.role == WifiRole::P2pClient || lease.info.network == 0 {
+                    lease.socket(0, sockets::Kind::Stream)?;
+                }
+                Ok(lease)
+            }
             result => {
                 lock(&self.active).remove(&request);
                 let _ = self.cancel(request);
@@ -557,7 +641,7 @@ impl WirelessDriver for AndroidWirelessDriver {
                 .java(|env, java| env.call_method(java, "wirelessPermitted", "()Z", &[])?.z())?
         };
         Ok(WirelessImpact {
-            may_interrupt_uplink: true,
+            may_interrupt_uplink: !self.platform.preserve_uplink,
             credentials_ready,
             authorized,
         })
@@ -592,15 +676,38 @@ impl AndroidLease {
         if self.loss.is_lost() {
             return Err(message("Android wireless lease lost"));
         }
-        let socket = sockets::bound(
+        let (socket, binding) = sockets::bound_wireless(
             self.info.addr,
             self.info.interface,
             self.info.network,
             port,
             kind,
+            || {
+                self.platform.java(|env, java| {
+                    env.call_method(
+                        java,
+                        "verifyP2pSource",
+                        "(JJ)Z",
+                        &request_values(self.request),
+                    )?
+                    .z()
+                })
+            },
         )?;
         if self.loss.is_lost() {
             return Err(message("Android wireless lease lost"));
+        }
+        let mask = 1 << binding as u32;
+        if self.reported_bindings.fetch_or(mask, Ordering::Relaxed) & mask == 0 {
+            let _ = self.platform.java(|env, java| {
+                env.call_method(
+                    java,
+                    "wirelessSocketBinding",
+                    "(I)V",
+                    &[JValue::Int(binding as i32)],
+                )?
+                .v()
+            });
         }
         Ok(socket)
     }
@@ -608,12 +715,34 @@ impl AndroidLease {
 
 impl WirelessLease for AndroidLease {
     fn credentials(&self) -> Option<WifiCredentials> {
-        Some(WifiCredentials {
-            ssid: self.info.ssid.clone()?,
-            passphrase: self.info.password.as_ref()?.to_vec(),
-        })
+        if self.loss.is_lost() {
+            return None;
+        }
+        lock(&self.credentials)
+            .as_ref()
+            .map(|value| WifiCredentials {
+                ssid: value.ssid.clone(),
+                passphrase: value.passphrase.clone(),
+            })
     }
 
+    fn path_kind(&self) -> peer_platform::PathKind {
+        if self.platform.preserve_uplink
+            || matches!(self.role, WifiRole::P2pGo | WifiRole::P2pClient)
+        {
+            peer_platform::PathKind::DirectWifi
+        } else {
+            peer_platform::PathKind::Lan
+        }
+    }
+    fn operating_frequency_mhz(&self) -> Option<u32> {
+        (!self.loss.is_lost())
+            .then_some(self.info.frequency_mhz)
+            .flatten()
+    }
+    fn remote_addr(&self) -> Option<IpAddr> {
+        self.remote
+    }
     fn role(&self) -> WifiRole {
         self.role
     }
@@ -645,6 +774,7 @@ impl WirelessLease for AndroidLease {
             return Ok(());
         }
         self.loss.mark_lost();
+        lock(&self.credentials).take();
         lock(&self.platform.active).remove(&self.request);
         self.platform.cancel(self.request)
     }
@@ -870,6 +1000,8 @@ mod tests {
                 attempt: attempt.clone(),
                 result,
                 role: WifiRole::P2pGo,
+                expected_remote: None,
+                expected_frequency: None,
             },
         )]);
         let info = || {
@@ -877,6 +1009,9 @@ mod tests {
                 addr: "192.168.49.1".parse().unwrap(),
                 interface: 7,
                 network: 0,
+                frequency_mhz: None,
+                prefix: 24,
+                remote: None,
                 ssid: None,
                 password: None,
             })
@@ -903,11 +1038,16 @@ mod tests {
             attempt,
             result,
             role: WifiRole::LegacySta,
+            expected_remote: None,
+            expected_frequency: None,
         };
         assert!(pending.ready(Ok(LeaseInfo {
             addr: "192.168.49.2".parse().unwrap(),
             interface: 7,
             network: 0,
+            frequency_mhz: None,
+            prefix: 24,
+            remote: None,
             ssid: None,
             password: None,
         })));
@@ -915,5 +1055,50 @@ mod tests {
             received.try_recv().unwrap().err().unwrap().kind(),
             io::ErrorKind::AddrNotAvailable
         );
+    }
+
+    #[test]
+    fn native_group_client_validates_the_observed_owner_even_without_a_network_handle() {
+        let (result, received) = mpsc::sync_channel(1);
+        let attempt = WirelessAttempt::new(17, 8, Instant::now() + Duration::from_secs(3));
+        attempt.authorize_side_effect().unwrap();
+        let remote = "192.168.49.1".parse().unwrap();
+        let pending = Pending {
+            attempt,
+            result,
+            role: WifiRole::P2pClient,
+            expected_remote: Some(remote),
+            expected_frequency: Some(5745),
+        };
+        let lease = |remote, source: &str, frequency_mhz, prefix| LeaseInfo {
+            addr: source.parse().unwrap(),
+            interface: 7,
+            network: 0,
+            frequency_mhz,
+            prefix,
+            remote,
+            ssid: None,
+            password: None,
+        };
+        assert!(pending.ready(Ok(lease(Some(remote), "192.168.49.2", Some(5745), 24))));
+        assert_eq!(received.try_recv().unwrap().unwrap().remote, Some(remote));
+        for invalid in [
+            lease(None, "192.168.49.2", Some(5745), 24),
+            lease(
+                Some("192.168.49.3".parse().unwrap()),
+                "192.168.49.2",
+                Some(5745),
+                24,
+            ),
+            lease(Some(remote), "192.168.50.2", Some(5745), 24),
+            lease(Some(remote), "192.168.49.2", Some(5220), 24),
+            lease(Some(remote), "192.168.49.2", Some(5745), 0),
+        ] {
+            assert!(pending.ready(Ok(invalid)));
+            assert_eq!(
+                received.try_recv().unwrap().err().unwrap().kind(),
+                io::ErrorKind::AddrNotAvailable
+            );
+        }
     }
 }

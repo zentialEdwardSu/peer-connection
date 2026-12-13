@@ -1,8 +1,9 @@
-//! Real-device Noise bootstrap over an already authorized LAN interface.
+//! Real-device SPAKE2 and Noise bootstrap for LAN and supervised Wi-Fi Direct.
 
 use std::{
     io,
     net::SocketAddrV4,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -11,21 +12,36 @@ use peer_proto::bootstrap::{
     BootstrapAccept, BootstrapCapabilities, BootstrapMessage, BootstrapMode, BootstrapOffer,
     BootstrapRequest, BootstrapRole, RecordKind, WifiBand,
 };
-use peer_security::noise::{NoiseInitiator, NoiseResponder};
+use peer_security::{
+    bootstrap::{BootstrapRole as HandshakeRole, PendingBootstrap, SpakeExchange},
+    noise::{NoiseInitiator, NoiseResponder},
+};
 
-use crate::{Host, PeerId, PeerRuntime};
+use crate::{Error, Host, PeerId, PeerRuntime, transport::first_pair::FirstPair};
 
 use super::{
-    RESUME_REQUEST_SEQUENCE as SEQ, SecureBootstrap,
+    PAIR_REQUEST_SEQUENCE, RESUME_REQUEST_SEQUENCE as SEQ, SecureBootstrap,
     ble::{Activity, RecordLink, invalid},
-    handoff::{AcceptedHandoff, LanScope, Report, TrustSnapshot, VerificationSession},
+    handoff::{
+        AcceptedHandoff, LanScope, Report, TrustSnapshot, VerificationEvidence, VerificationSession,
+    },
     new_handoff_id,
 };
 
 pub use super::ble::Mtu;
+pub use peer_security::bootstrap::SpakeInvitation;
 
 #[cfg(test)]
 mod tests;
+
+mod p2p;
+pub use p2p::{P2p, P2pClientMode, prepare_group_owner, verify_p2p_pair, verify_p2p_resume};
+
+/// Checks whether a requested frequency has an exact protocol representation.
+#[must_use]
+pub fn p2p_frequency_is_valid(mhz: u32) -> bool {
+    WifiBand::from_frequency_mhz(mhz).is_some()
+}
 
 const REQUEST: BootstrapRequest = BootstrapRequest {
     capabilities: BootstrapCapabilities::LAN,
@@ -50,22 +66,11 @@ pub struct Resume<'a> {
 }
 
 impl Resume<'_> {
-    fn require_confirmed_stop(&self) -> io::Result<()> {
-        if !self.ble.supports_confirmed_stop() {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "production BLE handoff requires confirmed stop",
-            ));
-        }
-        Ok(())
-    }
-
     /// Connects as central, authenticates the LAN offer and stops BLE.
     ///
     /// # Errors
     /// Rejects protocol, trust, lease or cleanup failure.
     pub fn initiate(&self, lan: &LanScope) -> io::Result<AcceptedHandoff> {
-        self.require_confirmed_stop()?;
         self.run(lan, None, &mut |_| Ok(()))
     }
 
@@ -79,7 +84,6 @@ impl Resume<'_> {
         host: &Host,
         ready: &mut dyn FnMut(&str) -> io::Result<()>,
     ) -> io::Result<AcceptedHandoff> {
-        self.require_confirmed_stop()?;
         if !host.matches_runtime(lan.runtime()) {
             return Err(invalid("V5 host is outside the selected LAN lease"));
         }
@@ -101,58 +105,201 @@ impl Resume<'_> {
         let runtime = lan.runtime();
         let trust = TrustSnapshot::capture(runtime, self.peer).map_err(auth)?;
         let cancelled = || (self.cancelled)() || trust.check(runtime, self.peer).is_err();
+        let (pending, evidence, ()) = BleAttempt {
+            ble: self.ble,
+            generation: self.generation,
+            mtu: self.mtu,
+            deadline: self.deadline,
+            cancelled: &cancelled,
+        }
+        .run(
+            listener.is_some(),
+            "resume",
+            "lan",
+            ready,
+            |link, responder, deadline| {
+                noise(link, runtime, self.peer, REQUEST, responder, deadline)
+            },
+            |link, channel, request, deadline| {
+                lan_exchange(link, channel, request, listener, lan, SEQ, deadline)
+            },
+        )?;
+        AcceptedHandoff::new(runtime, pending, trust, evidence).map_err(auth)
+    }
+}
+
+/// A single first-production-pair attempt using a private, expiring invitation.
+pub struct Pair<'a> {
+    /// Selected radio driver.
+    pub ble: &'a dyn BleDriver,
+    /// Fresh generation for the driver.
+    pub generation: BleGeneration,
+    /// Physical or capped software MTU.
+    pub mtu: Mtu,
+    /// One-use SPAKE2 invitation supplied through a private channel.
+    pub invitation: SpakeInvitation,
+    /// Overall BLE discovery and TCP promotion deadline.
+    pub deadline: Instant,
+    /// Inexpensive caller cancellation test.
+    pub cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+struct BleAttempt<'a> {
+    ble: &'a dyn BleDriver,
+    generation: BleGeneration,
+    mtu: Mtu,
+    deadline: Instant,
+    cancelled: &'a dyn Fn() -> bool,
+}
+
+impl BleAttempt<'_> {
+    fn run<T>(
+        &self,
+        responder: bool,
+        mode: &str,
+        network: &str,
+        ready: &mut dyn FnMut(&str) -> io::Result<()>,
+        handshake: impl FnOnce(
+            &mut RecordLink<'_, '_>,
+            bool,
+            Instant,
+        ) -> io::Result<(SecureBootstrap, BootstrapRequest)>,
+        handoff: impl FnOnce(
+            &mut RecordLink<'_, '_>,
+            SecureBootstrap,
+            BootstrapRequest,
+            Instant,
+        ) -> io::Result<(PendingBootstrap, SocketAddrV4, T)>,
+    ) -> io::Result<(PendingBootstrap, VerificationEvidence, T)> {
+        require_ble_role(self.ble, responder)?;
         let started = Instant::now();
-        let mut activity = Activity::new(self.ble, self.generation, &cancelled);
-        let exchange: io::Result<_> = (|| {
-            let responder = listener.is_some();
+        let mut activity = Activity::new(self.ble, self.generation, self.cancelled);
+        let exchange = (|| {
             let state = activity.start(responder, self.deadline)?;
             if responder {
-                ready(&format!("advertising={state:?} mode=resume network=lan"))?;
+                ready(&format!(
+                    "advertising={state:?} mode={mode} network={network}"
+                ))?;
             } else {
                 let candidate = activity.candidate(self.deadline)?;
                 activity.connect(candidate, self.deadline)?;
             }
             let mut link = activity.link(!responder, self.mtu, self.deadline)?;
             let cold = started.elapsed();
-            let deadline = self.deadline.min(Instant::now() + Duration::from_secs(15));
+            let deadline = if network == "lan" {
+                self.deadline.min(Instant::now() + Duration::from_secs(15))
+            } else {
+                self.deadline
+            };
             if !responder {
                 link.settle(Duration::from_millis(125), deadline)?;
             }
-            let handshake = Instant::now();
-            let (channel, request) = noise(&mut link, runtime, self.peer, responder, deadline)?;
-            let handshook = handshake.elapsed();
-            let plan = Instant::now();
-            let (pending, endpoint) =
-                lan_exchange(&mut link, channel, request, listener, lan, deadline)?;
-            let handoff = plan.elapsed();
+            let start = Instant::now();
+            let (channel, request) = handshake(&mut link, responder, deadline)?;
+            let handshake = start.elapsed();
+            let start = Instant::now();
+            let (pending, endpoint, state) = handoff(&mut link, channel, request, deadline)?;
+            let evidence = VerificationEvidence::new(
+                &pending,
+                endpoint,
+                started,
+                self.deadline,
+                cold,
+                handshake,
+                start.elapsed(),
+            );
             let close = deadline
                 .min(pending.deadline())
                 .min(Instant::now() + Duration::from_secs(4));
             if responder {
                 link.wait_closed(close)?;
             } else {
-                link.settle(Duration::from_millis(350), close)?;
-                link.disconnect(close)?;
+                link.close_after_accept(Duration::from_millis(350), close)?;
             }
-            Ok((pending, endpoint, cold, handshook, handoff))
+            Ok::<_, io::Error>((pending, evidence, state))
         })();
         let stopped = activity.stop();
-        let (pending, endpoint, cold, handshake, handoff) = exchange?;
+        let accepted = exchange?;
         stopped?;
-        if cancelled() {
+        if (self.cancelled)() {
             return Err(io::ErrorKind::Interrupted.into());
         }
         if Instant::now() >= self.deadline {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        AcceptedHandoff::new(lan, pending, endpoint, trust, cold, handshake, handoff).map_err(auth)
+        Ok(accepted)
     }
+}
+
+fn require_ble_role(ble: &dyn BleDriver, responder: bool) -> io::Result<()> {
+    if !ble.supports_confirmed_stop() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "production BLE handoff requires confirmed stop",
+        ));
+    }
+    let role = if responder {
+        BleRole::Peripheral
+    } else {
+        BleRole::Central
+    };
+    if !ble.roles().contains(&role) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "selected BLE role is unsupported",
+        ));
+    }
+    Ok(())
+}
+
+fn spake(
+    link: &mut RecordLink<'_, '_>,
+    local_peer: PeerId,
+    epoch: u64,
+    invitation: SpakeInvitation,
+    request: BootstrapRequest,
+    responder: bool,
+    deadline: Instant,
+) -> io::Result<(SecureBootstrap, BootstrapRequest)> {
+    let role = if responder {
+        HandshakeRole::Responder
+    } else {
+        HandshakeRole::Initiator
+    };
+    let mut channel = super::pair::exchange(
+        link,
+        deadline,
+        role,
+        request.capabilities.bits(),
+        |local, remote| SpakeExchange::start(role, local, remote, invitation, local_peer, epoch),
+    )?;
+    let request = if responder {
+        let record = link.receive(deadline)?;
+        channel
+            .open(&record, |message| match message {
+                BootstrapMessage::Request(request) => Ok(request),
+                _ => Err(invalid("expected first pairing request")),
+            })
+            .map_err(auth)??
+    } else {
+        let request = BootstrapRequest {
+            peer_id: Some(local_peer),
+            ..request
+        };
+        let record = channel
+            .seal(PAIR_REQUEST_SEQUENCE, &BootstrapMessage::Request(request))
+            .map_err(auth)?;
+        link.send(&record, deadline)?;
+        request
+    };
+    Ok((channel, request))
 }
 
 fn noise(
     link: &mut RecordLink<'_, '_>,
     runtime: &PeerRuntime,
     peer: PeerId,
+    request: BootstrapRequest,
     responder: bool,
     deadline: Instant,
 ) -> io::Result<(SecureBootstrap, BootstrapRequest)> {
@@ -170,10 +317,10 @@ fn noise(
         let reply = link.receive_flight(RecordKind::ResumeReply, deadline)?;
         let mut channel = SecureBootstrap::new(noise.finish(&reply).map_err(auth)?);
         let record = channel
-            .seal(SEQ, &BootstrapMessage::Request(REQUEST))
+            .seal(SEQ, &BootstrapMessage::Request(request))
             .map_err(auth)?;
         link.send(&record, deadline)?;
-        Ok((channel, REQUEST))
+        Ok((channel, request))
     }
 }
 
@@ -183,9 +330,14 @@ fn lan_exchange(
     request: BootstrapRequest,
     listener: Option<SocketAddrV4>,
     lan: &LanScope,
+    sequence: u16,
     deadline: Instant,
-) -> io::Result<(peer_security::bootstrap::PendingBootstrap, SocketAddrV4)> {
-    if request != REQUEST {
+) -> io::Result<(PendingBootstrap, SocketAddrV4, ())> {
+    let pair = sequence == PAIR_REQUEST_SEQUENCE;
+    if request.capabilities != REQUEST.capabilities
+        || request.mode != REQUEST.mode
+        || request.peer_id.is_some() != pair
+    {
         return Err(invalid("wireless request is outside the LAN-only policy"));
     }
     let endpoint = if let Some(endpoint) = listener {
@@ -202,10 +354,10 @@ fn lan_exchange(
             port: endpoint.port(),
             ssid: &[],
             passphrase: &[],
-            peer_id: None,
+            peer_id: pair.then(|| lan.runtime().peer_id()),
         };
         let record = channel
-            .seal(SEQ, &BootstrapMessage::Offer(offer))
+            .seal(sequence, &BootstrapMessage::Offer(offer))
             .map_err(auth)?;
         link.send(&record, deadline)?;
         let record = link.receive(deadline)?;
@@ -233,24 +385,25 @@ fn lan_exchange(
             .map_err(auth)??;
         let record = channel
             .seal(
-                SEQ + 1,
+                sequence + 1,
                 &BootstrapMessage::Accept(BootstrapAccept { handoff_id }),
             )
             .map_err(auth)?;
         link.send(&record, deadline)?;
         endpoint
     };
-    Ok((channel.into_pending().map_err(auth)?, endpoint))
+    Ok((channel.into_pending().map_err(auth)?, endpoint, ()))
 }
 
 fn auth(_: impl std::fmt::Debug) -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
-        "BLE Resume authentication or LAN policy rejected",
+        "BLE authentication or network policy rejected",
     )
 }
 
 /// Optional V5 setup for an end-to-end C3 validation run.
+#[derive(Clone, Copy)]
 pub enum Verification {
     /// Scan for the pinned peer. Optionally establish a live session before scanning.
     Central {
@@ -281,30 +434,14 @@ pub fn verify(
     bytes: u64,
     report: &mut dyn FnMut(&str) -> io::Result<()>,
 ) -> Result<Report, crate::Error> {
-    use crate::{Error, TransportPolicy};
-    use tokio::time::{sleep, timeout_at};
+    use crate::TransportPolicy;
+    use tokio::time::timeout_at;
 
-    resume.require_confirmed_stop()?;
-    let role = match scenario {
-        Verification::Central { .. } => BleRole::Central,
-        Verification::Peripheral { .. } => BleRole::Peripheral,
-    };
-    if !resume.ble.roles().contains(&role) {
-        return Err(Error::Protocol("selected BLE role is unsupported"));
-    }
+    require_ble_role(
+        resume.ble,
+        matches!(&scenario, Verification::Peripheral { .. }),
+    )?;
     TrustSnapshot::capture(lan.runtime(), resume.peer)?;
-
-    let guarded = |future: std::pin::Pin<&mut dyn Future<Output = Result<Report, Error>>>| {
-        executor.block_on(async {
-            tokio::select! {
-                biased;
-                () = async {
-                    while !(resume.cancelled)() { sleep(Duration::from_millis(25)).await; }
-                } => Err(Error::Disconnected),
-                result = future => result,
-            }
-        })
-    };
     let deadline = resume.deadline.into();
     match scenario {
         Verification::Central { warm } => {
@@ -328,7 +465,7 @@ pub fn verify(
             let _warm_cleanup = session.clone().map(VerificationSession);
             let accepted = resume.initiate(lan)?;
             report("stage=ble_stopped mode=resume route=lan")?;
-            guarded(std::pin::pin!(accepted.dial(session, bytes)).as_mut())
+            cancellable(executor, resume.cancelled, accepted.dial(session, bytes))
         }
         Verification::Peripheral {
             port,
@@ -384,7 +521,113 @@ pub fn verify(
             let _warm_cleanup = session.clone().map(VerificationSession);
             let accepted = resume.respond(lan, &host, report)?;
             report("stage=ble_stopped mode=resume route=lan")?;
-            guarded(std::pin::pin!(accepted.accept(&mut host, session, bytes)).as_mut())
+            cancellable(
+                executor,
+                resume.cancelled,
+                accepted.accept(&mut host, session, bytes),
+            )
         }
     }
+}
+
+fn cancellable<T>(
+    executor: &tokio::runtime::Runtime,
+    cancelled: &dyn Fn() -> bool,
+    future: impl Future<Output = Result<T, Error>>,
+) -> Result<T, Error> {
+    executor.block_on(async {
+        tokio::select! {
+            biased;
+            () = async {
+                while !cancelled() { tokio::time::sleep(Duration::from_millis(25)).await; }
+            } => Err(Error::Disconnected),
+            result = future => result,
+        }
+    })
+}
+
+/// Runs first pairing with a dedicated TCP-only listener. A port selects the peripheral role.
+/// The listener is only polled after the local radio confirms its stop.
+///
+/// # Errors
+/// Returns an error if authentication, local or remote persistence, or bidirectional verification fails.
+/// After an interrupted promotion, durable trust can exist on either endpoint. Inspect each store
+/// and explicitly revoke any partial pins before retrying with a fresh invitation.
+pub fn verify_pair(
+    executor: &tokio::runtime::Runtime,
+    lan: &LanScope,
+    pair: Pair<'_>,
+    port: Option<u16>,
+    bytes: u64,
+    report: &mut dyn FnMut(&str) -> io::Result<()>,
+) -> Result<Report, Error> {
+    super::handoff::validate_bytes(bytes)?;
+    require_ble_role(pair.ble, port.is_some())?;
+    let first = FirstPair::begin(lan.runtime(), pair.deadline, pair.cancelled.clone())?;
+    let listener = port
+        .map(|port| executor.block_on(first.listen(SocketAddrV4::new(lan.source(), port).into())))
+        .transpose()?;
+    let endpoint = listener
+        .as_ref()
+        .map(|listener| match listener.local_addr()? {
+            std::net::SocketAddr::V4(address) => Ok(address),
+            std::net::SocketAddr::V6(_) => Err(invalid("first pairing listener requires IPv4")),
+        })
+        .transpose()?;
+    if let Some(endpoint) = endpoint {
+        report(&format!("listening={endpoint} mode=pair carrier=Tcp"))?;
+    }
+    let epoch = first.epoch();
+    let cancelled = || (pair.cancelled)() || first.check().is_err();
+    let (pending, evidence, ()) = BleAttempt {
+        ble: pair.ble,
+        generation: pair.generation,
+        mtu: pair.mtu,
+        deadline: pair.deadline,
+        cancelled: &cancelled,
+    }
+    .run(
+        endpoint.is_some(),
+        "pair",
+        "lan",
+        report,
+        |link, responder, deadline| {
+            spake(
+                link,
+                lan.runtime().peer_id(),
+                epoch,
+                pair.invitation,
+                REQUEST,
+                responder,
+                deadline,
+            )
+        },
+        |link, channel, request, deadline| {
+            lan_exchange(
+                link,
+                channel,
+                request,
+                endpoint,
+                lan,
+                PAIR_REQUEST_SEQUENCE,
+                deadline,
+            )
+        },
+    )?;
+    report("stage=ble_stopped mode=pair route=lan")?;
+    let result = cancellable(executor, &*pair.cancelled, async {
+        let start = Instant::now();
+        let session = if let Some(listener) = listener {
+            first.accept(listener, pending).await?
+        } else {
+            first.dial(evidence.endpoint.into(), pending).await?
+        };
+        evidence
+            .verify_first(session, endpoint.is_none(), bytes, start.elapsed())
+            .await
+    });
+    if result.is_err() {
+        report("pair=incomplete inspect_both_stores=true")?;
+    }
+    result
 }

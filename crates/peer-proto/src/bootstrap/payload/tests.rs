@@ -250,3 +250,21 @@ fn rejects_noncanonical_request_accept_abort_and_output_length() {
     );
     assert_eq!(output, [7; 2]);
 }
+
+#[test]
+fn frequency_conversion_is_exact_in_both_directions() {
+    for (mhz, band, channel) in [
+        (2412, WifiBand::Ghz2_4, 1),
+        (2484, WifiBand::Ghz2_4, 14),
+        (5220, WifiBand::Ghz5, 44),
+        (5745, WifiBand::Ghz5, 149),
+        (5935, WifiBand::Ghz6, 2),
+        (5955, WifiBand::Ghz6, 1),
+    ] {
+        assert_eq!(WifiBand::from_frequency_mhz(mhz), Some((band, channel)));
+        assert_eq!(band.frequency_mhz(channel), Some(mhz));
+    }
+    for mhz in [0, 2413, 5221, 5960, 7000, u32::MAX] {
+        assert_eq!(WifiBand::from_frequency_mhz(mhz), None);
+    }
+}

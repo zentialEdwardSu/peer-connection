@@ -12,17 +12,26 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.ensureActive
+import kotlin.coroutines.coroutineContext
 
 /** Identifies one permission/consent prompt and the requested local radio role. */
 data class WirelessApproval(val requestId: Long, val generation: Long, val role: AndroidWifiRole)
 
-enum class AndroidWifiRole { GROUP_OWNER, STATION }
+enum class AndroidWifiRole(internal val capabilityFlag: Int) {
+  GROUP_OWNER(1), STATION(2), GROUP_CLIENT(8),
+}
 enum class AndroidBleRole { CENTRAL, PERIPHERAL }
 
 internal class AndroidPlatform(
   context: Context,
   private val consent: suspend (WirelessApproval) -> Boolean,
   private val protection: AndroidIdentityProtection,
+  private val preserveUplink: Boolean = false,
+  awaitRadioStop: Boolean = false,
+  unsubscribeOnDisconnect: Boolean = false,
+  private val uplinkPreserved: () -> Boolean = { true },
+  private val wirelessStage: (String) -> Unit = {},
 ) : AutoCloseable {
   private data class Request(val id: Long, val generation: Long)
 
@@ -32,8 +41,8 @@ internal class AndroidPlatform(
   private val approvals = ConcurrentHashMap<Request, Job>()
   private val jobs = ConcurrentHashMap<Request, Job>()
   private val leases = ConcurrentHashMap<Request, WirelessBinding>()
-  private val admission = AndroidWirelessAdmission(backend)
-  private val ble = AndroidBleController(this.context, scope)
+  private val admission = AndroidWirelessAdmission(backend, SystemAndroidWireless.ownership)
+  private val ble = AndroidBleController(this.context, scope, unsubscribeOnDisconnect, awaitRadioStop)
 
   fun bleStart(handle: Long, generation: Long, role: Int, hint: ByteArray?) =
     ble.start(handle, generation, AndroidBleRole.entries[role], hint)
@@ -44,6 +53,10 @@ internal class AndroidPlatform(
   fun bleDisconnect(generation: Long, link: Long) = ble.disconnect(generation, link)
 
   fun wirelessPermitted() = backend.hasPermission()
+
+  fun handoffClientFlags(): Int =
+    (if (backend.supportsGroupClient()) AndroidWifiRole.GROUP_CLIENT.capabilityFlag else 0) or
+      (if (backend.supportsLocalOnlyConcurrency()) AndroidWifiRole.STATION.capabilityFlag else 0)
 
   fun requestApproval(handle: Long, id: Long, generation: Long, role: Int) {
     launchRequest(approvals, Request(id, generation)) {
@@ -66,6 +79,7 @@ internal class AndroidPlatform(
     generation: Long,
     role: Int,
     remaining: Long,
+    frequencyMhz: Int,
     remote: ByteArray?,
     ssid: ByteArray?,
     passphrase: ByteArray?,
@@ -76,16 +90,25 @@ internal class AndroidPlatform(
       var lease: WirelessBinding? = null
       var published = false
       try {
-        val attempt = WirelessAttempt({ (deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0) }) {
+        val attempt = WirelessAttempt(
+          { (deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0) }, frequencyMhz, preserveUplink,
+          uplinkPreserved, wirelessStage,
+        ) {
+          check(uplinkPreserved()) { "Original uplink changed" }
           check(NativeBridge.authorizeWireless(handle, id, generation)) { "Wireless attempt expired or was cancelled" }
         }
         lease = admission.prepare(attempt, AndroidWifiRole.entries[role], remote, ssid, passphrase)
-        check(!lease.isLost)
+        passphrase?.fill(0)
+        coroutineContext.ensureActive()
+        check(!lease.isLost && backend.hasPermission() && uplinkPreserved() && attempt.remainingMillis > 0) {
+          "Wireless lease is no longer admissible"
+        }
         leases[request] = lease
         val credential = lease.passphrase
         try {
           published = NativeBridge.wirelessReady(handle, id, generation, lease.localAddress.address,
-            lease.interfaceIndex, lease.networkHandle, lease.ssid, credential)
+            lease.interfaceIndex, lease.networkHandle, lease.operatingFrequencyMhz, lease.prefixLength,
+            lease.remoteAddress?.address, lease.ssid, credential)
         } finally {
           credential?.fill(0)
         }
@@ -103,6 +126,24 @@ internal class AndroidPlatform(
         lease?.close()
       }
     }
+  }
+
+  suspend fun awaitWirelessIdle() = admission.awaitIdle()
+
+  fun verifyP2pSource(id: Long, generation: Long): Boolean {
+    val lease = leases[Request(id, generation)] as? AndroidWirelessLease ?: return false
+    if (lease.networkHandle != 0L || lease.isLost || !backend.hasPermission() || !uplinkPreserved()) return false
+    return lease.requireVerifiedSource() && !lease.isLost && uplinkPreserved()
+  }
+
+  fun wirelessSocketBinding(binding: Int) {
+    val label = when (binding) {
+      0 -> "network"
+      1 -> "interface"
+      2 -> "source_verified"
+      else -> return
+    }
+    wirelessStage("stage=wireless_socket_binding binding=$label")
   }
 
   fun cancelWireless(id: Long, generation: Long) {

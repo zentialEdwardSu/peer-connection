@@ -13,6 +13,8 @@ mod ffi;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod ics;
+#[cfg(any(windows, test))]
+mod legacy_sta;
 #[cfg(windows)]
 mod local;
 #[cfg(windows)]
@@ -38,6 +40,8 @@ pub use driver::{
     DiscoveredP2pDevice, PairingKind, PairingPrompt, PairingResponse, WfdFailureStatus,
     WindowsWireless, WirelessPolicy,
 };
+#[cfg(windows)]
+pub use legacy_sta::{LegacyStaAssociation, LegacyStaRecovery, LegacyStaStatus};
 
 #[cfg(any(windows, test))]
 use std::{fmt, io};
@@ -92,10 +96,10 @@ impl WindowsPlatform {
         })
     }
 
-    /// Constructs the process's BLE peripheral.
+    /// Constructs the process's BLE driver for supported Central and Peripheral roles.
     ///
     /// # Errors
-    /// Returns an error when a peripheral is already configured.
+    /// Returns an error when a BLE driver is already configured.
     pub fn ble(&self) -> io::Result<Arc<WindowsBle>> {
         let mut peripheral = self
             .peripheral
@@ -104,7 +108,7 @@ impl WindowsPlatform {
         if peripheral.upgrade().is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                "Windows BLE peripheral already configured",
+                "Windows BLE already configured",
             ));
         }
         let permit = Arc::new(());

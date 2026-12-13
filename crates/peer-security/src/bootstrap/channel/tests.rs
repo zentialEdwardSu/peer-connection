@@ -310,6 +310,10 @@ fn diagnostic_handoff_disallows_every_tls_promotion() {
     a.purpose = Purpose::Diagnostic;
     b.purpose = Purpose::Diagnostic;
     assert!(a.validate(A_EPOCH).is_ok());
+    assert!(matches!(
+        a.validate_pair(A_EPOCH),
+        Err(BootstrapError::Authentication)
+    ));
     assert!(b.validate(B_EPOCH).is_ok());
     assert!(matches!(
         a.validate_resume(A_EPOCH),
@@ -329,6 +333,63 @@ fn diagnostic_handoff_disallows_every_tls_promotion() {
     ));
     assert!(matches!(
         b.into_tls_proof(B_EPOCH, &cb),
+        Err(BootstrapError::Authentication)
+    ));
+}
+
+#[test]
+fn typed_pair_proofs_reject_inverted_roles_and_divergent_plans() {
+    let (_dir, id_a, id_b) = identities();
+    let (a, b) = pending(id_a.peer_id(), id_b.peer_id());
+    let (mut ca, mut cb) = new_connection(&a, &b, &id_a, &id_b);
+    handshake(&mut ca, &mut cb);
+    let (Connection::Client(ca), Connection::Server(cb)) = (&ca, &cb) else {
+        unreachable!()
+    };
+    let (other_a, other_b) = pending(id_a.peer_id(), id_b.peer_id());
+    assert!(matches!(
+        other_a.into_server_tls_proof(A_EPOCH, cb),
+        Err(BootstrapError::Authentication)
+    ));
+    assert!(matches!(
+        other_b.into_client_tls_proof(B_EPOCH, ca),
+        Err(BootstrapError::Authentication)
+    ));
+
+    let (mut other_a, mut other_b) = channels(id_a.peer_id(), id_b.peer_id());
+    transfer(
+        &mut other_a,
+        &mut other_b,
+        BootstrapKind::Request,
+        4,
+        &request(id_a.peer_id()),
+    );
+    let mut changed_offer = offer(id_b.peer_id());
+    changed_offer[28] ^= 1;
+    transfer(
+        &mut other_b,
+        &mut other_a,
+        BootstrapKind::Offer,
+        4,
+        &changed_offer,
+    );
+    transfer(
+        &mut other_a,
+        &mut other_b,
+        BootstrapKind::Accept,
+        5,
+        &accept(),
+    );
+    let other_b = other_b.into_pending().unwrap();
+    assert_eq!(other_b.handoff_id(), b.handoff_id());
+    assert_eq!(other_b.transcript(), b.transcript());
+    assert_ne!(other_b.plan_digest(), b.plan_digest());
+
+    let proof = a.into_client_tls_proof(A_EPOCH, ca).unwrap();
+    let tag = proof.tag(A_EPOCH).unwrap();
+    b.check_client_tag(B_EPOCH, cb, &tag).unwrap();
+    assert!(matches!(
+        other_b.check_client_tag(B_EPOCH, cb, &tag),
         Err(BootstrapError::Authentication)
     ));
 }

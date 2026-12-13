@@ -160,6 +160,7 @@ pub(crate) struct Binding {
     pub index: u32,
     pub source: SocketAddr,
     source_only: AtomicBool,
+    require_device: bool,
 }
 
 impl Binding {
@@ -169,6 +170,7 @@ impl Binding {
             index,
             source,
             source_only: AtomicBool::new(false),
+            require_device: false,
         }
     }
 
@@ -208,7 +210,7 @@ impl Binding {
         }
         let (socket, device_error) = result?;
         if let Some(error) = device_error {
-            if !self.can_source_bind(&interfaces) {
+            if self.require_device || !self.can_source_bind(&interfaces) {
                 return Err(error);
             }
             // Later observations also protect sockets that rely on source binding.
@@ -404,6 +406,13 @@ pub struct BoundInterface {
 }
 
 impl BoundInterface {
+    /// Require binding every socket to the named device.
+    #[must_use]
+    pub fn require_device_binding(mut self) -> Self {
+        self.binding.require_device = true;
+        self
+    }
+
     /// Creates an adapter for an existing interface address.
     ///
     /// # Errors
@@ -535,6 +544,12 @@ impl LocalInterfaceLease for BoundInterface {
 
     fn loss(&self) -> &LeaseLoss {
         self.loss()
+    }
+
+    fn refresh_loss(&self) {
+        if !self.loss.is_lost() && !self.binding.present().unwrap_or(false) {
+            self.loss.mark_lost();
+        }
     }
 
     fn tcp_socket(&self) -> io::Result<Socket> {

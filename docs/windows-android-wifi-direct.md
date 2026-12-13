@@ -23,7 +23,7 @@ $state = Join-Path $env:LOCALAPPDATA 'peer-wifi-direct-test'
 ./target/debug/peer-connectiond --state-dir $state
 ```
 
-Replace `WLAN` with the chosen adapter's name. The role setting opts this adapter into the experiment. Build the daemon and native DLL together. The internal Windows WFD ABI is 1.1, and the loader rejects a 1.0 DLL. Windows location permissions for desktop applications may be needed to query the current WLAN association.
+Replace `WLAN` with the chosen adapter's name. The role setting opts this adapter into the experiment. Build the daemon and native DLL together using internal WFD ABI 1.2. Windows location permissions for desktop applications may be needed to query the current WLAN association.
 
 ## Pair, transfer and reconnect
 

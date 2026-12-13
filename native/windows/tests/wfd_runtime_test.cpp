@@ -13,6 +13,7 @@
 #include <iostream>
 #include <optional>
 #include <thread>
+#include <tuple>
 
 extern "C" int wfd_c_read_query(const uint8_t*, uint32_t);
 extern "C" void wfd_c_write_caps(uint8_t*);
@@ -24,6 +25,7 @@ std::atomic<unsigned> starts[3];
 std::atomic<unsigned> releases[3];
 std::atomic<bool> stall = false;
 std::atomic<bool> drop = false;
+std::atomic<bool> associated = false;
 std::atomic<unsigned> recoveries = 0;
 
 void require(bool result, const char* label) {
@@ -38,10 +40,16 @@ constexpr DWORD finalWlanReason = 12345;
 
 void wlanEvent(ConnectNotification& sink, DWORD code, DWORD reason,
                DWORD source = WLAN_NOTIFICATION_SOURCE_ACM, GUID adapter = fixtureAdapter,
-               const wchar_t* profile = L"temp") {
+               const wchar_t* profile = L"temp", Bytes ssid = {},
+               WLAN_CONNECTION_MODE mode = wlan_connection_mode_profile, bool secured = true) {
     WLAN_CONNECTION_NOTIFICATION_DATA payload{};
     wcscpy_s(payload.strProfileName, profile);
     payload.wlanReasonCode = reason;
+    payload.wlanConnectionMode = mode;
+    payload.dot11BssType = dot11_BSS_type_infrastructure;
+    payload.bSecurityEnabled = secured;
+    payload.dot11Ssid.uSSIDLength = static_cast<ULONG>(ssid.size());
+    std::ranges::copy(ssid, payload.dot11Ssid.ucSSID);
     WLAN_NOTIFICATION_DATA event{source, code, adapter, sizeof(payload), &payload};
     ConnectNotification::callback(&event, &sink);
 }
@@ -127,10 +135,26 @@ Fields fixtureSta(Operation& operation, bool rejected, const Fields& fields) {
 
 class FakePlatform final : public Platform {
 public:
-    uint32_t capabilities() override { return 3; }
+    uint32_t capabilities() override { return 11; }
     void recover() override { ++recoveries; }
+    void recoverSta() override { strict_ = false; }
+    Fields staCheck(const Frame& request) override {
+        strict_ = false;
+        const auto admission = staAdmission(associated ? StaConnection::Original : StaConnection::Disconnected,
+            request.fields.contains(StaAllowDisruption), true);
+        return {{StaAssociation, scalar(static_cast<uint8_t>(admission), 1)}};
+    }
+    Fields staStatus() const override {
+        if (!strict_) return {};
+        Fields report{{StaUplinkChanged, scalar(changed_, 1)}};
+        if (cleaned_) report.emplace(StaRecoveryOutcome, scalar(changed_ ? 1 : 2, 1));
+        return report;
+    }
     Fields start(const Frame& request, Operation& operation) override {
         const auto slot = request.kind == JoinSta ? 0 : request.kind == StartAp ? 1 : 2;
+        strict_ = strictSta(request);
+        changed_ = strict_ && associated;
+        cleaned_ = false;
         active_ = slot;
         ++starts[slot];
         while (stall) {
@@ -139,9 +163,18 @@ public:
         }
         Fields fields{{Guid, Bytes(16, 42)}, {Luid, scalar(801, 8)}, {IfIndex, scalar(15)},
                       {Local, {127, 0, 0, 1}}};
+        if (strict_) {
+            const auto ssid = request.fields.at(Ssid);
+            if (ssid == Bytes{'D','I','R','E','C','T','-','f','a','i','l'}) throw Error{Auth, 3, finalWlanReason};
+            fields[Local] = {192, 168, 49, 2};
+            fields.emplace(Remote, Bytes{192, 168, 49, 1});
+            fields.emplace(FrequencyMhz, scalar(5745));
+            return fields;
+        }
         if (slot == 1) {
             fields.emplace(Ssid, Bytes{'s'});
             fields.emplace(Pass, Bytes(32, 't'));
+            fields.emplace(FrequencyMhz, scalar(legacyGroupFrequency(149)));
         }
         if (slot == 0 && request.fields.at(Ssid) != Bytes{'s'})
             return fixtureSta(operation, request.fields.at(Ssid) == Bytes{'f'}, fields);
@@ -154,14 +187,18 @@ public:
         }
         return fields;
     }
-    void scan(Operation& operation) override { operation.found({{Aep, {'i', 'd'}}}); }
+    void scan(const Frame&, Operation& operation) override { operation.found({{Aep, {'i', 'd'}}}); }
     void refresh() override { if (drop) throw Error{GroupLost}; }
     void release() override {
         if (active_ >= 0) ++releases[active_];
+        if (strict_) cleaned_ = true;
         active_ = -1;
     }
 private:
     int active_ = -1;
+    bool strict_ = false;
+    bool changed_ = false;
+    bool cleaned_ = false;
 };
 
 void submit(uint64_t session, const Frame& frame, Status status = Ok) {
@@ -302,6 +339,94 @@ void verifyStaTransitions() {
     } catch (const Error& e) {
         require(e.status == Busy && store.stored && restores == 1, "cancel keeps journal on recovery budget");
     }
+    for (auto phase : {Phase::Owned, Phase::Restoring}) {
+        store.stored = Intent{IntentType::Sta, L"op4", L"original", L"temp", L"ssid", phase};
+        connection = StaConnection::Disconnected;
+        recoverPending(store, restore, unpair);
+        require(!store.stored && connection == StaConnection::Original, "lost GO restores a saved profile");
+    }
+    require(restores == 3, "each lost owned connection restores once");
+}
+
+void verifyStrictStaPolicy() {
+    require(staAdmission(StaConnection::Disconnected, false, false) == StaAdmission::Idle,
+            "an idle selected adapter is eligible without disruption consent");
+    for (const auto [connection, consent, restorable, reason] : {
+             std::tuple{StaConnection::Unknown, true, true, StaAssociationBusy},
+             std::tuple{StaConnection::Original, false, true, StaDisruptionDenied},
+             std::tuple{StaConnection::Original, true, false, StaOriginalUnsafe}}) {
+        try {
+            staAdmission(connection, consent, restorable);
+            require(false, "unsafe admission rejected");
+        } catch (const Error& e) {
+            require(e.domain == 7 && e.native == reason, "admission error retains exact reason");
+        }
+    }
+    require(staAdmission(StaConnection::Original, true, true) == StaAdmission::Associated,
+            "associated adapter needs consent and a restorable profile");
+
+    Intent intent{IntentType::Sta, L"op", L"original", L"temp", L"ssid", Phase::Prepared,
+        StrictStaIntent{801, L"6f", std::wstring(64, L'f'), false}};
+    auto action = [&](StaConnection connection, bool foreign = false, bool settled = true, bool saved = true) {
+        return strictStaAction(intent, connection, foreign, settled, saved);
+    };
+    require(action(StaConnection::Disconnected) == StrictStaAction::UserOverride,
+            "disconnection before submission is outside the join's ownership");
+    intent.phase = Phase::Submitted;
+    require(action(StaConnection::Disconnected, false, false) == StrictStaAction::Wait &&
+            action(StaConnection::Original, false, false) == StrictStaAction::Wait &&
+            action(StaConnection::Disconnected) == StrictStaAction::Restore,
+            "pending live submission retains its journal and a settled restart can recover");
+    for (const auto phase : {Phase::Owned, Phase::Rejected, Phase::Restoring}) {
+        intent.phase = phase;
+        require(action(StaConnection::Disconnected) == StrictStaAction::Restore &&
+                action(StaConnection::Disconnected, false, true, false) == StrictStaAction::MissingProfile,
+                "GO loss and rejected association restore only a matching saved profile");
+        require(action(StaConnection::Other) == StrictStaAction::UserOverride &&
+                action(StaConnection::Unknown) == StrictStaAction::Wait,
+                "another connection wins while a transition remains pending");
+    }
+    require(action(StaConnection::Owned, true) == StrictStaAction::Wait &&
+            action(StaConnection::Unknown, true) == StrictStaAction::Wait &&
+            action(StaConnection::Disconnected, true) == StrictStaAction::UserOverride,
+            "a foreign attempt cannot clear the intent while association ownership is unresolved");
+    intent.phase = Phase::Relinquishing;
+    require(action(StaConnection::Owned) == StrictStaAction::Wait &&
+            action(StaConnection::Other) == StrictStaAction::UserOverride,
+            "restart retains a foreign attempt until relinquishment is verified");
+    intent.phase = Phase::Owned;
+    intent.previous.clear();
+    require(action(StaConnection::Owned) == StrictStaAction::Disconnect &&
+            action(StaConnection::Disconnected) == StrictStaAction::Complete,
+            "initial idle cleanup only disconnects its temporary connection");
+
+    require(staSubnetContains({192, 168, 49, 2}, {192, 168, 49, 1}, 24) &&
+            !staSubnetContains({192, 168, 49, 2}, {192, 168, 50, 1}, 24) &&
+            !staSubnetContains({192, 168, 49, 2}, {192, 168, 49, 255}, 24) &&
+            !staSubnetContains({192, 168, 49, 2}, {192, 168, 49, 2}, 24) &&
+            !staSubnetContains({169, 254, 1, 2}, {169, 254, 1, 1}, 16) &&
+            !staSubnetContains({192, 168, 49, 2}, {192, 168, 49, 1}, 0), "only usable on-link IPv4 accepted");
+    require(staFreshAddress({}, 10) && staFreshAddress(9, 10) && !staFreshAddress(10, 10) &&
+            !staFreshAddress(11, 10) && !staFreshAddress({}, 0), "stale and unobserved addresses rejected");
+
+    const Bytes network{'D', 'I', 'R', 'E', 'C', 'T', '-', 'a', 'b'};
+    ConnectNotification observed(fixtureAdapter, L"temp", network, L"original", {'o'});
+    auto emit = [&](DWORD code, DWORD reason, Bytes ssid, const wchar_t* profile = L"temp",
+                    WLAN_CONNECTION_MODE mode = wlan_connection_mode_temporary_profile, bool secure = true) {
+        wlanEvent(observed, code, reason, WLAN_NOTIFICATION_SOURCE_ACM, fixtureAdapter, profile, ssid, mode, secure);
+    };
+    emit(wlan_notification_acm_connection_complete, 0, network);
+    observed.arm();
+    emit(wlan_notification_acm_connection_complete, 0, {'x'});
+    emit(wlan_notification_acm_connection_complete, 0, network, L"temp", wlan_connection_mode_profile);
+    emit(wlan_notification_acm_connection_complete, 0, network, L"temp", wlan_connection_mode_temporary_profile, false);
+    emit(wlan_notification_acm_connection_attempt_fail, 3, network);
+    emit(wlan_notification_acm_connection_start, 0, {}, L"original", wlan_connection_mode_auto);
+    require(!observed.read() && !observed.foreignSwitch(), "ignore stale, mismatched, and original reconnect events");
+    emit(wlan_notification_acm_connection_complete, 0, network);
+    require(observed.read() == 0, "only exact secured temporary completion succeeds");
+    emit(wlan_notification_acm_connection_start, 0, {'x'}, L"other", wlan_connection_mode_profile);
+    require(observed.foreignSwitch(), "another profile's connection transition prevents a restore takeover");
 }
 
 void verifyPairDeferrals() {
@@ -372,7 +497,82 @@ std::unique_ptr<Platform> openPlatform(const Adapter& adapter) {
 }
 }
 
-int main() {
+static void verifyStrictStaWire(const Adapter& adapter) {
+    uint64_t session = 0;
+    require(pt_wfd_open(abi, adapter.data(), &session) == Ok, "open strict station fixture");
+    submit(session, {RecoverSta, 1, 1});
+    require(poll(session, Done, Ok, 1) == encode({Done, 1, 1}), "no pending journal has no recovery outcome");
+    submit(session, {StaCheck, 2, 1});
+    require(poll(session, Done, Ok, 2) == encode({Done, 2, 1, 0, Ok, {{StaAssociation, {1}}}}), "idle station preflight");
+    associated = true;
+    submit(session, {StaCheck, 3, 1});
+    poll(session, Failed, Approval, 3);
+    submit(session, {StaCheck, 4, 1, 0, Ok, {{StaAllowDisruption, {1}}}});
+    require(poll(session, Done, Ok, 4) == encode({Done, 4, 1, 0, Ok, {{StaAssociation, {2}}}}),
+            "authorized associated station preflight");
+    associated = false;
+    auto strict = sta();
+    strict[Ssid] = {'D','I','R','E','C','T','-','f','i','x','t','u','r','e'};
+    strict.emplace(Remote, Bytes{192,168,49,1});
+    submit(session, {JoinSta, 5, 1, 0, Ok, strict}, Format);
+    strict.emplace(FrequencyMhz, scalar(5745));
+    auto ordinaryWithDisruption = sta();
+    ordinaryWithDisruption[StaAllowDisruption] = {1};
+    submit(session, {JoinSta, 5, 1, 0, Ok, ordinaryWithDisruption}, Format);
+    submit(session, {JoinSta, 5, 1, 0, Ok, strict});
+    const Fields evidence{{Guid, Bytes(16, 42)}, {Luid, scalar(801, 8)}, {IfIndex, scalar(15)}, {Local, {192,168,49,2}},
+        {Remote, {192,168,49,1}}, {FrequencyMhz, scalar(5745)}, {StaUplinkChanged, {0}}};
+    require(poll(session, Up, Ok, 5, 5) == encode({Up, 5, 1, 5, Ok, evidence}), "strict STA readiness includes evidence");
+    const Fields idleRestored{{StaRecoveryOutcome, {2}}, {StaUplinkChanged, {0}}};
+    submit(session, {Release, 6, 1, 5});
+    require(poll(session, Done, Ok, 6, 5) == encode({Done, 6, 1, 5, Ok, idleRestored}), "idle station cleanup result");
+    strict[Ssid] = {'D','I','R','E','C','T','-','f','a','i','l'};
+    submit(session, {JoinSta, 7, 1, 0, Ok, strict});
+    auto rejectedStrict = errorEvent({JoinSta, 7, 1}, Failed, {Auth, 3, finalWlanReason});
+    rejectedStrict.fields.insert(idleRestored.begin(), idleRestored.end());
+    require(poll(session, Failed, Auth, 7) == encode(rejectedStrict), "failed join reports exact cleanup and WLAN reason");
+    strict[Ssid] = {'D','I','R','E','C','T','-','f','i','x','t','u','r','e'};
+    submit(session, {JoinSta, 8, 1, 0, Ok, strict});
+    poll(session, Up, Ok, 8, 8);
+    drop = true;
+    require(poll(session, Lost, GroupLost, 8, 8) == encode({Lost, 8, 1, 8, GroupLost,
+        {{StaRecoveryOutcome, {4}}, {StaUplinkChanged, {0}}}}), "strict lease loss reports recovery in progress");
+    drop = false;
+    submit(session, {Release, 9, 1, 8});
+    require(poll(session, Failed, GroupLost, 9, 8) == encode({Failed, 9, 1, 8, GroupLost, idleRestored}),
+            "release after loss retains both the failure and cleanup status");
+    const auto beforeCancel = starts[0].load();
+    stall = true;
+    submit(session, {JoinSta, 10, 2, 0, Ok, strict});
+    const auto awaitStart = Clock::now() + 1s;
+    while (starts[0] == beforeCancel && Clock::now() < awaitStart) std::this_thread::sleep_for(2ms);
+    require(starts[0] > beforeCancel, "strict association is active before cancellation");
+    submit(session, {Cancel, 11, 2, 0, Ok, {{Target, scalar(10, 8)}}});
+    poll(session, Done, Ok, 11);
+    require(poll(session, Failed, Cancelled, 10) == encode({Failed, 10, 2, 0, Cancelled, idleRestored}),
+            "cancelled strict join carries final cleanup fields");
+    stall = false;
+    associated = true;
+    strict[StaAllowDisruption] = {1};
+    submit(session, {JoinSta, 12, 3, 0, Ok, strict});
+    auto changedEvidence = evidence;
+    changedEvidence[StaUplinkChanged] = {1};
+    require(poll(session, Up, Ok, 12, 12) == encode({Up, 12, 3, 12, Ok, changedEvidence}),
+            "associated station reports actual uplink disruption");
+    submit(session, {Release, 13, 3, 12});
+    require(poll(session, Done, Ok, 13, 12) == encode({Done, 13, 3, 12, Ok,
+        {{StaRecoveryOutcome, {1}}, {StaUplinkChanged, {1}}}}), "associated station reports restored uplink");
+    associated = false;
+    require(pt_wfd_close(session) == Ok, "close strict station fixture");
+}
+
+int main(int argc, char** argv) {
+    Adapter adapter{0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0x98, 0x76, 0x54, 0x32, 0x10, 0xba};
+    if (argc == 2 && std::string_view(argv[1]) == "--strict-sta") {
+        verifyStrictStaPolicy();
+        verifyStrictStaWire(adapter);
+        return 0;
+    }
     verifyGcDualStack();
     verifyRecovery();
     verifyApReferences();
@@ -381,7 +581,6 @@ int main() {
     verifyPairDeferrals();
     const auto query = encode({Query, 1, 1});
     require(wfd_c_read_query(query.data(), static_cast<uint32_t>(query.size())), "C golden QUERY");
-    Adapter adapter{0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0x98, 0x76, 0x54, 0x32, 0x10, 0xba};
     uint64_t session = 0;
     require(pt_wfd_open(abi, adapter.data(), &session) == Ok && session > 0, "open fake physical adapter");
     std::cout << "Validating queue, recovery and cancellation" << std::endl;
@@ -425,14 +624,19 @@ int main() {
     submit(session, {Release, 8, 2, 6});
     poll(session, Done, Ok, 8, 6);
     submit(session, {StartAp, 9, 3, 0, Ok, {{Consent, {1}}, {Remaining, scalar(3000)}}});
-    poll(session, Up, Ok, 9, 9);
+    const auto group = poll(session, Up, Ok, 9, 9);
+    const auto reported = std::span(group).last(7);
+    require(reported[0] == FrequencyMhz && number(reported.last(4)) == 5745,
+        "GO lease reports the observed channel 149");
+    require(legacyGroupFrequency(44) == 5220 && legacyGroupFrequency(0) == 0,
+        "known and unavailable operating frequencies");
     drop = true;
     poll(session, Lost, GroupLost, 9, 9);
     drop = false;
     require(releases[1] == 1, "lost AP releases once");
     std::cout << "Validating pairing responses and close" << std::endl;
     submit(session, {Release, 10, 3, 9});
-    poll(session, Done, Ok, 10, 9);
+    poll(session, Failed, GroupLost, 10, 9);
     submit(session, {FindGc, 11, 4, 0, Ok, {{Remaining, scalar(3000)}}});
     poll(session, Found, Ok, 11);
     poll(session, ScanEnd, Ok, 11);
@@ -529,5 +733,6 @@ int main() {
     poll(session, Done, Ok, 2, 1);
     require(pt_wfd_close(session) == Ok && recoveries == previousRecoveries,
             "a concurrent GO starts and releases without restoring the original WLAN");
+
     std::cout << "C/C++ ABI and fake Windows operation lifecycle PASS\n";
 }

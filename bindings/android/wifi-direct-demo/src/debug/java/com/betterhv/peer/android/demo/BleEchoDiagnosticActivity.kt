@@ -94,7 +94,7 @@ class BleEchoDiagnosticActivity : Activity() {
       isChecked = bootstrap?.cap247 == true || (savedInstanceState?.getBoolean("force_mtu_23") ?: force23)
     }
     start = Button(this).apply {
-      text = handoff?.let { "Run LAN ${it.mode.name.lowercase()} as ${it.role.name.lowercase()}" }
+      text = handoff?.let { "Run ${it.network.name} ${it.mode.name.lowercase()} as ${it.role.name.lowercase()}" }
         ?: bootstrap?.let { "Run $rounds BLE bootstrap ${it.mode.name.lowercase()} rounds as ${it.role.name.lowercase()}" }
         ?: "Run $rounds BLE echo rounds"
       setOnClickListener { requestOrRun() }
@@ -128,15 +128,16 @@ class BleEchoDiagnosticActivity : Activity() {
   }
 
   private fun handoffOptions(): AndroidBleLanHandoff.Options {
-    val keys = setOf("protocol", "handoff_mode", "role", "peer_id", "interface", "host", "port", "prewarm",
-      "udp_unavailable", "mtu", "mib", "timeout_ms", "auto_start")
-    require(intent.extras?.keySet()?.all { it in keys } == true) { "Unexpected LAN handoff extra" }
+    val keys = setOf("protocol", "handoff_mode", "role", "peer_id", "interface", "network", "host", "port", "prewarm",
+      "udp_unavailable", "mtu", "mib", "timeout_ms", "auto_start", "client_mode")
+    require(intent.extras?.keySet()?.all { it in keys } == true) { "Unexpected BLE handoff extra" }
     val mode = when (extra("handoff_mode", "")) {
+      "pair" -> AndroidBleLanHandoff.Mode.PAIR
       "provision" -> AndroidBleLanHandoff.Mode.PROVISION
       "resume" -> AndroidBleLanHandoff.Mode.RESUME
       "lan_pair" -> AndroidBleLanHandoff.Mode.LAN_PAIR
       "revoke" -> AndroidBleLanHandoff.Mode.REVOKE
-      else -> throw IllegalArgumentException("handoff_mode must be provision, resume, lan_pair or revoke")
+      else -> throw IllegalArgumentException("handoff_mode must be pair, provision, resume, lan_pair or revoke")
     }
     val mtu = when (extra("mtu", 0)) {
       0 -> AndroidBleBootstrapDiagnostic.Mtu.NEGOTIATED
@@ -144,11 +145,23 @@ class BleEchoDiagnosticActivity : Activity() {
       247 -> AndroidBleBootstrapDiagnostic.Mtu.CAP_247
       else -> throw IllegalArgumentException("mtu must be 0, 23 or 247")
     }
+    val network = when (extra("network", "lan")) {
+      "lan" -> AndroidBleLanHandoff.NetworkMode.LAN
+      "p2p" -> AndroidBleLanHandoff.NetworkMode.P2P
+      else -> throw IllegalArgumentException("network must be lan or p2p")
+    }
+    val clientMode = if (intent.hasExtra("client_mode")) when (extra("client_mode", "")) {
+      "auto" -> AndroidBleLanHandoff.ClientMode.AUTO
+      "native_gc" -> AndroidBleLanHandoff.ClientMode.NATIVE_GC
+      "specifier" -> AndroidBleLanHandoff.ClientMode.SPECIFIER
+      else -> throw IllegalArgumentException("Invalid P2P client mode")
+    } else null
     return AndroidBleLanHandoff.Options(mode, readRole(),
       if (intent.hasExtra("peer_id")) extra("peer_id", "") else null, extra("interface", ""),
       host = if (intent.hasExtra("host")) extra("host", "") else null,
       port = extra("port", 0), prewarm = extra("prewarm", false), udpUnavailable = extra("udp_unavailable", false),
-      mtu = mtu, mib = extra("mib", 8), timeoutMs = extra("timeout_ms", 90_000))
+      mtu = mtu, mib = extra("mib", 8), timeoutMs = extra("timeout_ms", 90_000), network = network,
+      clientMode = clientMode)
   }
 
   @Suppress("DEPRECATION")
@@ -168,8 +181,12 @@ class BleEchoDiagnosticActivity : Activity() {
     if (destroyed || job?.isCompleted == false || pendingRole != null) return
     val role = handoff?.role ?: bootstrap?.role
       ?: if (peripheral.isChecked) AndroidBleRole.PERIPHERAL else AndroidBleRole.CENTRAL
-    val permissions = if (handoff?.mode?.usesBle == false) emptyList()
-      else runtimePermissions(role).filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+    val needed = if (handoff?.mode?.usesBle == false) emptyList() else runtimePermissions(role)
+    val wifi = if (handoff?.network == AndroidBleLanHandoff.NetworkMode.P2P) {
+      listOf(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION) +
+        if (Build.VERSION.SDK_INT >= 33) listOf(Manifest.permission.NEARBY_WIFI_DEVICES) else emptyList()
+    } else emptyList()
+    val permissions = (needed + wifi).distinct().filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
     if (permissions.isNotEmpty()) {
       pendingRole = role
       setControls(busy = true, canCancel = false)

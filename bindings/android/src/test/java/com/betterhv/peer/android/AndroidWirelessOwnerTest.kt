@@ -53,6 +53,36 @@ class AndroidWirelessOwnerTest {
     assertEquals(2, backend.stations)
   }
 
+  @Test
+  fun groupClientAndHostShareAdmissionAcrossPlatformsUntilRecoveryFinishes() = runBlocking {
+    val first = Backend()
+    val second = Backend()
+    val ownership = AndroidWirelessOwnership()
+    val original = AndroidWirelessAdmission(first, ownership)
+    val newer = AndroidWirelessAdmission(second, ownership)
+    val attempt = WirelessAttempt({ 1_000 }) {}
+    val target = byteArrayOf(192.toByte(), 168.toByte(), 49, 1)
+    val name = "DIRECT-test".encodeToByteArray()
+    val pass = "example-password".encodeToByteArray()
+    assertTrue(runCatching {
+      original.prepare(attempt, AndroidWifiRole.GROUP_CLIENT, target, name, pass)
+    }.isFailure)
+    val recovered = checkNotNull(first.releaseClient)
+    val busy = runCatching {
+      newer.prepare(attempt, AndroidWifiRole.GROUP_OWNER, null, null, null)
+    }.exceptionOrNull() as AndroidWirelessException
+    assertEquals(WirelessError.ERROR_BUSY, busy.code)
+    assertEquals(0, second.authorizations)
+    recovered()
+    newer.prepare(attempt, AndroidWifiRole.GROUP_OWNER, null, null, null).use {
+      // A duplicated recovery callback from the old generation must not release the new one.
+      recovered()
+      val stillBusy = runCatching { original.station(attempt) }.exceptionOrNull() as AndroidWirelessException
+      assertEquals(WirelessError.ERROR_BUSY, stillBusy.code)
+    }
+    original.station(attempt).close()
+  }
+
   private suspend fun AndroidWirelessAdmission.station(attempt: WirelessAttempt): WirelessBinding =
     prepare(attempt, AndroidWifiRole.STATION, byteArrayOf(192.toByte(), 168.toByte(), 49, 1),
       "DIRECT-test".encodeToByteArray(), "example-password".encodeToByteArray())
@@ -64,6 +94,7 @@ class AndroidWirelessOwnerTest {
     var failHost = false
     var failStation = false
     var releaseHost: (() -> Unit)? = null
+    var releaseClient: (() -> Unit)? = null
 
     override fun hasPermission() = permission
 
@@ -81,6 +112,14 @@ class AndroidWirelessOwnerTest {
       stations++
       check(!failStation) { "Station setup failed" }
       return lease(release)
+    }
+
+    override suspend fun groupClient(
+      attempt: WirelessAttempt, remote: InetAddress, ssid: ByteArray, passphrase: ByteArray, release: () -> Unit,
+    ): WirelessBinding {
+      attempt.authorizeSideEffect()
+      releaseClient = release
+      error("Asynchronous client cleanup is outstanding")
     }
 
     private fun lease(release: () -> Unit) = object : AndroidWirelessLease(::hasPermission) {

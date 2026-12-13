@@ -137,6 +137,35 @@ pub enum WifiBand {
 }
 
 impl WifiBand {
+    /// Converts a Wi-Fi center frequency into the protocol band and channel.
+    #[must_use]
+    pub fn from_frequency_mhz(mhz: u32) -> Option<(Self, u16)> {
+        let (band, channel) = match mhz {
+            2484 => (Self::Ghz2_4, 14),
+            5935 => (Self::Ghz6, 2),
+            2412..=2472 => (Self::Ghz2_4, (mhz - 2407) / 5),
+            5160..=5885 => (Self::Ghz5, (mhz - 5000) / 5),
+            5955..=7115 => (Self::Ghz6, (mhz - 5950) / 5),
+            _ => return None,
+        };
+        let channel = u16::try_from(channel).ok()?;
+        (band.frequency_mhz(channel) == Some(mhz)).then_some((band, channel))
+    }
+
+    /// Converts a protocol band and channel into the exact center frequency.
+    #[must_use]
+    pub fn frequency_mhz(self, channel: u16) -> Option<u32> {
+        let channel = u32::from(channel);
+        match (self, channel) {
+            (Self::Ghz2_4, 1..=13) => Some(2407 + 5 * channel),
+            (Self::Ghz2_4, 14) => Some(2484),
+            (Self::Ghz5, 32..=177) => Some(5000 + 5 * channel),
+            (Self::Ghz6, 2) => Some(5935),
+            (Self::Ghz6, 1..=233) if channel % 4 == 1 => Some(5950 + 5 * channel),
+            _ => None,
+        }
+    }
+
     fn decode(value: u8) -> Result<Self, Error> {
         match value {
             0 => Ok(Self::Unspecified),

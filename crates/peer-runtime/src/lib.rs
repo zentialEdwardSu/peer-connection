@@ -22,7 +22,9 @@ pub use peer_quic::{
 pub use peer_security::{PeerId, SuiteOrder, TlsPolicy};
 pub use session::{ConnectedPeer, Event, IncomingCall, IncomingPipe, Pipe, PipeReader, PipeWriter};
 pub use transfer::ResumableFile;
-pub use transport::{BleProvisioner, Client, Host, Invitation, InvitationIssuer, PeerRuntime, TransportPolicy};
+pub use transport::{
+    BleProvisioner, Client, Host, Invitation, InvitationIssuer, PeerRuntime, TransportPolicy,
+};
 
 /// An SDK operation failed.
 #[derive(Debug)]

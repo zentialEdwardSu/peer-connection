@@ -26,6 +26,7 @@ internal class GoEndpoint(
   val index: Int,
   val deviceName: String?,
   val network: Long = 0L,
+  val prefixLength: Int = 0,
 )
 
 internal interface GoService {
@@ -89,7 +90,14 @@ internal class GoCleanupIdentity(
       (interfaceName == null || (group.interfaceName == interfaceName && group.deviceAddress == deviceAddress)) &&
       group.passphrase?.let { MessageDigest.isEqual(passwordHash, hash(it)) } == true
 
-  private fun hash(value: String) = MessageDigest.getInstance("SHA-256").digest(value.encodeToByteArray())
+  private fun hash(value: String): ByteArray {
+    val bytes = value.encodeToByteArray()
+    return try {
+      MessageDigest.getInstance("SHA-256").digest(bytes)
+    } finally {
+      bytes.fill(0)
+    }
+  }
 }
 
 private class GoObservation(val group: GoGroup?)
@@ -197,23 +205,31 @@ internal class UpgradeGo(
 
   private fun lease(group: GoGroup, endpoint: GoEndpoint, name: String, password: String): WirelessBinding {
     val secret = password.encodeToByteArray()
+    val identity = GoCleanupIdentity(name, password, group)
+    val frequency = group.frequencyMhz
     val binding = object : AndroidWirelessLease(permission) {
       override val localAddress = endpoint.address
       override val interfaceIndex = endpoint.index
       override val networkHandle = endpoint.network
+      override val prefixLength = endpoint.prefixLength
+      override val operatingFrequencyMhz = frequency
       override val ssid get() = name.encodeToByteArray()
       override val passphrase get() = secret.copyOf()
 
       override fun releaseResource() {
         secret.fill(0)
-        clean(GoCleanupIdentity(name, password, group))
+        clean(identity)
       }
     }
     scope.launch {
       while (!binding.isLost) {
         delay(500)
         binding.checkPermission()
-        if (!binding.isLost) service.query()?.let { if (!sameGroup(it.group, group)) binding.invalidate() }
+        if (!binding.verifiedSourceUnchanged()) binding.invalidate()
+        if (!binding.isLost) service.query()?.let {
+          val current = it.group
+          if (current == null || !identity.matches(current) || current.frequencyMhz != frequency) binding.invalidate()
+        }
         if (binding.isLost) binding.close()
       }
     }
@@ -264,6 +280,7 @@ internal class UpgradeGo(
 
   private fun sameGroup(current: GoGroup?, owned: GoGroup): Boolean =
     matches(current, checkNotNull(owned.name), checkNotNull(owned.passphrase)) &&
-      current?.interfaceName == owned.interfaceName && current?.deviceAddress == owned.deviceAddress
+      current?.interfaceName == owned.interfaceName && current?.deviceAddress == owned.deviceAddress &&
+      current?.frequencyMhz == owned.frequencyMhz
 }
 

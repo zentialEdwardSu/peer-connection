@@ -12,7 +12,7 @@ constexpr int max_hint = 31;
 constexpr size_t max_events = 64;
 constexpr size_t max_bytes = 2560;
 
-enum event_kind { record = 1, ready = 2, closed = 3, mtu = 4, overflow = 5, failed = 6 };
+enum event_kind { record = 1, ready = 2, closed = 3, mtu = 4, overflow = 5, failed = 6, candidate = 7 };
 enum start_result { start_failed = -1, started = 0, without_hint = 1 };
 
 struct event {

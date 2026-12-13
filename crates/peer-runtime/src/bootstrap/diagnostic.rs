@@ -13,8 +13,7 @@ use peer_proto::bootstrap::{
     BootstrapRequest, BootstrapRole, HandoffId, Record, RecordKind, WifiBand,
 };
 use peer_security::bootstrap::{
-    BootstrapHello, BootstrapRole as HandshakeRole, PendingBootstrap, SpakeConfirmation,
-    SpakeInvitation,
+    BootstrapRole as HandshakeRole, PendingBootstrap, SpakeInvitation,
     diagnostic::{Credential, REVOCATION_EPOCH, peer_id, start_pair},
 };
 
@@ -22,7 +21,7 @@ pub use peer_security::bootstrap::diagnostic::{Mode, Secrets};
 
 pub use super::ble::Mtu;
 use super::{
-    RESUME_REQUEST_SEQUENCE, SecureBootstrap,
+    PAIR_REQUEST_SEQUENCE, RESUME_REQUEST_SEQUENCE, SecureBootstrap,
     ble::{Activity, RecordLink, invalid},
     new_handoff_id,
 };
@@ -255,8 +254,6 @@ struct Exchange<'a, 'b, 'c> {
     report: &'a mut RoundReport,
 }
 
-const PAIR_REQUEST_SEQUENCE: u16 = 4;
-
 impl Exchange<'_, '_, '_> {
     fn run(&mut self, role: HandshakeRole, credential: Credential) -> io::Result<()> {
         let (pending, handoff_id, expected_peer) = match role {
@@ -292,9 +289,10 @@ impl Exchange<'_, '_, '_> {
 
     fn initiate(&mut self, credential: Credential) -> io::Result<(SecureBootstrap, u16)> {
         let (channel, sequence) = match credential {
-            Credential::Pair(invitation) => {
-                (self.pair_initiate(invitation)?, PAIR_REQUEST_SEQUENCE)
-            }
+            Credential::Pair(invitation) => (
+                self.pair(HandshakeRole::Initiator, invitation)?,
+                PAIR_REQUEST_SEQUENCE,
+            ),
             Credential::Resume(psk) => {
                 let (initiator, init) = psk
                     .start()
@@ -317,7 +315,7 @@ impl Exchange<'_, '_, '_> {
     ) -> io::Result<(SecureBootstrap, BootstrapRequest, u16)> {
         let (channel, request, sequence) = match credential {
             Credential::Pair(invitation) => {
-                let mut channel = self.pair_respond(invitation)?;
+                let mut channel = self.pair(HandshakeRole::Responder, invitation)?;
                 self.report.handshake = self.handshake_began.elapsed();
                 let request = self.read_protected(&mut channel, |message| match message {
                     BootstrapMessage::Request(request) => Ok(request),
@@ -346,57 +344,18 @@ impl Exchange<'_, '_, '_> {
         Ok((channel, request, sequence))
     }
 
-    fn pair_initiate(&mut self, invitation: SpakeInvitation) -> io::Result<SecureBootstrap> {
-        let local = hello()?;
-        self.send_flight(RecordKind::PairHelloA, &local.encode())?;
-        let remote = self.receive_hello(RecordKind::PairHelloB)?;
-        let exchange = start_pair(HandshakeRole::Initiator, local, remote, invitation)
-            .map_err(|_| invalid("could not start secure BLE pairing"))?;
-        let point = exchange
-            .point()
-            .map_err(|_| invalid("secure BLE pairing invitation expired"))?;
-        self.send_flight(RecordKind::SpakePointA, point)?;
-        let remote_point = self.receive_flight(RecordKind::SpakePointB)?;
-        let confirmation = exchange
-            .receive(&remote_point)
-            .map_err(|_| authentication("secure BLE pairing point rejected"))?;
-        let SpakeConfirmation::Initiator(confirmation) = confirmation else {
-            return Err(invalid("unexpected secure BLE confirmation role"));
-        };
-        let (tag, waiting) = confirmation
-            .send()
-            .map_err(|_| invalid("could not form secure BLE pairing confirmation"))?;
-        self.send_flight(RecordKind::ConfirmA, &tag)?;
-        let remote_tag = self.receive_flight(RecordKind::ConfirmB)?;
-        let channel = waiting
-            .receive(&remote_tag)
-            .map_err(|_| authentication("secure BLE pairing confirmation failed"))?;
-        Ok(SecureBootstrap::new(channel))
-    }
-
-    fn pair_respond(&mut self, invitation: SpakeInvitation) -> io::Result<SecureBootstrap> {
-        let remote = self.receive_hello(RecordKind::PairHelloA)?;
-        let local = hello()?;
-        self.send_flight(RecordKind::PairHelloB, &local.encode())?;
-        let exchange = start_pair(HandshakeRole::Responder, local, remote, invitation)
-            .map_err(|_| invalid("could not start secure BLE pairing"))?;
-        let remote_point = self.receive_flight(RecordKind::SpakePointA)?;
-        let point = exchange
-            .point()
-            .map_err(|_| invalid("secure BLE pairing invitation expired"))?;
-        self.send_flight(RecordKind::SpakePointB, point)?;
-        let confirmation = exchange
-            .receive(&remote_point)
-            .map_err(|_| authentication("secure BLE pairing point rejected"))?;
-        let SpakeConfirmation::Responder(confirmation) = confirmation else {
-            return Err(invalid("unexpected secure BLE confirmation role"));
-        };
-        let remote_tag = self.receive_flight(RecordKind::ConfirmA)?;
-        let (tag, channel) = confirmation
-            .receive(&remote_tag)
-            .map_err(|_| authentication("secure BLE pairing confirmation failed"))?;
-        self.send_flight(RecordKind::ConfirmB, &tag)?;
-        Ok(SecureBootstrap::new(channel))
+    fn pair(
+        &mut self,
+        role: HandshakeRole,
+        invitation: SpakeInvitation,
+    ) -> io::Result<SecureBootstrap> {
+        super::pair::exchange(
+            self.link,
+            self.deadline,
+            role,
+            CAPABILITIES.bits(),
+            |local, remote| start_pair(role, local, remote, invitation),
+        )
     }
 
     fn request(
@@ -456,16 +415,6 @@ impl Exchange<'_, '_, '_> {
         Ok((pending(channel)?, handoff_id))
     }
 
-    fn receive_hello(&mut self, kind: RecordKind) -> io::Result<BootstrapHello> {
-        let received = self.receive_flight(kind)?;
-        let hello = BootstrapHello::decode(&received)
-            .map_err(|_| invalid("invalid secure BLE pairing Hello"))?;
-        if hello.capabilities() != CAPABILITIES.bits() {
-            return Err(invalid("unexpected secure BLE pairing capabilities"));
-        }
-        Ok(hello)
-    }
-
     fn send_flight(&mut self, kind: RecordKind, payload: &[u8]) -> io::Result<()> {
         self.link.send_flight(kind, payload, self.deadline)
     }
@@ -496,11 +445,6 @@ impl Exchange<'_, '_, '_> {
             .open(&record, consume)
             .map_err(|_| authentication("secure BLE record authentication failed"))?
     }
-}
-
-fn hello() -> io::Result<BootstrapHello> {
-    BootstrapHello::generate(CAPABILITIES.bits())
-        .map_err(|_| invalid("could not generate secure BLE pairing Hello"))
 }
 
 fn pending(channel: SecureBootstrap) -> io::Result<PendingBootstrap> {

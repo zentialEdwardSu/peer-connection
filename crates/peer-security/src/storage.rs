@@ -242,7 +242,50 @@ impl PinRecord {
 #[derive(Clone)]
 pub struct PinStore(Arc<Database>);
 
+/// Store revision captured before a first bootstrap starts.
+#[derive(Clone)]
+pub struct FirstPinSnapshot {
+    store: std::sync::Weak<Database>,
+    serial: u64,
+}
+
 impl PinStore {
+    /// Capture the revision that a first pin commit must still observe.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be read.
+    pub fn first_pin_snapshot(&self) -> Result<FirstPinSnapshot, Error> {
+        let pins = self.0.pins.lock().map_err(|_| Error::InvalidStore)?;
+        Ok(FirstPinSnapshot {
+            store: Arc::downgrade(&self.0),
+            serial: pins.serial,
+        })
+    }
+
+    /// Check whether a first commit is currently possible. Commit rechecks under the write lock.
+    ///
+    /// # Errors
+    /// Returns an error when the snapshot is stale or the peer is already pinned.
+    pub fn check_first_pin(&self, snapshot: &FirstPinSnapshot, peer: PeerId) -> Result<(), Error> {
+        let pins = self.0.pins.lock().map_err(|_| Error::InvalidStore)?;
+        self.check_first_pin_records(snapshot, &pins, peer)
+    }
+
+    fn check_first_pin_records(
+        &self,
+        snapshot: &FirstPinSnapshot,
+        pins: &PinRecords,
+        peer: PeerId,
+    ) -> Result<(), Error> {
+        if !snapshot.store.ptr_eq(&Arc::downgrade(&self.0))
+            || pins.serial != snapshot.serial
+            || pins.entries.contains_key(&peer)
+        {
+            return Err(Error::FirstPinConflict);
+        }
+        Ok(())
+    }
+
     /// Open the pin database and acquire an exclusive lock until the last clone is dropped.
     ///
     /// Use a user-private directory and the same path for all owners.

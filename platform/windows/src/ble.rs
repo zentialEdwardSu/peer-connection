@@ -1,6 +1,7 @@
 use crate::Error;
 use peer_platform::{
-    BleDriver, BleEvent, BleFailure, BleGeneration, BleLinkId, BleRole, BleStartState, CandidateId,
+    BleCandidate, BleDriver, BleEvent, BleFailure, BleGeneration, BleLinkId, BleRole,
+    BleStartState, CandidateId,
 };
 use std::{
     collections::VecDeque,
@@ -26,6 +27,21 @@ pub(crate) struct BlePoll {
 
 pub(crate) trait RadioApi: Send + Sync + 'static {
     fn supports_confirmed_stop(&self) -> bool;
+    fn central_supported(&self) -> bool {
+        false
+    }
+    fn scan(&self) -> Result<BleStartState, Error> {
+        Err(unsupported().into())
+    }
+    fn connect(&self, _: CandidateId) -> Result<(), Error> {
+        Err(unsupported().into())
+    }
+    fn write(&self, _: BleLinkId, _: &[u8]) -> Result<(), Error> {
+        Err(unsupported().into())
+    }
+    fn stop_central(&self) -> Result<(), Error> {
+        Err(unsupported().into())
+    }
     fn start(&self, hint: &[u8]) -> Result<BleStartState, Error>;
     fn stop(&self) -> Result<(), Error>;
     fn notify(&self, link: BleLinkId, bytes: &[u8]) -> Result<(), Error>;
@@ -37,10 +53,11 @@ pub(crate) trait RadioApi: Send + Sync + 'static {
     ) -> Result<Option<BlePoll>, Error>;
 }
 
-/// Windows GATT peripheral with one dedicated native event reader.
+/// Windows BLE bridge with one dedicated native event reader.
 pub struct WindowsBle {
     api: Arc<dyn RadioApi>,
     supported: bool,
+    central_supported: bool,
     worker: Mutex<Option<Reader>>,
     events: Arc<Events>,
     _permit: Arc<()>,
@@ -60,6 +77,7 @@ struct Inbox {
     closing: bool,
     link: Option<BleLinkId>,
     last_generation: u64,
+    unconfirmed: Option<(BleGeneration, BleRole)>,
 }
 
 impl Inbox {
@@ -89,6 +107,7 @@ fn event_bytes(event: &BleEvent) -> usize {
 
 struct Reader {
     generation: BleGeneration,
+    role: BleRole,
     stop: Arc<AtomicBool>,
     thread: JoinHandle<io::Result<()>>,
 }
@@ -96,6 +115,7 @@ struct Reader {
 impl WindowsBle {
     pub(crate) fn new(api: Arc<dyn RadioApi>, supported: bool, permit: Arc<()>) -> Self {
         Self {
+            central_supported: api.central_supported(),
             api,
             supported,
             worker: Mutex::default(),
@@ -108,62 +128,35 @@ impl WindowsBle {
         &self,
         generation: BleGeneration,
         link: BleLinkId,
-        action: impl FnOnce() -> Result<T, Error>,
+        action: impl FnOnce(BleRole) -> Result<T, Error>,
     ) -> io::Result<T> {
         let worker = self.worker.lock().unwrap();
-        if !worker
+        let reader = worker
             .as_ref()
-            .is_some_and(|reader| reader.generation == generation && !reader.thread.is_finished())
-        {
-            return Err(stale());
-        }
+            .filter(|reader| reader.generation == generation && !reader.thread.is_finished())
+            .ok_or_else(stale)?;
         {
             let inbox = self.events.inbox.lock().unwrap();
             if inbox.active != Some(generation) || inbox.link != Some(link) {
                 return Err(stale());
             }
         }
-        action().map_err(Into::into)
+        action(reader.role).map_err(Into::into)
     }
-}
-
-impl BleDriver for WindowsBle {
-    fn supports_confirmed_stop(&self) -> bool {
-        self.api.supports_confirmed_stop()
-    }
-
-    fn roles(&self) -> Vec<BleRole> {
-        if self.supported {
-            vec![BleRole::Peripheral]
-        } else {
-            Vec::new()
-        }
-    }
-
-    fn start_scan(&self, _: BleGeneration) -> io::Result<()> {
-        Err(unsupported())
-    }
-
-    fn start_advertising(&self, generation: BleGeneration, hint: Option<&[u8]>) -> io::Result<()> {
-        if !self.supported {
-            return Err(unsupported());
-        }
-        let hint = hint.unwrap_or_default();
-        if hint.len() > MAX_HINT {
-            return Err(invalid("invalid Windows BLE service data length"));
-        }
+    fn start_role(&self, generation: BleGeneration, role: BleRole, hint: &[u8]) -> io::Result<()> {
         let mut worker = self.worker.lock().unwrap();
-        if let Some(reader) = worker.as_ref() {
-            if !reader.thread.is_finished() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "Windows BLE advertising is already active",
-                ));
-            }
-            let reader = worker.take().unwrap();
-            let _ = reader.thread.join();
+        if worker.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Windows BLE activity has not been stopped",
+            ));
         }
         let mut inbox = self.events.inbox.lock().unwrap();
+        if inbox.unconfirmed.is_some() {
+            return Err(io::Error::other(
+                "Previous Windows BLE stop was not confirmed",
+            ));
+        }
         if generation.0 <= inbox.last_generation {
             return Err(invalid("Windows BLE generations must increase"));
         }
@@ -171,10 +164,16 @@ impl BleDriver for WindowsBle {
             last_generation: generation.0,
             ..Inbox::default()
         };
-        let state = match self.api.start(hint) {
+        let started = match role {
+            BleRole::Central => self.api.scan(),
+            BleRole::Peripheral => self.api.start(hint),
+        };
+        let state = match started {
             Ok(state) => state,
             Err(error) => {
-                let _ = self.api.stop();
+                if stop_role(&*self.api, role).is_err() {
+                    inbox.unconfirmed = Some((generation, role));
+                }
                 inbox.push(BleEvent::Failed {
                     generation,
                     link: None,
@@ -191,12 +190,14 @@ impl BleDriver for WindowsBle {
                 let api = self.api.clone();
                 let events = self.events.clone();
                 let stop = stop.clone();
-                move || pump(&*api, &events, &stop, generation)
+                move || pump(&*api, &events, &stop, generation, role)
             });
         let thread = match thread {
             Ok(thread) => thread,
             Err(error) => {
-                let _ = self.api.stop();
+                if stop_role(&*self.api, role).is_err() {
+                    inbox.unconfirmed = Some((generation, role));
+                }
                 inbox.push(BleEvent::Failed {
                     generation,
                     link: None,
@@ -211,25 +212,72 @@ impl BleDriver for WindowsBle {
         self.events.changed.notify_all();
         *worker = Some(Reader {
             generation,
+            role,
             stop,
             thread,
         });
         Ok(())
     }
+}
 
-    fn connect(&self, _: BleGeneration, _: CandidateId) -> io::Result<()> {
-        Err(unsupported())
+impl BleDriver for WindowsBle {
+    fn supports_confirmed_stop(&self) -> bool {
+        self.api.supports_confirmed_stop()
+    }
+
+    fn roles(&self) -> Vec<BleRole> {
+        let mut roles = Vec::new();
+        if self.supported {
+            roles.push(BleRole::Peripheral);
+        }
+        if self.central_supported {
+            roles.push(BleRole::Central);
+        }
+        roles
+    }
+
+    fn start_scan(&self, generation: BleGeneration) -> io::Result<()> {
+        if !self.central_supported {
+            return Err(unsupported());
+        }
+        self.start_role(generation, BleRole::Central, &[])
+    }
+
+    fn start_advertising(&self, generation: BleGeneration, hint: Option<&[u8]>) -> io::Result<()> {
+        if !self.supported {
+            return Err(unsupported());
+        }
+        let hint = hint.unwrap_or_default();
+        if hint.len() > MAX_HINT {
+            return Err(invalid("invalid Windows BLE service data length"));
+        }
+        self.start_role(generation, BleRole::Peripheral, hint)
+    }
+
+    fn connect(&self, generation: BleGeneration, candidate: CandidateId) -> io::Result<()> {
+        let worker = self.worker.lock().unwrap();
+        if !worker.as_ref().is_some_and(|reader| {
+            reader.generation == generation
+                && reader.role == BleRole::Central
+                && !reader.thread.is_finished()
+        }) {
+            return Err(stale());
+        }
+        self.api.connect(candidate).map_err(Into::into)
     }
 
     fn send(&self, generation: BleGeneration, link: BleLinkId, bytes: &[u8]) -> io::Result<()> {
         if bytes.is_empty() || bytes.len() > MAX_VALUE {
             return Err(invalid("invalid Windows GATT value length"));
         }
-        self.with_generation(generation, link, || self.api.notify(link, bytes))
+        self.with_generation(generation, link, |role| match role {
+            BleRole::Central => self.api.write(link, bytes),
+            BleRole::Peripheral => self.api.notify(link, bytes),
+        })
     }
 
     fn disconnect(&self, generation: BleGeneration, link: BleLinkId) -> io::Result<()> {
-        self.with_generation(generation, link, || self.api.disconnect(link))
+        self.with_generation(generation, link, |_| self.api.disconnect(link))
     }
 
     fn stop(&self, generation: BleGeneration) -> io::Result<()> {
@@ -238,6 +286,15 @@ impl BleDriver for WindowsBle {
             .as_ref()
             .is_some_and(|reader| reader.generation == generation)
         {
+            let mut inbox = self.events.inbox.lock().unwrap();
+            if let Some((owner, role)) = inbox.unconfirmed
+                && owner == generation
+            {
+                stop_role(&*self.api, role).map_err(io::Error::from)?;
+                inbox.unconfirmed = None;
+                inbox.push(BleEvent::Stopped { generation });
+                self.events.changed.notify_all();
+            }
             return Ok(());
         }
         let reader = worker.take().unwrap();
@@ -253,7 +310,8 @@ impl BleDriver for WindowsBle {
                 self.events.changed.notify_all();
             }
         }
-        let stopped = self.api.stop().map_err(io::Error::from);
+        let stopped = stop_role(&*self.api, reader.role).map_err(io::Error::from);
+        let unconfirmed = stopped.is_err();
         let joined = reader
             .thread
             .join()
@@ -261,6 +319,9 @@ impl BleDriver for WindowsBle {
             .and_then(|result| result);
         let result = stopped.and(joined);
         let mut inbox = self.events.inbox.lock().unwrap();
+        if unconfirmed {
+            inbox.unconfirmed = Some((generation, reader.role));
+        }
         inbox.closing = false;
         if result.is_ok()
             && !inbox
@@ -301,7 +362,15 @@ impl Drop for WindowsBle {
             .get_mut()
             .unwrap()
             .as_ref()
-            .map(|reader| reader.generation);
+            .map(|reader| reader.generation)
+            .or_else(|| {
+                self.events
+                    .inbox
+                    .lock()
+                    .unwrap()
+                    .unconfirmed
+                    .map(|(generation, _)| generation)
+            });
         if let Some(generation) = generation {
             let _ = self.stop(generation);
         }
@@ -313,12 +382,13 @@ fn pump(
     events: &Events,
     stop: &AtomicBool,
     generation: BleGeneration,
+    role: BleRole,
 ) -> io::Result<()> {
     let mut payload = [0; MAX_VALUE];
     while !stop.load(Ordering::Acquire) {
         let mut event = match api.poll(&mut payload, 100) {
             Ok(None) => continue,
-            Ok(Some(frame)) => decode_event(generation, &frame, &payload),
+            Ok(Some(frame)) => decode_event(generation, role, &frame, &payload),
             Err(_) => failed(generation, None, BleFailure::Platform),
         };
         let link = link_of(&event);
@@ -358,7 +428,7 @@ fn pump(
         let closed = inbox.link.take().or(link);
         events.changed.notify_all();
         drop(inbox);
-        let stopped = api.stop().map_err(io::Error::from);
+        let stopped = stop_role(api, role).map_err(io::Error::from);
         let mut inbox = events.inbox.lock().unwrap();
         if let Some(link) = closed {
             inbox.push(BleEvent::LinkClosed { generation, link });
@@ -383,7 +453,19 @@ fn link_of(event: &BleEvent) -> Option<BleLinkId> {
     }
 }
 
-fn decode_event(generation: BleGeneration, frame: &BlePoll, payload: &[u8; MAX_VALUE]) -> BleEvent {
+fn stop_role(api: &dyn RadioApi, role: BleRole) -> Result<(), Error> {
+    match role {
+        BleRole::Central => api.stop_central(),
+        BleRole::Peripheral => api.stop(),
+    }
+}
+
+fn decode_event(
+    generation: BleGeneration,
+    role: BleRole,
+    frame: &BlePoll,
+    payload: &[u8; MAX_VALUE],
+) -> BleEvent {
     let link = frame.link;
     let link_option = (link.0 != 0).then_some(link);
     match (frame.kind, link_option, payload.get(..frame.len)) {
@@ -412,6 +494,16 @@ fn decode_event(generation: BleGeneration, frame: &BlePoll, payload: &[u8; MAX_V
         }
         (3, Some(link), Some([])) => BleEvent::LinkClosed { generation, link },
         (5, _, Some([])) => failed(generation, link_option, BleFailure::Overflow),
+        (7, Some(link), Some([])) if role == BleRole::Central => BleEvent::CandidateFound {
+            generation,
+            candidate: BleCandidate {
+                id: CandidateId(link.0),
+                service_data: None,
+                manufacturer_data: None,
+                rssi: None,
+                connectable: None,
+            },
+        },
         _ => failed(generation, link_option, BleFailure::Platform),
     }
 }

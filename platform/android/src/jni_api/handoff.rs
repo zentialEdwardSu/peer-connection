@@ -1,10 +1,22 @@
-use super::*;
-use peer_platform::{LeaseLoss, LocalInterfaceLease, PathKind, Socket};
-use peer_runtime::bootstrap::{
-    handoff::LanScope,
-    production::{self, Resume, Verification},
+use super::{
+    JByteArray, JClass, JNIEnv, JObject, JString, Resource, as_u64, bytes, entry, executor,
+    invalid, jint, jlong, lookup, message, open_ble, read_byte_range, string, with_ble_progress,
+};
+use peer_platform::{BleDriver, BleGeneration, LeaseLoss, LocalInterfaceLease, PathKind, Socket};
+use peer_runtime::{
+    PeerRuntime,
+    bootstrap::{
+        handoff::LanScope,
+        production::{self, Mtu, P2p, Pair, Resume, SpakeInvitation, Verification},
+    },
 };
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4, TcpListener, UdpSocket};
+use std::{
+    io,
+    path::Path,
+    sync::{Arc, atomic::Ordering},
+    time::{Duration, Instant},
+};
 use zeroize::Zeroizing;
 
 struct LanLease {
@@ -63,7 +75,21 @@ impl LocalInterfaceLease for LanLease {
 }
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_bleHandoffLanLost(handle: jlong) -> (),
+    Java_com_betterhv_peer_android_BleHandoffBridge_openP2p(
+        adapter: JObject<'_>,
+        role_flags: jint,
+    ) -> jlong,
+    0,
+    |env| {
+        if !matches!(role_flags, 1 | 2 | 8 | 10) {
+            return Err(invalid("invalid diagnostic P2P role").into());
+        }
+        open_ble(env, &adapter, 4 | role_flags, true)
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_BleHandoffBridge_bleHandoffLanLost(handle: jlong) -> (),
     (),
     |_env| {
         if let Ok((_, Resource::Ble(ble))) = lookup(handle) {
@@ -74,7 +100,7 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_bleHandoff(
+    Java_com_betterhv_peer_android_BleHandoffBridge_bleHandoff(
         handle: jlong,
         generation: jlong,
         directory: JString<'_>,
@@ -99,15 +125,17 @@ jni!(
             .ok()
             .filter(|n| *n > 0)
             .ok_or_else(|| invalid("invalid BLE generation"))?;
-        if network == 0 || index <= 0 || progress.is_null() || ble.lan_loss.is_lost() {
+        let directory = string(env, &directory)?;
+        let settings = Settings::parse(&string(env, &settings)?)?;
+        if !settings.p2p
+            && (network == 0 || index <= 0 || progress.is_null() || ble.lan_loss.is_lost())
+        {
             return Err(invalid("missing active Android Wi-Fi lease").into());
         }
-        let directory = string(env, &directory)?;
-        let ip: [u8; 4] = bytes(env, &source, 4)?
-            .try_into()
-            .map_err(|_| invalid("expected LAN IPv4 source"))?;
-        let settings = Settings::parse(&string(env, &settings)?)?;
-        let pairing_code = if settings.mode == HandoffMode::LanPair {
+        if settings.p2p && (progress.is_null() || ble.lan_loss.is_lost()) {
+            return Err(invalid("missing active Android P2P handoff context").into());
+        }
+        let pairing_code = if matches!(settings.mode, HandoffMode::Pair | HandoffMode::LanPair) {
             let mut code = Zeroizing::new([0; 6]);
             if env.get_array_length(&input).map_err(message)? != 6 {
                 return Err(invalid("expected a six-digit pairing code").into());
@@ -130,6 +158,96 @@ jni!(
             None
         };
         let runtime = PeerRuntime::open_protected(Path::new(&directory), &*ble.platform)?;
+        if settings.p2p {
+            let executor = executor()?;
+            return with_ble_progress(env, &progress, |report| {
+                let p2p = P2p {
+                    driver: Arc::new(ble.platform.wireless()),
+                    port: settings.responder.then_some(settings.port),
+                    client_mode: None,
+                    preferred_frequency_mhz: None,
+                    udp_unavailable: settings.no_udp,
+                    wrong_credentials: false,
+                };
+                let timeout = Duration::from_millis(settings.timeout);
+                let deadline = Instant::now() + timeout;
+                let state = ble.clone();
+                let cancelled = Arc::new(move || {
+                    state.closed.load(Ordering::Acquire) || state.lan_loss.is_lost()
+                });
+                let mut progress = |line: &str| report(line.to_owned());
+                let bytes = settings.mib * 1024 * 1024;
+                let verified = if let Some(code) = pairing_code {
+                    let code = std::str::from_utf8(&code[..])
+                        .map_err(|_| invalid("invalid private invitation"))?;
+                    let invitation = SpakeInvitation::new(code, timeout)
+                        .map_err(|_| invalid("invalid private invitation"))?;
+                    production::verify_p2p_pair(
+                        executor,
+                        &runtime,
+                        Pair {
+                            ble: &*ble.platform,
+                            generation: BleGeneration(generation),
+                            mtu: settings.mtu,
+                            invitation,
+                            deadline,
+                            cancelled,
+                        },
+                        &p2p,
+                        bytes,
+                        &mut progress,
+                    )
+                } else {
+                    production::verify_p2p_resume(
+                        executor,
+                        &runtime,
+                        &Resume {
+                            ble: &*ble.platform,
+                            generation: BleGeneration(generation),
+                            mtu: settings.mtu,
+                            peer: peer.ok_or_else(|| invalid("expected a PeerId"))?,
+                            deadline,
+                            cancelled: &*cancelled,
+                        },
+                        &p2p,
+                        bytes,
+                        &mut progress,
+                    )
+                };
+                let verified = match verified {
+                    Ok(value) => value,
+                    Err(error) => {
+                        let reason = match error {
+                            peer_runtime::Error::UntrustedPeer => "untrusted_or_revoked",
+                            peer_runtime::Error::Timeout => "deadline",
+                            peer_runtime::Error::Io(ref e) => match e.kind() {
+                                io::ErrorKind::TimedOut => "deadline",
+                                io::ErrorKind::PermissionDenied => "authentication_or_policy",
+                                io::ErrorKind::NotConnected => "lease_lost_or_cancelled",
+                                io::ErrorKind::Unsupported => "wireless_or_frequency_unavailable",
+                                _ => "wireless_or_ble",
+                            },
+                            _ => "route_or_transfer",
+                        };
+                        report(format!(
+                            "result=fail mode=ble-handoff route=p2p reason={reason}"
+                        ))?;
+                        return Err(message("Wi-Fi Direct handoff stopped"));
+                    }
+                };
+                if settings.mode == HandoffMode::Pair {
+                    report(format!(
+                        "pair=complete exporter_proof=true pins_confirmed=true local_peer_id={} remote_peer_id={}",
+                        peer_hex(runtime.peer_id()),
+                        peer_hex(verified.peer_id()),
+                    ))?;
+                }
+                report(verified.to_string())
+            });
+        }
+        let ip: [u8; 4] = bytes(env, &source, 4)?
+            .try_into()
+            .map_err(|_| invalid("expected LAN IPv4 source"))?;
         let runtime = runtime.on_local_interface(Arc::new(LanLease {
             source: ip.into(),
             index: u32::try_from(index)?,
@@ -141,6 +259,43 @@ jni!(
         with_ble_progress(env, &progress, |report| {
             let cancelled = || ble.closed.load(Ordering::Acquire) || ble.lan_loss.is_lost();
             if let Some(code) = pairing_code {
+                if settings.mode == HandoffMode::Pair {
+                    let code = std::str::from_utf8(&code[..])
+                        .map_err(|_| invalid("expected a six-digit pairing code"))?;
+                    let timeout = Duration::from_millis(settings.timeout);
+                    let invitation = SpakeInvitation::new(code, timeout)
+                        .map_err(|_| invalid("invalid private invitation"))?;
+                    let state = ble.clone();
+                    let pair = Pair {
+                        ble: &*ble.platform,
+                        generation: BleGeneration(generation),
+                        mtu: settings.mtu,
+                        invitation,
+                        deadline: Instant::now() + timeout,
+                        cancelled: Arc::new(move || {
+                            state.closed.load(Ordering::Acquire) || state.lan_loss.is_lost()
+                        }),
+                    };
+                    let Ok(verified) = production::verify_pair(
+                        executor,
+                        &lan,
+                        pair,
+                        settings.responder.then_some(settings.port),
+                        settings.mib * 1024 * 1024,
+                        &mut |line| report(line.to_owned()),
+                    ) else {
+                        report(
+                            "result=fail mode=pair reason=authentication_route_or_storage".into(),
+                        )?;
+                        return Err(message("first BLE pairing stopped"));
+                    };
+                    report(format!(
+                        "pair=complete exporter_proof=true pins_confirmed=true local_peer_id={} remote_peer_id={}",
+                        peer_hex(lan.runtime().peer_id()),
+                        peer_hex(verified.peer_id()),
+                    ))?;
+                    return report(verified.to_string());
+                }
                 let remote = settings
                     .remote
                     .ok_or_else(|| invalid("LAN pairing requires a host"))?;
@@ -278,6 +433,7 @@ fn peer_hex(peer: [u8; 32]) -> String {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HandoffMode {
+    Pair,
     Provision,
     Resume,
     LanPair,
@@ -287,6 +443,7 @@ enum HandoffMode {
 struct Settings {
     mode: HandoffMode,
     responder: bool,
+    p2p: bool,
     remote: Option<SocketAddrV4>,
     port: u16,
     warm: bool,
@@ -304,6 +461,7 @@ impl Settings {
             }
             let mut parts = input.split_ascii_whitespace();
             let mode = match parts.next()? {
+                "pair" => HandoffMode::Pair,
                 "provision" => HandoffMode::Provision,
                 "resume" => HandoffMode::Resume,
                 "lan_pair" => HandoffMode::LanPair,
@@ -338,11 +496,18 @@ impl Settings {
                 .parse()
                 .ok()
                 .filter(|n| (100..=120_000).contains(n))?;
+            let p2p = match parts.next() {
+                None | Some("lan") => false,
+                Some("p2p") if matches!(mode, HandoffMode::Pair | HandoffMode::Resume) && !warm => {
+                    true
+                }
+                _ => return None,
+            };
             let requires_host = match mode {
                 HandoffMode::Provision => !responder,
                 HandoffMode::Resume => !responder && warm,
                 HandoffMode::LanPair => true,
-                HandoffMode::Revoke => false,
+                HandoffMode::Pair | HandoffMode::Revoke => false,
             };
             if parts.next().is_some()
                 || requires_host != remote.is_some()
@@ -357,6 +522,7 @@ impl Settings {
             Some(Self {
                 mode,
                 responder,
+                p2p,
                 remote,
                 port,
                 warm,
@@ -366,7 +532,7 @@ impl Settings {
                 timeout,
             })
         };
-        parse().ok_or_else(|| invalid("invalid LAN handoff settings"))
+        parse().ok_or_else(|| invalid("invalid BLE handoff settings"))
     }
 }
 
@@ -386,6 +552,16 @@ mod tests {
         assert!(Settings::parse("resume peripheral - 18080 false true 247 8 90000").is_ok());
         assert!(
             Settings::parse("resume peripheral - 0 false false 247 8 90000 unexpected").is_err()
+        );
+    }
+
+    #[test]
+    fn p2p_only_accepts_cold_pair_and_resume() {
+        assert!(Settings::parse("pair peripheral - 0 false false 247 8 90000 p2p").is_ok());
+        assert!(Settings::parse("resume central - 0 false false 247 100 120000 p2p").is_ok());
+        assert!(Settings::parse("revoke central - 0 false false 247 8 90000 p2p").is_err());
+        assert!(
+            Settings::parse("resume central 192.168.1.20:80 0 true false 247 8 90000 p2p").is_err()
         );
     }
 

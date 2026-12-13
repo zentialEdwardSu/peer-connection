@@ -62,6 +62,9 @@ pub trait LocalInterfaceLease: Send + Sync {
     }
     /// Persistent loss state and notifications.
     fn loss(&self) -> &LeaseLoss;
+    /// Rechecks an existing interface with the OS when it needs polling for loss.
+    /// Implementations with active notifications can leave this as a no-op.
+    fn refresh_loss(&self) {}
     /// Returns an unconnected, source-bound stream socket.
     ///
     /// # Errors
@@ -146,6 +149,8 @@ pub struct WirelessPlan {
     pub role: WifiRole,
     /// Required band, if specified.
     pub band: Option<WifiBand>,
+    /// Requested operating frequency in MHz, when the driver supports selection.
+    pub frequency_mhz: Option<u32>,
     /// Platform-specific target identifier.
     pub target: Option<String>,
     /// Authenticated peer address, if already known.
@@ -163,6 +168,7 @@ impl WirelessPlan {
         Self {
             role,
             band: None,
+            frequency_mhz: None,
             target: None,
             remote: None,
             ssid: None,
@@ -319,6 +325,15 @@ impl WirelessAttempt {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .cancelled = true;
     }
+
+    /// Reports cancellation independently of the preparation deadline.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cancelled
+    }
 }
 
 /// Serializes generations for one application's wireless preparation slot.
@@ -382,6 +397,18 @@ impl LeaseLoss {
 
 /// One owned platform network. Factories must bind to its OS network and local address.
 pub trait WirelessLease: Send + Sync {
+    /// Physical path. A credential-joined station may use a dedicated group interface.
+    fn path_kind(&self) -> PathKind {
+        match self.role() {
+            WifiRole::P2pGo | WifiRole::P2pClient => PathKind::DirectWifi,
+            WifiRole::SoftAp => PathKind::Hotspot,
+            WifiRole::LegacySta => PathKind::Lan,
+        }
+    }
+    /// Actual operating frequency in MHz, when observed by the platform.
+    fn operating_frequency_mhz(&self) -> Option<u32> {
+        None
+    }
     /// Peer address reported by the OS for an established point-to-point group.
     fn remote_addr(&self) -> Option<IpAddr> {
         None

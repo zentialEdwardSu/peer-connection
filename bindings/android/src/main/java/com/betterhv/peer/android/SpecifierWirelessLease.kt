@@ -7,7 +7,9 @@ import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.wifi.WifiInfo
 import android.net.wifi.WifiNetworkSpecifier
+import android.os.Build
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -35,13 +37,18 @@ internal suspend fun openSpecifierLease(
   val specifier = WifiNetworkSpecifier.Builder()
     .setSsid(ssid.decodeToString(throwOnInvalidSequence = true))
     .setWpa2Passphrase(passphrase.decodeToString(throwOnInvalidSequence = true))
+    .apply {
+      if (Build.VERSION.SDK_INT >= 34 && attempt.frequencyMhz > 0) {
+        setPreferredChannelsFrequenciesMhz(intArrayOf(attempt.frequencyMhz))
+      }
+    }
     .build()
   val request = NetworkRequest.Builder()
     .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
     .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
     .setNetworkSpecifier(specifier)
     .build()
-  val binding = SpecifierWirelessLease(manager, remote, permission, released)
+  val binding = SpecifierWirelessLease(manager, remote, attempt.frequencyMhz, permission, released)
   try {
     binding.checkPermission()
     if (binding.isLost) androidWirelessError(WirelessError.ERROR_PENDING_APPROVAL, "Wi-Fi permission required")
@@ -57,10 +64,28 @@ internal suspend fun openSpecifierLease(
 private class SpecifierWirelessLease(
   manager: ConnectivityManager,
   private val remote: InetAddress,
+  private val expectedFrequencyMhz: Int,
   private val permission: () -> Boolean,
   private val released: () -> Unit,
 ) : AndroidWirelessLease(permission) {
   private val selection = StationSelection<Network>({ isLost }, ::invalidate)
+  private val readyFrequency = CompletableDeferred<Int>()
+  override val operatingFrequencyMhz get() = frequency
+  @Volatile private var frequency = 0
+
+  private fun reportFrequency(network: Network, capabilities: NetworkCapabilities) {
+    if (!selection.isSelected(network) || isLost) return
+    val observed = (capabilities.transportInfo as? WifiInfo)?.frequency?.takeIf { it > 0 } ?: return
+    if (expectedFrequencyMhz > 0 && observed != expectedFrequencyMhz) {
+      readyFrequency.completeExceptionally(
+        AndroidWirelessException(WirelessError.ERROR_INVALID_ENDPOINT, "GO operating frequency changed"),
+      )
+      invalidate()
+      return
+    }
+    frequency = observed
+    readyFrequency.complete(observed)
+  }
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   override val ssid: ByteArray? get() = null
   override val passphrase: ByteArray? get() = null
@@ -80,21 +105,43 @@ private class SpecifierWirelessLease(
       selection.update(network, source, index)
     }
 
-    override fun onLost(network: Network) = selection.lost(network)
+    override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) =
+      reportFrequency(network, capabilities)
 
-    override fun onUnavailable() = selection.unavailable()
+    override fun onLost(network: Network) {
+      if (selection.isSelected(network)) frequencyUnavailable()
+      selection.lost(network)
+    }
+
+    override fun onUnavailable() {
+      frequencyUnavailable()
+      selection.unavailable()
+    }
+  }
+
+  private fun frequencyUnavailable() {
+    readyFrequency.completeExceptionally(
+      AndroidWirelessException(WirelessError.ERROR_CONNECTION_REFUSED, "Station frequency unavailable"),
+    )
   }
 
   private val registration = StationRegistration(selection, scope, permission, ::close) {
     runCatching { manager.unregisterNetworkCallback(callback) }
   }
 
-  suspend fun open(remainingMillis: Long, register: () -> Unit) = registration.open(remainingMillis, register)
+  suspend fun open(remainingMillis: Long, register: () -> Unit) {
+    withTimeoutOrNull(remainingMillis) {
+      registration.open(remainingMillis, register)
+      if (expectedFrequencyMhz > 0) readyFrequency.await()
+      true
+    } ?: androidWirelessError(WirelessError.ERROR_CONNECTION_TIMEOUT, "Station setup timed out")
+  }
 
   override val networkHandle get() = checkNotNull(selection.bound).network.networkHandle
 
   override fun releaseResource() {
     try {
+      frequencyUnavailable()
       registration.close()
     } finally {
       released()
@@ -150,6 +197,9 @@ internal class StationSelection<T : Any>(
   private var selected: T? = null
   @Volatile var bound: Bound<T>? = null
     private set
+
+  @Synchronized
+  fun isSelected(network: T): Boolean = selected == network
 
   @Synchronized
   fun select(network: T) {

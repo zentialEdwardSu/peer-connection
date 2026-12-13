@@ -1,17 +1,21 @@
-# Invoked by peer-connectiond kindle-group on the Scribe 2024.
+# Scribe 2024 group supervisor. The daemon uses lease-only; the legacy CLI starts a service.
+set +x
+set +a
 set -eu
 set -f
 umask 077
 export LC_ALL=C
-daemon=$1 owner=$2 mhz=$3
+daemon=$1 owner=$2 mhz=$3 control=$4 generation=${5:-0}
+mode=legacy
+case "$daemon" in --lease-only) mode=lease;; --preflight) mode=preflight;; esac
 fail() { echo "kindle-group: $*" >&2; exit 1; }
 link() { timeout 2 iw dev "$1" link; }
 frequency() { awk '/^[[:space:]]*freq:/{print $2}'; }
 station() {
     link wlan0 | awk '/^Connected to /{print $3} /^[[:space:]]*(SSID|freq):/{print}'
-    cat /sys/class/net/wlan0/ifindex /sys/class/net/wlan0/carrier
-    ip -4 addr show dev wlan0 | awk '/inet /{print $2}'
-    ip -4 route show default
+    cat /sys/class/net/wlan0/ifindex /sys/class/net/wlan0/phy80211/index /sys/class/net/wlan0/carrier
+    timeout 2 ip -4 addr show dev wlan0 | awk '/inet /{print $2}'
+    timeout 2 ip -4 route show default
 }
 test "$(cat /sys/module/wlan_drv_gen4m/srcversion)" = 533BB7E5866E52F63B9ACCB &&
     test "$(cat /sys/module/wmt_chrdev_wifi/srcversion)" = ED7CC50C45AD8ACC036F7E3 &&
@@ -23,10 +27,11 @@ test -n "$uplink_mhz" || fail "original WLAN frequency unavailable"
 if test "$mhz" = same; then mhz=$uplink_mhz; fi
 phy=$(cat /sys/class/net/wlan0/phy80211/index) || fail "original WLAN PHY unavailable"
 channels=$(timeout 3 iw phy "phy$phy" info) || fail "cannot read WLAN channel table"
+# p2p0 joins a beaconing GO as a station. No-IR alone does not bar a client join.
 eligible=$(printf '%s\n' "$channels" | awk '
     $1 == "*" && $3 == "MHz" &&
         (($2 >= 2412 && $2 <= 2472) || ($2 >= 5000 && $2 < 5925)) &&
-        tolower($0) !~ /disabled|no ir|radar|passive scan/ { print $2 }' | xargs)
+        tolower($0) !~ /disabled|radar|passive scan/ { print $2 }' | xargs)
 allows() { case " $eligible " in *" $1 "*) return 0;; *) return 1;; esac; }
 test -n "$eligible" || fail "no eligible group frequency on phy$phy"
 if test "$mhz" = auto; then
@@ -38,119 +43,221 @@ else
     frequencies=$mhz
     scan=$mhz
 fi
-if test "$mhz" != "$uplink_mhz" && test "$4" != heartbeat; then
-    fail "cross-channel operation requires a heartbeat on the original SSH connection"
+if test "$mhz" != "$uplink_mhz" && test "$control" != heartbeat; then
+    fail "cross-channel operation requires a heartbeat on the original WLAN connection"
 fi
 test "$(cat /sys/class/net/wlan0/carrier)" = 1 || fail "original WLAN unavailable"
-primary_index=$(cat /sys/class/net/wlan0/ifindex)
-case "$(ip -4 route get "$owner" | head -1)" in
-    *" via "*) ;;
-    *) fail "group owner address overlaps an existing local route";;
-esac
+original_wlan_ifindex=$(cat /sys/class/net/wlan0/ifindex)
+# Only admit addresses outside every existing connected/subnet or host route.
+# A default via a router is expected before the group has its own host route.
+available_ip() {
+    address=$1
+    printf '%s\n' "$address" | awk -F. '
+      NF == 4 {
+          for (i=1; i<=4; i++)
+              if ($i !~ /^(0|[1-9][0-9]*)$/ || $i > 255) exit 1
+          valid=($1==10 || ($1==172 && $2>=16 && $2<=31) || ($1==192 && $2==168))
+      }
+      END { if (!valid) exit 1 }' || return 1
+    routes=$(timeout 2 ip -4 route show table all match "$address/32") || return 1
+    if printf '%s\n' "$routes" | awk 'NF && $1 != "default" { found=1 } END { exit !found }'; then
+        return 1
+    fi
+    defaults=$(timeout 2 ip -4 route show default) || return 1
+    if printf '%s\n' "$defaults" | awk -v address="$address" '
+        { for (i=1; i<NF; i++) if ($i=="via" && $(i+1)==address) found=1 }
+        END { exit !found }'; then
+        return 1
+    fi
+    lookup=$(timeout 2 ip -4 route get "$address") || return 1
+    case "$(printf '%s\n' "$lookup" | head -1)" in *" via "*) ;; *) return 1;; esac
+}
+no_secondary() {
+    test ! -e /sys/class/net/p2p0 &&
+        test "$(timeout 2 iw dev | awk '$1=="Interface"{print $2}')" = wlan0
+}
+available_ip "$owner" || fail "group owner address overlaps an existing local route"
+no_secondary || fail "secondary radio already in use"
+if test "$mode" = preflight; then exit 0; fi
 # The calling application supplies two lines through a pipe or private file.
 test ! -t 0 || fail "provide SSID and password on private stdin"
+unset ssid password psk
 IFS= read -r ssid && IFS= read -r password || fail "expected group SSID and password"
 case "$ssid" in DIRECT-*) ;; *) fail "expected a Wi-Fi Direct group SSID";; esac
 test "${#ssid}" -le 32 || fail "invalid SSID length"
-case "$password" in *[!A-Za-z0-9_-]*) fail "unsupported group password characters";; esac
-test "${#password}" -ge 8 && test "${#password}" -le 63 || fail "invalid group password length"
+case "$ssid" in *[![:print:]]*) fail "unsupported SSID characters";; esac
+case "$password" in *[![:print:]]*|*'"'*|*'\'*) fail "unsupported group password characters";; esac
+if test "${#password}" = 64; then
+    case "$password" in *[!0-9a-fA-F]*) fail "invalid hex PSK";; esac
+    psk="$password"
+else
+    test "${#password}" -ge 8 && test "${#password}" -le 63 || fail "invalid group password length"
+    psk=\"$password\"
+fi
+unset password
 ssid_hex=$(printf '%s' "$ssid" | od -An -tx1 | tr -d ' \n')
-d=/var/run/peer-connection-kindle-group
-mkdir "$d" || fail "another group owns the radio or its recovery directory"
-idx= supp= dhcp= service= addr= route= watchdog= events= reader= radio=
+private_run_directory=/var/run/peer-connection-kindle-group
+mkdir -m 700 "$private_run_directory" || fail "another group owns the radio or its recovery directory"
+# The lease ledger holds this generation's interface indices, assigned address,
+# host route, child shell jobs, and exclusively created private run directory.
+# The dedicated ioctl creates a secondary role through the stock driver.
+created_p2p_ifindex= assigned_ipv4= installed_host_route= stopping=0 published=0
+supp= dhcp= service= watchdog= events= reader= radio=
 same_role() {
-    test -n "$idx" && test "$(cat /sys/class/net/p2p0/ifindex 2>/dev/null)" = "$idx" &&
-        test "$(cat /sys/class/net/wlan0/ifindex)" = "$primary_index"
+    test -n "$created_p2p_ifindex" &&
+        test "$(cat /sys/class/net/p2p0/ifindex 2>/dev/null)" = "$created_p2p_ifindex"
+}
+same_primary() {
+    test "$(cat /sys/class/net/wlan0/ifindex 2>/dev/null)" = "$original_wlan_ifindex" &&
+        test "$(cat /sys/class/net/wlan0/phy80211/index 2>/dev/null)" = "$phy"
+}
+child_is_running() {
+    # A pipeline runs jobs in a subshell with an empty job table on BusyBox ash.
+    for job in $(jobs -p); do
+        if test "$job" = "$1"; then return 0; fi
+    done
+    return 1
+}
+stop_child() {
+    pid=$1
+    test -n "$pid" || return 0
+    if child_is_running "$pid"; then
+        kill "$pid" 2>/dev/null || :
+        for tick in 1 2 3 4; do
+            child_is_running "$pid" || break
+            usleep 50000
+        done
+        if child_is_running "$pid"; then kill -KILL "$pid" 2>/dev/null || :; fi
+    fi
+    wait "$pid" 2>/dev/null || :
 }
 cleanup() {
     set +e
-    # Let the bounded scan finish before releasing its interface.
-    if test -n "$radio"; then touch "$d/stop-radio"; wait "$radio"; fi
-    for pid in "$watchdog" "$reader" "$events" "$service" "$dhcp"; do
-        if test -n "$pid"; then kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; fi
-    done
+    failed=0
+    if test -n "$radio"; then touch "$private_run_directory/stop-radio"; wait "$radio"; fi
+    for child in "$watchdog" "$events" "$reader" "$service" "$dhcp"; do stop_child "$child"; done
     if same_role; then
-        if test -n "$route"; then ip route del "$owner/32" dev p2p0 src "$addr"; fi
-        if test -n "$addr"; then ip addr del "$addr/32" dev p2p0; fi
-    fi
-    if test -n "$supp"; then kill "$supp" 2>/dev/null; wait "$supp" 2>/dev/null; fi
-    if same_role; then
-        if test -z "$(ip -4 addr show dev p2p0 | awk '/inet /')" &&
-           test -z "$(ip -4 route show dev p2p0)"; then
-            timeout 3 iwpriv wlan0 set_p2p_mode 0 0 >/dev/null
+        if test -n "$installed_host_route"; then
+            timeout 2 ip route del "$owner/32" dev p2p0 src "$assigned_ipv4" || failed=1
+        fi
+        if test -n "$assigned_ipv4"; then
+            timeout 2 ip addr del "$assigned_ipv4/32" dev p2p0 || failed=1
         fi
     fi
-    rm -f "$d/ctrl/p2p0" "$d/conf" "$d/offer" "$d/offer.tmp" "$d/dhcp.sh" "$d/events" "$d/changed" "$d/stop-radio"
-    if test -d "$d/ctrl"; then rmdir "$d/ctrl"; fi
-    rmdir "$d"
+    stop_child "$supp"
+    if same_role; then
+        if test -z "$(timeout 2 ip -4 addr show dev p2p0 | awk '/inet /')" &&
+           test -z "$(timeout 2 ip -4 route show dev p2p0)"; then
+            if same_primary; then
+                timeout 3 iwpriv wlan0 set_p2p_mode 0 0 >/dev/null || failed=1
+            else
+                timeout 3 iw dev p2p0 del >/dev/null || failed=1
+            fi
+        fi
+        same_role && failed=1
+    fi
+    rm -f "$private_run_directory/ctrl/p2p0" "$private_run_directory/conf" "$private_run_directory/offer" "$private_run_directory/offer.tmp" "$private_run_directory/dhcp.sh" "$private_run_directory/events" \
+        "$private_run_directory/changed" "$private_run_directory/stop-radio" "$private_run_directory/control"
+    if test -d "$private_run_directory/ctrl"; then rmdir "$private_run_directory/ctrl" || failed=1; fi
+    rmdir "$private_run_directory" || failed=1
+    test "$failed" = 0
 }
-trap cleanup EXIT
-trap 'exit 1' HUP INT TERM
-mkfifo "$d/events"
-iw event > "$d/events" 2>/dev/null & events=$!
+finish() {
+    status=$?
+    if test "$published" = 1; then printf 'lost\n' || :; fi
+    cleanup || status=1
+    if test "$status" = 0 && test "$(station)" != "$base"; then status=1; fi
+    exit "$status"
+}
+trap finish EXIT
+trap 'stopping=1' HUP INT TERM PIPE
+mkfifo "$private_run_directory/events"
+iw event > "$private_run_directory/events" 2>/dev/null & events=$!
 (
     while IFS= read -r event; do
         case "$event" in
             wlan0\ *disconnected*|wlan0\ *deauth*|wlan0\ *disassoc*|wlan0\ *roam*|wlan0\ *": connected to "*)
-                touch "$d/changed"; break;;
+                touch "$private_run_directory/changed"; break;;
         esac
     done
-) < "$d/events" & reader=$!
-if test "$4" = heartbeat; then
-    # The caller sends one pulse on the original SSH connection and waits for
-    # its acknowledgement before sending another. BusyBox ash supports read -t.
-    IFS= read -r -t 3 pulse && test "$pulse" = beat || fail "initial SSH heartbeat missing"
-    echo beat
-    supervisor=$$
+) < "$private_run_directory/events" >/dev/null 2>&1 & reader=$!
+if test "$control" = heartbeat || test "$mode" = lease; then
+    # A private startup and control pipe is also the parent-death detector.
+    # Lease-only does not acknowledge internal pulses on stdout.
+    IFS= read -r -t 3 pulse && test "$pulse" = beat || fail "initial heartbeat missing"
+    if test "$mode" = legacy; then echo beat; fi
     exec 3<&0
+    exec 4>&1
+    if test "$mode" = lease; then exec 4>/dev/null; fi
     (
-        while IFS= read -r -t 3 pulse && test "$pulse" = beat; do echo beat || break; done
-        kill -TERM "$supervisor"
-    ) <&3 &
+        while IFS= read -r -t 3 pulse; do
+            case "$pulse" in
+                beat) if test "$mode" = legacy; then echo beat >&4 || break; fi;;
+                close) if test "$mode" = lease; then echo close > "$private_run_directory/control"; exit; fi; break;;
+                *) break;;
+            esac
+        done
+        echo lost > "$private_run_directory/control"
+    ) <&3 >/dev/null &
     watchdog=$!
     exec 3<&-
+    exec 4>&-
 fi
+exec </dev/null
+check_control() {
+    if test -s "$private_run_directory/control"; then
+        case "$(cat "$private_run_directory/control")" in close) exit 0;; *) fail "original WLAN heartbeat ended";; esac
+    fi
+}
 guard() {
-    test ! -e "$d/changed" && kill -0 "$events" "$reader" 2>/dev/null &&
+    test "$stopping" = 0 || fail "supervisor interrupted"
+    check_control
+    test ! -e "$private_run_directory/changed" && kill -0 "$events" "$reader" 2>/dev/null &&
         test "$(station)" = "$base" || fail "original WLAN changed or its monitor stopped"
-    if test -n "$watchdog"; then kill -0 "$watchdog" 2>/dev/null || fail "SSH heartbeat ended"; fi
+    if test -n "$watchdog" && ! kill -0 "$watchdog" 2>/dev/null; then
+        check_control
+        fail "heartbeat monitor stopped"
+    fi
     if test -n "$radio"; then kill -0 "$radio" 2>/dev/null || fail "group-channel worker stopped"; fi
 }
 guard
-test "$(iw dev | awk '$1=="Interface"{print $2}')" = wlan0 || fail "secondary radio already in use"
+no_secondary || fail "secondary radio already in use"
 timeout 3 iwpriv wlan0 set_p2p_mode 1 0 >/dev/null || fail "mode 0 unavailable"
 for step in 1 2 3; do
     if test -r /sys/class/net/p2p0/ifindex; then break; fi
-    guard; sleep 1
+    sleep 1
 done
-idx=$(cat /sys/class/net/p2p0/ifindex)
-test "$idx" != "$primary_index" || fail "no separate group interface"
+created=$(cat /sys/class/net/p2p0/ifindex) || fail "no separate group interface"
+test "$created" != "$original_wlan_ifindex" || fail "no separate group interface"
+created_p2p_ifindex=$created
 guard
-mkdir "$d/ctrl"
+mkdir "$private_run_directory/ctrl"
 {
-    printf 'ctrl_interface=%s/ctrl\nupdate_config=0\nfreq_list=%s\nnetwork={\n' "$d" "$frequencies"
-    printf 'ssid=%s\npsk="%s"\nkey_mgmt=WPA-PSK\nscan_freq=%s\nfreq_list=%s\n}\n' "$ssid_hex" "$password" "$scan" "$frequencies"
-} > "$d/conf"
-unset password
-wpa_supplicant -D nl80211 -i p2p0 -c "$d/conf" </dev/null >/dev/null 2>&1 & supp=$!
+    printf 'ctrl_interface=%s/ctrl\nupdate_config=0\nfreq_list=%s\nnetwork={\n' "$private_run_directory" "$frequencies"
+    printf 'ssid=%s\npsk=%s\nkey_mgmt=WPA-PSK\nscan_freq=%s\nfreq_list=%s\n}\n' "$ssid_hex" "$psk" "$scan" "$frequencies"
+} > "$private_run_directory/conf"
+unset psk
+wpa_supplicant -D nl80211 -i p2p0 -c "$private_run_directory/conf" </dev/null >/dev/null 2>&1 & supp=$!
 associated() {
-    test -S "$d/ctrl/p2p0" || return 1
-    group_status=$(timeout 2 wpa_cli -p "$d/ctrl" -i p2p0 status) || return 1
+    test -S "$private_run_directory/ctrl/p2p0" || return 1
+    # The control socket appears after the dedicated supplicant loads its file.
+    if test -e "$private_run_directory/conf"; then rm -f "$private_run_directory/conf" || return 1; fi
+    group_status=$(timeout 2 wpa_cli -p "$private_run_directory/ctrl" -i p2p0 status) || return 1
     printf '%s\n' "$group_status" | grep -qx 'wpa_state=COMPLETED' &&
         test "$(printf '%s\n' "$group_status" | sed -n 's/^ssid=//p')" = "$ssid" &&
         observed=$(link p2p0 | frequency) && test -n "$observed" && allows "$observed" &&
         { test "$mhz" = auto || test "$observed" = "$mhz"; }
 }
-remaining=45
+remaining=180
 while ! associated; do
     guard; same_role && kill -0 "$supp" && test "$remaining" -gt 0 || fail "group unavailable on $mhz MHz"
-    if test "$mhz" = auto && test "$scan" != "$frequencies" && test "$remaining" -le 41 && test -S "$d/ctrl/p2p0"; then
+    if test "$mhz" = auto && test "$scan" != "$frequencies" && test "$remaining" -le 164 && test -S "$private_run_directory/ctrl/p2p0"; then
         # Network 0 is the only network in this private, nonpersistent supplicant.
         scan=$frequencies
-        timeout 2 wpa_cli -p "$d/ctrl" -i p2p0 set_network 0 scan_freq "$scan" | grep -qx OK &&
-            timeout 2 wpa_cli -p "$d/ctrl" -i p2p0 reassociate | grep -qx OK || fail "group frequency search failed"
+        timeout 2 wpa_cli -p "$private_run_directory/ctrl" -i p2p0 set_network 0 scan_freq "$scan" | grep -qx OK &&
+            timeout 2 wpa_cli -p "$private_run_directory/ctrl" -i p2p0 reassociate | grep -qx OK || fail "group frequency search failed"
     fi
-    remaining=$((remaining-1)); sleep 1
+    remaining=$((remaining-1)); usleep 250000
 done
 mhz=$observed
 if test "$mhz" != "$uplink_mhz"; then
@@ -159,7 +266,7 @@ if test "$mhz" != "$uplink_mhz"; then
     # this explicit foreground lease. The same-channel path needs no scans.
     (
         last_rx=
-        while test ! -e "$d/stop-radio" && test ! -e "$d/changed" && same_role; do
+        while test ! -e "$private_run_directory/stop-radio" && test ! -e "$private_run_directory/changed" && same_role; do
             rx=$(cat /sys/class/net/p2p0/statistics/rx_bytes) || exit 1
             if test -z "$last_rx" || test "$rx" = "$last_rx"; then
                 timeout 2 iw dev p2p0 scan freq "$mhz" passive >/dev/null || exit 1
@@ -167,39 +274,52 @@ if test "$mhz" != "$uplink_mhz"; then
             last_rx=$rx
             usleep 250000
         done
-    ) </dev/null & radio=$!
+    ) </dev/null >/dev/null 2>&1 & radio=$!
 fi
-cat > "$d/dhcp.sh" <<'HOOK'
+cat > "$private_run_directory/dhcp.sh" <<'HOOK'
 #!/bin/sh
 case "$1" in bound|renew) ;; *) exit 0;; esac
 test "$interface" = p2p0 || exit 1
 printf '%s\n' "$ip" > "$GROUP_DIR/offer.tmp" && mv "$GROUP_DIR/offer.tmp" "$GROUP_DIR/offer"
 HOOK
-chmod 700 "$d/dhcp.sh"
-GROUP_DIR="$d" udhcpc -f -q -n -i p2p0 -t 3 -T 2 -s "$d/dhcp.sh" </dev/null >/dev/null 2>&1 & dhcp=$!
-remaining=15
-while test ! -f "$d/offer"; do
+chmod 700 "$private_run_directory/dhcp.sh"
+GROUP_DIR="$private_run_directory" udhcpc -f -q -n -i p2p0 -t 3 -T 2 -s "$private_run_directory/dhcp.sh" </dev/null >/dev/null 2>&1 & dhcp=$!
+remaining=60
+while test ! -f "$private_run_directory/offer"; do
     guard; associated && test "$remaining" -gt 0 || fail "group DHCP unavailable"
     if ! kill -0 "$dhcp" 2>/dev/null; then
-        test -f "$d/offer" || fail "group DHCP exited without an address"
+        test -f "$private_run_directory/offer" || fail "group DHCP exited without an address"
         break
     fi
-    remaining=$((remaining-1)); sleep 1
+    remaining=$((remaining-1)); usleep 250000
 done
 wait "$dhcp"; dhcp=
-lease=$(cat "$d/offer")
+lease=$(cat "$private_run_directory/offer")
 guard; associated || fail "group lost before binding"
 test "$lease" != "$owner" || fail "DHCP returned the owner address"
-case "$(ip -4 route get "$lease" | head -1)" in
-    *" via "*) ;;
-    *) fail "DHCP address overlaps an existing local route";;
-esac
-ip addr add "$lease/32" dev p2p0
-addr=$lease
-ip route add "$owner/32" dev p2p0 src "$addr"
-route=1
-echo "kindle-group: p2p0 ifindex=$idx source=$addr owner=$owner frequency=$mhz" >&2
-"$daemon" --profile kindle --interface "$addr" </dev/null & service=$!
+available_ip "$lease" && available_ip "$owner" || fail "group address overlaps an existing local route"
+timeout 2 ip addr add "$lease/32" dev p2p0
+assigned_ipv4=$lease
+timeout 2 ip route add "$owner/32" dev p2p0 src "$assigned_ipv4"
+installed_host_route=1
+guard
+if test "$mode" = lease; then
+    published=1
+    printf 'ready %s %s %s %s %s\n' "$generation" "$original_wlan_ifindex" "$created_p2p_ifindex" "$assigned_ipv4" "$mhz"
+    while :; do
+        guard
+        same_role && kill -0 "$supp" 2>/dev/null && associated || fail "group interface or association changed"
+        test "$observed" = "$mhz" || fail "group frequency changed"
+        assigned=$(timeout 2 ip -4 addr show dev p2p0) || fail "group address unavailable"
+        printf '%s\n' "$assigned" | awk -v expected="$assigned_ipv4/32" '$1 == "inet" && $2 == expected { found=1 } END { exit !found }' ||
+            fail "group address changed"
+        bound=$(timeout 2 ip -4 route get "$owner" from "$assigned_ipv4") || fail "group route unavailable"
+        case "$(printf '%s\n' "$bound" | head -1)" in *" dev p2p0 "*) ;; *) fail "group route changed";; esac
+        usleep 250000
+    done
+fi
+echo "kindle-group: p2p0 ifindex=$created_p2p_ifindex source=$assigned_ipv4 owner=$owner frequency=$mhz" >&2
+"$daemon" --profile kindle --interface "$assigned_ipv4" </dev/null & service=$!
 while kill -0 "$service" 2>/dev/null; do
     guard; same_role && associated || fail "group interface or association changed"
     sleep 1

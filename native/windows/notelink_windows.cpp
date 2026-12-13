@@ -1,5 +1,6 @@
 #include "notelink_windows.h"
 #include "ble_advertising.hpp"
+#include "ble_central.hpp"
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -50,6 +51,9 @@ struct Subscriber {
 };
 
 std::recursive_mutex g_ble_lifecycle;
+// An unresolved WinRT operation stays owned until stop can join it. The
+// module is pinned before starting a generation.
+nl_ble::central* g_central = nullptr;
 std::timed_mutex g_cccd_callbacks;
 std::mutex g_mutex;
 std::condition_variable g_events_changed;
@@ -434,6 +438,7 @@ int32_t nl_initialize() {
 int32_t nl_capabilities() {
     int result = NL_CAP_DPAPI;
     if (nl_ble_supported_v2() == 1) result |= NL_CAP_BLE_PERIPHERAL;
+    if (nl_ble_central_supported_v4() == 1) result |= NL_CAP_BLE_CENTRAL;
     char address[64]{};
     uint8_t ssid[DOT11_SSID_MAX_LENGTH]{};
     if (nl_lan_info(address, static_cast<int32_t>(sizeof(address)), ssid, static_cast<int32_t>(sizeof(ssid))) >= 0) {
@@ -452,11 +457,80 @@ int32_t nl_ble_supported_v2() {
     }
 }
 
+int32_t nl_ble_central_supported_v4() {
+    try {
+        ensure_apartment();
+        const auto adapter = await_ble(BluetoothAdapter::GetDefaultAsync());
+        return adapter && adapter.IsCentralRoleSupported() ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+int32_t nl_ble_scan_start_v4() {
+    std::lock_guard lifecycle(g_ble_lifecycle);
+    return guarded([] {
+        if (g_central || g_service_provider) throw std::runtime_error("Windows BLE role already active");
+        if (nl_ble_central_supported_v4() != 1) throw std::runtime_error("Windows BLE Central unavailable");
+        pin_ble_module();
+        uint64_t generation;
+        {
+            std::lock_guard lock(g_mutex);
+            generation = ++g_generation;
+            g_inbox.start(generation);
+        }
+        g_events_changed.notify_all();
+        g_central = new nl_ble::central([generation](nl_ble::event event) {
+            std::lock_guard lock(g_mutex);
+            if (event.kind == nl_ble::failed) {
+                g_inbox.fail(generation, event.kind, event.link);
+                g_events_changed.notify_all();
+                return false;
+            }
+            return enqueue(generation, std::move(event));
+        });
+        if (!g_central->started()) {
+            nl_ble_central_stop_confirmed_v4();
+            throw std::runtime_error("Windows BLE scan failed");
+        }
+    });
+}
+
+int32_t nl_ble_connect_v4(uint64_t candidate) {
+    std::lock_guard lifecycle(g_ble_lifecycle);
+    return guarded([&] {
+        if (!g_central || !g_central->connect(candidate)) throw std::runtime_error("Windows BLE candidate unavailable");
+    });
+}
+
+int32_t nl_ble_write_v4(uint64_t link, const uint8_t* value, int32_t length) {
+    std::lock_guard lifecycle(g_ble_lifecycle);
+    return guarded([&] {
+        if (!g_central || !g_central->write(link, value, length)) throw std::runtime_error("Windows BLE write failed");
+    });
+}
+
+int32_t nl_ble_central_stop_confirmed_v4() {
+    std::lock_guard lifecycle(g_ble_lifecycle);
+    return guarded([] {
+        if (!g_central) return;
+        {
+            std::lock_guard lock(g_mutex);
+            ++g_generation;
+            g_inbox.start(0);
+        }
+        g_events_changed.notify_all();
+        if (!g_central->stop()) throw std::runtime_error("Windows BLE Central stop not confirmed");
+        delete std::exchange(g_central, nullptr);
+    });
+}
+
 int32_t nl_ble_start_v2(const uint8_t* hint, int32_t length) {
     std::lock_guard lifecycle(g_ble_lifecycle);
     int result = nl_ble::start_failed;
     const auto status = guarded([&] {
         ensure_apartment();
+        if (g_central) throw std::runtime_error("Windows BLE Central active");
         if (length < 0 || length > nl_ble::max_hint || (length > 0 && !hint)) {
             throw std::invalid_argument("Invalid BLE service data");
         }
@@ -679,6 +753,10 @@ int32_t nl_ble_notify_v2(uint64_t link, const uint8_t* value, int32_t length) {
 int32_t nl_ble_disconnect_v2(uint64_t link) {
     std::lock_guard lifecycle(g_ble_lifecycle);
     return guarded([&] {
+        if (g_central) {
+            if (!g_central->disconnect(link)) throw std::runtime_error("Windows BLE link is closed");
+            return;
+        }
         ensure_apartment();
         GattSession session{nullptr};
         {
@@ -696,6 +774,10 @@ int32_t nl_ble_disconnect_v2(uint64_t link) {
 
 static void stop_ble(bool confirm) {
     std::lock_guard lifecycle(g_ble_lifecycle);
+    if (g_central) {
+        if (confirm) throw std::runtime_error("Windows BLE Central active");
+        return;
+    }
     try { ensure_apartment(); } catch (...) {}
     GattServiceProvider provider{nullptr};
     GattLocalCharacteristic control{nullptr};
@@ -910,5 +992,6 @@ int32_t nl_last_error(char* output, int32_t capacity) {
 }
 
 void nl_shutdown() {
+    nl_ble_central_stop_confirmed_v4();
     nl_ble_stop_v2();
 }

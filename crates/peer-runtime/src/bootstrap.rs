@@ -17,9 +17,11 @@ use peer_security::{
 mod ble;
 pub mod diagnostic;
 pub mod handoff;
+mod pair;
 pub mod production;
 
 const RESUME_REQUEST_SEQUENCE: u16 = 2;
+const PAIR_REQUEST_SEQUENCE: u16 = 4;
 
 /// An authenticated bootstrap record failed validation or protection.
 #[derive(Debug)]

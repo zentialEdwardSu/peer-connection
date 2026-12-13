@@ -1,6 +1,6 @@
 use crate::Error;
 
-pub(crate) const ABI: u32 = 0x0001_0001;
+pub(crate) const ABI: u32 = 0x0001_0002;
 const HEADER_ABI: [u8; 4] = ABI.rotate_left(16).to_le_bytes();
 pub(crate) const HEADER: usize = 40;
 pub(crate) const LIMIT: usize = 4096;
@@ -18,6 +18,8 @@ pub(crate) enum Kind {
     Cancel,
     Release,
     Recover,
+    StaCheck,
+    RecoverSta,
     Caps = 0x8001,
     Up,
     Found,
@@ -26,6 +28,7 @@ pub(crate) enum Kind {
     Done,
     Failed,
     Lost,
+    Progress,
 }
 
 impl Kind {
@@ -43,9 +46,14 @@ impl Kind {
                 | (Self::Query, Self::Caps)
                 | (Self::JoinSta | Self::StartAp | Self::JoinGc, Self::Up)
                 | (Self::FindGc, Self::Found | Self::ScanEnd)
-                | (Self::JoinGc, Self::Ceremony)
+                | (Self::JoinGc, Self::Ceremony | Self::Progress)
                 | (
-                    Self::Answer | Self::Cancel | Self::Release | Self::Recover,
+                    Self::Answer
+                        | Self::Cancel
+                        | Self::Release
+                        | Self::Recover
+                        | Self::StaCheck
+                        | Self::RecoverSta,
                     Self::Done
                 )
         )
@@ -73,6 +81,12 @@ pub(crate) enum Tag {
     Target,
     Name,
     SystemPairing,
+    FrequencyMhz,
+    PhaseCode,
+    StaAllowDisruption,
+    StaRecoveryOutcome,
+    StaUplinkChanged,
+    StaAssociation,
 }
 
 impl Tag {
@@ -84,24 +98,33 @@ impl Tag {
             Self::Aep | Self::Name => {
                 (1..=1024).contains(&b.len()) && !b.contains(&0) && str::from_utf8(b).is_ok()
             }
-            Self::PairKind => matches!(b, [1..=3]),
+            Self::PairKind | Self::PhaseCode => matches!(b, [1..=3]),
             Self::Pin => (4..=8).contains(&b.len()) && b.iter().all(u8::is_ascii_digit),
-            Self::Consent => matches!(b, [0 | 1]),
-            Self::SystemPairing => matches!(b, [1]),
+            Self::Consent | Self::StaUplinkChanged => matches!(b, [0 | 1]),
+            Self::SystemPairing | Self::StaAllowDisruption => matches!(b, [1]),
+            Self::StaRecoveryOutcome => matches!(b, [1..=5]),
+            Self::StaAssociation => matches!(b, [1 | 2]),
             Self::Guid => b.len() == 16,
             Self::Luid => b.len() == 8 && n() > 0,
             Self::IfIndex => b.len() == 4 && n() > 0,
             Self::Local | Self::Remote => matches!(b.len(), 4 | 16),
-            Self::ErrorDomain => matches!(b, [1..=5]),
+            Self::ErrorDomain => matches!(b, [1..=7]),
+            Self::FrequencyMhz => b.len() == 4 && valid_group_frequency(n()),
             Self::ErrorValue => b.len() == 4,
-            Self::Modes => b.len() == 4 && n() <= 7,
+            Self::Modes => b.len() == 4 && n() <= 15,
             Self::Remaining => b.len() == 4 && (1..=60_000).contains(&n()),
             Self::Target => b.len() == 8 && (1..=MAX_ID).contains(&n()),
         }
     }
 }
 
-const KINDS: [Kind; 17] = [
+pub(crate) fn valid_group_frequency(mhz: u64) -> bool {
+    (2412..=2472).contains(&mhz) && (mhz - 2407) % 5 == 0
+        || mhz == 2484
+        || (5160..=5885).contains(&mhz) && mhz % 5 == 0
+}
+
+const KINDS: [Kind; 20] = [
     Kind::Query,
     Kind::JoinSta,
     Kind::StartAp,
@@ -111,6 +134,8 @@ const KINDS: [Kind; 17] = [
     Kind::Cancel,
     Kind::Release,
     Kind::Recover,
+    Kind::StaCheck,
+    Kind::RecoverSta,
     Kind::Caps,
     Kind::Up,
     Kind::Found,
@@ -119,8 +144,9 @@ const KINDS: [Kind; 17] = [
     Kind::Done,
     Kind::Failed,
     Kind::Lost,
+    Kind::Progress,
 ];
-const TAGS: [Tag; 18] = [
+const TAGS: [Tag; 24] = [
     Tag::Ssid,
     Tag::Pass,
     Tag::Aep,
@@ -139,6 +165,12 @@ const TAGS: [Tag; 18] = [
     Tag::Target,
     Tag::Name,
     Tag::SystemPairing,
+    Tag::FrequencyMhz,
+    Tag::PhaseCode,
+    Tag::StaAllowDisruption,
+    Tag::StaRecoveryOutcome,
+    Tag::StaUplinkChanged,
+    Tag::StaAssociation,
 ];
 
 #[derive(Default)]
@@ -221,11 +253,12 @@ impl Frame {
     fn valid(&self) -> bool {
         use Kind::{
             Answer, Cancel, Caps, Ceremony, Done, Failed, FindGc, Found, JoinGc, JoinSta, Lost,
-            Query, Recover, Release, ScanEnd, StartAp, Up,
+            Progress, Query, Recover, RecoverSta, Release, ScanEnd, StaCheck, StartAp, Up,
         };
         use Tag::{
-            Aep, Consent, ErrorDomain, ErrorValue, Guid, IfIndex, Local, Luid, Modes, Name,
-            PairKind, Pass, Pin, Remaining, Remote, Ssid, SystemPairing, Target,
+            Aep, Consent, ErrorDomain, ErrorValue, FrequencyMhz, Guid, IfIndex, Local, Luid, Modes,
+            Name, PairKind, Pass, PhaseCode, Pin, Remaining, Remote, Ssid, StaAllowDisruption,
+            StaAssociation, StaRecoveryOutcome, StaUplinkChanged, SystemPairing, Target,
         };
         if !(1..=MAX_ID).contains(&self.id)
             || !(1..=MAX_ID).contains(&self.generation)
@@ -238,23 +271,66 @@ impl Frame {
             self.fields.len() == tags.len() && tags.iter().all(|tag| self.fields.contains_key(tag))
         };
         let request = |tags: &[Tag]| self.lease == 0 && matches(tags);
+        let matches_outcome = |allowed: &[Tag]| {
+            self.fields.keys().all(|tag| {
+                allowed.contains(tag) || matches!(tag, StaRecoveryOutcome | StaUplinkChanged)
+            })
+        };
         if matches!(self.kind, Failed | Lost) {
             return (self.kind != Lost || self.lease > 0)
                 && matches!(self.status, 1..=3 | 5..=9 | 11..=15 | 18 | 20 | 21 | 24 | 26)
-                && (matches(&[]) || matches(&[ErrorDomain, ErrorValue]));
+                && self.fields.contains_key(&ErrorDomain) == self.fields.contains_key(&ErrorValue)
+                && matches_outcome(&[ErrorDomain, ErrorValue]);
         }
         if self.status != 0 {
             return false;
         }
         match self.kind {
-            Query | Recover | ScanEnd => request(&[]),
+            Query | Recover | RecoverSta | ScanEnd => request(&[]),
+            StaCheck => request(&[]) || request(&[StaAllowDisruption]),
             Release => self.lease > 0 && matches(&[]),
-            JoinSta => request(&[Ssid, Pass, Consent, Remaining]),
+            JoinSta => {
+                request(&[Ssid, Pass, Consent, Remaining])
+                    || (self.valid_offer()
+                        && self.number(Consent) == Ok(1)
+                        && (request(&[Ssid, Pass, Consent, Remaining, Remote, FrequencyMhz])
+                            || request(&[
+                                Ssid,
+                                Pass,
+                                Consent,
+                                Remaining,
+                                Remote,
+                                FrequencyMhz,
+                                StaAllowDisruption,
+                            ])))
+            }
             StartAp => request(&[Consent, Remaining]),
-            FindGc => request(&[Remaining]),
+            FindGc => {
+                request(&[Remaining])
+                    || (self.valid_offer()
+                        && (request(&[Remaining, Ssid, Remote, FrequencyMhz])
+                            || request(&[Remaining, Ssid, Remote, FrequencyMhz, Aep])))
+            }
             JoinGc => {
                 request(&[Aep, Consent, Remaining])
                     || request(&[Aep, Consent, Remaining, SystemPairing])
+                    || (self.valid_offer()
+                        && (request(&[
+                            Consent,
+                            Remaining,
+                            SystemPairing,
+                            Ssid,
+                            Remote,
+                            FrequencyMhz,
+                        ]) || request(&[
+                            Consent,
+                            Remaining,
+                            SystemPairing,
+                            Ssid,
+                            Remote,
+                            FrequencyMhz,
+                            Aep,
+                        ])))
             }
             Answer => {
                 request(&[Consent, Target])
@@ -266,14 +342,36 @@ impl Frame {
                 self.lease > 0
                     && (matches(&[Guid, Luid, IfIndex, Local])
                         || matches(&[Guid, Luid, IfIndex, Local, Remote])
-                        || matches(&[Guid, Luid, IfIndex, Local, Ssid, Pass]))
+                        || ((matches(&[Guid, Luid, IfIndex, Local, Remote, FrequencyMhz])
+                            || matches(&[
+                                Guid,
+                                Luid,
+                                IfIndex,
+                                Local,
+                                Remote,
+                                FrequencyMhz,
+                                StaUplinkChanged,
+                            ]))
+                            && self.get(Local).is_ok_and(|ip| ip.len() == 4)
+                            && self.get(Remote).is_ok_and(|ip| ip.len() == 4))
+                        || matches(&[Guid, Luid, IfIndex, Local, Ssid, Pass])
+                        || matches(&[Guid, Luid, IfIndex, Local, Ssid, Pass, FrequencyMhz]))
             }
             Found => request(&[Aep]) || request(&[Aep, Name]),
+            Progress => request(&[PhaseCode]),
             Ceremony if self.number(PairKind) == Ok(2) => request(&[Aep, PairKind, Pin]),
             Ceremony => request(&[Aep, PairKind]),
-            Done => matches(&[]),
+            Done => matches_outcome(&[]) || request(&[StaAssociation]),
             Failed | Lost => false,
         }
+    }
+
+    fn valid_offer(&self) -> bool {
+        self.get(Tag::Ssid)
+            .is_ok_and(|ssid| ssid.len() >= 9 && ssid.starts_with(b"DIRECT-"))
+            && self.get(Tag::Remote).is_ok_and(|ip| {
+                matches!(ip, [1..=223, _, _, _]) && ip[0] != 127 && !ip.starts_with(&[169, 254])
+            })
     }
 
     pub(crate) fn encode(&self) -> Result<Vec<u8>, Error> {

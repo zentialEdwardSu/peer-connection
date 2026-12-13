@@ -2,7 +2,9 @@
 import os
 from contextlib import suppress
 from pathlib import Path
+import select
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -17,6 +19,8 @@ class KindleGroupTest(unittest.TestCase):
         script = (Path(__file__).parents[1] / "src/group.sh").read_text()
         for prefix in ("/sys/", "/etc/", "/var/run/"):
             script = script.replace(prefix, str(self.root) + prefix)
+        script = script.replace("remaining=180", "remaining=12").replace("remaining=60", "remaining=8")
+        script = script.replace('"$remaining" -le 164', '"$remaining" -le 8')
         self.script = self.file("group.sh", script)
         self.file("sys/module/wlan_drv_gen4m/srcversion", "533BB7E5866E52F63B9ACCB")
         self.file("sys/module/wmt_chrdev_wifi/srcversion", "ED7CC50C45AD8ACC036F7E3")
@@ -29,11 +33,12 @@ class KindleGroupTest(unittest.TestCase):
         self.file("sys/class/net/wlan0/carrier", "1")
         (self.root / "var/run").mkdir(parents=True)
         self.stub("iw", """
-if [ "$1" = event ]; then exec sleep 30; fi
+if [ "$1" = event ]; then echo "$$" > "$MOCK/event-pid"; exec sleep 30; fi
 if [ "$#" = 1 ]; then echo 'Interface wlan0'; exit; fi
 if [ "$*" = 'phy phy2 info' ]; then
     printf '%s\n' '* 2437 MHz [6] (20.0 dBm)' '* 5200 MHz [40] (20.0 dBm)' \
-      '* 5260 MHz [52] (radar detection)' '* 5765 MHz [153] (no IR)' '* 2484 MHz [14] (disabled)'
+      '* 5260 MHz [52] (no IR, radar detection)' '* 5745 MHz [149] (0.0 dBm) (no IR)' \
+      '* 5825 MHz [165] (0.0 dBm) (no IR)' '* 5180 MHz [36] (passive scan)' '* 2484 MHz [14] (disabled)'
     exit
 fi
 if [ "$3" = scan ]; then echo "$*" >> "$MOCK/scans"; exit; fi
@@ -52,26 +57,43 @@ else rm "$p/ifindex" "$p/statistics/rx_bytes"; rmdir "$p/statistics" "$p"; fi
         self.stub("ip", """
 echo "$*" >> "$MOCK/ip.log"
 case "$*" in
+  '-4 route get 192.168.49.1 from 192.168.49.25')
+    test -e "$MOCK/route" && echo "192.168.49.1 dev p2p0 src 192.168.49.25";;
   '-4 route get '*) echo "$4 via 10.0.0.1 dev wlan0";;
+  '-4 route show table all match '*)
+    if [ -e "$MOCK/overlap" ]; then echo '192.168.49.0/24 dev wlan0'; fi;;
   '-4 route show default') echo 'default via 10.0.0.1 dev wlan0';;
   '-4 addr show dev wlan0') echo ' inet 10.0.0.2/24';;
+  '-4 addr show dev p2p0') if [ -e "$MOCK/address" ]; then echo ' inet 192.168.49.25/32'; fi;;
+  'addr add '*) touch "$MOCK/address";;
+  'addr del '*) rm "$MOCK/address";;
+  'route add '*) touch "$MOCK/route";;
+  'route del '*) rm "$MOCK/route";;
 esac
 """)
-        self.stub("wpa_supplicant", """exec python3 -c 'import os,socket,time
+        self.stub("wpa_supplicant", """exec python3 -c 'import os,signal,socket,stat,sys,time
+assert stat.S_IMODE(os.stat(sys.argv[1]).st_mode) == 0o600
+assert stat.S_IMODE(os.stat(os.path.dirname(sys.argv[1])).st_mode) == 0o700
+root = os.environ["MOCK"]
+if os.path.exists(root + "/ignore-supplicant-term"):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    with open(root + "/supplicant-pid", "w") as pid:
+        pid.write(str(os.getpid()))
 s=socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-s.bind(os.environ["MOCK"]+"/var/run/peer-connection-kindle-group/ctrl/p2p0")
-time.sleep(30)'""")
+s.bind(root+"/var/run/peer-connection-kindle-group/ctrl/p2p0")
+time.sleep(30)' "$6" """)
         self.stub("usleep", "sleep 0.05")
         self.stub("wpa_cli", """
 case "$5" in
   set_network) echo "$8" > "$MOCK/search"; echo OK;;
   reassociate) echo OK;;
   status)
-    if [ -e "$MOCK/discover" ] && [ ! -e "$MOCK/search" ]; then echo wpa_state=SCANNING
+    if [ -e "$MOCK/fail-association" ] || { [ -e "$MOCK/discover" ] && [ ! -e "$MOCK/search" ]; }; then echo wpa_state=SCANNING
     else printf 'wpa_state=COMPLETED\\nssid=DIRECT-fixture\\n'; fi;;
 esac
 """)
         self.stub("udhcpc", """
+if [ -e "$MOCK/dhcp-timeout" ]; then exec sleep 30; fi
 ip=192.168.49.25 interface=p2p0 /bin/sh "$GROUP_DIR/dhcp.sh" bound
 """)
         self.stub("daemon", 'echo "$*" > "$MOCK/started"; exec sleep 30')
@@ -86,10 +108,14 @@ ip=192.168.49.25 interface=p2p0 /bin/sh "$GROUP_DIR/dhcp.sh" bound
         self.file("bin/" + name, "#!/bin/sh\nset -eu\n" + body + "\n").chmod(0o700)
 
     def run_group(self, mhz, heartbeat):
+        return self.launch(str(self.root / "bin/daemon"), mhz, heartbeat)
+
+    def launch(self, mode, mhz, heartbeat, *, start_new_session=False):
         shell = [shutil.which("busybox"), "sh"] if shutil.which("busybox") else ["bash"]
         return subprocess.Popen(
-            [*shell, self.script, self.root / "bin/daemon", "192.168.49.1", mhz, heartbeat],
+            [*shell, self.script, mode, "192.168.49.1", mhz, heartbeat, "57"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            start_new_session=start_new_session,
             env=dict(os.environ, MOCK=str(self.root), PATH=f"{self.root}/bin:{os.environ['PATH']}"),
         )
 
@@ -101,12 +127,27 @@ ip=192.168.49.25 interface=p2p0 /bin/sh "$GROUP_DIR/dhcp.sh" bound
         self.assertFalse((self.root / "radio").exists())
 
     def test_restricted_and_absent_channels_do_not_touch_radio(self):
-        for mhz in ("2484", "5260", "5765", "5745"):
-            with self.subTest(mhz=mhz), self.run_group(mhz, "heartbeat") as proc:
+        for mhz in ("2484", "5180", "5260", "5765"):
+            with self.subTest(mhz=mhz), self.launch("--preflight", mhz, "heartbeat") as proc:
                 _, err = proc.communicate(timeout=5)
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertIn("unavailable or restricted", err)
                 self.assertFalse((self.root / "radio").exists())
+
+    def test_non_dfs_no_ir_channel_allows_preflight_and_station_lease(self):
+        with self.launch("--preflight", "5745", "heartbeat") as proc:
+            _, err = proc.communicate(timeout=5)
+            self.assertEqual(proc.returncode, 0, err)
+        self.assertFalse((self.root / "radio").exists())
+
+        self.file("group-frequency", "5745")
+        with self.launch("--lease-only", "5745", "heartbeat") as proc:
+            self.lease_ready(proc, 5745)
+            proc.stdin.write("close\n")
+            proc.stdin.flush()
+            self.assertEqual(proc.wait(timeout=8), 0)
+            self.assertEqual(proc.stdout.read(), "lost\n")
+        self.assert_clean_lease()
 
     def test_same_channel_handoff_and_cleanup_on_ssh_eof(self):
         self.exercise_handoff("same")
@@ -127,7 +168,7 @@ ip=192.168.49.25 interface=p2p0 /bin/sh "$GROUP_DIR/dhcp.sh" bound
         self.file("discover", "")
         self.file("group-frequency", "2437")
         self.exercise_handoff("auto")
-        self.assertEqual((self.root / "search").read_text().split(), ["2437", "5200"])
+        self.assertEqual((self.root / "search").read_text().split(), ["2437", "5200", "5745", "5825"])
         self.assertEqual(set((self.root / "scans").read_text().splitlines()),
                          {"dev p2p0 scan freq 2437 passive"})
 
@@ -184,6 +225,105 @@ esac
         self.assertFalse((self.root / "var/run/peer-connection-kindle-group").exists())
         self.assertEqual((self.root / "radio").read_text().splitlines()[-1],
                          "wlan0 set_p2p_mode 0 0")
+
+    def lease_ready(self, proc, frequency):
+        proc.stdin.write("DIRECT-fixture\n" + "f" * 64 + "\nbeat\n")
+        proc.stdin.flush()
+        self.assertTrue(select.select([proc.stdout], [], [], 6)[0])
+        self.assertEqual(proc.stdout.readline().split(), ["ready", "57", "18", "22",
+                                                         "192.168.49.25", str(frequency)])
+        self.assertFalse((self.root / "started").exists())
+        self.assertFalse((self.root / "var/run/peer-connection-kindle-group/conf").exists())
+
+    def assert_clean_lease(self):
+        self.assertFalse((self.root / "sys/class/net/p2p0").exists())
+        self.assertFalse((self.root / "var/run/peer-connection-kindle-group").exists())
+        self.assertFalse((self.root / "address").exists())
+        self.assertFalse((self.root / "route").exists())
+        commands = (self.root / "ip.log").read_text().splitlines()
+        for line in commands:
+            if " add " in line or " del " in line:
+                self.assertIn("/32 dev p2p0", line)
+            self.assertNotIn("replace", line)
+
+    def test_lease_only_same_channel_does_not_start_a_daemon(self):
+        with self.launch("--lease-only", "same", "local") as proc:
+            try:
+                self.lease_ready(proc, 5200)
+                proc.stdin.write("close\n")
+                proc.stdin.flush()
+                self.assertEqual(proc.wait(timeout=8), 0)
+                self.assertEqual(proc.stdout.read(), "lost\n")
+            finally:
+                proc.stdin.close()
+        self.assert_clean_lease()
+        self.assertFalse((self.root / "scans").exists())
+
+    def test_lease_close_reaps_fifo_writer_and_term_resistant_supplicant(self):
+        self.file("ignore-supplicant-term", "")
+        with self.launch("--lease-only", "same", "local", start_new_session=True) as proc:
+            try:
+                self.lease_ready(proc, 5200)
+                children = [Path("/proc") / (self.root / name).read_text().strip()
+                            for name in ("event-pid", "supplicant-pid")]
+                self.assertTrue(all(child.exists() for child in children))
+                proc.stdin.write("close\n")
+                proc.stdin.flush()
+                self.assertEqual(proc.wait(timeout=3), 0)
+                self.assertTrue(all(not child.exists() for child in children))
+                self.assertEqual(proc.stdout.read(), "lost\n")
+            except BaseException:
+                with suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                raise
+        self.assert_clean_lease()
+
+    def test_cross_channel_lease_cleans_up_on_parent_pipe_eof(self):
+        self.file("group-frequency", "2437")
+        with self.launch("--lease-only", "2437", "heartbeat") as proc:
+            self.lease_ready(proc, 2437)
+            time.sleep(0.2)
+            proc.stdin.close()
+            self.assertNotEqual(proc.wait(timeout=8), 0)
+            self.assertEqual(proc.stdout.read(), "lost\n")
+        self.assert_clean_lease()
+        self.assertIn("dev p2p0 scan freq 2437 passive", (self.root / "scans").read_text())
+
+    def test_lease_watch_exits_safely_when_original_wlan_changes(self):
+        with self.launch("--lease-only", "same", "local") as proc:
+            self.lease_ready(proc, 5200)
+            self.file("uplink", "5220")
+            self.assertNotEqual(proc.wait(timeout=8), 0)
+            self.assertEqual(proc.stdout.read(), "lost\n")
+            self.assertIn("original WLAN changed", proc.stderr.read())
+        self.assert_clean_lease()
+        self.assertEqual((self.root / "uplink").read_text(), "5220")
+
+    def test_association_failure_and_dhcp_timeout_release_only_owned_resources(self):
+        for fault, reason in [("fail-association", "group unavailable"),
+                              ("dhcp-timeout", "group DHCP unavailable")]:
+            with self.subTest(fault=fault), self.launch("--lease-only", "same", "local") as proc:
+                signal = self.file(fault, "")
+                proc.stdin.write("DIRECT-fixture\ntest-password\nbeat\n")
+                proc.stdin.flush()
+                self.assertNotEqual(proc.wait(timeout=8), 0)
+                self.assertEqual(proc.stdout.read(), "")
+                self.assertIn(reason, proc.stderr.read())
+                self.assert_clean_lease()
+                signal.unlink()
+
+    def test_lease_rejects_a_foreign_group_and_existing_route(self):
+        for fault in ["overlap", "sys/class/net/p2p0/ifindex"]:
+            with self.subTest(fault=fault), self.launch("--lease-only", "same", "local") as proc:
+                marker = self.file(fault, "45")
+                _, failure = proc.communicate(timeout=6)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertRegex(failure, "existing local route|already in use")
+                self.assertFalse((self.root / "radio").exists())
+                self.assertEqual(marker.read_text(), "45")
+                marker.unlink()
+                if fault.startswith("sys/"):
+                    marker.parent.rmdir()
 
 
 if __name__ == "__main__":

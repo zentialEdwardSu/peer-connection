@@ -4,11 +4,13 @@
 mod ble_bootstrap;
 #[cfg(windows)]
 mod ble_echo;
-#[cfg(target_os = "linux")]
-mod ble_kindle;
 #[cfg(any(windows, target_os = "linux"))]
 mod ble_handoff;
+#[cfg(target_os = "linux")]
+mod ble_kindle;
 mod hotspot;
+#[cfg(target_os = "linux")]
+mod kindle_lease;
 mod local;
 mod p2p;
 mod platform;
@@ -110,6 +112,8 @@ struct Options {
     discovery: SocketAddr,
     tcp_only: bool,
     interface: Option<IpAddr>,
+    #[cfg(target_os = "linux")]
+    kindle_group: Option<kindle_lease::GroupOptions>,
 }
 
 const USAGE: &str = "usage: peer-connectiond [--profile default|kindle] [--state-dir DIR] [--interface SOURCE_IP] [--tcp-listen IP:PORT] [--discovery-listen IP:PORT] [--tcp-only]";
@@ -122,6 +126,8 @@ impl Options {
         let mut interface: Option<IpAddr> = None;
         let mut discovery = None;
         let mut tcp_only = false;
+        #[cfg(target_os = "linux")]
+        let mut group = kindle_lease::GroupFlags::default();
         while let Some(flag) = args.next() {
             match flag.to_str() {
                 Some("--profile") => {
@@ -154,19 +160,40 @@ impl Options {
                     );
                 }
                 Some("--tcp-only") => tcp_only = true,
+                #[cfg(target_os = "linux")]
+                Some(
+                    flag @ ("--kindle-group-owner"
+                    | "--kindle-group-frequency"
+                    | "--kindle-group-heartbeat"),
+                ) => group.read_flag(flag, &mut args)?,
                 _ => return Err(USAGE),
             }
         }
-        let tcp = tcp
-            .unwrap_or_else(|| SocketAddr::new(interface.unwrap_or(Ipv4Addr::LOCALHOST.into()), 0));
-        if !valid_endpoint(SocketAddr::new(tcp.ip(), 1))
+        #[cfg(target_os = "linux")]
+        let kindle_group = group.finish(profile.compact() && interface.is_none())?;
+        #[cfg(target_os = "linux")]
+        let group_selected = kindle_group.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let group_selected = false;
+        let default_ip = if group_selected {
+            Ipv4Addr::UNSPECIFIED
+        } else {
+            Ipv4Addr::LOCALHOST
+        };
+        let tcp = tcp.unwrap_or_else(|| SocketAddr::new(interface.unwrap_or(default_ip.into()), 0));
+        if !(valid_endpoint(SocketAddr::new(tcp.ip(), 1))
+            || group_selected && tcp.ip().is_unspecified())
             || interface.is_some_and(|ip| ip != tcp.ip())
+            || group_selected
+                && (!tcp.is_ipv4() || discovery.is_some_and(|addr: SocketAddr| !addr.is_ipv4()))
         {
             return Err("TCP listen address must be a specific unicast address");
         }
         Ok(Self {
             profile,
             interface,
+            #[cfg(target_os = "linux")]
+            kindle_group,
             state_dir: state_dir
                 .or_else(|| {
                     (cfg!(target_os = "linux") && profile.compact())
@@ -649,6 +676,8 @@ fn open_runtime(options: &Options) -> Result<(PeerRuntime, std::path::PathBuf), 
 }
 
 async fn run(options: Options) -> Result<(), &'static str> {
+    #[cfg(target_os = "linux")]
+    let mut options = options;
     ensure_private_dir(&options.state_dir).map_err(|_| "cannot secure state directory")?;
     let server = if options.profile.compact() {
         Server::bind_compact(&options.state_dir)
@@ -666,17 +695,18 @@ async fn run(options: Options) -> Result<(), &'static str> {
         let (runtime, owner) = p2p::group_owner(runtime, &mut options, &platform).await?;
         (runtime, options, owner)
     };
+    #[cfg(target_os = "linux")]
+    let (runtime, group_lease) = kindle_lease::scope_runtime(runtime, &mut options).await?;
     let mut host = bind_host(&runtime, &options).await?;
     let discovery = bind_discovery(&mut host, options.discovery).await?;
-    #[cfg(feature = "quic")]
-    let quic = host.quic_addr();
-    #[cfg(not(feature = "quic"))]
-    let quic = None;
     let mut app = App::new(
         runtime,
         host.local_addr(),
         discovery,
-        quic,
+        #[cfg(feature = "quic")]
+        host.quic_addr(),
+        #[cfg(not(feature = "quic"))]
+        None,
         &directory,
         platform,
     )
@@ -693,8 +723,7 @@ async fn run(options: Options) -> Result<(), &'static str> {
     } else {
         peer_ipc::MAX_ACTIVE
     };
-    let signal = stop_signal();
-    tokio::pin!(signal);
+    let mut signal = std::pin::pin!(stop_signal());
     let result = loop {
         let work = tokio::select! {
             biased;
@@ -743,10 +772,24 @@ async fn run(options: Options) -> Result<(), &'static str> {
     .await;
     requests.shutdown().await;
     app.hotspot.shutdown().await;
-    result
+    #[cfg(target_os = "linux")]
+    {
+        kindle_lease::finish_group(group_lease, result).await
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        result
+    }
 }
 
 fn main() -> std::process::ExitCode {
+    #[cfg(target_os = "linux")]
+    if env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "kindle-lease-test")
+    {
+        return kindle_lease::command(env::args_os().skip(2));
+    }
     #[cfg(any(windows, target_os = "linux"))]
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("ble-handoff")) {
         return ble_handoff::command(env::args_os().skip(2));
@@ -767,56 +810,31 @@ fn main() -> std::process::ExitCode {
         return ble_echo::command(env::args_os().skip(2));
     }
     #[cfg(target_os = "linux")]
-    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("kindle-group")) {
-        use peer_platform_kindle::GroupChannel;
-        use std::os::unix::process::CommandExt;
-        let mut args = env::args_os().skip(2).collect::<Vec<_>>();
-        let heartbeat = args.last().is_some_and(|arg| arg == "--heartbeat");
-        if heartbeat {
-            args.pop();
-        }
-        let parsed = match args.as_slice() {
-            [ip] => ip
-                .to_str()
-                .and_then(|s| s.parse().ok())
-                .map(|ip| (ip, GroupChannel::Auto)),
-            [ip, mhz] => ip
-                .to_str()
-                .and_then(|s| s.parse().ok())
-                .zip(match mhz.to_str() {
-                    Some("auto") => Some(GroupChannel::Auto),
-                    Some("same") => Some(GroupChannel::Same),
-                    Some(s) => s.parse::<u16>().ok().map(GroupChannel::Frequency),
-                    None => None,
-                }),
-            _ => None,
-        };
-        let Some((owner, mhz)) = parsed else {
-            eprintln!(
-                "usage: peer-connectiond kindle-group OWNER_IPV4 [auto|same|GROUP_MHZ] [--heartbeat]"
-            );
-            return std::process::ExitCode::FAILURE;
-        };
-        let error = match env::current_exe()
-            .and_then(|exe| peer_platform_kindle::group_command(&exe, owner, mhz, heartbeat))
-        {
-            Ok(mut command) => command.exec(),
-            Err(error) => error,
-        };
-        eprintln!("kindle-group: {error}");
-        return std::process::ExitCode::FAILURE;
+    if env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "kindle-group")
+    {
+        return kindle_lease::legacy_command();
     }
     if env::args_os()
         .nth(1)
         .is_some_and(|arg| arg == "--help" || arg == "-h")
     {
         println!("{USAGE}");
+        #[cfg(any(windows, target_os = "linux"))]
+        println!("{}", ble_handoff::USAGE);
         #[cfg(windows)]
         println!("{}", ble_echo::USAGE);
         #[cfg(windows)]
         println!("{}", ble_bootstrap::USAGE);
         #[cfg(target_os = "linux")]
         println!("{}", ble_kindle::USAGE);
+        #[cfg(target_os = "linux")]
+        println!("{}", kindle_lease::USAGE);
+        #[cfg(target_os = "linux")]
+        println!(
+            "       peer-connectiond --profile kindle --kindle-group-owner IPv4 [--kindle-group-frequency same|auto|MHZ] [--kindle-group-heartbeat]"
+        );
         #[cfg(target_os = "linux")]
         println!(
             "       peer-connectiond kindle-group OWNER_IPV4 [auto|same|GROUP_MHZ] [--heartbeat]"

@@ -715,7 +715,7 @@ fn failure_error(failure: KindleBleFailure) -> io::Error {
 fn closes(phase: Phase, link: BleLinkId, request: u32) -> bool {
     match phase {
         Phase::Linked(active, _) => link == active && request == 0,
-        Phase::Closing(active, expected) => link == active && request == expected,
+        Phase::Closing(active, expected) => link == active && (request == 0 || request == expected),
         _ => false,
     }
 }

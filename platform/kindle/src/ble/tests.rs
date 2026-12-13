@@ -12,6 +12,15 @@ const GENERATION: BleGeneration = BleGeneration(7);
 const LINK: BleLinkId = BleLinkId(42);
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
+#[test]
+fn closing_accepts_the_current_links_unsolicited_close() {
+    let phase = Phase::Closing(LINK, 12);
+    assert!(closes(phase, LINK, 0));
+    assert!(closes(phase, LINK, 12));
+    assert!(!closes(phase, LINK, 11));
+    assert!(!closes(phase, BleLinkId(43), 0));
+}
+
 struct Mock {
     dir: PathBuf,
 }

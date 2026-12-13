@@ -7,14 +7,15 @@ use ring::{
 use rustls::{ClientConnection, CommonState, HandshakeKind, ProtocolVersion, ServerConnection};
 use zeroize::Zeroizing;
 
-use super::{Identity, PinStore, WRAPPED_PSK_LEN};
-use crate::{ALPN, Error, PeerId, noise::NoiseError, peer_id_from_spki};
+use super::{FirstPinSnapshot, Identity, PinRecord, PinStore, WRAPPED_PSK_LEN};
+use crate::{ALPN, AuthenticatedPin, Error, PeerId, noise::NoiseError, peer_id_from_spki};
 
 pub(super) const CANDIDATE_LIMIT: usize = 32;
 const REPLAY_WINDOW: usize = 256;
 const ATTEMPTS_PER_WINDOW: usize = 32;
 const ATTEMPT_WINDOW: Duration = Duration::from_secs(10);
 const EXPORTER_LABEL: &[u8] = b"EXPORTER-peer-connection-v5-ble-noise-psk";
+const FIRST_EXPORTER_LABEL: &[u8] = b"EXPORTER-peer-connection-v5-ble-first-noise-psk";
 
 #[derive(Default)]
 pub(super) struct AttemptWindow {
@@ -106,6 +107,78 @@ impl NoisePin {
 }
 
 impl PinStore {
+    /// Atomically commit a first BLE pin and its wrapped Resume PSK on the client.
+    /// Use the same completed connection that verified the remote proof.
+    ///
+    /// # Errors
+    /// Returns an error for stale trust, a failed exporter check, or failed persistence.
+    pub fn commit_first_as_client(
+        &self,
+        snapshot: &FirstPinSnapshot,
+        pin: AuthenticatedPin,
+        identity: &Identity,
+        connection: &ClientConnection,
+    ) -> Result<(), NoiseError> {
+        let context = exporter_context(connection, identity.peer_id(), pin.peer_id(), true)?;
+        let mut psk = Zeroizing::new([0; 32]);
+        connection
+            .export_keying_material(&mut *psk, FIRST_EXPORTER_LABEL, Some(&context))
+            .map_err(Error::from)?;
+        self.commit_first(snapshot, pin, identity, &psk)
+    }
+
+    /// Atomically commit a first BLE pin and its wrapped Resume PSK on the server.
+    /// Use the same completed connection that verified the remote proof.
+    ///
+    /// # Errors
+    /// Returns an error for stale trust, a failed exporter check, or failed persistence.
+    pub fn commit_first_as_server(
+        &self,
+        snapshot: &FirstPinSnapshot,
+        pin: AuthenticatedPin,
+        identity: &Identity,
+        connection: &ServerConnection,
+    ) -> Result<(), NoiseError> {
+        let context = exporter_context(connection, identity.peer_id(), pin.peer_id(), false)?;
+        let mut psk = Zeroizing::new([0; 32]);
+        connection
+            .export_keying_material(&mut *psk, FIRST_EXPORTER_LABEL, Some(&context))
+            .map_err(Error::from)?;
+        self.commit_first(snapshot, pin, identity, &psk)
+    }
+
+    #[allow(clippy::needless_pass_by_value)] // A verified pin is consumed by the commit.
+    fn commit_first(
+        &self,
+        snapshot: &FirstPinSnapshot,
+        pin: AuthenticatedPin,
+        identity: &Identity,
+        psk: &[u8; 32],
+    ) -> Result<(), NoiseError> {
+        let peer = pin.peer_id();
+        self.update::<NoiseError>(|pins| {
+            self.check_first_pin_records(snapshot, pins, peer)?;
+            if pins
+                .entries
+                .values()
+                .filter(|pin| pin.wrapped_psk.is_some())
+                .count()
+                >= CANDIDATE_LIMIT
+            {
+                return Err(NoiseError::CandidateLimit);
+            }
+            let epoch = pins.advance()?;
+            pins.entries.insert(
+                peer,
+                PinRecord {
+                    epoch,
+                    wrapped_psk: Some(wrap_psk(identity, peer, epoch, psk)?),
+                },
+            );
+            Ok(true)
+        })?;
+        Ok(())
+    }
     pub(crate) fn reserve_noise_attempt(&self) -> Result<Instant, NoiseError> {
         let mut attempts = self
             .0

@@ -214,7 +214,7 @@ fn forced_mtu_23_echoes_in_fifteen_fragments_and_reports_live() {
             assert_eq!(state.started, 1);
             match lines.len() {
                 0 | 1 => {
-                    assert!(state.sent.is_empty());
+                    assert_eq!(state.sent, []);
                     assert_eq!(state.stopped, 0);
                 }
                 2 => assert_eq!(state.sent.len(), 15),

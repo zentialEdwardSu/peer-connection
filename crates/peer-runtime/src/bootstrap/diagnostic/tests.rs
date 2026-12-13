@@ -28,6 +28,9 @@ pub(in crate::bootstrap) enum Fault {
     None,
     Tamper(RecordKind),
     PrematureClose,
+    CloseBeforeAccept,
+    CloseAfterAccept,
+    CloseDuringDisconnect,
     ExtraAccept,
 }
 
@@ -89,6 +92,10 @@ pub(in crate::bootstrap) struct Duplex {
 }
 
 impl Duplex {
+    pub(in crate::bootstrap) fn stopped(&self, side: usize) -> bool {
+        self.radio.lock().unwrap().stops[side] != 0
+    }
+
     pub(in crate::bootstrap) fn new(mtu: u16, fault: Fault) -> Self {
         Self {
             radio: Mutex::default(),
@@ -235,6 +242,15 @@ impl BleDriver for Driver<'_> {
             link,
             bytes,
         });
+        if last
+            && match self.duplex.fault {
+                Fault::CloseBeforeAccept => kind == RecordKind::EncryptedOffer as u8,
+                Fault::CloseAfterAccept => kind == RecordKind::EncryptedAccept as u8,
+                _ => false,
+            }
+        {
+            radio.close();
+        }
         self.duplex.events.notify_all();
         Ok(())
     }
@@ -248,6 +264,9 @@ impl BleDriver for Driver<'_> {
         radio.disconnects[self.side] += 1;
         radio.close();
         self.duplex.events.notify_all();
+        if matches!(self.duplex.fault, Fault::CloseDuringDisconnect) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, NATIVE_ERROR));
+        }
         Ok(())
     }
 

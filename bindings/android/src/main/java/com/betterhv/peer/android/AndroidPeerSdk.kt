@@ -195,7 +195,7 @@ class AndroidPeerSdk private constructor(handle: Long) : AndroidHandle(handle) {
       require(wrappingKeyAlias.isNotBlank())
       val adapter = AndroidPlatform(context, consent, AndroidIdentityProtection(wrappingKeyAlias))
       try {
-        val flags = verifiedWifiRoles.fold(0) { mask, role -> mask or (1 shl role.ordinal) }
+        val flags = verifiedWifiRoles.fold(0) { mask, role -> mask or role.capabilityFlag }
         AndroidPeerSdk(NativeBridge.open(directory.absolutePath, adapter, flags))
       } catch (failure: Throwable) {
         adapter.close()

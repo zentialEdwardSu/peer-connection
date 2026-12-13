@@ -192,6 +192,11 @@ impl LocalInterfaceLease for Bound {
     fn loss(&self) -> &LeaseLoss {
         &self.loss
     }
+    fn refresh_loss(&self) {
+        if !self.loss.is_lost() && WindowsNetwork.check(self.interface.native).is_err() {
+            self.loss.mark_lost();
+        }
+    }
     fn tcp_socket(&self) -> io::Result<Socket> {
         self.socket(0, true)
     }

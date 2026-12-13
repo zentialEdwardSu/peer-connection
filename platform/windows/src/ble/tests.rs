@@ -7,6 +7,10 @@ struct MockRadio {
     stops: Mutex<usize>,
     starts: Mutex<usize>,
     confirmed_stop: bool,
+    central: bool,
+    central_writes: Mutex<Vec<(BleLinkId, Vec<u8>)>>,
+    scans: Mutex<usize>,
+    central_stops: Mutex<usize>,
     reject_start: AtomicBool,
     reject_stop: AtomicBool,
 }
@@ -20,6 +24,38 @@ impl MockRadio {
 impl RadioApi for MockRadio {
     fn supports_confirmed_stop(&self) -> bool {
         self.confirmed_stop
+    }
+
+    fn central_supported(&self) -> bool {
+        self.central
+    }
+
+    fn scan(&self) -> Result<BleStartState, Error> {
+        *self.scans.lock().unwrap() += 1;
+        Ok(BleStartState::Ready)
+    }
+
+    fn connect(&self, candidate: CandidateId) -> Result<(), Error> {
+        assert_eq!(candidate, CandidateId(91));
+        self.push((2, LINK.0, vec![23, 0]));
+        Ok(())
+    }
+
+    fn write(&self, link: BleLinkId, bytes: &[u8]) -> Result<(), Error> {
+        self.central_writes
+            .lock()
+            .unwrap()
+            .push((link, bytes.to_vec()));
+        Ok(())
+    }
+
+    fn stop_central(&self) -> Result<(), Error> {
+        *self.central_stops.lock().unwrap() += 1;
+        self.inbox.lock().unwrap().clear();
+        if self.reject_stop.load(Ordering::Acquire) {
+            return Err(io::Error::other("mock Central stop unconfirmed").into());
+        }
+        Ok(())
     }
 
     fn start(&self, hint: &[u8]) -> Result<BleStartState, Error> {
@@ -69,6 +105,101 @@ impl RadioApi for MockRadio {
 
 const GEN: BleGeneration = BleGeneration(1);
 const LINK: BleLinkId = BleLinkId(17);
+
+#[test]
+fn central_maps_candidates_and_dispatches_only_gatt_writes() {
+    let radio = Arc::new(MockRadio {
+        central: true,
+        confirmed_stop: true,
+        ..MockRadio::default()
+    });
+    let ble = WindowsBle::new(radio.clone(), true, Arc::new(()));
+    assert_eq!(ble.roles(), [BleRole::Peripheral, BleRole::Central]);
+    ble.start_scan(GEN).unwrap();
+    assert!(ble.start_advertising(BleGeneration(2), None).is_err());
+    assert!(matches!(
+        next(&ble),
+        BleEvent::Started {
+            generation: GEN,
+            ..
+        }
+    ));
+    radio.push((7, 91, vec![]));
+    let BleEvent::CandidateFound {
+        generation: GEN,
+        candidate,
+    } = next(&ble)
+    else {
+        panic!("expected opaque Central candidate");
+    };
+    assert_eq!(candidate.id, CandidateId(91));
+    assert_eq!(candidate.connectable, None);
+    assert!(candidate.service_data.is_none());
+    assert!(ble.connect(BleGeneration(2), candidate.id).is_err());
+    ble.connect(GEN, candidate.id).unwrap();
+    assert!(matches!(
+        next(&ble),
+        BleEvent::LinkReady {
+            generation: GEN,
+            link: LINK,
+            mtu: 23
+        }
+    ));
+    radio.push((4, LINK.0, vec![247, 0]));
+    assert!(matches!(
+        next(&ble),
+        BleEvent::MtuChanged {
+            generation: GEN,
+            link: LINK,
+            mtu: 247
+        }
+    ));
+    ble.send(GEN, LINK, &[1, 2]).unwrap();
+    assert_eq!(
+        *radio.central_writes.lock().unwrap(),
+        vec![(LINK, vec![1, 2])]
+    );
+    assert!(radio.writes.lock().unwrap().is_empty());
+    ble.disconnect(GEN, LINK).unwrap();
+    assert!(matches!(
+        next(&ble),
+        BleEvent::LinkClosed {
+            generation: GEN,
+            link: LINK
+        }
+    ));
+    ble.stop(GEN).unwrap();
+    assert!(matches!(next(&ble), BleEvent::Stopped { generation: GEN }));
+    assert_eq!(*radio.central_stops.lock().unwrap(), 1);
+    assert_eq!(*radio.stops.lock().unwrap(), 0);
+}
+
+#[test]
+fn central_overflow_and_unconfirmed_stop_block_new_generations() {
+    let radio = Arc::new(MockRadio {
+        central: true,
+        ..MockRadio::default()
+    });
+    let ble = WindowsBle::new(radio.clone(), false, Arc::new(()));
+    ble.start_scan(GEN).unwrap();
+    let _ = next(&ble);
+    radio.reject_stop.store(true, Ordering::Release);
+    radio.push((5, 0, vec![]));
+    assert!(matches!(
+        next(&ble),
+        BleEvent::Failed {
+            reason: BleFailure::Overflow,
+            ..
+        }
+    ));
+    assert!(ble.stop(GEN).is_err());
+    assert!(ble.stop(GEN).is_err());
+    assert!(ble.start_scan(BleGeneration(2)).is_err());
+    radio.reject_stop.store(false, Ordering::Release);
+    ble.stop(GEN).unwrap();
+    ble.start_scan(BleGeneration(2)).unwrap();
+    ble.stop(BleGeneration(2)).unwrap();
+}
 
 fn next(ble: &WindowsBle) -> BleEvent {
     ble.next_event(Duration::from_secs(2)).unwrap().unwrap()

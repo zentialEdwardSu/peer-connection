@@ -322,7 +322,9 @@ with session("ipc-link-lost") as conn:
     conn.connect(23)
     conn.send(3, 3, 1, b"x")
     conn.event(closed, 0, 1, b"")
-    conn.stop(4)
+    # The parent may already have sent Disconnect when the unsolicited close arrives.
+    conn.send(4, 4, 1)
+    conn.stop(5)
     conn.finish()
     assert_order("ipc-write", "link-lost", "cleanup-service", "gatt-deregister", "close")
     assert "unsubscribe" not in trace() and "disconnect" not in trace(), trace()

@@ -1,5 +1,6 @@
 #include "pt_wfd.h"
 #include "pt_wfd_platform.hpp"
+#include "pt_wfd_recovery.hpp"
 
 #include <windows.h>
 #include <objbase.h>
@@ -110,7 +111,9 @@ private:
             queue_.erase(waiting);
             lastId_ = frame.id;
             finish(frame, event(frame, Done));
-            finish(original, errorEvent(original, Failed, {Cancelled}));
+            auto terminal = errorEvent(original, Failed, {Cancelled});
+            if (strictSta(original)) terminal.fields.emplace(StaUplinkChanged, scalar(0, 1));
+            finish(original, terminal);
             return Ok;
         }
         if (cancellable_ != target || cancelPending_) return Stale;
@@ -159,6 +162,13 @@ private:
             std::lock_guard lock(context_.mutex_);
             if (context_.events_.size() + context_.pending_.size() + 3 < eventLimit)
                 context_.emit(event(pending_.frame, Found, std::move(fields)));
+        }
+
+        void progress(GcPhase phase) override {
+            std::lock_guard lock(context_.mutex_);
+            check();
+            if (context_.events_.size() + context_.pending_.size() + 3 < eventLimit)
+                context_.emit(event(pending_.frame, Progress, {{PhaseCode, scalar(phase, 1)}}));
         }
 
         Frame pair(Fields ceremony) override {
@@ -253,6 +263,10 @@ private:
         bool recovered = false;
         std::optional<Frame> lease;
         bool leaseLost = false;
+        std::optional<Error> preservationFailure;
+        bool requireHealthyRelease = false;
+        bool strictStaLease = false;
+        bool strictCleanupPending = false;
         for (;;) {
             std::optional<Pending> pending;
             {
@@ -272,14 +286,33 @@ private:
                     platform.refresh();
                 } catch (...) {
                     leaseLost = true;
-                    try { platform.release(); } catch (...) { recovered = false; }
-                    std::lock_guard lock(mutex_);
-                    if (!closing_) emit(errorEvent(*lease, Lost, {GroupLost}));
+                    if (requireHealthyRelease) {
+                        try { throw; }
+                        catch (const Error& error) { preservationFailure = error; }
+                        catch (...) { preservationFailure = Error{GroupLost}; }
+                    }
+                    const auto publishLost = [&] {
+                        std::lock_guard lock(mutex_);
+                        if (closing_) return;
+                        auto lost = errorEvent(*lease, Lost, {GroupLost});
+                        if (strictStaLease) {
+                            lost.fields.merge(platform.staStatus());
+                            lost.fields[StaRecoveryOutcome] = scalar(static_cast<uint8_t>(StaOutcome::RecoveryPending), 1);
+                        }
+                        emit(lost);
+                    };
+                    if (strictStaLease) publishLost();
+                    try { platform.release(); } catch (...) {
+                        recovered = false;
+                        strictCleanupPending = strictStaLease;
+                    }
+                    if (!strictStaLease) publishLost();
                 }
             }
             if (!pending) continue;
             const auto& request = pending->frame;
             auto terminal = event(request, Done);
+            bool reportSta = false;
             try {
                 switch (request.kind) {
                     case Query:
@@ -292,40 +325,71 @@ private:
                         lease.reset();
                         recovered = true;
                         break;
+                    case StaCheck:
+                        if (lease) throw Error{Busy};
+                        reportSta = true;
+                        terminal.fields = platform.staCheck(request);
+                        break;
+                    case RecoverSta:
+                        if (lease && (!leaseLost || !strictStaLease)) throw Error{Busy};
+                        reportSta = true;
+                        platform.recoverSta();
+                        strictCleanupPending = false;
+                        lease.reset();
+                        break;
                     case Release:
                         if (!lease || request.lease != lease->lease || request.generation != lease->generation)
                             throw Error{Stale};
+                        reportSta = strictStaLease;
                         leaseLost = true;
-                        try { platform.release(); } catch (...) { recovered = false; throw; }
+                        try { platform.release(); } catch (...) {
+                            recovered = false;
+                            strictCleanupPending = strictStaLease;
+                            throw;
+                        }
+                        strictCleanupPending = false;
                         terminal.lease = request.lease;
                         lease.reset();
+                        if (const auto failure = std::exchange(preservationFailure, {})) throw *failure;
                         break;
                     case FindGc: {
                         if (lease) throw Error{Busy};
                         ActiveOperation operation(*this, *pending);
                         operation.checkpoint();
-                        platform.scan(operation);
+                        platform.scan(request, operation);
                         operation.seal();
                         terminal = event(request, ScanEnd);
                         break;
                     }
                     case JoinSta: case StartAp: case JoinGc: {
-                        if (lease) throw Error{Busy};
+                        if (lease || strictCleanupPending) throw Error{Busy};
                         // Only a station join changes the saved infrastructure profile.
                         // An independent GO/GC must leave any STA recovery journal alone.
-                        if (request.kind == JoinSta && !recovered) throw Error{Approval};
+                        if (request.kind == JoinSta && !strictSta(request) && !recovered) throw Error{Approval};
                         ActiveOperation operation(*this, *pending);
                         operation.checkpoint();
                         try {
+                            reportSta = strictSta(request);
+                            if (reportSta) recovered = false;
                             auto fields = platform.start(request, operation);
                             operation.seal();
                             terminal = event(request, Up, std::move(fields), request.id);
                             lease = request;
+                            strictStaLease = reportSta;
+                            requireHealthyRelease = strictStaLease || request.kind == StartAp ||
+                                (request.kind == JoinGc && request.fields.contains(Ssid));
+                            preservationFailure.reset();
                             lease->lease = request.id;
                             lease->fields.clear();
                             leaseLost = false;
                         } catch (...) {
-                            try { platform.release(); } catch (...) { recovered = false; }
+                            try {
+                                if (strictSta(request)) platform.abortSta();
+                                else platform.release();
+                            } catch (...) {
+                                recovered = false;
+                                strictCleanupPending = reportSta;
+                            }
                             throw;
                         }
                         break;
@@ -337,13 +401,20 @@ private:
             } catch (...) {
                 terminal = errorEvent(request, Failed, {Internal});
             }
+            if (reportSta) terminal.fields.merge(platform.staStatus());
+            if (terminal.kind == Failed && strictSta(request) && !reportSta)
+                terminal.fields.emplace(StaUplinkChanged, scalar(0, 1));
             std::lock_guard lock(mutex_);
             if (cancellable_ == request.id) {
                 cancellable_ = 0;
                 ceremony_.reset();
                 if (auto cancel = takeControl(Cancel, request)) {
                     finish(*cancel, event(*cancel, Done));
-                    terminal = errorEvent(request, Failed, {Cancelled});
+                    auto cancelled = errorEvent(request, Failed, {Cancelled});
+                    cancelled.fields.merge(std::move(terminal.fields));
+                    cancelled.fields.erase(ErrorDomain);
+                    cancelled.fields.erase(ErrorValue);
+                    terminal = std::move(cancelled);
                 }
             }
             cancelPending_ = false;

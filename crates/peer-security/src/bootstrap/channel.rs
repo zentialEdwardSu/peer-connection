@@ -7,7 +7,9 @@ use std::{
 use pakery_core::crypto::Kdf;
 use pakery_crypto::HkdfSha256;
 use ring::{aead, digest, hmac};
-use rustls::{ClientConfig, Connection, ServerConfig};
+use rustls::{
+    ClientConfig, ClientConnection, CommonState, Connection, ServerConfig, ServerConnection,
+};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::{BootstrapError, BootstrapRole, CAPABILITY_MASK, Purpose, VERSION_FLAGS, diagnostic};
@@ -688,6 +690,17 @@ impl PendingBootstrap {
         self.validate(current_peer_epoch)
     }
 
+    /// Reject everything except a live production SPAKE2 handoff.
+    ///
+    /// # Errors
+    /// Returns an error for a different bootstrap purpose, expiry or revocation.
+    pub fn validate_pair(&self, current_epoch: u64) -> Result<(), BootstrapError> {
+        if self.purpose != Purpose::Production || self.noise_pin.is_some() {
+            return Err(BootstrapError::Authentication);
+        }
+        self.validate(current_epoch)
+    }
+
     fn with_valid<T>(
         &self,
         current_epoch: u64,
@@ -761,29 +774,121 @@ impl PendingBootstrap {
         current_epoch: u64,
         connection: &Connection,
     ) -> Result<BootstrapProof, BootstrapError> {
+        match connection {
+            Connection::Client(client) => self.into_client_tls_proof(current_epoch, client),
+            Connection::Server(server) => self.into_server_tls_proof(current_epoch, server),
+        }
+    }
+
+    /// Bind this initiator handoff to a completed client TLS connection.
+    ///
+    /// # Errors
+    /// Rejects an ineligible handoff or a failed TLS identity or exporter check.
+    pub fn into_client_tls_proof(
+        self,
+        current_epoch: u64,
+        connection: &ClientConnection,
+    ) -> Result<BootstrapProof, BootstrapError> {
+        let (pin, message) = self.proof_material(
+            current_epoch,
+            BootstrapRole::Initiator,
+            connection,
+            |key, context| {
+                connection
+                    .export_keying_material(key, EXPORTER_LABEL, Some(context))
+                    .map(|_| ())
+            },
+        )?;
+        Ok(self.finish_proof(pin, message))
+    }
+
+    /// Bind this responder handoff to a completed server TLS connection.
+    ///
+    /// # Errors
+    /// Rejects an ineligible handoff or a failed TLS identity or exporter check.
+    pub fn into_server_tls_proof(
+        self,
+        current_epoch: u64,
+        connection: &ServerConnection,
+    ) -> Result<BootstrapProof, BootstrapError> {
+        let (pin, message) = self.server_proof_material(current_epoch, connection)?;
+        Ok(self.finish_proof(pin, message))
+    }
+
+    /// Precheck a client proof before claiming a pending server handoff.
+    /// A successful check yields no pin. Verify the claimed proof again at admission.
+    ///
+    /// # Errors
+    /// Rejects an ineligible handoff, TLS identity, or incorrect client proof.
+    pub fn check_client_tag(
+        &self,
+        current_epoch: u64,
+        connection: &ServerConnection,
+        tag: &[u8],
+    ) -> Result<(), BootstrapError> {
+        let (_, mut message) = self.server_proof_material(current_epoch, connection)?;
+        self.verify_tag(current_epoch, &mut message, tag)
+    }
+
+    fn server_proof_material(
+        &self,
+        current_epoch: u64,
+        connection: &ServerConnection,
+    ) -> Result<(AuthenticatedPin, Zeroizing<Vec<u8>>), BootstrapError> {
+        self.proof_material(
+            current_epoch,
+            BootstrapRole::Responder,
+            connection,
+            |key, context| {
+                connection
+                    .export_keying_material(key, EXPORTER_LABEL, Some(context))
+                    .map(|_| ())
+            },
+        )
+    }
+
+    fn proof_material(
+        &self,
+        current_epoch: u64,
+        role: BootstrapRole,
+        connection: &CommonState,
+        export: impl FnOnce(&mut [u8], &[u8]) -> Result<(), rustls::Error>,
+    ) -> Result<(AuthenticatedPin, Zeroizing<Vec<u8>>), BootstrapError> {
         self.validate_tls(current_epoch)?;
-        if !matches!(
-            (self.role, connection),
-            (BootstrapRole::Initiator, Connection::Client(_))
-                | (BootstrapRole::Responder, Connection::Server(_))
-        ) {
+        if self.role != role {
             return Err(BootstrapError::Authentication);
         }
         let pin = PendingPin(self.remote_peer)
             .authenticate(connection)
             .map_err(|_| BootstrapError::Authentication)?;
         let mut exporter = Zeroizing::new([0; 32]);
-        connection
-            .export_keying_material(exporter.as_mut(), EXPORTER_LABEL, Some(&self.proof_context))
+        export(exporter.as_mut(), &self.proof_context)
             .map_err(|_| BootstrapError::Authentication)?;
         self.validate(current_epoch)?;
         let mut message = Zeroizing::new(self.proof_context.clone());
         message.reserve_exact(exporter.len() + 1);
         message.extend_from_slice(&*exporter);
-        Ok(BootstrapProof {
+        Ok((pin, message))
+    }
+
+    fn finish_proof(self, pin: AuthenticatedPin, message: Zeroizing<Vec<u8>>) -> BootstrapProof {
+        BootstrapProof {
             pin: self.noise_pin.is_none().then_some(pin),
             pending: self,
             message,
+        }
+    }
+
+    fn verify_tag(
+        &self,
+        current_epoch: u64,
+        message: &mut Vec<u8>,
+        tag: &[u8],
+    ) -> Result<(), BootstrapError> {
+        self.with_valid(current_epoch, || {
+            let key = hmac::Key::new(hmac::HMAC_SHA256, &*self.binding);
+            message.push(self.role.peer() as u8);
+            hmac::verify(&key, message, tag).map_err(|_| BootstrapError::Authentication)
         })
     }
 }
@@ -832,12 +937,8 @@ impl BootstrapProof {
         tag: &[u8],
     ) -> Result<Option<AuthenticatedPin>, BootstrapError> {
         let mut message = self.message;
-        self.pending.with_valid(current_epoch, || {
-            let key = hmac::Key::new(hmac::HMAC_SHA256, &*self.pending.binding);
-            message.push(self.pending.role.peer() as u8);
-            hmac::verify(&key, &message, tag).map_err(|_| BootstrapError::Authentication)?;
-            Ok(self.pin)
-        })
+        self.pending.verify_tag(current_epoch, &mut message, tag)?;
+        Ok(self.pin)
     }
 }
 

@@ -38,7 +38,8 @@ internal object NativeBridge {
   @JvmStatic external fun approved(handle: Long, id: Long, generation: Long, approved: Boolean)
   @JvmStatic external fun authorizeWireless(handle: Long, id: Long, generation: Long): Boolean
   @JvmStatic external fun wirelessReady(handle: Long, id: Long, generation: Long, ip: ByteArray,
-    ifIndex: Int, network: Long, ssid: ByteArray?, password: ByteArray?): Boolean
+    ifIndex: Int, network: Long, frequencyMhz: Int, prefixLength: Int, remote: ByteArray?,
+    ssid: ByteArray?, password: ByteArray?): Boolean
   @JvmStatic external fun wirelessFailed(handle: Long, id: Long, generation: Long, reason: Int)
   @JvmStatic external fun wirelessLost(handle: Long, id: Long, generation: Long)
 
@@ -59,9 +60,6 @@ internal object NativeBridge {
     filesDirectory: String, progress: Consumer<String>)
   @JvmStatic external fun bleBootstrapPeripheral(handle: Long, generation: Long, mode: String, mtu: Int, rounds: Int,
     filesDirectory: String, progress: Consumer<String>)
-  @JvmStatic external fun bleHandoff(handle: Long, generation: Long, directory: String, peer: ByteArray,
-    source: ByteArray, prefix: Int, index: Int, network: Long, settings: String, progress: Consumer<String>)
-  @JvmStatic external fun bleHandoffLanLost(handle: Long)
   @JvmStatic external fun pollBle(handle: Long, timeout: Long): AndroidBleEvent?
 }
 

@@ -13,18 +13,20 @@ using Bytes = std::vector<uint8_t>;
 using Fields = std::map<uint8_t, Bytes>;
 using Adapter = std::array<uint8_t, 16>;
 using Clock = std::chrono::steady_clock;
-constexpr uint32_t abi = 0x00010001;
+constexpr uint32_t abi = 0x00010002;
 constexpr uint32_t headerSize = 40;
 constexpr uint32_t frameLimit = 4096;
 
 enum Kind : uint16_t {
-    Query = 1, JoinSta, StartAp, FindGc, JoinGc, Answer, Cancel, Release, Recover,
-    Caps = 0x8001, Up, Found, ScanEnd, Ceremony, Done, Failed, Lost,
+    Query = 1, JoinSta, StartAp, FindGc, JoinGc, Answer, Cancel, Release, Recover, StaCheck, RecoverSta,
+    Caps = 0x8001, Up, Found, ScanEnd, Ceremony, Done, Failed, Lost, Progress,
 };
 enum Tag : uint8_t {
     Ssid = 1, Pass, Aep, PairKind, Pin, Consent, Guid, Luid, IfIndex, Local,
-    Remote, ErrorDomain, ErrorValue, Modes, Remaining, Target, Name, SystemPairing,
+    Remote, ErrorDomain, ErrorValue, Modes, Remaining, Target, Name, SystemPairing, FrequencyMhz, PhaseCode,
+    StaAllowDisruption, StaRecoveryOutcome, StaUplinkChanged, StaAssociation,
 };
+enum GcPhase : uint8_t { OsPairing = 1, OsPairingFallback, Connected };
 enum Status : uint32_t {
     Ok = 0, Version = 1, Unsupported = 2, Endpoint = 3, InvalidSsid = 5, Timeout = 6,
     Denied = 7, Unreachable = 8, Auth = 9, Cancelled = 11, Busy = 12, Internal = 13,
@@ -59,6 +61,23 @@ inline Bytes scalar(uint64_t value, size_t size = 4) {
     return bytes;
 }
 
+// The legacy WPA2 GO can operate on the 2.4 or 5 GHz band.
+inline uint32_t legacyGroupFrequency(uint32_t channel) {
+    if (channel >= 1 && channel <= 13) return 2407 + 5 * channel;
+    if (channel == 14) return 2484;
+    if (channel >= 32 && channel <= 177) return 5000 + 5 * channel;
+    return 0;
+}
+
+inline bool validGroupFrequency(uint64_t mhz) {
+    return (mhz >= 2412 && mhz <= 2472 && (mhz - 2407) % 5 == 0) || mhz == 2484 ||
+        (mhz >= 5160 && mhz <= 5885 && mhz % 5 == 0);
+}
+
+inline bool strictSta(const Frame& frame) {
+    return frame.kind == JoinSta && frame.fields.contains(Remote);
+}
+
 inline bool validUtf8(std::span<const uint8_t> bytes) {
     for (size_t i = 0; i < bytes.size();) {
         const uint8_t start = bytes[i++];
@@ -89,6 +108,10 @@ inline bool validRequestField(uint8_t tag, const Bytes& bytes) {
             std::ranges::all_of(bytes, [](auto b) { return b >= '0' && b <= '9'; });
         case Consent: return size == 1 && bytes.front() <= 1;
         case SystemPairing: return size == 1 && bytes.front() == 1;
+        case StaAllowDisruption: return size == 1 && bytes.front() == 1;
+        case FrequencyMhz: return size == 4 && validGroupFrequency(number(bytes));
+        case Remote: return size == 4 && bytes[0] > 0 && bytes[0] != 127 && bytes[0] < 224 &&
+            !(bytes[0] == 169 && bytes[1] == 254);
         case Remaining: return size == 4 && number(bytes) > 0 && number(bytes) <= 60000;
         case Target: return size == 8 && number(bytes) > 0 && number(bytes) <= INT64_MAX;
         default: return false;
@@ -124,18 +147,30 @@ inline Frame decodeRequest(std::span<const uint8_t> input) {
     };
     bool valid = false;
     switch (kind) {
-        case Query: case Release: case Recover: valid = matches({}); break;
-        case JoinSta: valid = matches({Ssid, Pass, Consent, Remaining}); break;
+        case Query: case Release: case Recover: case RecoverSta: valid = matches({}); break;
+        case StaCheck: valid = matches({}) || matches({StaAllowDisruption}); break;
+        case JoinSta: valid = matches({Ssid, Pass, Consent, Remaining}) ||
+            matches({Ssid, Pass, Consent, Remaining, Remote, FrequencyMhz}) ||
+            matches({Ssid, Pass, Consent, Remaining, Remote, FrequencyMhz, StaAllowDisruption}); break;
         case StartAp: valid = matches({Consent, Remaining}); break;
-        case FindGc: valid = matches({Remaining}); break;
+        case FindGc: valid = matches({Remaining}) || matches({Remaining, Ssid, Remote, FrequencyMhz}) ||
+            matches({Remaining, Ssid, Remote, FrequencyMhz, Aep}); break;
         case JoinGc: valid = matches({Aep, Consent, Remaining}) ||
-            matches({Aep, Consent, Remaining, SystemPairing}); break;
+            matches({Aep, Consent, Remaining, SystemPairing}) ||
+            matches({Consent, Remaining, SystemPairing, Ssid, Remote, FrequencyMhz}) ||
+            matches({Consent, Remaining, SystemPairing, Ssid, Remote, FrequencyMhz, Aep}); break;
         case Answer: valid = matches({Consent, Target}) ||
             (matches({Pin, Consent, Target}) && number(frame.fields.at(Consent)) == 1); break;
         case Cancel: valid = matches({Target}); break;
         default: break;
     }
     if (!valid) throw Error{Format};
+    if (strictSta(frame) || ((kind == JoinGc || kind == FindGc) && frame.fields.contains(Ssid))) {
+        constexpr std::array<uint8_t, 7> direct{'D','I','R','E','C','T','-'};
+        const auto& ssid = frame.fields.at(Ssid);
+        if (ssid.size() < 9 || !std::ranges::equal(std::span(ssid).first(direct.size()), direct))
+            throw Error{Format};
+    }
     return frame;
 }
 

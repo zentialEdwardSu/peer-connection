@@ -26,6 +26,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use crate::wireless::SocketRoute;
 use crate::{Candidate, ConnectedPeer, Error, PeerId, discovery, lock, random, session};
 
+pub(crate) mod first_pair;
 #[cfg(feature = "quic")]
 pub(crate) mod multipath;
 mod provisioning;
@@ -347,8 +348,15 @@ impl PeerRuntime {
 
     /// Checks whether an existing authenticated session satisfies an explicit route and carrier.
     #[must_use]
-    pub fn can_reuse(&self, session: &ConnectedPeer, peer: PeerId, policy: TransportPolicy) -> bool {
-        session.peer_id() == peer && self.is_pinned(peer) && self.matches_route(session)
+    pub fn can_reuse(
+        &self,
+        session: &ConnectedPeer,
+        peer: PeerId,
+        policy: TransportPolicy,
+    ) -> bool {
+        session.peer_id() == peer
+            && self.is_pinned(peer)
+            && self.matches_route(session)
             && session.is_live()
             && match policy {
                 TransportPolicy::Auto => true,
@@ -410,6 +418,7 @@ impl PeerRuntime {
     pub async fn host(&self, address: SocketAddr) -> Result<Host, Error> {
         self.bind_host(
             address,
+            None,
             #[cfg(feature = "quic")]
             false,
         )
@@ -425,12 +434,30 @@ impl PeerRuntime {
     /// Returns an error if either socket cannot be bound or configured.
     #[cfg(feature = "quic")]
     pub async fn host_quic(&self, address: SocketAddr) -> Result<Host, Error> {
-        self.bind_host(address, true).await
+        self.bind_host(address, None, true).await
+    }
+
+    pub(crate) async fn host_pinned(
+        &self,
+        address: SocketAddr,
+        peer: PeerId,
+        quic: bool,
+    ) -> Result<Host, Error> {
+        #[cfg(not(feature = "quic"))]
+        let _ = quic;
+        self.bind_host(
+            address,
+            Some(peer),
+            #[cfg(feature = "quic")]
+            quic,
+        )
+        .await
     }
 
     async fn bind_host(
         &self,
         address: SocketAddr,
+        expected: Option<PeerId>,
         #[cfg(feature = "quic")] with_quic: bool,
     ) -> Result<Host, Error> {
         let listener = self.1.listen(address).await?;
@@ -438,29 +465,48 @@ impl PeerRuntime {
         let (incoming, accepted) =
             mpsc::channel(if self.0.compact { 4 } else { INCOMING_SESSIONS });
         let (shutdown, stop) = watch::channel(false);
+        let (start, mut ready) = watch::channel(expected.is_none());
         self.1.watch(&shutdown);
         let pairing = Arc::new(Mutex::new(Invitations::default()));
         let tasks = self.clone();
         let invitations = pairing.clone();
         #[cfg(feature = "quic")]
-        let (quic_addr, quic_udp) = if with_quic {
-            let endpoint = self
+        let quic = if with_quic {
+            match self
                 .quic_endpoint(address, Some(self.2.quic_server.clone()))
-                .await?;
+                .await
+            {
+                Ok(endpoint) => Some(endpoint),
+                Err(Error::Quic(peer_quic::Error::Io(_))) if expected.is_some() => {
+                    self.check_route()?;
+                    None
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
+        #[cfg(feature = "quic")]
+        let (quic_addr, quic_udp) = if let Some(endpoint) = quic {
             let address = endpoint.local_addr()?;
             let udp = endpoint.udp_report();
-            tokio::spawn(multipath::serve(
-                self.clone(),
-                endpoint,
-                incoming.clone(),
-                stop.clone(),
-            ));
+            let mut ready = ready.clone();
+            let runtime = self.clone();
+            let incoming = incoming.clone();
+            let stop = stop.clone();
+            tokio::spawn(async move {
+                if ready.wait_for(|active| *active).await.is_ok() {
+                    multipath::serve(runtime, endpoint, incoming, expected, stop).await;
+                }
+            });
             (Some(address), Some(udp))
         } else {
             (None, None)
         };
         tokio::spawn(async move {
-            serve(tasks, listener, incoming, invitations, stop).await;
+            if ready.wait_for(|active| *active).await.is_ok() {
+                serve(tasks, listener, incoming, invitations, expected, stop).await;
+            }
         });
         Ok(Host {
             route: self.1.clone(),
@@ -472,6 +518,7 @@ impl PeerRuntime {
             pairing,
             accepted,
             shutdown,
+            start,
             discovery: None,
         })
     }
@@ -677,10 +724,15 @@ pub struct Host {
     pairing: Arc<Mutex<Invitations>>,
     accepted: mpsc::Receiver<ConnectedPeer>,
     shutdown: watch::Sender<bool>,
+    start: watch::Sender<bool>,
     discovery: Option<JoinHandle<()>>,
 }
 
 impl Host {
+    pub(crate) fn activate(&self) {
+        self.start.send_replace(true);
+    }
+
     pub(crate) fn matches_runtime(&self, runtime: &PeerRuntime) -> bool {
         self.route.same_route(&runtime.1.identity()) && !*self.shutdown.borrow()
     }
@@ -1241,6 +1293,7 @@ async fn serve(
     listener: TcpListener,
     incoming: mpsc::Sender<ConnectedPeer>,
     pairing: Arc<Mutex<Invitations>>,
+    expected: Option<PeerId>,
     mut stop: watch::Receiver<bool>,
 ) {
     let handshakes = Arc::new(Semaphore::new(runtime.handshake_slots()));
@@ -1270,7 +1323,7 @@ async fn serve(
                 biased;
                 _ = stop.changed() => return,
                 _ = revoked.changed() => return,
-                result = timeout_at(deadline, accept(&runtime, epoch, socket, &pairing, deadline)) => result,
+                result = timeout_at(deadline, accept(&runtime, epoch, socket, &pairing, expected, deadline)) => result,
             };
             drop(slot);
             if let Ok(Ok(connected)) = result {
@@ -1285,14 +1338,15 @@ async fn accept(
     epoch: u64,
     mut socket: TcpStream,
     pairing: &Arc<Mutex<Invitations>>,
+    expected: Option<PeerId>,
     deadline: Instant,
 ) -> Result<ConnectedPeer, Error> {
     socket.set_nodelay(true)?;
     let mut mode = [0; 5];
     socket.read_exact(&mut mode).await?;
     match &mode {
-        NORMAL => accept_pinned(runtime, epoch, socket).await,
-        PAIR => {
+        NORMAL => accept_pinned(runtime, epoch, socket, expected).await,
+        PAIR if expected.is_none() => {
             let invite = lock(pairing).take()?;
             let deadline = deadline.min(invite.expires);
             timeout_at(
@@ -1310,9 +1364,13 @@ async fn accept_pinned(
     runtime: &PeerRuntime,
     epoch: u64,
     socket: TcpStream,
+    expected: Option<PeerId>,
 ) -> Result<ConnectedPeer, Error> {
     let mut tls = runtime.2.tcp_server.accept(socket).await?;
     let peer = authenticated_peer(tls.get_ref().1)?;
+    if expected.is_some_and(|expected| expected != peer) {
+        return Err(Error::UntrustedPeer);
+    }
     let cancellation = runtime.admit(epoch, peer).await?;
     let attempt = match runtime.inbound_dial(peer, Carrier::Tcp) {
         Some(_) if runtime.peer_id() < peer => {

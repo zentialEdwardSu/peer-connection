@@ -190,9 +190,34 @@ fn load_radio(platform: &crate::platform::Platform, role: WifiRole) -> io::Resul
             "Wi-Fi Direct requires PEER_WFD_DLL and PEER_WFD_ADAPTER",
         )
     };
-    let guid = std::env::var("PEER_WFD_ADAPTER")
-        .map_err(|_| invalid())?
-        .replace('-', "");
+    let guid = std::env::var("PEER_WFD_ADAPTER").map_err(|_| invalid())?;
+    let platform = platform.windows.as_ref().ok_or_else(invalid)?.clone();
+    let driver = wireless_driver(&platform, &guid, role)?;
+    Ok(ClientRadio {
+        driver: Arc::new(driver),
+        requests: RadioRequests::default(),
+        _platform: platform,
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn wireless_driver(
+    platform: &WindowsPlatform,
+    guid: &str,
+    role: WifiRole,
+) -> io::Result<WindowsWireless> {
+    platform.wireless(adapter_guid(guid)?, [role], Arc::new(SelectedGroup(role)))
+}
+
+#[cfg(windows)]
+pub(crate) fn adapter_guid(guid: &str) -> io::Result<[u8; 16]> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid Wi-Fi Direct adapter GUID",
+        )
+    };
+    let guid = guid.trim_matches(['{', '}']).replace('-', "");
     if guid.len() != 32 || !guid.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(invalid());
     }
@@ -200,13 +225,7 @@ fn load_radio(platform: &crate::platform::Platform, role: WifiRole) -> io::Resul
     for (i, b) in adapter.iter_mut().enumerate() {
         *b = u8::from_str_radix(&guid[2 * i..2 * i + 2], 16).map_err(|_| invalid())?;
     }
-    let platform = platform.windows.as_ref().ok_or_else(invalid)?.clone();
-    let driver = platform.wireless(adapter, [role], Arc::new(SelectedGroup(role)))?;
-    Ok(ClientRadio {
-        driver: Arc::new(driver),
-        requests: RadioRequests::default(),
-        _platform: platform,
-    })
+    Ok(adapter)
 }
 
 #[cfg(windows)]
@@ -246,19 +265,15 @@ pub(crate) async fn group_owner(
     let attempt = AttemptScope::default()
         .begin(1, Instant::now() + Duration::from_secs(30))
         .map_err(|_| "cannot reserve Wi-Fi Direct adapter")?;
-    let runtime = runtime
-        .prepare_wireless(
-            radio.driver.clone(),
-            vec![WirelessPlan::new(WifiRole::P2pGo)],
-            ConnectionPolicy {
-                allow_uplink_change: false,
-                allowed_roles: vec![WifiRole::P2pGo],
-            },
-            attempt,
-        )
-        .await
-        .inspect_err(|error| eprintln!("Windows Wi-Fi Direct group preparation failed: {error}"))
-        .map_err(|_| "cannot start Windows Wi-Fi Direct group")?;
+    let runtime = peer_runtime::bootstrap::production::prepare_group_owner(
+        &runtime,
+        radio.driver.clone(),
+        attempt,
+        None,
+    )
+    .await
+    .inspect_err(|error| eprintln!("Windows Wi-Fi Direct group preparation failed: {error}"))
+    .map_err(|_| "cannot start Windows Wi-Fi Direct group")?;
     let lease = runtime.wireless_lease().ok_or("group lease unavailable")?;
     let credentials = lease.credentials().ok_or("group credentials unavailable")?;
     let credential_file = options.state_dir.join("group.wifi");

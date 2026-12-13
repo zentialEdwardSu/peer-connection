@@ -401,20 +401,52 @@ impl RecordLink<'_, '_> {
     }
 
     pub(super) fn settle(&mut self, duration: Duration, deadline: Instant) -> io::Result<()> {
+        if self.settle_until_closed(duration, deadline)? {
+            return Err(closed("BLE link closed before authorized disconnect"));
+        }
+        Ok(())
+    }
+
+    /// Called only once the encrypted Accept record has been sent successfully.
+    pub(super) fn close_after_accept(
+        &mut self,
+        grace: Duration,
+        deadline: Instant,
+    ) -> io::Result<()> {
+        if self.settle_until_closed(grace, deadline)? {
+            return Ok(());
+        }
+        let disconnect = self.request_disconnect(deadline);
+        // The driver may already have dropped the link and queued LinkClosed.
+        // Accept that race only if the matching close event actually arrives.
+        match self.wait_closed(deadline) {
+            Ok(()) => Ok(()),
+            Err(error) => disconnect.and(Err(error)),
+        }
+    }
+
+    fn settle_until_closed(&mut self, duration: Duration, deadline: Instant) -> io::Result<bool> {
         const TIMEOUT: &str = "BLE exchange timed out";
         let until = Instant::now() + duration;
         loop {
             self.activity.remaining(deadline, TIMEOUT)?;
             let wait = until.saturating_duration_since(Instant::now());
             if let Some(event) = self.activity.poll(deadline, POLL.min(wait), TIMEOUT)? {
-                self.expect_idle(event)?;
+                if self.idle_closed(event)? {
+                    return Ok(true);
+                }
             } else if Instant::now() >= until {
-                return Ok(());
+                return Ok(false);
             }
         }
     }
 
     pub(super) fn disconnect(&mut self, deadline: Instant) -> io::Result<()> {
+        self.request_disconnect(deadline)?;
+        self.wait_closed(deadline)
+    }
+
+    fn request_disconnect(&mut self, deadline: Instant) -> io::Result<()> {
         self.activity
             .remaining(deadline, "BLE disconnect timed out")?;
         platform(
@@ -424,7 +456,7 @@ impl RecordLink<'_, '_> {
             "BLE disconnect failed",
         )?;
         self.activity.closing = true;
-        self.wait_closed(deadline)
+        Ok(())
     }
 
     pub(super) fn wait_closed(&mut self, deadline: Instant) -> io::Result<()> {
@@ -441,9 +473,16 @@ impl RecordLink<'_, '_> {
     }
 
     fn expect_idle(&mut self, event: BleEvent) -> io::Result<()> {
+        if self.idle_closed(event)? {
+            return Err(closed("BLE link closed before authorized disconnect"));
+        }
+        Ok(())
+    }
+
+    fn idle_closed(&mut self, event: BleEvent) -> io::Result<bool> {
         match self.link_event(event)? {
-            LinkEvent::Ignored => Ok(()),
-            LinkEvent::Closed => Err(closed("BLE link closed before authorized disconnect")),
+            LinkEvent::Ignored => Ok(false),
+            LinkEvent::Closed => Ok(true),
             LinkEvent::Data(_) => Err(invalid("unexpected secure BLE data")),
         }
     }

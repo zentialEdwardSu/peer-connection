@@ -481,6 +481,7 @@ jni!(
         let mut plan = WirelessPlan::new(match role {
             0 => WifiRole::P2pGo,
             1 => WifiRole::LegacySta,
+            2 => WifiRole::P2pClient,
             _ => return Err(invalid("invalid Android Wi-Fi role").into()),
         });
         plan.remote = optional_bytes(env, &remote, 16)?
@@ -1094,9 +1095,8 @@ jni!(
     ) -> (),
     (),
     |_env| {
-        if let Ok(app) = app(handle) {
-            app.platform
-                .approved((as_u64(id), as_u64(generation)), approved != 0);
+        if let Ok(platform) = ble_platform(handle) {
+            platform.approved((as_u64(id), as_u64(generation)), approved != 0);
         }
         Ok(())
     }
@@ -1110,8 +1110,8 @@ jni!(
     ) -> jboolean,
     0,
     |_env| {
-        Ok(u8::from(app(handle).is_ok_and(|app| {
-            app.platform.authorize((as_u64(id), as_u64(generation)))
+        Ok(u8::from(ble_platform(handle).is_ok_and(|platform| {
+            platform.authorize((as_u64(id), as_u64(generation)))
         })))
     }
 );
@@ -1124,12 +1124,15 @@ jni!(
         ip: JByteArray<'_>,
         index: jint,
         network: jlong,
+        frequency: jint,
+        prefix: jint,
+        remote: JByteArray<'_>,
         ssid: JByteArray<'_>,
         password: JByteArray<'_>,
     ) -> jboolean,
     0,
     |env| {
-        let Ok(app) = app(handle) else {
+        let Ok(platform) = ble_platform(handle) else {
             return Ok(0);
         };
         let info = (|| {
@@ -1142,13 +1145,18 @@ jni!(
                 addr,
                 interface,
                 network: as_u64(network),
+                frequency_mhz: u32::try_from(frequency).ok().filter(|mhz| *mhz != 0),
+                prefix: u8::try_from(prefix).map_err(message)?,
+                remote: optional_bytes(env, &remote, 16)?
+                    .as_deref()
+                    .map(address)
+                    .transpose()?,
                 ssid: optional_bytes(env, &ssid, 32)?,
                 password: optional_bytes(env, &password, 63)?.map(zeroize::Zeroizing::new),
             })
         })();
         Ok(u8::from(
-            app.platform
-                .wireless_ready((as_u64(id), as_u64(generation)), info),
+            platform.wireless_ready((as_u64(id), as_u64(generation)), info),
         ))
     }
 );
@@ -1162,9 +1170,8 @@ jni!(
     ) -> (),
     (),
     |_env| {
-        if let Ok(app) = app(handle) {
-            app.platform
-                .wireless_failed((as_u64(id), as_u64(generation)), reason);
+        if let Ok(platform) = ble_platform(handle) {
+            platform.wireless_failed((as_u64(id), as_u64(generation)), reason);
         }
         Ok(())
     }
@@ -1178,8 +1185,8 @@ jni!(
     ) -> (),
     (),
     |_env| {
-        if let Ok(app) = app(handle) {
-            app.platform.wireless_lost((as_u64(id), as_u64(generation)));
+        if let Ok(platform) = ble_platform(handle) {
+            platform.wireless_lost((as_u64(id), as_u64(generation)));
         }
         Ok(())
     }
@@ -1191,30 +1198,37 @@ jni!(
         await_radio_stop: jboolean,
     ) -> jlong,
     0,
-    |env| {
-        let id = next()?;
-        let platform = Arc::new(AndroidPlatform::new(
-            env.get_java_vm()?,
-            env.new_global_ref(adapter)?,
-            id,
-            0,
-            await_radio_stop != 0,
-        ));
-        lock(entries()).insert(
-            id,
-            Entry {
-                owner: id,
-                resource: Resource::Ble(Arc::new(BleHandle {
-                    platform,
-                    diagnostic: Mutex::default(),
-                    closed: AtomicBool::default(),
-                    lan_loss: peer_platform::LeaseLoss::default(),
-                })),
-            },
-        );
-        Ok(id)
-    }
+    |env| { open_ble(env, &adapter, 0, await_radio_stop != 0) }
 );
+
+fn open_ble(
+    env: &mut JNIEnv<'_>,
+    adapter: &JObject<'_>,
+    flags: i32,
+    await_radio_stop: bool,
+) -> JResult<jlong> {
+    let id = next()?;
+    let platform = Arc::new(AndroidPlatform::new(
+        env.get_java_vm()?,
+        env.new_global_ref(adapter)?,
+        id,
+        flags,
+        await_radio_stop,
+    ));
+    lock(entries()).insert(
+        id,
+        Entry {
+            owner: id,
+            resource: Resource::Ble(Arc::new(BleHandle {
+                platform,
+                diagnostic: Mutex::default(),
+                closed: AtomicBool::default(),
+                lan_loss: peer_platform::LeaseLoss::default(),
+            })),
+        },
+    );
+    Ok(id)
+}
 
 jni!(
     Java_com_betterhv_peer_android_NativeBridge_bleStart(

@@ -188,6 +188,10 @@ static void receive_request(struct ipc_state *ipc, const uint8_t *packet, size_t
         break;
     case SEND:
     case DISCONNECT:
+        /* An unsolicited close can cross the final Disconnect on the socket. */
+        if (type == DISCONNECT && object == link_id && ipc->phase == CLOSED &&
+            ipc->active_request == 0)
+            return;
         if (ipc->phase != LINKED || object != link_id || ipc->active_request != 0)
             goto invalid;
         break;

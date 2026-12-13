@@ -17,13 +17,21 @@ use std::{
 #[derive(Default)]
 struct Lease {
     loss: LeaseLoss,
+    legacy_group: bool,
     dial: AtomicUsize,
     listen: AtomicUsize,
     udp: AtomicUsize,
 }
 impl WirelessLease for Lease {
     fn role(&self) -> WifiRole {
-        WifiRole::P2pGo
+        if self.legacy_group {
+            WifiRole::LegacySta
+        } else {
+            WifiRole::P2pGo
+        }
+    }
+    fn path_kind(&self) -> PathKind {
+        PathKind::DirectWifi
     }
     fn local_addr(&self) -> IpAddr {
         Ipv4Addr::LOCALHOST.into()
@@ -85,7 +93,10 @@ async fn scoped_discovery_pairing_carriers_and_loss() {
         let tmp = tempfile::tempdir().unwrap();
         let a = PeerRuntime::open(tmp.path().join("a")).unwrap();
         let b = PeerRuntime::open(tmp.path().join("b")).unwrap();
-        let source = Arc::new(Lease::default());
+        let source = Arc::new(Lease {
+            legacy_group: true,
+            ..Lease::default()
+        });
         let sink = Arc::new(Lease::default());
         let scoped = a.on_lease(source.clone()).unwrap();
         let serving = b
@@ -124,7 +135,7 @@ async fn scoped_discovery_pairing_carriers_and_loss() {
         assert_eq!(incoming.control_route().identity.generation, 1);
         assert_eq!(
             peer.control_route().local_role,
-            peer_core::NetworkRole::P2pGo
+            peer_core::NetworkRole::LegacySta
         );
         assert_eq!(peer.control_route().medium, peer_core::Medium::WifiDirect);
         assert_eq!(source.dial.load(Ordering::SeqCst), 1);
@@ -135,8 +146,17 @@ async fn scoped_discovery_pairing_carriers_and_loss() {
             .await
             .unwrap();
         let accepted = host.accept().await.unwrap();
+        let (pipe, remote_pipe) = tokio::join!(peer.open_pipe("lease-loss"), async {
+            let Some(peer_runtime::Event::Pipe(offer)) = incoming.next_event().await else {
+                panic!("missing pipe")
+            };
+            offer.accept().await.unwrap()
+        });
+        let (_, mut writer) = pipe.unwrap().split();
         source.loss.mark_lost();
         peer.wait_closed().await;
+        assert!(writer.write_all(b"closed by lease loss").await.is_err());
+        drop(remote_pipe);
         assert!(
             client
                 .connect(host.local_addr(), b.peer_id())

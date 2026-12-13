@@ -189,6 +189,16 @@ exports! {
 }
 
 exports! {
+    BleCentral {
+        nl_ble_central_supported_v4: unsafe extern "C" fn() -> i32,
+        nl_ble_scan_start_v4: unsafe extern "C" fn() -> i32,
+        nl_ble_connect_v4: unsafe extern "C" fn(u64) -> i32,
+        nl_ble_write_v4: unsafe extern "C" fn(u64, *const u8, i32) -> i32,
+        nl_ble_central_stop_confirmed_v4: unsafe extern "C" fn() -> i32,
+    }
+}
+
+exports! {
     WfdExports {
         pt_wfd_abi_version: unsafe extern "C" fn() -> u32,
         pt_wfd_open: unsafe extern "C" fn(u32, *const u8, *mut u64) -> i32,
@@ -205,10 +215,14 @@ pub(crate) struct WfdDll {
 
 impl WfdDll {
     fn load(library: Arc<Library>) -> Result<Self, Error> {
+        Self::load_for_radio(library, false)
+    }
+
+    fn load_for_radio(library: Arc<Library>, allow_legacy: bool) -> Result<Self, Error> {
         let exports = WfdExports::load(&library)?;
         // SAFETY: this version export takes no arguments and has no side effects.
         let version = unsafe { (exports.pt_wfd_abi_version)() };
-        if version != wire::ABI {
+        if version != wire::ABI && !(allow_legacy && version == 0x0001_0001) {
             return Err(Error::Native {
                 operation: "check WFD DLL ABI",
                 detail: format!("expected {:#x}, got {version:#x}", wire::ABI),
@@ -225,6 +239,7 @@ pub(crate) struct Dll {
     radio: RadioExports,
     ble: Option<BleExports>,
     confirmed_ble_stop: Option<ConfirmedBleStop>,
+    central: Option<BleCentral>,
     wfd: Arc<WfdDll>,
     calls: Mutex<()>,
     initialized: AtomicBool,
@@ -237,16 +252,22 @@ impl Dll {
         let library = Arc::new(Library::open(path)?);
         let radio = RadioExports::load(&library)?;
         let ble = BleExports::load(&library).ok();
+        let central = ble.as_ref().and_then(|_| BleCentral::load(&library).ok());
         let confirmed_ble_stop = match ConfirmedBleStop::load(&library) {
             Ok(stop) => Some(stop),
             Err(error) if require_ble_stop_confirmation => return Err(error),
             Err(_) => None,
         };
-        let wfd = Arc::new(WfdDll::load(library)?);
+        let wfd = Arc::new(if require_ble_stop_confirmation {
+            WfdDll::load(library)?
+        } else {
+            WfdDll::load_for_radio(library, true)?
+        });
         Ok(Self {
             radio,
             ble,
             confirmed_ble_stop,
+            central,
             wfd,
             calls: Mutex::new(()),
             initialized: AtomicBool::new(false),
@@ -394,6 +415,16 @@ impl Drop for Dll {
 }
 
 impl Dll {
+    fn central_exports(&self) -> Result<&BleCentral, Error> {
+        self.central.as_ref().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "Windows BLE Central v4 unavailable",
+            )
+            .into()
+        })
+    }
+
     fn ble_exports(&self) -> Result<&BleExports, Error> {
         self.ble.as_ref().ok_or_else(|| {
             std::io::Error::new(
@@ -408,6 +439,48 @@ impl Dll {
 impl RadioApi for Dll {
     fn supports_confirmed_stop(&self) -> bool {
         self.ble.is_some() && self.confirmed_ble_stop.is_some()
+    }
+
+    fn central_supported(&self) -> bool {
+        let _lock = self.calls.lock().unwrap();
+        self.central.as_ref().is_some_and(|central| {
+            // SAFETY: the loaded versioned export takes no arguments.
+            unsafe { (central.nl_ble_central_supported_v4)() == 1 }
+        })
+    }
+
+    fn scan(&self) -> Result<BleStartState, Error> {
+        let central = self.central_exports()?;
+        // SAFETY: the loaded versioned export takes no arguments.
+        self.checked("start Windows BLE Central scan", || unsafe {
+            (central.nl_ble_scan_start_v4)()
+        })?;
+        Ok(BleStartState::Ready)
+    }
+
+    fn connect(&self, candidate: peer_platform::CandidateId) -> Result<(), Error> {
+        let central = self.central_exports()?;
+        // SAFETY: the bridge validates the opaque candidate for the active generation.
+        self.checked("connect Windows BLE Central", || unsafe {
+            (central.nl_ble_connect_v4)(candidate.0)
+        })
+    }
+
+    fn write(&self, link: BleLinkId, bytes: &[u8]) -> Result<(), Error> {
+        let central = self.central_exports()?;
+        let len = length(bytes.len())?;
+        // SAFETY: bytes is valid for len bytes during the call and the bridge copies it.
+        self.checked("write Windows Central GATT value", || unsafe {
+            (central.nl_ble_write_v4)(link.0, bytes.as_ptr(), len)
+        })
+    }
+
+    fn stop_central(&self) -> Result<(), Error> {
+        let central = self.central_exports()?;
+        // SAFETY: the loaded versioned export takes no arguments.
+        self.checked("confirm Windows BLE Central stop", || unsafe {
+            (central.nl_ble_central_stop_confirmed_v4)()
+        })
     }
 
     fn start(&self, hint: &[u8]) -> Result<BleStartState, Error> {
@@ -588,14 +661,15 @@ mod tests {
         let Some(path) = std::env::var_os("PEER_WINDOWS_OLD_WFD_DLL_TEST") else {
             return;
         };
-        let error = Dll::load(Path::new(&path), false)
+        let library = Arc::new(Library::open(Path::new(&path)).unwrap());
+        let error = WfdDll::load(library)
             .err()
             .expect("old DLL must fail to load");
         assert_eq!(
             error,
             Error::Native {
                 operation: "check WFD DLL ABI",
-                detail: "expected 0x10001, got 0x10000".into(),
+                detail: "expected 0x10002, got 0x10001".into(),
             }
         );
     }
@@ -607,6 +681,7 @@ mod tests {
         };
         let dll = Dll::load(Path::new(&path), false).unwrap();
         assert!(dll.supports_confirmed_stop());
+        assert!(dll.central_exports().is_ok());
         dll.initialize().unwrap();
         let value = vec![0x6d; 8192];
         let protected = dll.transform(&value, true).unwrap();
@@ -627,6 +702,8 @@ mod tests {
         };
         let dll = Dll::load(Path::new(&path), false).unwrap();
         assert!(dll.ble_exports().is_ok());
+        assert!(dll.central_exports().is_err());
+        assert!(!dll.central_supported());
         assert!(!dll.supports_confirmed_stop());
         dll.stop().unwrap();
         assert!(Dll::load(Path::new(&path), true).is_err());
@@ -635,6 +712,7 @@ mod tests {
     #[test]
     fn exercise_c_abi_against_native_wfd_test_backend() {
         use crate::{
+            legacy_sta::{LegacyStaAssociation, LegacyStaRecovery, StaStatus},
             session::Session,
             wire::{Fields, Kind, Tag},
         };
@@ -647,8 +725,9 @@ mod tests {
             0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54,
             0x32, 0xba,
         ];
-        let session = Session::open(api, &guid).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let status = Arc::new(StaStatus::default());
+        let session = Session::open_tracked(api, &guid, status.clone()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let check = || {
             if std::time::Instant::now() < deadline {
                 Ok(())
@@ -660,7 +739,7 @@ mod tests {
             }
         };
         let caps = session.control(Kind::Query, 3, &check).unwrap();
-        assert_eq!(caps.event.number(Tag::Modes), Ok(3));
+        assert_eq!(caps.event.number(Tag::Modes), Ok(11));
         session.recover(3, &check).unwrap();
         let fields = Fields::from([
             (Tag::Consent, vec![1]),
@@ -674,5 +753,32 @@ mod tests {
         token.close().unwrap();
         assert!(token.loss.is_lost());
         session.recover(4, &check).unwrap();
+
+        // Cross the actual C ABI for the new control operations and lease retirement.
+        // An idle station needs no disruption authorization, even on the wire.
+        session.control(Kind::RecoverSta, 5, &check).unwrap();
+        session.control(Kind::StaCheck, 6, &check).unwrap();
+        assert_eq!(status.get().association, Some(LegacyStaAssociation::Idle));
+        let fields = Fields::from([
+            (Tag::Consent, vec![1]),
+            (Tag::Remaining, 1500u32.to_le_bytes().to_vec()),
+            (Tag::Ssid, b"DIRECT-fixture".to_vec()),
+            (Tag::Pass, b"fixture-password".to_vec()),
+            (Tag::Remote, vec![192, 168, 49, 1]),
+            (Tag::FrequencyMhz, 5745u32.to_le_bytes().to_vec()),
+        ]);
+        let sta = session
+            .request(Kind::JoinSta, 7, fields, &check, |_, _| unreachable!())
+            .unwrap();
+        assert_eq!(sta.event.get(Tag::Local).unwrap(), &[192, 168, 49, 2]);
+        assert_eq!(sta.event.get(Tag::Remote).unwrap(), &[192, 168, 49, 1]);
+        assert_eq!(sta.event.number(Tag::FrequencyMhz), Ok(5745));
+        assert_eq!(status.get().uplink_changed, Some(false));
+        assert_eq!(status.get().recovery, Some(LegacyStaRecovery::Pending));
+        sta.lease.unwrap().close().unwrap();
+        assert_eq!(
+            status.get().recovery,
+            Some(LegacyStaRecovery::PreviouslyDisconnected)
+        );
     }
 }

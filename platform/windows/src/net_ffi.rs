@@ -12,8 +12,9 @@ use windows_sys::{
     Win32::{
         NetworkManagement::{
             IpHelper::{
-                FreeMibTable, GetIfEntry2, GetUnicastIpAddressTable, MIB_IF_ROW2,
-                MIB_UNICASTIPADDRESS_ROW, MIB_UNICASTIPADDRESS_TABLE,
+                FreeMibTable, GetIfEntry2, GetIpForwardTable2, GetUnicastIpAddressTable,
+                MIB_IF_ROW2, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2, MIB_UNICASTIPADDRESS_ROW,
+                MIB_UNICASTIPADDRESS_TABLE,
             },
             Ndis::{IfOperStatusUp, NET_LUID_LH},
         },
@@ -99,26 +100,45 @@ pub(crate) fn canonical(guid: GUID) -> [u8; 16] {
 
 pub(crate) struct WindowsNetwork;
 
+struct Ipv4Routes(NonNull<MIB_IPFORWARD_TABLE2>);
+
+impl Ipv4Routes {
+    fn load() -> io::Result<Self> {
+        let mut table = std::ptr::null_mut();
+        // SAFETY: IP Helper writes the table pointer on success.
+        win32(unsafe { GetIpForwardTable2(AF_INET, &raw mut table) })?;
+        NonNull::new(table)
+            .map(Self)
+            .ok_or_else(|| io::Error::other("empty Windows routing table"))
+    }
+
+    fn rows(&self) -> &[MIB_IPFORWARD_ROW2] {
+        // SAFETY: the allocation contains NumEntries SDK rows until FreeMibTable.
+        unsafe {
+            let table = self.0.as_ptr();
+            std::slice::from_raw_parts(
+                (&raw const (*table).Table).cast(),
+                (*table).NumEntries as usize,
+            )
+        }
+    }
+}
+
+impl Drop for Ipv4Routes {
+    fn drop(&mut self) {
+        // SAFETY: the successful route table allocation is owned exclusively by self.
+        unsafe { FreeMibTable(self.0.as_ptr().cast()) };
+    }
+}
+
 pub(crate) fn default_routes() -> io::Result<Vec<(u64, u64, u32, Ipv4Addr)>> {
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GetIpForwardTable2, GetIpInterfaceEntry, MIB_IPINTERFACE_ROW,
+        GetIpInterfaceEntry, MIB_IPINTERFACE_ROW,
     };
-    let mut table = std::ptr::null_mut();
-    // SAFETY: IP Helper writes the table pointer on success.
-    win32(unsafe { GetIpForwardTable2(AF_INET, &raw mut table) })?;
-    let table =
-        NonNull::new(table).ok_or_else(|| io::Error::other("empty Windows routing table"))?;
-    // SAFETY: the allocation contains exactly NumEntries rows, until FreeMibTable below.
-    let rows = unsafe {
-        std::slice::from_raw_parts(
-            (&raw const (*table.as_ptr()).Table)
-                .cast::<windows_sys::Win32::NetworkManagement::IpHelper::MIB_IPFORWARD_ROW2>(),
-            (*table.as_ptr()).NumEntries as usize,
-        )
-    };
+    let table = Ipv4Routes::load()?;
     let mut result = Vec::new();
     let mut interfaces = HashMap::new();
-    for row in rows {
+    for row in table.rows() {
         if row.DestinationPrefix.PrefixLength != 0 {
             continue;
         }
@@ -153,8 +173,6 @@ pub(crate) fn default_routes() -> io::Result<Vec<(u64, u64, u32, Ipv4Addr)>> {
             ));
         }
     }
-    // SAFETY: the last borrowed row is out of use, and this call owns the OS allocation.
-    unsafe { FreeMibTable(table.as_ptr().cast()) };
     result.sort_unstable();
     Ok(result)
 }
@@ -189,6 +207,59 @@ impl Network for WindowsNetwork {
         }
     }
 
+    fn check_direct_route(&self, interface: Interface, remote: Ipv4Addr) -> io::Result<()> {
+        let IpAddr::V4(local) = interface.address else {
+            return Err(invalid_route());
+        };
+        let unicast = Table::load(true)?;
+        if !unicast.rows().iter().any(|row| {
+            luid(row) == interface.luid
+                && row.InterfaceIndex == interface.index
+                && row.DadState == IpDadStatePreferred
+                && row_ip(row) == Some(interface.address)
+                && prefix_contains(local, row.OnLinkPrefixLength, remote)
+        }) {
+            return Err(invalid_route());
+        }
+        let mut routes = Vec::new();
+        let table = Ipv4Routes::load()?;
+        for route in table.rows() {
+            // SAFETY: the rows come from the IPv4 table. Prefix and next hop use their IPv4 member.
+            let (destination, next_hop, luid) = unsafe {
+                (
+                    Ipv4Addr::from(
+                        route
+                            .DestinationPrefix
+                            .Prefix
+                            .Ipv4
+                            .sin_addr
+                            .S_un
+                            .S_addr
+                            .to_ne_bytes(),
+                    ),
+                    Ipv4Addr::from(route.NextHop.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes()),
+                    route.InterfaceLuid.Value,
+                )
+            };
+            let prefix_len = route.DestinationPrefix.PrefixLength;
+            if !prefix_contains(destination, prefix_len, remote) {
+                continue;
+            }
+            let entry = interface_row(luid)?;
+            if entry.InterfaceIndex != route.InterfaceIndex {
+                return Err(invalid_route());
+            }
+            if entry.OperStatus == IfOperStatusUp {
+                routes.push((
+                    luid == interface.luid && route.InterfaceIndex == interface.index,
+                    prefix_len,
+                    next_hop.is_unspecified(),
+                ));
+            }
+        }
+        check_peer_routes(&routes)
+    }
+
     fn bind(&self, interface: Interface, address: SocketAddr, stream: bool) -> io::Result<Socket> {
         let (kind, protocol) = if stream {
             (Type::STREAM, Protocol::TCP)
@@ -206,8 +277,38 @@ impl Network for WindowsNetwork {
             }
         }
         socket.bind(&address.into())?;
+        if socket
+            .local_addr()?
+            .as_socket()
+            .is_none_or(|bound| bound.ip() != address.ip())
+        {
+            return Err(invalid_interface());
+        }
         Ok(socket)
     }
+}
+
+fn prefix_contains(network: Ipv4Addr, prefix_len: u8, addr: Ipv4Addr) -> bool {
+    prefix_len != 0
+        && u32::from(prefix_len) <= (u32::from(network) ^ u32::from(addr)).leading_zeros()
+}
+
+fn check_peer_routes(routes: &[(bool, u8, bool)]) -> io::Result<()> {
+    if routes.iter().any(|(selected, _, _)| !selected) {
+        return Err(invalid_route());
+    }
+    let longest = routes
+        .iter()
+        .map(|(_, len, _)| *len)
+        .max()
+        .ok_or_else(invalid_route)?;
+    if routes
+        .iter()
+        .any(|(_, len, on_link)| *len == longest && !on_link)
+    {
+        return Err(invalid_route());
+    }
+    Ok(())
 }
 
 fn socket_option(interface: Interface) -> (i32, i32, [u8; 4]) {
@@ -235,10 +336,30 @@ fn invalid_interface() -> io::Error {
     )
 }
 
+fn invalid_route() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AddrNotAvailable,
+        "Windows peer route is missing, indirect, or overlaps another interface",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use windows_sys::Win32::Networking::WinSock::getsockopt;
+
+    #[test]
+    fn direct_peer_route_rejects_overlap_or_a_more_specific_gateway() {
+        let route = "192.168.49.0".parse().unwrap();
+        let remote = "192.168.49.1".parse().unwrap();
+        assert!(!prefix_contains(Ipv4Addr::UNSPECIFIED, 0, remote));
+        assert!(!prefix_contains(route, 32, remote));
+        assert!(prefix_contains(route, 24, remote));
+        assert!(check_peer_routes(&[(true, 24, true), (true, 16, false)]).is_ok());
+        assert!(check_peer_routes(&[(true, 24, true), (false, 24, true)]).is_err());
+        assert!(check_peer_routes(&[(true, 24, true), (true, 32, false)]).is_err());
+        assert!(check_peer_routes(&[]).is_err());
+    }
 
     #[test]
     fn bind_actual_windows_interface_by_luid_index_and_ip() {

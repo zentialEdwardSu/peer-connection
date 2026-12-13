@@ -1,7 +1,7 @@
 use std::{
     net::{IpAddr, Ipv4Addr, TcpListener, UdpSocket},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
@@ -89,6 +89,10 @@ struct Pair {
 
 impl Pair {
     fn paired() -> Self {
+        Self::devices(true)
+    }
+
+    fn devices(pinned: bool) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let executor = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -119,22 +123,24 @@ impl Pair {
         let (mut central, central_lease) = device("central");
         central.simulated_neighbor(other.into());
         let (peripheral, _) = device("peripheral");
-        executor.block_on(async {
-            let mut host = peripheral
-                .runtime()
-                .host(SocketAddrV4::new(bind, 0).into())
-                .await
-                .unwrap();
-            let invite = host.open_invitation().unwrap();
-            let client = central.runtime().client();
-            let session = client.pair(host.local_addr(), invite.code()).await.unwrap();
-            let accepted = tokio::time::timeout(Duration::from_secs(2), host.accept())
-                .await
-                .unwrap()
-                .unwrap();
-            accepted.close();
-            session.close();
-        });
+        if pinned {
+            executor.block_on(async {
+                let mut host = peripheral
+                    .runtime()
+                    .host(SocketAddrV4::new(bind, 0).into())
+                    .await
+                    .unwrap();
+                let invite = host.open_invitation().unwrap();
+                let client = central.runtime().client();
+                let session = client.pair(host.local_addr(), invite.code()).await.unwrap();
+                let accepted = tokio::time::timeout(Duration::from_secs(2), host.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                accepted.close();
+                session.close();
+            });
+        }
         Self {
             _directory: directory,
             executor,
@@ -215,6 +221,94 @@ impl Pair {
         }));
         radio
     }
+}
+
+fn first_attempt(driver: &dyn BleDriver) -> super::Pair<'_> {
+    super::Pair {
+        ble: driver,
+        generation: BleGeneration(901),
+        mtu: Mtu::Cap247,
+        invitation: SpakeInvitation::new("023571", Duration::from_secs(12)).unwrap(),
+        deadline: Instant::now() + Duration::from_secs(12),
+        cancelled: Arc::new(|| false),
+    }
+}
+
+#[test]
+fn first_production_pair_promotes_after_confirmed_stop_then_resumes_without_code() {
+    let devices = Pair::devices(false);
+    let radio = devices.tested_radio();
+    let (advertising, ready) = mpsc::channel();
+    thread::scope(|scope| {
+        let server = scope.spawn(|| {
+            let driver = Driver {
+                duplex: &radio,
+                side: 1,
+            };
+            verify_pair(
+                &devices.executor,
+                &devices.peripheral,
+                first_attempt(&driver),
+                Some(0),
+                MIB,
+                &mut |line| {
+                    if line.starts_with("advertising=") {
+                        advertising.send(()).unwrap();
+                    }
+                    Ok(())
+                },
+            )
+        });
+        ready.recv_timeout(Duration::from_secs(3)).unwrap();
+        devices
+            .central_lease
+            .observations
+            .stop_required
+            .store(true, Ordering::Release);
+        let driver = Driver {
+            duplex: &radio,
+            side: 0,
+        };
+        let client = verify_pair(
+            &devices.executor,
+            &devices.central,
+            first_attempt(&driver),
+            None,
+            MIB,
+            &mut |_| Ok(()),
+        );
+        let server = server.join().unwrap();
+        assert!(
+            client.is_ok() && server.is_ok(),
+            "client={:?} server={:?}",
+            client.err(),
+            server.err()
+        );
+        let client = client.unwrap();
+        let server = server.unwrap();
+        assert_eq!(client.peer_id(), devices.peripheral.runtime().peer_id());
+        assert_eq!(server.peer_id(), devices.central.runtime().peer_id());
+        for report in [client, server] {
+            let line = report.to_string();
+            assert!(line.contains("carrier=Tcp"));
+            assert!(line.contains("rpc_bidi_verified=true"));
+            assert!(line.contains("sha256_verified=true fin_verified=true"));
+        }
+    });
+
+    let mut host = devices.listener();
+    let (client, server) = devices.exchange(&devices.tested_radio(), &host);
+    let client = client.unwrap();
+    let server = server.unwrap();
+    let (client, server) = devices.executor.block_on(async {
+        tokio::join!(client.dial(None, MIB), server.accept(&mut host, None, MIB))
+    });
+    assert!(
+        client.is_ok() && server.is_ok(),
+        "client={:?} server={:?}",
+        client.err(),
+        server.err()
+    );
 }
 
 fn attempt(ble: &dyn BleDriver, peer: PeerId) -> Resume<'_> {
@@ -348,7 +442,17 @@ fn verify_transfer(prewarm: bool, udp_unavailable: bool, bytes: u64, carrier: Ca
         );
         (client.unwrap(), server.unwrap())
     });
-    for report in [client, server] {
+    check_transfer_reports([client, server], prewarm, udp_unavailable, bytes, carrier);
+}
+
+fn check_transfer_reports(
+    reports: [Report; 2],
+    prewarm: bool,
+    udp_unavailable: bool,
+    bytes: u64,
+    carrier: Carrier,
+) {
+    for report in reports {
         let line = report.to_string();
         assert!(
             line.contains(&format!("session_reused={prewarm} carrier={carrier:?}")),
@@ -564,10 +668,505 @@ fn accepted_handoffs_reject_revocation_lost_lease_and_expired_ttl_before_dial() 
         match failure {
             "revoked" => assert!(matches!(error, Error::UntrustedPeer), "{error:?}"),
             "lost" => {
-                assert!(matches!(error, Error::Io(e) if e.kind() == io::ErrorKind::NotConnected))
+                assert!(matches!(error, Error::Io(e) if e.kind() == io::ErrorKind::NotConnected));
             }
             "expired" => assert!(matches!(error, Error::Timeout), "{error:?}"),
             _ => unreachable!(),
         }
     }
+}
+
+struct GroupDriver {
+    role: peer_platform::WifiRole,
+    bind: Ipv4Addr,
+    frequency: Option<u32>,
+    expected_preference: Option<u32>,
+    remote_override: Option<IpAddr>,
+    path_kind: PathKind,
+    may_interrupt_uplink: bool,
+    close_fails: bool,
+    udp_blocked: AtomicBool,
+    preparations: AtomicUsize,
+    allocated: Mutex<Option<Arc<GroupLease>>>,
+}
+
+struct GroupLease {
+    socket: Lease,
+    role: peer_platform::WifiRole,
+    remote: Option<IpAddr>,
+    frequency: Option<u32>,
+    path_kind: PathKind,
+    close_fails: bool,
+    udp_blocked: bool,
+}
+
+impl peer_platform::WirelessLease for GroupLease {
+    fn path_kind(&self) -> PathKind {
+        self.path_kind
+    }
+    fn role(&self) -> peer_platform::WifiRole {
+        self.role
+    }
+    fn operating_frequency_mhz(&self) -> Option<u32> {
+        self.frequency
+    }
+    fn local_addr(&self) -> IpAddr {
+        self.socket.local_addr()
+    }
+    fn remote_addr(&self) -> Option<IpAddr> {
+        self.remote
+    }
+    fn interface_index(&self) -> u32 {
+        self.socket.interface_index()
+    }
+    fn loss(&self) -> &LeaseLoss {
+        self.socket.loss()
+    }
+    fn tcp_socket(&self) -> io::Result<Socket> {
+        self.socket.tcp_socket()
+    }
+    fn tcp_listener(&self, port: u16) -> io::Result<TcpListener> {
+        self.socket.tcp_listener(port)
+    }
+    fn udp_socket(&self, port: u16) -> io::Result<UdpSocket> {
+        if self.udp_blocked {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        self.socket.udp_socket(port)
+    }
+    fn close(&self) -> io::Result<()> {
+        self.socket.close()?;
+        if self.close_fails {
+            return Err(io::Error::other("simulated restore failure"));
+        }
+        Ok(())
+    }
+
+    fn credentials(&self) -> Option<peer_platform::WifiCredentials> {
+        (self.role == peer_platform::WifiRole::P2pGo).then(|| peer_platform::WifiCredentials {
+            ssid: b"DIRECT-fixture".to_vec(),
+            passphrase: b"fixture-password".to_vec(),
+        })
+    }
+}
+
+impl peer_platform::WirelessDriver for GroupDriver {
+    fn capabilities(&self) -> peer_platform::WifiCapabilities {
+        peer_platform::WifiCapabilities {
+            roles: vec![self.role],
+            can_keep_uplink: self.role == peer_platform::WifiRole::P2pGo,
+            ..peer_platform::WifiCapabilities::default()
+        }
+    }
+
+    fn preflight(
+        &self,
+        _: &peer_platform::WirelessPlan,
+    ) -> io::Result<peer_platform::WirelessImpact> {
+        Ok(peer_platform::WirelessImpact {
+            may_interrupt_uplink: self.may_interrupt_uplink,
+            credentials_ready: true,
+            authorized: true,
+        })
+    }
+
+    fn prepare(
+        &self,
+        attempt: &peer_platform::WirelessAttempt,
+        plan: &peer_platform::WirelessPlan,
+    ) -> io::Result<Arc<dyn peer_platform::WirelessLease>> {
+        assert_eq!(plan.role, self.role);
+        self.preparations.fetch_add(1, Ordering::Release);
+        assert_eq!(plan.frequency_mhz, self.expected_preference);
+        attempt.authorize_side_effect()?;
+        if self.role == peer_platform::WifiRole::LegacySta {
+            assert_eq!(plan.remote, Some(self.bind.into()));
+            assert_eq!(plan.ssid.as_deref(), Some(b"DIRECT-fixture".as_slice()));
+            let correct = plan.passphrase.as_deref() == Some(b"fixture-password".as_slice());
+            if !correct {
+                return Err(io::ErrorKind::ConnectionRefused.into());
+            }
+        }
+        let lease = Arc::new(GroupLease {
+            socket: Lease {
+                address: self.bind,
+                loss: LeaseLoss::default(),
+                observations: Arc::default(),
+            },
+            role: self.role,
+            remote: self.remote_override.or(plan.remote),
+            frequency: self.frequency,
+            path_kind: self.path_kind,
+            close_fails: self.close_fails,
+            udp_blocked: self.udp_blocked.load(Ordering::Acquire),
+        });
+        *self.allocated.lock().unwrap() = Some(lease.clone());
+        Ok(lease)
+    }
+}
+
+struct P2pFixture {
+    devices: Pair,
+    owner: Arc<GroupDriver>,
+    client: Arc<GroupDriver>,
+    allow_uplink_change: bool,
+}
+
+impl P2pFixture {
+    fn new(owner_frequency: Option<u32>) -> Self {
+        use peer_platform::WifiRole;
+        let devices = Pair::devices(false);
+        let bind = devices.peripheral.source();
+        assert!(
+            bind.is_private(),
+            "offline P2P test requires a private local IPv4 address"
+        );
+        let driver = |role, frequency, expected_preference| {
+            Arc::new(GroupDriver {
+                role,
+                bind,
+                frequency,
+                expected_preference,
+                remote_override: None,
+                path_kind: PathKind::DirectWifi,
+                may_interrupt_uplink: false,
+                close_fails: false,
+                udp_blocked: AtomicBool::default(),
+                preparations: AtomicUsize::default(),
+                allocated: Mutex::default(),
+            })
+        };
+        Self {
+            devices,
+            owner: driver(WifiRole::P2pGo, owner_frequency, Some(5220)),
+            client: driver(WifiRole::LegacySta, Some(5745), Some(5745)),
+            allow_uplink_change: false,
+        }
+    }
+
+    fn run(
+        &self,
+        radio: &Duplex,
+        mode: &str,
+        wrong: bool,
+        no_udp: bool,
+        bytes: u64,
+        timeout: Duration,
+    ) -> (Result<Report, Error>, Result<Report, Error>) {
+        let deadline = Instant::now() + timeout;
+        let operation = |side, responder| {
+            let (local, remote) = if responder {
+                (
+                    self.devices.peripheral.runtime(),
+                    self.devices.central.runtime(),
+                )
+            } else {
+                (
+                    self.devices.central.runtime(),
+                    self.devices.peripheral.runtime(),
+                )
+            };
+            let driver = Driver {
+                duplex: radio,
+                side,
+            };
+            let p2p = P2p {
+                driver: if responder {
+                    self.owner.clone()
+                } else {
+                    self.client.clone()
+                },
+                port: responder.then_some(0),
+                client_mode: (!responder).then_some(P2pClientMode::LegacySta {
+                    allow_uplink_change: self.allow_uplink_change,
+                }),
+                preferred_frequency_mhz: responder.then_some(5220),
+                udp_unavailable: no_udp,
+                wrong_credentials: wrong && !responder,
+            };
+            let mut report = |line: &str| {
+                assert!(!line.contains("fixture-password") && !line.contains("502948"));
+                if line.starts_with("stage=ble_stopped") {
+                    assert!(radio.stopped(side), "BLE helper still owns the radio");
+                    if !responder {
+                        assert!(
+                            self.client.allocated.lock().unwrap().is_none(),
+                            "client acquired Wi-Fi before the BLE stop barrier"
+                        );
+                    }
+                }
+                Ok(())
+            };
+            if mode == "resume" {
+                verify_p2p_resume(
+                    &self.devices.executor,
+                    local,
+                    &Resume {
+                        ble: &driver,
+                        generation: BleGeneration(901),
+                        mtu: Mtu::Cap247,
+                        peer: remote.peer_id(),
+                        deadline,
+                        cancelled: &|| false,
+                    },
+                    &p2p,
+                    bytes,
+                    &mut report,
+                )
+            } else {
+                let code = if mode == "invalid" && responder {
+                    "420671"
+                } else {
+                    "502948"
+                };
+                verify_p2p_pair(
+                    &self.devices.executor,
+                    local,
+                    super::Pair {
+                        ble: &driver,
+                        generation: BleGeneration(901),
+                        mtu: Mtu::Cap247,
+                        invitation: SpakeInvitation::new(code, timeout).unwrap(),
+                        deadline,
+                        cancelled: Arc::new(|| false),
+                    },
+                    &p2p,
+                    bytes,
+                    &mut report,
+                )
+            }
+        };
+        thread::scope(|scope| {
+            let go = scope.spawn(|| operation(1, true));
+            (operation(0, false), go.join().unwrap())
+        })
+    }
+
+    fn assert_closed(driver: &GroupDriver) {
+        let lease = driver.allocated.lock().unwrap().take().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !lease.socket.loss.is_lost() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(lease.socket.loss.is_lost(), "wireless lease not closed");
+    }
+}
+
+#[test]
+fn p2p_first_pair_then_resume_use_observed_channel_and_release_both_leases() {
+    let p2p = P2pFixture::new(Some(5745));
+    for (mode, no_udp, bytes) in [
+        ("pair", false, 8 * MIB),
+        ("resume", false, 8 * MIB),
+        ("resume", true, 100 * MIB),
+    ] {
+        let radio = Duplex::new(247, Fault::None);
+        let (client, owner) = p2p.run(&radio, mode, false, no_udp, bytes, Duration::from_secs(40));
+        let (client, owner) = (client.unwrap().to_string(), owner.unwrap().to_string());
+        let carrier = if mode == "resume" && !no_udp && cfg!(feature = "quic") {
+            "Quic"
+        } else {
+            "Tcp"
+        };
+        for result in [client, owner] {
+            assert!(result.contains("ble_stopped=true route=p2p"));
+            assert!(result.contains(&format!("carrier={carrier}")));
+            assert!(result.contains(&format!("pipe_bytes={bytes}")));
+            assert!(result.contains("operating_frequency_mhz=5745 band=Ghz5 channel=149"));
+            assert!(result.contains("sha256_verified=true fin_verified=true"));
+        }
+        P2pFixture::assert_closed(&p2p.owner);
+        P2pFixture::assert_closed(&p2p.client);
+    }
+}
+
+#[cfg(feature = "quic")]
+#[test]
+fn p2p_local_udp_unavailable_still_uses_the_same_lease_for_tcp() {
+    let p2p = P2pFixture::new(Some(5745));
+    let radio = Duplex::new(247, Fault::None);
+    let (client, owner) = p2p.run(&radio, "pair", false, false, MIB, Duration::from_secs(15));
+    client.unwrap();
+    owner.unwrap();
+    P2pFixture::assert_closed(&p2p.owner);
+    P2pFixture::assert_closed(&p2p.client);
+    for blocked in [&p2p.owner, &p2p.client] {
+        blocked.udp_blocked.store(true, Ordering::Release);
+        let radio = Duplex::new(247, Fault::None);
+        let (client, owner) = p2p.run(&radio, "resume", false, false, MIB, Duration::from_secs(15));
+        for verified in [client.unwrap(), owner.unwrap()] {
+            assert!(
+                verified
+                    .to_string()
+                    .contains("route=p2p session_reused=false carrier=Tcp")
+            );
+        }
+        blocked.udp_blocked.store(false, Ordering::Release);
+        P2pFixture::assert_closed(&p2p.owner);
+        P2pFixture::assert_closed(&p2p.client);
+    }
+}
+
+#[test]
+fn p2p_unknown_go_frequency_is_rejected_before_offer_and_join() {
+    let p2p = P2pFixture::new(None);
+    let radio = Duplex::new(247, Fault::None);
+    let (client, owner) = p2p.run(&radio, "pair", false, false, MIB, Duration::from_secs(4));
+    assert!(client.is_err());
+    assert!(
+        matches!(owner, Err(Error::Io(ref error)) if error.kind() == io::ErrorKind::Unsupported)
+    );
+    assert_eq!(p2p.client.preparations.load(Ordering::Acquire), 0);
+    P2pFixture::assert_closed(&p2p.owner);
+}
+
+#[test]
+fn p2p_wrong_invitation_never_authorizes_go_or_client() {
+    let p2p = P2pFixture::new(Some(5745));
+    let radio = Duplex::new(247, Fault::None);
+    let (client, owner) = p2p.run(&radio, "invalid", false, false, MIB, Duration::from_secs(4));
+    assert!(client.is_err() && owner.is_err());
+    assert_eq!(p2p.owner.preparations.load(Ordering::Acquire), 0);
+    assert_eq!(p2p.client.preparations.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn p2p_peer_close_after_accept_still_joins_after_confirmed_stop() {
+    for fault in [Fault::CloseAfterAccept, Fault::CloseDuringDisconnect] {
+        let p2p = P2pFixture::new(Some(5745));
+        let radio = Duplex::new(247, fault);
+        let (client, owner) = p2p.run(&radio, "pair", false, false, MIB, Duration::from_secs(8));
+        client.unwrap();
+        owner.unwrap();
+        assert!(radio.stopped(0) && radio.stopped(1));
+        assert_eq!(p2p.client.preparations.load(Ordering::Acquire), 1);
+        P2pFixture::assert_closed(&p2p.owner);
+        P2pFixture::assert_closed(&p2p.client);
+    }
+}
+
+#[test]
+fn p2p_peer_close_before_accept_does_not_join() {
+    let p2p = P2pFixture::new(Some(5745));
+    let radio = Duplex::new(247, Fault::CloseBeforeAccept);
+    let (client, owner) = p2p.run(&radio, "pair", false, false, MIB, Duration::from_secs(8));
+    assert!(
+        matches!(client, Err(Error::Io(ref error)) if error.kind() == io::ErrorKind::ConnectionAborted)
+    );
+    assert!(owner.is_err());
+    assert!(radio.stopped(0) && radio.stopped(1));
+    assert_eq!(p2p.client.preparations.load(Ordering::Acquire), 0);
+    P2pFixture::assert_closed(&p2p.owner);
+}
+
+#[test]
+fn p2p_client_stop_failure_never_joins_and_owner_deadline_cleans_up() {
+    let p2p = P2pFixture::new(Some(5745));
+    let mut radio = Duplex::new(247, Fault::CloseAfterAccept);
+    radio.before_stop = Some(Box::new(|side| {
+        if side == 0 {
+            Err(io::ErrorKind::Other.into())
+        } else {
+            Ok(())
+        }
+    }));
+    let (client, owner) = p2p.run(&radio, "pair", false, false, MIB, Duration::from_secs(4));
+    assert!(client.is_err() && matches!(owner, Err(Error::Timeout)));
+    assert_eq!(p2p.client.preparations.load(Ordering::Acquire), 0);
+    P2pFixture::assert_closed(&p2p.owner);
+}
+
+#[test]
+fn p2p_wrong_wireless_credential_never_reaches_transport() {
+    let p2p = P2pFixture::new(Some(5745));
+    let radio = Duplex::new(247, Fault::None);
+    let (client, owner) = p2p.run(&radio, "pair", true, false, MIB, Duration::from_secs(4));
+    assert!(
+        matches!(client, Err(Error::Io(ref error)) if error.kind() == io::ErrorKind::ConnectionRefused)
+    );
+    assert!(matches!(owner, Err(Error::Timeout)));
+    assert_eq!(p2p.client.preparations.load(Ordering::Acquire), 1);
+    P2pFixture::assert_closed(&p2p.owner);
+}
+
+#[test]
+fn p2p_legacy_sta_active_uplink_requires_explicit_consent() {
+    let mut p2p = P2pFixture::new(Some(5745));
+    Arc::get_mut(&mut p2p.client).unwrap().may_interrupt_uplink = true;
+    let radio = Duplex::new(247, Fault::None);
+    let (client, owner) = p2p.run(&radio, "pair", false, false, MIB, Duration::from_secs(4));
+    assert!(
+        matches!(client, Err(Error::Io(ref error)) if error.kind() == io::ErrorKind::Unsupported)
+    );
+    assert!(owner.is_err());
+    assert_eq!(p2p.client.preparations.load(Ordering::Acquire), 0);
+    P2pFixture::assert_closed(&p2p.owner);
+
+    p2p.allow_uplink_change = true;
+    let radio = Duplex::new(247, Fault::None);
+    let (client, owner) = p2p.run(&radio, "pair", false, false, MIB, Duration::from_secs(8));
+    client.unwrap();
+    owner.unwrap();
+    assert_eq!(p2p.client.preparations.load(Ordering::Acquire), 1);
+    P2pFixture::assert_closed(&p2p.owner);
+    P2pFixture::assert_closed(&p2p.client);
+}
+
+#[test]
+fn p2p_legacy_sta_rejects_unverified_route_and_releases_it_before_returning() {
+    for mismatch in ["frequency", "remote", "path"] {
+        let mut p2p = P2pFixture::new(Some(5745));
+        let driver = Arc::get_mut(&mut p2p.client).unwrap();
+        match mismatch {
+            "frequency" => driver.frequency = Some(5220),
+            "remote" => driver.remote_override = Some(Ipv4Addr::new(10, 1, 23, 77).into()),
+            "path" => driver.path_kind = PathKind::Lan,
+            _ => unreachable!(),
+        }
+        let radio = Duplex::new(247, Fault::None);
+        let (client, owner) = p2p.run(&radio, "pair", false, false, MIB, Duration::from_secs(4));
+        assert!(matches!(client, Err(Error::Protocol(_))));
+        assert!(owner.is_err());
+        let allocated = p2p.client.allocated.lock().unwrap();
+        let lease = allocated.as_ref().unwrap();
+        assert!(lease.socket.loss.is_lost());
+        assert_eq!(lease.socket.observations.sockets.load(Ordering::Acquire), 0);
+        P2pFixture::assert_closed(&p2p.owner);
+    }
+}
+
+#[test]
+fn p2p_legacy_sta_restore_failure_suppresses_verified_report() {
+    let mut p2p = P2pFixture::new(Some(5745));
+    Arc::get_mut(&mut p2p.client).unwrap().close_fails = true;
+    let radio = Duplex::new(247, Fault::None);
+    let (client, owner) = p2p.run(&radio, "pair", false, false, MIB, Duration::from_secs(8));
+    assert!(matches!(client, Err(Error::Io(error)) if error.kind() == io::ErrorKind::Other));
+    owner.unwrap();
+    P2pFixture::assert_closed(&p2p.owner);
+    P2pFixture::assert_closed(&p2p.client);
+}
+
+#[test]
+fn p2p_lease_loss_before_promotion_aborts_and_releases_owner() {
+    let p2p = P2pFixture::new(Some(5745));
+    let mut radio = Duplex::new(247, Fault::None);
+    let owner_lease = p2p.owner.clone();
+    radio.before_stop = Some(Box::new(move |side| {
+        if side == 1 {
+            owner_lease
+                .allocated
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .socket
+                .loss
+                .mark_lost();
+        }
+        Ok(())
+    }));
+    let (client, owner) = p2p.run(&radio, "pair", false, false, MIB, Duration::from_secs(4));
+    assert!(client.is_err() && owner.is_err());
+    P2pFixture::assert_closed(&p2p.owner);
 }

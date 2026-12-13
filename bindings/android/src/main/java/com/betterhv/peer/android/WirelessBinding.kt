@@ -9,6 +9,9 @@ internal interface WirelessBinding : AutoCloseable {
   val isLost: Boolean
   val ssid: ByteArray?
   val passphrase: ByteArray?
+  val operatingFrequencyMhz: Int get() = 0
   val networkHandle: Long get() = 0L
+  val prefixLength: Int get() = 0
+  val remoteAddress: InetAddress? get() = null
   val lost: Flow<Unit>
 }
