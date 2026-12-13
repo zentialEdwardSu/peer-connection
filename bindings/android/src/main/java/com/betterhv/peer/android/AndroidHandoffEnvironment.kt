@@ -1,5 +1,6 @@
 package com.betterhv.peer.android
 
+import java.net.SocketTimeoutException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -9,14 +10,30 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resumeWithException
 
 internal class AndroidHandoffEnvironment(private val platform: AndroidPlatform, private val routes: AndroidHandoffRoutes) {
+  private val lifecycle = Any()
+  private var closing = false
+  private var activeSession: Pair<Long, AndroidHandoffSession>? = null
+
+  suspend fun shutdown() {
+    val session = synchronized(lifecycle) {
+      closing = true
+      activeSession?.second
+    }
+    session?.shutdown()
+  }
+
   @OptIn(ExperimentalCoroutinesApi::class)
   suspend fun establish(owner: Long, request: AndroidHandoffRequest, onStage: suspend (AndroidHandoffStage) -> Unit): AndroidHandoffSession {
+    synchronized(lifecycle) { check(!closing) { "Android SDK is closing" } }
     var delivered: AndroidHandoffSession? = null
     return try {
-      coroutineScope { runAttempt(owner, request, onStage).also { delivered = it } }
+      withTimeoutOrNull(request.timeoutMillis) {
+        coroutineScope { runAttempt(owner, request, onStage).also { delivered = it } }
+      } ?: throw SocketTimeoutException("Android handoff timed out")
     } catch (failure: Throwable) {
       delivered?.close()
       throw failure
@@ -65,6 +82,10 @@ internal class AndroidHandoffEnvironment(private val platform: AndroidPlatform, 
             native = result
             check(activeRoute.uplink?.preserved() != false) { "Original Wi-Fi or default network changed" }
             val session = AndroidHandoffSession(result) { finish(attempt, result.handle, activeRoute) }
+            synchronized(lifecycle) {
+              check(!closing) { "Android SDK is closing" }
+              activeSession = attempt to session
+            }
             continuation.resume(session) { _, value, _ -> value.close() }
           } catch (failure: Throwable) {
             runCatching { finish(attempt, native?.handle, route) }.exceptionOrNull()?.let(failure::addSuppressed)
@@ -112,7 +133,13 @@ internal class AndroidHandoffEnvironment(private val platform: AndroidPlatform, 
       try {
         route?.let(routes::release)
       } finally {
-        NativeBridge.close(attempt)
+        try {
+          NativeBridge.close(attempt)
+        } finally {
+          synchronized(lifecycle) {
+            if (activeSession?.first == attempt) activeSession = null
+          }
+        }
       }
     }
   }

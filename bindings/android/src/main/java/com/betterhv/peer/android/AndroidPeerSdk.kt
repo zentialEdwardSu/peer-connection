@@ -4,6 +4,7 @@ import android.content.Context
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -83,6 +84,12 @@ sealed interface AndroidPeerEvent : AutoCloseable {
 
   class PipeRequest internal constructor(handle: Long, val name: String) : AndroidHandle(handle), AndroidPeerEvent {
     suspend fun accept() = ownedIo { consumeNow { AndroidPipe(NativeBridge.acceptPipe(it)) } }
+
+    /** Rejects this request with a reason visible to the peer. Consumes the request. */
+    suspend fun reject(code: Int, message: String) {
+      require(code in 0..65535) { "Pipe rejection code must be 0–65535" }
+      consume { NativeBridge.rejectPipe(it, code, message) }
+    }
   }
 }
 
@@ -99,9 +106,23 @@ class AndroidPeerSdk private constructor(handle: Long, private val handoff: Andr
 
   suspend fun pairedPeers(): List<AndroidPairedPeer> = io { NativeBridge.pairedPeers(it).asList() }
 
-  suspend fun startDiscovery(network: AndroidHandoffNetwork, pair: Boolean = true, resume: Boolean = true): AndroidDiscoverySession =
-    ioOwned { AndroidDiscoverySession(NativeBridge.startDiscovery(it, network == AndroidHandoffNetwork.P2P, pair, resume), network) }
+  /** Awaits cleanup of a live handoff before closing this SDK. */
+  suspend fun shutdown(): Unit = withContext(NonCancellable + Dispatchers.IO) {
+    try {
+      handoff?.shutdown()
+    } finally {
+      close()
+    }
+  }
 
+  /** Requires [openForHandoff]. A discovery session is consumed when a link is selected. */
+  suspend fun startDiscovery(network: AndroidHandoffNetwork, pair: Boolean = true, resume: Boolean = true): AndroidDiscoverySession {
+    checkNotNull(handoff) { "Open the SDK for handoff before starting discovery" }
+    require(pair || resume) { "Discovery requires an authentication method" }
+    return ioOwned { AndroidDiscoverySession(NativeBridge.startDiscovery(it, network == AndroidHandoffNetwork.P2P, pair, resume), network) }
+  }
+
+  /** Establishes a live session. The request deadline includes delivery of stage callbacks. */
   suspend fun establishHandoff(request: AndroidHandoffRequest, onStage: suspend (AndroidHandoffStage) -> Unit = {}): AndroidHandoffSession =
     checkNotNull(handoff) { "Open the SDK for handoff before using a selected discovery link" }
       .establish(liveHandle(), request, onStage)
@@ -115,7 +136,7 @@ class AndroidPeerSdk private constructor(handle: Long, private val handoff: Andr
 
   /** Performs V5 invitation pairing over the selected scope and persists the authenticated pin. */
   suspend fun pair(endpoint: InetSocketAddress, code: String): AndroidPeer =
-    ioOwned { AndroidPeer(NativeBridge.pair(it, endpoint.numeric(), code)) }
+    ownedOperationIo { sdk, operation -> AndroidPeer(NativeBridge.pairOperation(sdk, endpoint.numeric(), code, operation)) }
 
   /** Opens a V5 session with the pinned peer, preferring QUIC where available. */
   suspend fun connect(
@@ -123,7 +144,9 @@ class AndroidPeerSdk private constructor(handle: Long, private val handoff: Andr
     peerId: ByteArray,
     policy: AndroidTransportPolicy = AndroidTransportPolicy.AUTO,
   ): AndroidPeer =
-    ioOwned { AndroidPeer(NativeBridge.connect(it, endpoint.numeric(), peerId, policy.nativeValue)) }
+    ownedOperationIo { sdk, operation ->
+      AndroidPeer(NativeBridge.connectOperation(sdk, endpoint.numeric(), peerId, policy.nativeValue, operation))
+    }
 
   /** Opens the explicitly requested carrier. */
   suspend fun connect(endpoint: InetSocketAddress, peerId: ByteArray, quic: Boolean): AndroidPeer =
@@ -189,7 +212,11 @@ class AndroidPeerSdk private constructor(handle: Long, private val handoff: Andr
   companion object {
     private val wirelessRequestIds = AtomicLong()
 
-    /** Opens the app's one runtime with confirmed BLE stop and supervised Wi-Fi Direct enabled. */
+    /**
+     * Opens the app's runtime with confirmed BLE stop and supervised Wi-Fi Direct enabled.
+     * Pass the same [directory] to reuse an identity opened with [open]. The default
+     * directories differ for compatibility with existing installations.
+     */
     suspend fun openForHandoff(
       context: Context,
       directory: File = File(context.noBackupFilesDir, "peer-demo-v1"),
@@ -268,14 +295,16 @@ class AndroidPeerHost internal constructor(handle: Long) : AndroidHandle(handle)
     ioOwned { NativeBridge.accept(it, timeoutMillis).takeIf { handle -> handle != 0L }?.let(::AndroidPeer) }
 }
 
+/** Cancelling a request stops its local wait. Effects the remote peer already saw can persist. */
 class AndroidPeer internal constructor(handle: Long) : AndroidHandle(handle) {
   suspend fun peerId(): ByteArray = io { NativeBridge.peerId(it, true) }
   suspend fun call(data: ByteArray, timeoutMillis: Long = 30_000): ByteArray =
-    io { NativeBridge.call(it, data, timeoutMillis) }
-  suspend fun notify(data: ByteArray) = io { NativeBridge.notify(it, data) }
+    operationIo { peer, operation -> NativeBridge.callOperation(peer, data, timeoutMillis, operation) }
+  suspend fun notify(data: ByteArray) =
+    operationIo { peer, operation -> NativeBridge.notifyOperation(peer, data, operation) }
 
-  suspend fun nextEvent(timeoutMillis: Long = 1_000): AndroidPeerEvent? = ioOwned {
-    val event = NativeBridge.poll(it, timeoutMillis) ?: return@ioOwned null
+  suspend fun nextEvent(timeoutMillis: Long = 1_000): AndroidPeerEvent? = ownedOperationIo { peer, operation ->
+    val event = NativeBridge.pollOperation(peer, timeoutMillis, operation) ?: return@ownedOperationIo null
     when (event.kind) {
       0 -> AndroidPeerEvent.Notification(checkNotNull(event.payload))
       1 -> AndroidPeerEvent.Call(event.token, checkNotNull(event.payload))
@@ -286,7 +315,7 @@ class AndroidPeer internal constructor(handle: Long) : AndroidHandle(handle) {
   }
 
   suspend fun openPipe(name: String, timeoutMillis: Long = 30_000): AndroidPipe =
-    ioOwned { AndroidPipe(NativeBridge.openPipe(it, name, timeoutMillis)) }
+    ownedOperationIo { peer, operation -> AndroidPipe(NativeBridge.openPipeOperation(peer, name, timeoutMillis, operation)) }
 }
 
 class AndroidPipe internal constructor(handle: Long) : AndroidHandle(handle) {
@@ -295,14 +324,17 @@ class AndroidPipe internal constructor(handle: Long) : AndroidHandle(handle) {
   /** The actual carrier selected when this pipe opened. */
   val carrier: Carrier get() = Carrier.entries[NativeBridge.pipeCarrier(liveHandle())]
 
-  suspend fun read(timeoutMillis: Long = 30_000): ByteArray? = io { NativeBridge.readPipe(it, timeoutMillis) }
+  suspend fun read(timeoutMillis: Long = 30_000): ByteArray? =
+    operationIo { pipe, operation -> NativeBridge.readPipeOperation(pipe, timeoutMillis, operation) }
   /** Reads into the selected byte range, returning zero at EOF or for an empty range. */
   suspend fun readInto(
     data: ByteArray,
     offset: Int = 0,
     length: Int = data.size - offset,
     timeoutMillis: Long = 30_000,
-  ): Int = io { NativeBridge.readPipeInto(it, data, offset, length, timeoutMillis) }
+  ): Int = operationIo { pipe, operation ->
+    NativeBridge.readPipeIntoOperation(pipe, data, offset, length, timeoutMillis, operation)
+  }
 
   suspend fun write(data: ByteArray) = write(data, 0, data.size)
 
@@ -369,6 +401,29 @@ abstract class AndroidHandle internal constructor(value: Long) : AutoCloseable {
 
   protected suspend fun <T : AutoCloseable?> ioOwned(operation: (Long) -> T): T =
     ownedIo { operation(liveHandle()) }
+
+  protected suspend fun <T> operationIo(work: (Long, Long) -> T): T = withContext(Dispatchers.IO) {
+    val owner = liveHandle()
+    val request = NativeBridge.beginOperation(owner)
+    try {
+      suspendCancellableCoroutine { completion ->
+        completion.invokeOnCancellation { NativeBridge.close(request) }
+        if (completion.isActive) completion.resumeWith(runCatching { work(owner, request) })
+      }
+    } finally {
+      NativeBridge.close(request)
+    }
+  }
+
+  protected suspend fun <T : AutoCloseable?> ownedOperationIo(work: (Long, Long) -> T): T {
+    var result: T? = null
+    return try {
+      operationIo { owner, request -> work(owner, request).also { result = it } }
+    } catch (failure: Throwable) {
+      result?.close()
+      throw failure
+    }
+  }
 
   protected suspend fun <T> consume(operation: (Long) -> T): T =
     withContext(Dispatchers.IO) { consumeNow(operation) }

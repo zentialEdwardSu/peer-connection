@@ -136,6 +136,7 @@ enum Resource {
     Call(Arc<Mutex<Option<IncomingCall>>>),
     IncomingPipe(Arc<Mutex<Option<IncomingPipe>>>),
     Pipe(Arc<PipeHandle>),
+    Operation(watch::Sender<bool>),
     Discovery(Arc<discovery::DiscoveryHandle>),
     Selection(Arc<Mutex<Option<discovery::Selection>>>),
     HandoffRequest(Arc<live_handoff::PendingHandoff>),
@@ -216,9 +217,9 @@ fn host(handle: Handle) -> io::Result<(Handle, Arc<HostHandle>)> {
         _ => Err(invalid("invalid host handle")),
     }
 }
-fn peer(handle: Handle) -> io::Result<(Handle, ConnectedPeer)> {
+fn peer(handle: Handle) -> io::Result<ConnectedPeer> {
     match lookup(handle)? {
-        (owner, Resource::Peer(peer)) => Ok((owner, peer)),
+        (_, Resource::Peer(peer)) => Ok(peer),
         _ => Err(invalid("invalid peer handle")),
     }
 }
@@ -254,6 +255,9 @@ fn close_resource(resource: Resource) {
         }
         Resource::Host(host) => {
             host.stop.send_replace(true);
+        }
+        Resource::Operation(stop) => {
+            stop.send_replace(true);
         }
         Resource::Scope(scope) => {
             if let Some(lease) = scope.runtime.wireless_lease() {
@@ -402,16 +406,68 @@ fn entry<T: Copy>(
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| op(&mut env)));
     let error = match result {
         Ok(Ok(value)) => return value,
-        Ok(Err(error)) => error.to_string(),
-        Err(_) => "Android JNI operation panicked".into(),
+        Ok(Err(error)) => error,
+        Err(_) => Box::new(message("Android JNI operation panicked")),
     };
     if !env.exception_check().unwrap_or(true) {
-        let _ = env.throw_new("java/io/IOException", error);
+        if let Err(error) = throw_error(&mut env, error.as_ref()) {
+            if !env.exception_check().unwrap_or(true) {
+                let _ = env.throw_new("java/io/IOException", error.to_string());
+            }
+        }
     }
     default
 }
+
+fn throw_error(env: &mut JNIEnv<'_>, error: &(dyn std::error::Error + 'static)) -> jni::errors::Result<()> {
+    use peer_runtime::Error;
+    let mut error_kind = error.downcast_ref::<Error>();
+    while let Some(Error::SharedDial(cause)) = error_kind {
+        error_kind = Some(cause.as_ref());
+    }
+    if let Some(Error::Rejected { code, message }) = error_kind {
+        let message = env.new_string(message)?;
+        let exception = env.new_object(
+            "com/betterhv/peer/android/AndroidPeerException$Rejected",
+            "(ILjava/lang/String;)V",
+            &[JValue::Int(i32::from(*code)), JValue::Object(&message)],
+        )?;
+        return env.throw(jni::objects::JThrowable::from(exception));
+    }
+    let class = match error_kind {
+        Some(Error::InvitationUnavailable) => "com/betterhv/peer/android/AndroidPeerException$InvitationUnavailable",
+        Some(Error::UntrustedPeer) => "com/betterhv/peer/android/AndroidPeerException$UntrustedPeer",
+        Some(Error::Disconnected) => "com/betterhv/peer/android/AndroidPeerException$Disconnected",
+        Some(Error::Timeout) => "java/net/SocketTimeoutException",
+        _ if error.is::<tokio::time::error::Elapsed>() => "java/net/SocketTimeoutException",
+        _ => "java/io/IOException",
+    };
+    env.throw_new(class, error.to_string())
+}
 const PAYLOAD_LIMIT: usize = 1_048_576;
 const PIPE_BATCH: usize = 128 * 1024;
+
+async fn run_operation<T>(
+    owner: Handle,
+    operation: Handle,
+    work: impl Future<Output = JResult<T>>,
+) -> JResult<T> {
+    if operation == 0 {
+        return work.await;
+    }
+    let (parent, Resource::Operation(stop)) = lookup(operation)? else {
+        return Err(invalid("invalid Android operation").into());
+    };
+    if parent != owner {
+        return Err(invalid("operation belongs to another Android handle").into());
+    }
+    let mut stop = stop.subscribe();
+    tokio::select! {
+        biased;
+        _ = stop.wait_for(|closed| *closed) => Err(peer_runtime::Error::Disconnected.into()),
+        result = work => result,
+    }
+}
 
 #[cfg(not(feature = "quic"))]
 fn unsupported_quic() -> io::Error {
@@ -758,34 +814,39 @@ jni!(
         let id = if remote == 0 {
             scope(handle)?.1.runtime.peer_id()
         } else {
-            peer(handle)?.1.peer_id()
+            peer(handle)?.peer_id()
         };
         Ok(byte_array(env, &id)?)
     }
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_pair(
+    Java_com_betterhv_peer_android_NativeBridge_pairOperation(
         handle: jlong,
         endpoint: JString<'_>,
         code: JString<'_>,
+        operation: jlong,
     ) -> jlong,
     0,
     |env| {
         let (owner, scope) = scope(handle)?;
         let endpoint = string(env, &endpoint)?.parse()?;
         let code = zeroize::Zeroizing::new(string(env, &code)?);
-        let peer = executor()?.block_on(scope.runtime.client().pair(endpoint, &code))?;
+        let client = scope.runtime.client();
+        let peer = executor()?.block_on(run_operation(handle, operation, async {
+            Ok(client.pair(endpoint, &code).await?)
+        }))?;
         Ok(store(owner, Resource::Peer(peer))?)
     }
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_connect(
+    Java_com_betterhv_peer_android_NativeBridge_connectOperation(
         handle: jlong,
         endpoint: JString<'_>,
         expected: JByteArray<'_>,
         policy: jint,
+        operation: jlong,
     ) -> jlong,
     0,
     |env| {
@@ -801,7 +862,9 @@ jni!(
             _ => return Err(invalid("invalid transport policy").into()),
         };
         let client = scope.runtime.client();
-        let peer = executor()?.block_on(client.connect_with_policy(endpoint, expected, policy))?;
+        let peer = executor()?.block_on(run_operation(handle, operation, async {
+            Ok(client.connect_with_policy(endpoint, expected, policy).await?)
+        }))?;
         Ok(store(owner, Resource::Peer(peer))?)
     }
 );
@@ -824,53 +887,75 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_call(
+    Java_com_betterhv_peer_android_NativeBridge_beginOperation(handle: jlong) -> jlong,
+    0,
+    |_env| {
+        Ok(store(handle, Resource::Operation(watch::channel(false).0))?)
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_callOperation(
         handle: jlong,
         input: JByteArray<'_>,
         timeout: jlong,
+        operation: jlong,
     ) -> jbyteArray,
     std::ptr::null_mut(),
     |env| {
-        let (_, peer) = peer(handle)?;
+        let peer = peer(handle)?;
         let payload = bytes(env, &input, PAYLOAD_LIMIT)?;
         let timeout = duration(timeout)?;
-        let result = executor()?
-            .block_on(async { tokio::time::timeout(timeout, peer.call(payload)).await })??;
+        let result = executor()?.block_on(run_operation(handle, operation, async {
+            Ok(tokio::time::timeout(timeout, peer.call(payload)).await??)
+        }))?;
         Ok(byte_array(env, &result)?)
     }
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_notify(handle: jlong, input: JByteArray<'_>) -> (),
+    Java_com_betterhv_peer_android_NativeBridge_notifyOperation(
+        handle: jlong,
+        input: JByteArray<'_>,
+        operation: jlong,
+    ) -> (),
     (),
     |env| {
-        let (_, peer) = peer(handle)?;
-        executor()?.block_on(peer.notify(bytes(env, &input, PAYLOAD_LIMIT)?))?;
+        let peer = peer(handle)?;
+        let payload = bytes(env, &input, PAYLOAD_LIMIT)?;
+        executor()?.block_on(run_operation(handle, operation, async {
+            Ok(peer.notify(payload).await?)
+        }))?;
         Ok(())
     }
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_poll(handle: jlong, timeout: jlong) -> jobject,
+    Java_com_betterhv_peer_android_NativeBridge_pollOperation(
+        handle: jlong,
+        timeout: jlong,
+        operation: jlong,
+    ) -> jobject,
     std::ptr::null_mut(),
     |env| {
-        let (owner, peer) = peer(handle)?;
+        let peer = peer(handle)?;
         let timeout = duration(timeout)?;
-        let item =
-            executor()?.block_on(async { tokio::time::timeout(timeout, peer.next_event()).await });
+        let item = executor()?.block_on(run_operation(handle, operation, async {
+            Ok(tokio::time::timeout(timeout, peer.next_event()).await)
+        }))?;
         let (kind, token, payload, name) = match item {
             Err(_) => return Ok(std::ptr::null_mut()),
             Ok(None) => (3, 0, None, None),
             Ok(Some(Event::Notification(payload))) => (0, 0, Some(payload), None),
             Ok(Some(Event::Call(call))) => {
                 let payload = call.payload().to_vec();
-                let token = store(owner, Resource::Call(Arc::new(Mutex::new(Some(call)))))?;
+                let token = store(handle, Resource::Call(Arc::new(Mutex::new(Some(call)))))?;
                 (1, token, Some(payload), None)
             }
             Ok(Some(Event::Pipe(pipe))) => {
                 let name = pipe.name().to_owned();
                 let token = store(
-                    owner,
+                    handle,
                     Resource::IncomingPipe(Arc::new(Mutex::new(Some(pipe)))),
                 )?;
                 (2, token, None, Some(name))
@@ -916,19 +1001,21 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_openPipe(
+    Java_com_betterhv_peer_android_NativeBridge_openPipeOperation(
         handle: jlong,
         name: JString<'_>,
         timeout: jlong,
+        operation: jlong,
     ) -> jlong,
     0,
     |env| {
-        let (owner, peer) = peer(handle)?;
+        let peer = peer(handle)?;
         let name = string(env, &name)?;
         let timeout = duration(timeout)?;
-        let pipe = executor()?
-            .block_on(async { tokio::time::timeout(timeout, peer.open_pipe(&name)).await })??;
-        Ok(save_pipe(owner, pipe)?)
+        let pipe = executor()?.block_on(run_operation(handle, operation, async {
+            Ok(tokio::time::timeout(timeout, peer.open_pipe(&name)).await??)
+        }))?;
+        Ok(save_pipe(handle, pipe)?)
     }
 );
 
@@ -949,6 +1036,28 @@ jni!(
 );
 
 jni!(
+    Java_com_betterhv_peer_android_NativeBridge_rejectPipe(
+        handle: jlong,
+        code: jint,
+        message: JString<'_>,
+    ) -> (),
+    (),
+    |env| {
+        let (_, Resource::IncomingPipe(incoming)) = lookup(handle)? else {
+            return Err(invalid("invalid incoming pipe").into());
+        };
+        let code = u16::try_from(code)?;
+        let message = string(env, &message)?;
+        let incoming = lock(&incoming)
+            .take()
+            .ok_or_else(|| invalid("pipe already answered"))?;
+        close(handle);
+        executor()?.block_on(incoming.reject(code, message))?;
+        Ok(())
+    }
+);
+
+jni!(
     Java_com_betterhv_peer_android_NativeBridge_pipeCarrier(handle: jlong) -> jint,
     -1,
     |_env| {
@@ -963,14 +1072,15 @@ jni!(
 fn read_pipe<T>(
     handle: jlong,
     timeout: jlong,
+    operation: jlong,
     limit: usize,
     output: impl FnOnce(&[u8]) -> JResult<T>,
 ) -> JResult<T> {
     let pipe = pipe(handle)?;
     let timeout = duration(timeout)?;
     // The blocking future runs on this JNI thread, including the output callback.
-    executor()?.block_on(async {
-        tokio::time::timeout(
+    executor()?.block_on(run_operation(handle, operation, async {
+        Ok(tokio::time::timeout(
             timeout,
             pipe.run(async {
                 let mut read = pipe.reader.lock().await;
@@ -983,18 +1093,19 @@ fn read_pipe<T>(
                 output(&scratch[..count])
             }),
         )
-        .await
-    })?
+        .await??)
+    }))
 }
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_readPipe(
+    Java_com_betterhv_peer_android_NativeBridge_readPipeOperation(
         handle: jlong,
         timeout: jlong,
+        operation: jlong,
     ) -> jbyteArray,
     std::ptr::null_mut(),
     |env| {
-        read_pipe(handle, timeout, PIPE_BATCH, |data| {
+        read_pipe(handle, timeout, operation, PIPE_BATCH, |data| {
             if data.is_empty() {
                 Ok(std::ptr::null_mut())
             } else {
@@ -1005,17 +1116,18 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_readPipeInto(
+    Java_com_betterhv_peer_android_NativeBridge_readPipeIntoOperation(
         handle: jlong,
         output: JByteArray<'_>,
         offset: jint,
         length: jint,
         timeout: jlong,
+        operation: jlong,
     ) -> jint,
     0,
     |env| {
         let range = byte_range(env, &output, offset, length)?;
-        read_pipe(handle, timeout, usize::try_from(length)?, |data| {
+        read_pipe(handle, timeout, operation, usize::try_from(length)?, |data| {
             if !data.is_empty() {
                 write_byte_range(env, &output, range.start, data)?;
             }

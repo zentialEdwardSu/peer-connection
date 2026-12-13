@@ -93,7 +93,8 @@ public final class HostJniSmoke {
             verifyPipeShutdown(io, clientPeer, serverPeer, AndroidPipeHostSmoke::verifyFinishDeadline);
             verifyPipeShutdown(io, clientPeer, serverPeer, AndroidPipeHostSmoke::verifyWriteCancellation);
             verifyRangedPipe(io, clientPeer, serverPeer, TCP);
-            NativeBridge.close(clientPeer);
+            verifyRejectedPipe(io, clientPeer, serverPeer);
+            verifyPeerOwnsPendingResources(io, clientPeer, serverPeer);
             verifyPinnedCarrier(io, client, listener, hostIdentity, AUTO, QUIC);
             verifyPinnedCarrier(io, client, listener, hostIdentity, QUIC, QUIC);
 
@@ -126,6 +127,61 @@ public final class HostJniSmoke {
                     Files.delete(path);
                 }
             }
+        }
+    }
+
+    private static void verifyRejectedPipe(ExecutorService io, long clientPeer, long serverPeer) throws Exception {
+        Future<Long> opening = io.submit(() -> NativeBridge.openPipe(clientPeer, "rejected", TIMEOUT_MS));
+        NativePeerEvent offer = NativeBridge.poll(serverPeer, TIMEOUT_MS);
+        check(offer != null && offer.getKind() == 2, "rejection pipe offer");
+        NativeBridge.rejectPipe(offer.getToken(), 403, "declined");
+        try {
+            opening.get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            throw new AssertionError("rejected pipe opened");
+        } catch (ExecutionException error) {
+            check(error.getCause() instanceof AndroidPeerException.Rejected rejected
+                    && rejected.getCode() == 403 && rejected.getPeerMessage().equals("declined"),
+                    "pipe rejection preserves its code and message");
+        }
+    }
+
+    private static void verifyPeerOwnsPendingResources(ExecutorService io, long clientPeer, long serverPeer) throws Exception {
+        Future<Long> opening = io.submit(() -> NativeBridge.openPipe(serverPeer, "owned", TIMEOUT_MS));
+        NativePeerEvent offer = NativeBridge.poll(clientPeer, TIMEOUT_MS);
+        check(offer != null && offer.getKind() == 2, "owned pipe offer");
+        long pipe = NativeBridge.acceptPipe(offer.getToken());
+        long remotePipe = opening.get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        try {
+            long request = NativeBridge.beginOperation(pipe);
+            Future<byte[]> read = io.submit(() -> NativeBridge.readPipeOperation(pipe, 120_000, request));
+            checkPending(read, "read waits before operation cancellation");
+            NativeBridge.close(request);
+            checkCancelled(read);
+            writePipe(remotePipe, bytes("still open"));
+            check(Arrays.equals(NativeBridge.readPipe(pipe, TIMEOUT_MS), bytes("still open")),
+                    "cancelling the read leaves the pipe usable");
+
+            Future<byte[]> calling = io.submit(() -> NativeBridge.call(serverPeer, bytes("pending"), TIMEOUT_MS));
+            NativePeerEvent call = NativeBridge.poll(clientPeer, TIMEOUT_MS);
+            check(call != null && call.getKind() == 1, "owned call request");
+            NativeBridge.close(clientPeer);
+            checkCancelled(calling);
+            try {
+                NativeBridge.pipeCarrier(pipe);
+                throw new AssertionError("closed peer retained its pipe handle");
+            } catch (Exception error) {
+                check(error instanceof IOException, "closed peer removed its pipe");
+            }
+            try {
+                NativeBridge.reply(call.getToken(), bytes("too late"));
+                throw new AssertionError("closed peer retained its call handle");
+            } catch (Exception error) {
+                check(error instanceof IOException && error.getMessage().contains("invalid JNI handle"),
+                        "closed peer removed its call before attempting reply");
+            }
+        } finally {
+            NativeBridge.close(pipe);
+            NativeBridge.close(remotePipe);
         }
     }
 

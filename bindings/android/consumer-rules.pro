@@ -10,3 +10,4 @@
 -keep class com.betterhv.peer.android.NativeDiscoveryEvent { *; }
 -keep class com.betterhv.peer.android.NativeHandoffCallbacks { *; }
 -keep class com.betterhv.peer.android.NativeHandoffResult { *; }
+-keep class com.betterhv.peer.android.AndroidPeerException$* { *; }

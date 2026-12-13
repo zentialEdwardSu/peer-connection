@@ -52,7 +52,10 @@ class AndroidHandoffInfo internal constructor(native: NativeHandoffResult) {
   val frequencyMhz: Int? = native.frequencyMhz.takeIf { it > 0 }
 }
 
-/** Owns the authenticated data plane, route watch, and handoff cleanup. */
+/**
+ * Owns the authenticated data plane, route watch, and handoff cleanup.
+ * Use [shutdown] before closing the parent SDK, or call [AndroidPeerSdk.shutdown].
+ */
 class AndroidHandoffSession internal constructor(
   native: NativeHandoffResult,
   private val cleanup: suspend () -> Unit,
@@ -68,6 +71,7 @@ class AndroidHandoffSession internal constructor(
     completion.await().getOrThrow()
   }
 
+  /** Starts cleanup in the background. Use [shutdown] to await its result. */
   override fun close() {
     if (closing.compareAndSet(false, true)) CoroutineScope(Dispatchers.IO).launch {
       completion.complete(runCatching { cleanup() })

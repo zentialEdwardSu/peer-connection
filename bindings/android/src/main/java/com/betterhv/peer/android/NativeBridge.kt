@@ -20,18 +20,32 @@ internal object NativeBridge {
   @JvmStatic external fun discover(handle: Long, endpoint: String, timeout: Long): Array<String>
   @JvmStatic external fun accept(handle: Long, timeout: Long): Long
   @JvmStatic external fun peerId(handle: Long, remote: Boolean): ByteArray
-  @JvmStatic external fun pair(handle: Long, endpoint: String, code: String): Long
-  @JvmStatic external fun connect(handle: Long, endpoint: String, expected: ByteArray, policy: Int): Long
+  @JvmStatic fun pair(handle: Long, endpoint: String, code: String) = pairOperation(handle, endpoint, code, 0)
+  @JvmStatic external fun pairOperation(handle: Long, endpoint: String, code: String, operation: Long): Long
+  @JvmStatic fun connect(handle: Long, endpoint: String, expected: ByteArray, policy: Int) =
+    connectOperation(handle, endpoint, expected, policy, 0)
+  @JvmStatic external fun connectOperation(handle: Long, endpoint: String, expected: ByteArray, policy: Int,
+    operation: Long): Long
   @JvmStatic external fun revoke(handle: Long, expected: ByteArray): Boolean
-  @JvmStatic external fun call(handle: Long, data: ByteArray, timeout: Long): ByteArray
-  @JvmStatic external fun notify(handle: Long, data: ByteArray)
-  @JvmStatic external fun poll(handle: Long, timeout: Long): NativePeerEvent?
+  @JvmStatic external fun beginOperation(handle: Long): Long
+  @JvmStatic fun call(handle: Long, data: ByteArray, timeout: Long) = callOperation(handle, data, timeout, 0)
+  @JvmStatic external fun callOperation(handle: Long, data: ByteArray, timeout: Long, operation: Long): ByteArray
+  @JvmStatic fun notify(handle: Long, data: ByteArray) = notifyOperation(handle, data, 0)
+  @JvmStatic external fun notifyOperation(handle: Long, data: ByteArray, operation: Long)
+  @JvmStatic fun poll(handle: Long, timeout: Long) = pollOperation(handle, timeout, 0)
+  @JvmStatic external fun pollOperation(handle: Long, timeout: Long, operation: Long): NativePeerEvent?
   @JvmStatic external fun reply(handle: Long, data: ByteArray)
-  @JvmStatic external fun openPipe(handle: Long, name: String, timeout: Long): Long
+  @JvmStatic fun openPipe(handle: Long, name: String, timeout: Long) = openPipeOperation(handle, name, timeout, 0)
+  @JvmStatic external fun openPipeOperation(handle: Long, name: String, timeout: Long, operation: Long): Long
   @JvmStatic external fun acceptPipe(handle: Long): Long
+  @JvmStatic external fun rejectPipe(handle: Long, code: Int, message: String)
   @JvmStatic external fun pipeCarrier(handle: Long): Int
-  @JvmStatic external fun readPipe(handle: Long, timeout: Long): ByteArray?
-  @JvmStatic external fun readPipeInto(handle: Long, data: ByteArray, offset: Int, length: Int, timeout: Long): Int
+  @JvmStatic fun readPipe(handle: Long, timeout: Long) = readPipeOperation(handle, timeout, 0)
+  @JvmStatic external fun readPipeOperation(handle: Long, timeout: Long, operation: Long): ByteArray?
+  @JvmStatic fun readPipeInto(handle: Long, data: ByteArray, offset: Int, length: Int, timeout: Long) =
+    readPipeIntoOperation(handle, data, offset, length, timeout, 0)
+  @JvmStatic external fun readPipeIntoOperation(handle: Long, data: ByteArray, offset: Int, length: Int, timeout: Long,
+    operation: Long): Int
   @JvmStatic external fun writePipe(handle: Long, data: ByteArray, offset: Int, length: Int, timeout: Long)
   @JvmStatic external fun finishPipe(handle: Long, timeout: Long)
 
