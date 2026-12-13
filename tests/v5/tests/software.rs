@@ -557,12 +557,18 @@ async fn late_replies_release_cancelled_calls_without_poisoning_the_session() ->
             local.call(vec![2]).await,
             Err(Error::Session(peer_core::SessionError::QuotaExceeded))
         ));
+        assert!(matches!(
+            local
+                .call_with_timeout(vec![9], Duration::from_millis(25))
+                .await,
+            Err(Error::Timeout)
+        ));
         for call in held {
             call.reply(vec![3]).await?;
         }
         remote.notify(vec![4]).await?;
         assert!(matches!(local.next_event().await, Some(Event::Notification(n)) if n == [4]));
-        let (reply, sent) = tokio::join!(local.call(vec![5]), async {
+        let (reply, sent) = tokio::join!(local.call_with_timeout(vec![5], CLEANUP_LIMIT), async {
             let Some(Event::Call(call)) = remote.next_event().await else {
                 return Err(Error::Disconnected);
             };

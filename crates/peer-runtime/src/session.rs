@@ -10,7 +10,7 @@ use peer_core::{
 use peer_proto::{Decoder, Frame, MAX_FRAME_LEN, MAX_PAYLOAD_LEN, MessageType};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    sync::{Mutex, Notify, mpsc, oneshot, watch},
+    sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
 };
 
 #[cfg(feature = "quic")]
@@ -39,6 +39,7 @@ pub struct ConnectedPeer {
     #[cfg(feature = "quic")]
     paths: Paths,
     requests: Requests,
+    call_slots: Arc<Semaphore>,
     actor_ready: Arc<Notify>,
     events: Arc<Mutex<mpsc::Receiver<Event>>>,
     closed: watch::Receiver<bool>,
@@ -116,7 +117,9 @@ impl ConnectedPeer {
         self.peer
     }
 
-    /// Sends a request and waits for its reply.
+    /// Sends a request and waits for its reply. Admission fails immediately
+    /// when all slots are in use. Dropping the future cannot undo a remote
+    /// operation. Sent calls retain their slot until a reply or disconnect.
     ///
     /// # Errors
     ///
@@ -124,7 +127,52 @@ impl ConnectedPeer {
     /// or the state machine cannot admit the request.
     pub async fn call(&self, payload: Vec<u8>) -> Result<Vec<u8>, Error> {
         check_payload(payload.len())?;
-        request(&self.requests, |answer| Request::Call(payload, answer)).await
+        let slot = self
+            .call_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| SessionError::QuotaExceeded)?;
+        self.call_in_slot(payload, slot).await
+    }
+
+    /// Waits for an available call slot and the reply under one time budget.
+    /// The timeout does not cancel work already sent to the remote application.
+    ///
+    /// # Errors
+    /// Returns [`Error::Timeout`] when the budget expires, or the same errors as [`Self::call`].
+    pub async fn call_with_timeout(
+        &self,
+        payload: Vec<u8>,
+        budget: std::time::Duration,
+    ) -> Result<Vec<u8>, Error> {
+        check_payload(payload.len())?;
+        if budget.is_zero() {
+            return Err(Error::Timeout);
+        }
+        tokio::time::timeout(budget, async {
+            let slot = self
+                .call_slots
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| Error::Disconnected)?;
+            self.call_in_slot(payload, slot).await
+        })
+        .await
+        .map_err(|_| Error::Timeout)?
+    }
+
+    async fn call_in_slot(
+        &self,
+        payload: Vec<u8>,
+        slot: OwnedSemaphorePermit,
+    ) -> Result<Vec<u8>, Error> {
+        let (answer, pending) = oneshot::channel();
+        self.requests
+            .send(Request::Call(payload, answer, slot))
+            .await
+            .map_err(|_| Error::Disconnected)?;
+        await_actor(pending, &self.actor_ready).await
     }
 
     /// Queues a one-way notification for transmission. Success means local
@@ -665,7 +713,7 @@ impl ReceiveBuffer {
 
 enum Request {
     Submit(Command, Answer<()>),
-    Call(Vec<u8>, Answer<Vec<u8>>),
+    Call(Vec<u8>, Answer<Vec<u8>>, OwnedSemaphorePermit),
     Open(String, Answer<Pipe>),
     Accept(u64, Answer<Pipe>),
     Write(u64, VecDeque<Vec<u8>>, Answer<()>),
@@ -790,7 +838,7 @@ struct Actor {
     pending_notification: Option<Event>,
     path_kind: crate::PathKind,
     core: Core,
-    calls: HashMap<u64, Answer<Vec<u8>>>,
+    calls: HashMap<u64, (Answer<Vec<u8>>, OwnedSemaphorePermit)>,
     opens: HashMap<u64, Answer<Pipe>>,
     pipes: HashMap<u64, PipeState>,
     events: mpsc::Sender<Event>,
@@ -922,6 +970,7 @@ where
         requests,
         actor_ready,
         events: Arc::new(Mutex::new(event_queue)),
+        call_slots: Arc::new(Semaphore::new(peer_core::MAX_PENDING_CALLS)),
         closed: closure,
         revoked: revocation,
         stop,
@@ -1175,10 +1224,10 @@ impl Actor {
                 }
                 let _ = answer.send(result);
             }
-            Request::Call(payload, answer) if !answer.is_closed() => {
+            Request::Call(payload, answer, slot) if !answer.is_closed() => {
                 match self.command(Command::Call(payload)) {
                     Ok(Some(id)) => {
-                        self.calls.insert(id, answer);
+                        self.calls.insert(id, (answer, slot));
                     }
                     result => {
                         let _ = answer.send(Err(command_error(result)));
@@ -1309,6 +1358,8 @@ impl Actor {
     }
 
     fn flush_deferred(&mut self) {
+        self.calls
+            .retain(|&id, (answer, _)| !answer.is_closed() || !self.core.cancel_queued_call(id));
         self.pipes.retain(|&id, pipe| {
             let mut state = pipe.buffer.inner.lock().expect("pipe buffer lock");
             let read_ended = matches!(state.end, ReceiveEnd::Fin);
@@ -1404,12 +1455,14 @@ impl Actor {
                 let _ = self.events.try_send(Event::Call(call));
             }
             SessionEvent::Reply { id, payload } => {
-                if let Some(answer) = self.calls.remove(&id) {
+                if let Some((answer, slot)) = self.calls.remove(&id) {
+                    drop(slot);
                     let _ = answer.send(Ok(payload));
                 }
             }
             SessionEvent::CallFailed { id, code, message } => {
-                if let Some(answer) = self.calls.remove(&id) {
+                if let Some((answer, slot)) = self.calls.remove(&id) {
+                    drop(slot);
                     let _ = answer.send(Err(Error::Rejected { code, message }));
                 }
             }
