@@ -1,9 +1,19 @@
 # V5 wire protocol
 
 V5 peers discover candidate TCP addresses over UDP and authenticate over TCP
-or QUIC. A TCP client writes the five bytes `50 43 56 35 mode`. Mode 0 starts TLS
-immediately. Mode 1 consumes one locally enabled pairing invitation and
-starts the pairing exchange below. Unknown modes close the connection.
+or QUIC. A TCP client writes the five bytes `50 43 56 35 mode`. A listener
+accepts only the modes enabled for its purpose. Unknown modes close the connection.
+
+| Mode | Listener | Operation |
+|---|---|---|
+| 0 | Ordinary | Start TLS immediately with existing pins. |
+| 1 | Ordinary, invitation enabled | Consume one invitation and start the pairing exchange below. |
+| 2 | Dedicated first-pair handoff | After BLE SPAKE2, use mutual TLS and the exporter proof bound to that handoff before committing trust. |
+| 3 | Explicitly armed BLE provisioning | Use pinned mutual TLS to provision a BLE resumption key for one previously pinned peer. |
+
+Modes 2 and 3 use separate listeners. Never retry a failed authenticated
+exchange with a weaker mode. See [first pair](../crates/peer-runtime/src/transport/first_pair.rs)
+and [provisioning](../crates/peer-runtime/src/transport/provisioning.rs).
 Application frames travel only inside an authenticated channel.
 
 All multibyte integers are unsigned and big-endian.
