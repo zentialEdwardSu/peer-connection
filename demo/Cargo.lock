@@ -519,11 +519,51 @@ dependencies = [
 ]
 
 [[package]]
+name = "peer-demo-kindle"
+version = "0.2.0"
+dependencies = [
+ "demo-core",
+ "getrandom 0.3.4",
+ "libc",
+ "peer-platform",
+ "peer-platform-kindle",
+ "peer-platform-linux",
+ "peer-runtime",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "peer-platform"
 version = "0.1.0"
 dependencies = [
  "socket2",
  "tokio",
+ "zeroize",
+]
+
+[[package]]
+name = "peer-platform-kindle"
+version = "0.1.0"
+dependencies = [
+ "peer-platform",
+ "peer-platform-linux",
+ "rustix",
+ "serde",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "peer-platform-linux"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "peer-platform",
+ "socket2",
  "zeroize",
 ]
 
@@ -897,6 +937,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
+name = "signal-hook-registry"
+version = "1.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c4db69cba1110affc0e9f7bcd48bbf87b3f4fc7c61fc9155afd4c469eb3d6c1b"
+dependencies = [
+ "errno",
+ "libc",
+]
+
+[[package]]
 name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1004,6 +1054,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",
