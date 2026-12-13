@@ -608,3 +608,46 @@ async fn unread_notification_burst_preserves_order_and_reverse_progress() -> Res
     })
     .await?
 }
+
+#[tokio::test]
+async fn tokio_copy_finish_and_unfinished_writer_drop_are_portable() -> Result {
+    timeout(SCENARIO_LIMIT, async {
+        let temp = tempfile::tempdir()?;
+        let client = PeerRuntime::open(temp.path().join("client"))?;
+        let server = PeerRuntime::open(temp.path().join("server"))?;
+        let mut listener = host(&server).await?;
+        enroll(&client, &server, &mut listener).await?;
+        let (local, remote) = connect(&client, server.peer_id(), &mut listener).await?;
+        let (mut sender, mut receiver) = pipe(&local, &remote, "copy").await?;
+        let bytes = data(2 * MIB + 7, 11);
+        let mut output = Vec::new();
+        let (sent, read) = tokio::join!(
+            async {
+                let n = tokio::io::copy(&mut bytes.as_slice(), &mut sender).await?;
+                sender.finish().await?;
+                Ok::<_, Error>(n)
+            },
+            receiver.read_to_end(&mut output)
+        );
+        assert_eq!(sent?, read? as u64);
+        assert_eq!(output, bytes);
+        tokio::io::AsyncWriteExt::shutdown(&mut receiver).await?;
+        assert!(sender.read_chunk().await?.is_none());
+
+        let (sender, mut receiver) = pipe(&local, &remote, "drop-writer").await?;
+        let (reader, writer) = sender.split();
+        drop(writer);
+        assert!(matches!(
+            receiver.read_chunk().await,
+            Err(Error::Rejected { code: 1, .. })
+        ));
+        drop(reader);
+        let (sender, mut receiver) = pipe(&local, &remote, "abort").await?;
+        sender.abort();
+        assert!(receiver.read_chunk().await.is_err());
+        assert!(local.is_live());
+        close(local, remote).await;
+        Ok(())
+    })
+    .await?
+}

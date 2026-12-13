@@ -1,3 +1,5 @@
+mod pipe_io;
+
 use std::{
     collections::{HashMap, VecDeque},
     sync::{Arc, Mutex as SyncMutex, OnceLock},
@@ -296,7 +298,7 @@ impl IncomingCall {
     /// # Errors
     ///
     /// Returns an error if the reply cannot be queued or the session closed.
-    pub async fn reply(mut self, payload: Vec<u8>) -> Result<(), Error> {
+    pub async fn reply(self, payload: Vec<u8>) -> Result<(), Error> {
         check_payload(payload.len())?;
         submit(
             &self.requests,
@@ -306,7 +308,9 @@ impl IncomingCall {
             },
         )
         .await?;
-        self.guard.active = false;
+        self.guard
+            .active
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
@@ -315,7 +319,7 @@ impl IncomingCall {
     /// # Errors
     ///
     /// Returns an error if the failure cannot be queued or the session closed.
-    pub async fn fail(mut self, code: u16, message: String) -> Result<(), Error> {
+    pub async fn fail(self, code: u16, message: String) -> Result<(), Error> {
         check_payload(message.len())?;
         submit(
             &self.requests,
@@ -326,7 +330,9 @@ impl IncomingCall {
             },
         )
         .await?;
-        self.guard.active = false;
+        self.guard
+            .active
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 }
@@ -369,12 +375,11 @@ impl IncomingPipe {
     /// acceptance cannot be queued.
     pub async fn accept(self) -> Result<Pipe, Error> {
         match self.offer {
-            Offer::Tcp {
-                requests,
-                mut guard,
-            } => {
+            Offer::Tcp { requests, guard } => {
                 let pipe = request(&requests, |answer| Request::Accept(guard.id, answer)).await?;
-                guard.active = false;
+                guard
+                    .active
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
                 Ok(pipe)
             }
             #[cfg(feature = "quic")]
@@ -393,10 +398,7 @@ impl IncomingPipe {
     pub async fn reject(self, code: u16, message: String) -> Result<(), Error> {
         check_payload(message.len())?;
         match self.offer {
-            Offer::Tcp {
-                requests,
-                mut guard,
-            } => {
+            Offer::Tcp { requests, guard } => {
                 submit(
                     &requests,
                     Command::Reject {
@@ -406,7 +408,9 @@ impl IncomingPipe {
                     },
                 )
                 .await?;
-                guard.active = false;
+                guard
+                    .active
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
                 Ok(())
             }
             #[cfg(feature = "quic")]
@@ -447,6 +451,11 @@ impl Pipe {
             #[cfg(feature = "quic")]
             Reader::Quic(..) => Carrier::Quic,
         }
+    }
+
+    /// Abandons both directions immediately. No delivery confirmation is implied.
+    pub fn abort(self) {
+        drop(self);
     }
 
     /// Splits the pipe for concurrent reading and writing.
@@ -583,6 +592,7 @@ fn quic_pipe_error(error: Error) -> Error {
 impl Drop for TcpReader {
     fn drop(&mut self) {
         let mut state = self.buffer.inner.lock().expect("pipe buffer lock");
+        state.reader = None;
         state.discarded = Some(state.bytes.len());
         state.bytes = VecDeque::new();
         self.credit_ready.notify_one();
@@ -592,41 +602,42 @@ impl Drop for TcpReader {
 impl TcpReader {
     async fn read<T>(
         &mut self,
-        consume: impl FnOnce(&mut VecDeque<u8>) -> (usize, T),
+        mut consume: impl FnMut(&mut VecDeque<u8>) -> (usize, T),
     ) -> Result<Option<T>, Error> {
-        loop {
-            if *self.revoked.borrow() || *self.shutdown.borrow() {
-                return Err(Error::Disconnected);
-            }
-            {
-                let mut state = self.buffer.inner.lock().expect("pipe buffer lock");
-                match &state.end {
-                    ReceiveEnd::Reset(code, message) => {
-                        return Err(Error::Rejected {
-                            code: *code,
-                            message: message.clone(),
-                        });
-                    }
-                    ReceiveEnd::Disconnected => return Err(Error::Disconnected),
-                    ReceiveEnd::Fin if state.bytes.is_empty() => return Ok(None),
-                    _ => {}
-                }
-                if !state.bytes.is_empty() {
-                    let (count, value) = consume(&mut state.bytes);
-                    state.consumed += count;
-                    if state.credit_ready() {
-                        self.credit_ready.notify_one();
-                    }
-                    return Ok(Some(value));
-                }
-            }
-            tokio::select! {
-                biased;
-                () = cancellation(&mut self.revoked) => return Err(Error::Disconnected),
-                () = cancellation(&mut self.shutdown) => return Err(Error::Disconnected),
-                () = self.buffer.ready.notified() => {}
-            }
+        std::future::poll_fn(|cx| self.poll_consume(cx, &mut consume)).await
+    }
+
+    fn poll_consume<T>(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        consume: impl FnOnce(&mut VecDeque<u8>) -> (usize, T),
+    ) -> std::task::Poll<Result<Option<T>, Error>> {
+        use std::task::Poll::{Pending, Ready};
+        if *self.revoked.borrow() || *self.shutdown.borrow() {
+            return Ready(Err(Error::Disconnected));
         }
+        let mut state = self.buffer.inner.lock().expect("pipe buffer lock");
+        match &state.end {
+            ReceiveEnd::Reset(code, message) => {
+                return Ready(Err(Error::Rejected {
+                    code: *code,
+                    message: message.clone(),
+                }));
+            }
+            ReceiveEnd::Disconnected => return Ready(Err(Error::Disconnected)),
+            ReceiveEnd::Fin if state.bytes.is_empty() => return Ready(Ok(None)),
+            _ => {}
+        }
+        if state.bytes.is_empty() {
+            state.reader = Some(cx.waker().clone());
+            return Pending;
+        }
+        let (count, value) = consume(&mut state.bytes);
+        state.consumed += count;
+        if state.credit_ready() {
+            self.credit_ready.notify_one();
+        }
+        Ready(Ok(Some(value)))
     }
 }
 
@@ -641,6 +652,9 @@ enum Writer {
 
 struct TcpWriter {
     guard: Arc<Guard>,
+    pending: Option<pipe_io::Pending>,
+    finishing: bool,
+    finished: bool,
     requests: Requests,
     actor_ready: Arc<Notify>,
 }
@@ -683,6 +697,10 @@ impl PipeWriter {
 
 impl TcpWriter {
     async fn write_all(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        std::future::poll_fn(|cx| self.drain(cx)).await?;
+        if self.finished {
+            return Err(Error::Disconnected);
+        }
         let id = self.guard.id;
         for chunk in bytes.chunks(WRITE_REQUEST_BYTES) {
             let permit = self
@@ -699,7 +717,7 @@ impl TcpWriter {
     }
 
     async fn finish(&mut self) -> Result<(), Error> {
-        submit(&self.requests, Command::Fin(self.guard.id)).await
+        std::future::poll_fn(|cx| self.poll_finish(cx)).await
     }
 }
 
@@ -712,7 +730,6 @@ enum ReceiveEnd {
 
 struct PipeBuffer {
     inner: SyncMutex<ReceiveBuffer>,
-    ready: Notify,
 }
 
 struct ReceiveBuffer {
@@ -720,9 +737,16 @@ struct ReceiveBuffer {
     end: ReceiveEnd,
     consumed: usize,
     discarded: Option<usize>,
+    reader: Option<std::task::Waker>,
 }
 
 impl ReceiveBuffer {
+    fn wake_reader(&mut self) {
+        if let Some(reader) = self.reader.take() {
+            reader.wake();
+        }
+    }
+
     fn credit_ready(&self) -> bool {
         self.consumed != 0
             && (self.consumed >= CREDIT_BATCH
@@ -795,12 +819,20 @@ struct Guard {
     kind: DropKind,
     abandonment: mpsc::Sender<(u64, DropKind)>,
     stop: watch::Sender<bool>,
-    active: bool,
+    active: std::sync::atomic::AtomicBool,
 }
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        if self.active
+        self.abandon();
+    }
+}
+
+impl Guard {
+    fn abandon(&self) {
+        if self
+            .active
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
             && let Err(mpsc::error::TrySendError::Full(_)) =
                 self.abandonment.try_send((self.id, self.kind))
         {
@@ -850,7 +882,7 @@ impl Drop for PipeState {
             state.end = ReceiveEnd::Disconnected;
             state.bytes = VecDeque::new();
         }
-        self.buffer.ready.notify_one();
+        state.wake_reader();
     }
 }
 
@@ -1336,7 +1368,7 @@ impl Actor {
             kind,
             abandonment: self.abandonment.clone(),
             stop: self.stop.clone(),
-            active: true,
+            active: true.into(),
         }
     }
 
@@ -1351,8 +1383,8 @@ impl Actor {
                 end: ReceiveEnd::Open,
                 consumed: 0,
                 discarded: None,
+                reader: None,
             }),
-            ready: Notify::new(),
         });
         let guard = Arc::new(self.guard(id, DropKind::Pipe));
         self.pipes.insert(
@@ -1374,6 +1406,9 @@ impl Actor {
                 shutdown: self.stop.subscribe(),
             })),
             writer: PipeWriter(Writer::Tcp(TcpWriter {
+                pending: None,
+                finishing: false,
+                finished: false,
                 guard,
                 requests,
                 actor_ready: self.ready.clone(),
@@ -1465,17 +1500,20 @@ impl Actor {
         true
     }
 
+    fn deliver_notification(&mut self, payload: Vec<u8>) -> Result<(), Error> {
+        match self.events.try_send(Event::Notification(payload)) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(event)) => {
+                self.pending_notification = Some(event);
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => return Err(Error::Disconnected),
+        }
+        Ok(())
+    }
+
     fn deliver(&mut self, event: SessionEvent) -> Result<(), Error> {
         match event {
-            SessionEvent::Notify(payload) => {
-                match self.events.try_send(Event::Notification(payload)) {
-                    Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(event)) => {
-                        self.pending_notification = Some(event);
-                    }
-                    Err(mpsc::error::TrySendError::Closed(_)) => return Err(Error::Disconnected),
-                }
-            }
+            SessionEvent::Notify(payload) => self.deliver_notification(payload)?,
             SessionEvent::Call { id, payload } => {
                 let requests = self.requests.upgrade().ok_or(Error::Disconnected)?;
                 let call = IncomingCall {
@@ -1545,14 +1583,14 @@ impl Actor {
                         }
                         state.bytes.extend(bytes);
                     }
-                    pipe.buffer.ready.notify_one();
+                    state.wake_reader();
                 }
             }
             SessionEvent::PipeFin(id) => {
                 if let Some(pipe) = self.pipes.get_mut(&id) {
                     let mut state = pipe.buffer.inner.lock().expect("pipe buffer lock");
                     state.end = ReceiveEnd::Fin;
-                    pipe.buffer.ready.notify_one();
+                    state.wake_reader();
                 }
             }
             SessionEvent::PipeReset { id, code, message } => {
@@ -1568,7 +1606,7 @@ impl Actor {
                     state.bytes = VecDeque::new();
                     state.consumed = 0;
                     state.discarded = None;
-                    pipe.buffer.ready.notify_one();
+                    state.wake_reader();
                 } else if let Some(answer) = self.opens.remove(&id) {
                     let _ = answer.send(Err(Error::Rejected { code, message }));
                 }
@@ -1932,7 +1970,7 @@ mod tests {
                 local.wait_closed().await;
                 match local.clone().close_reason().unwrap() {
                     CloseReason::Failed(error) if truncated => {
-                        assert!(matches!(**error, Error::Frame(_)))
+                        assert!(matches!(**error, Error::Frame(_)));
                     }
                     CloseReason::EndOfStream if !truncated => (),
                     other => panic!("unexpected close reason: {other:?}"),
