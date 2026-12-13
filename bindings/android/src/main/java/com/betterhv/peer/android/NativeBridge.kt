@@ -79,6 +79,7 @@ internal object NativeBridge {
   @JvmStatic external fun pairedPeers(handle: Long): Array<AndroidPairedPeer>
   @JvmStatic external fun startDiscovery(handle: Long, p2p: Boolean, pair: Boolean, resume: Boolean): NativeDiscoveryStart
   @JvmStatic external fun pollDiscovery(handle: Long, timeout: Long): NativeDiscoveryEvent?
+  @JvmStatic external fun maintainDiscovery(handle: Long): ByteArray?
   @JvmStatic external fun updateDiscovery(handle: Long, rotate: Boolean, page: Int, target: Int, pinned: ByteArray?): ByteArray
   @JvmStatic external fun selectDiscovery(handle: Long, incoming: Boolean, id: Long, hint: ByteArray?): NativeDiscoverySelection
   @JvmStatic external fun shutdownDiscovery(handle: Long)

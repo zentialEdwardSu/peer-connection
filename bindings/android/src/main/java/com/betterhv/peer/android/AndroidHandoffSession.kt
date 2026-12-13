@@ -44,7 +44,7 @@ class AndroidHandoffRequest(
 enum class AndroidHandoffStage { ADVERTISING_READY, BLE_STOPPED, WIRELESS_READY, SESSION_READY }
 enum class AndroidHandoffCarrier { TCP, QUIC }
 
-class AndroidHandoffInfo internal constructor(native: NativeHandoffResult) {
+class AndroidHandoffInfo internal constructor(native: NativeHandoffResult, val discoveryNonce: UInt) {
   val peerId: ByteArray = native.peerId
   val role: AndroidBleRole = if (native.peripheral) AndroidBleRole.PERIPHERAL else AndroidBleRole.CENTRAL
   val network: AndroidHandoffNetwork = if (native.p2p) AndroidHandoffNetwork.P2P else AndroidHandoffNetwork.LAN
@@ -58,10 +58,11 @@ class AndroidHandoffInfo internal constructor(native: NativeHandoffResult) {
  */
 class AndroidHandoffSession internal constructor(
   native: NativeHandoffResult,
+  discoveryNonce: UInt,
   private val cleanup: suspend () -> Unit,
 ) : AutoCloseable {
   val peer = AndroidPeer(native.peer)
-  val info = AndroidHandoffInfo(native)
+  val info = AndroidHandoffInfo(native, discoveryNonce)
   private val closing = AtomicBoolean()
   private val completion = CompletableDeferred<Result<Unit>>()
 

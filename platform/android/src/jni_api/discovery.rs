@@ -1,7 +1,8 @@
 use std::{
+    collections::HashMap,
     io,
     sync::{Arc, Mutex, atomic::Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use jni::{
@@ -11,7 +12,8 @@ use jni::{
 };
 use peer_platform::{
     BleDiscovery, BleDriver, BleEvent, BleFailure, BleGeneration, BleLinkId, BleRole,
-    BleStartState, CandidateId, D1Hint, SelectedBle, WifiRole, WirelessDriver,
+    BleStartState, CandidateId, D1Authentication, D1CandidateMatches, D1Hint, SelectedBle,
+    WifiRole, WirelessDriver,
 };
 use peer_runtime::PeerRuntime;
 
@@ -55,7 +57,37 @@ struct DiscoveryState {
     runtime: PeerRuntime,
     flags: u8,
     advertisement: Option<(BleGeneration, D1Hint)>,
+    page: usize,
+    updated: Instant,
+    rotated: Instant,
     scan: BleGeneration,
+    matches: HashMap<CandidateId, (D1CandidateMatches, Instant)>,
+}
+
+impl DiscoveryState {
+    fn update_advertising(
+        &mut self,
+        rotate: bool,
+        page: usize,
+        target: Option<(u16, Option<[u8; 32]>)>,
+    ) -> JResult<D1Hint> {
+        let (_, current) = self
+            .advertisement
+            .ok_or_else(|| invalid("discovery is not advertising"))?;
+        let nonce = if rotate { [0; 4] } else { current.nonce() };
+        let hint = self
+            .runtime
+            .discovery_hint(self.flags, nonce, page, target)?;
+        let generation = generation()?;
+        self.discovery.update_advertising(generation, hint)?;
+        self.advertisement = Some((generation, hint));
+        self.page = page;
+        self.updated = Instant::now();
+        if rotate {
+            self.rotated = self.updated;
+        }
+        Ok(hint)
+    }
 }
 
 pub(super) struct DiscoveryHandle(Mutex<Option<DiscoveryState>>);
@@ -177,6 +209,7 @@ jni!(
             })
             .transpose()?;
         let discovery = BleDiscovery::start(scope.app.platform.clone(), scan, advertisement)?;
+        let now = Instant::now();
         let data = optional_array(
             env,
             advertisement
@@ -193,7 +226,11 @@ jni!(
                     runtime: scope.runtime,
                     flags,
                     advertisement,
+                    page: 0,
+                    updated: now,
+                    rotated: now,
                     scan,
+                    matches: HashMap::new(),
                 },
             ))))),
         )?;
@@ -225,6 +262,7 @@ jni!(
         let Some(event) = state.discovery.next_event(wait)? else {
             return Ok(std::ptr::null_mut());
         };
+        let mut authentication = 0;
         let (kind, token, hint, value, matches) = match event {
             BleEvent::Started {
                 generation,
@@ -248,6 +286,23 @@ jni!(
                     return Ok(std::ptr::null_mut());
                 }
                 let matches = state.runtime.discovery_matches(hint)?;
+                let now = Instant::now();
+                state
+                    .matches
+                    .retain(|_, (_, seen)| now.duration_since(*seen) < Duration::from_secs(15));
+                let observed = D1CandidateMatches::observe(
+                    state.matches.get(&candidate.id).map(|(entry, _)| *entry),
+                    hint,
+                    &matches,
+                    now,
+                );
+                state.matches.insert(candidate.id, (observed, now));
+                authentication = match observed.authentication(now) {
+                    D1Authentication::Wait => 1,
+                    D1Authentication::Pair if state.flags & 4 != 0 => 2,
+                    D1Authentication::Resume(_) if state.flags & hint.bytes()[1] & 8 != 0 => 3,
+                    _ => 0,
+                };
                 (
                     2,
                     candidate.id.0,
@@ -284,13 +339,14 @@ jni!(
         Ok(env
             .new_object(
                 "com/betterhv/peer/android/NativeDiscoveryEvent",
-                "(IJ[BI[[B)V",
+                "(IJ[BI[[BI)V",
                 &[
                     JValue::Int(kind),
                     JValue::Long(as_jlong(token)),
                     JValue::Object(&hint),
                     JValue::Int(value),
                     JValue::Object(&peers),
+                    JValue::Int(authentication),
                 ],
             )?
             .into_raw())
@@ -312,9 +368,6 @@ jni!(
         let state = state_guard
             .as_mut()
             .ok_or_else(|| invalid("discovery was consumed"))?;
-        let (_, current) = state
-            .advertisement
-            .ok_or_else(|| invalid("discovery is not advertising"))?;
         let target = if target == -1 {
             if !pinned.is_null() {
                 return Err(invalid("a pinned target requires a target nonce").into());
@@ -327,19 +380,43 @@ jni!(
                 .map_err(|_| invalid("invalid paired peer ID"))?;
             Some((u16::try_from(target)?, pinned))
         };
-        let nonce = if rotate != 0 {
-            [0; 4]
-        } else {
-            current.bytes()[2..6].try_into().unwrap()
-        };
-        let hint =
-            state
-                .runtime
-                .discovery_hint(state.flags, nonce, usize::try_from(page)?, target)?;
-        let generation = generation()?;
-        state.discovery.update_advertising(generation, hint)?;
-        state.advertisement = Some((generation, hint));
+        let hint = state.update_advertising(rotate != 0, usize::try_from(page)?, target)?;
         Ok(byte_array(env, &hint.bytes())?)
+    }
+);
+
+jni!(
+    Java_com_betterhv_peer_android_NativeBridge_maintainDiscovery(handle: jlong) -> jbyteArray,
+    std::ptr::null_mut(),
+    |env| {
+        let (_, discovery) = discovery(handle)?;
+        let mut guard = lock(&discovery.0);
+        let state = guard
+            .as_mut()
+            .ok_or_else(|| invalid("discovery was consumed"))?;
+        let Some((_, hint)) = state.advertisement else {
+            return Ok(std::ptr::null_mut());
+        };
+        let updated = if hint.directed_target().is_some() {
+            if state.updated.elapsed() < Duration::from_secs(15) {
+                return Ok(std::ptr::null_mut());
+            }
+            state.update_advertising(false, 0, None)?
+        } else if state.rotated.elapsed() >= Duration::from_secs(60) {
+            state.update_advertising(true, 0, None)?
+        } else if hint.is_paged() && state.updated.elapsed() >= D1Hint::PAGE_INTERVAL {
+            let pins = state
+                .runtime
+                .paired_peers()
+                .iter()
+                .filter(|(_, resume)| *resume)
+                .count();
+            let page = (state.page + 1) % D1Hint::resume_page_count(pins);
+            state.update_advertising(false, page, None)?
+        } else {
+            return Ok(std::ptr::null_mut());
+        };
+        Ok(byte_array(env, &updated.bytes())?)
     }
 );
 

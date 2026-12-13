@@ -81,7 +81,7 @@ internal class AndroidHandoffEnvironment(private val platform: AndroidPlatform, 
               if (request.selection.role == AndroidBleRole.CENTRAL) -1 else request.listenPort ?: 0, callbacks)
             native = result
             check(activeRoute.uplink?.preserved() != false) { "Original Wi-Fi or default network changed" }
-            val session = AndroidHandoffSession(result) { finish(attempt, result.handle, activeRoute) }
+            val session = AndroidHandoffSession(result, request.selection.hint.nonce) { finish(attempt, result.handle, activeRoute) }
             synchronized(lifecycle) {
               check(!closing) { "Android SDK is closing" }
               activeSession = attempt to session

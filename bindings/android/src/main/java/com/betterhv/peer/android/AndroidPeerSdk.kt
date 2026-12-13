@@ -119,7 +119,9 @@ class AndroidPeerSdk private constructor(handle: Long, private val handoff: Andr
   suspend fun startDiscovery(network: AndroidHandoffNetwork, pair: Boolean = true, resume: Boolean = true): AndroidDiscoverySession {
     checkNotNull(handoff) { "Open the SDK for handoff before starting discovery" }
     require(pair || resume) { "Discovery requires an authentication method" }
-    return ioOwned { AndroidDiscoverySession(NativeBridge.startDiscovery(it, network == AndroidHandoffNetwork.P2P, pair, resume), network) }
+    return ioOwned {
+      AndroidDiscoverySession(NativeBridge.startDiscovery(it, network == AndroidHandoffNetwork.P2P, pair, resume), network, this, pair)
+    }
   }
 
   /** Establishes a live session. The request deadline includes delivery of stage callbacks. */
@@ -432,6 +434,13 @@ abstract class AndroidHandle internal constructor(value: Long) : AutoCloseable {
     val id = handle.getAndSet(0)
     check(id != 0L) { "V5 resource is closed" }
     try { return operation(id) } finally { NativeBridge.close(id) }
+  }
+
+  protected fun consumeIfOpen(operation: (Long) -> Unit) {
+    val id = handle.getAndSet(0)
+    if (id != 0L) {
+      try { operation(id) } finally { NativeBridge.close(id) }
+    }
   }
 
   final override fun close() {

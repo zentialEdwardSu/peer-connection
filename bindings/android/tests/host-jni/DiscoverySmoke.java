@@ -42,12 +42,20 @@ final class DiscoverySmoke {
                     "directed update replaced the advertisement and kept the scanner");
             check(NativeBridge.pollDiscovery(discovery, 1).getKind() == 1, "replacement advertiser started");
             check(!NativeBridge.bleEvent(sdk, advertisement, 0, 0, null, null, 0, 0), "old event rejected");
+            check(NativeBridge.maintainDiscovery(discovery) == null, "maintenance keeps a fresh directed invitation");
 
+            byte[] paged = HexFormat.of().parseHex("d15c11223343aabbccdd");
+            check(radio.reportDiscoveryCandidate(paged), "candidate with more pages reported");
+            check(NativeBridge.pollDiscovery(discovery, 1).getAuthentication() == 1, "unmatched paged candidate waits");
+            byte[] sameRound = HexFormat.of().parseHex("d11c11223343aabbccdd");
+            check(radio.reportDiscoveryCandidate(sameRound), "candidate last page reported");
+            check(NativeBridge.pollDiscovery(discovery, 1).getAuthentication() == 1, "last page keeps the round's wait");
             byte[] hint = HexFormat.of().parseHex("d11c11223344aabbccdd");
             check(radio.reportDiscoveryCandidate(hint), "candidate reported to native scanner");
             NativeDiscoveryEvent event = NativeBridge.pollDiscovery(discovery, 1);
             check(event.getKind() == 2 && Arrays.equals(hint, event.getHint()) && event.getMatches().length == 0,
                     "unverified candidate decoded by JNI");
+            check(event.getAuthentication() == 2, "new non-paged round can use pairing");
             NativeDiscoverySelection selection = NativeBridge.selectDiscovery(discovery, false, event.getToken(), event.getHint());
             selected = selection.getHandle();
             check(!selection.getPeripheral() && radio.connectedExactDiscovery && radio.discoveryAdvertisement == 0,
