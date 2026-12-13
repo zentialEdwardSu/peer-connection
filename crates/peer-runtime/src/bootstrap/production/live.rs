@@ -6,7 +6,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use peer_platform::{BleDriver, BleGeneration, BleRole, SelectedBle};
+use peer_platform::{
+    BleDriver, BleGeneration, BleRole, LocalInterfaceLease, SelectedBle, WirelessDriver,
+};
 use peer_proto::bootstrap::{BootstrapRequest, Record, RecordKind};
 use peer_security::bootstrap::SpakeExchange;
 
@@ -19,8 +21,9 @@ use super::{
         pair,
     },
     AssociatedTransport, BleAttempt, BleExchange, BleSetup, FirstPair, HandshakeRole, Listener,
-    Mtu, P2p, Promotion, REQUEST, SecureBootstrap, SpakeInvitation, associate_transport, auth,
-    cancellable, check_lan_request, invalid, lan_exchange, noise_with_peer, p2p, pair_request,
+    Mtu, P2p, P2pClientMode, Promotion, REQUEST, SecureBootstrap, SpakeInvitation,
+    associate_transport, auth, cancellable, check_lan_request, invalid, lan_exchange,
+    noise_with_peer, p2p, pair_request,
 };
 
 const FIRST_RECORD_BUDGET: Duration = Duration::from_secs(5);
@@ -160,6 +163,178 @@ pub struct HandoffRequest<'a> {
     pub cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
+/// The local network authorized for this connection.
+pub enum ConnectionRoute {
+    /// Use an existing LAN interface and restrict handoff to its subnet.
+    Lan {
+        /// Caller-owned interface lease. Keep it open through session shutdown.
+        interface: Arc<dyn LocalInterfaceLease>,
+        /// Selected interface's IPv4 prefix length.
+        prefix: u8,
+    },
+    /// Use a supervised Wi-Fi Direct group.
+    WifiDirect(WifiDirectOptions),
+}
+
+/// Platform configuration for a Wi-Fi Direct connection.
+pub struct WifiDirectOptions {
+    /// Driver for the selected adapter and authorized operation.
+    pub driver: Arc<dyn WirelessDriver>,
+    /// Join operation when selected as central. The default uses platform role selection.
+    pub client_mode: Option<P2pClientMode>,
+    /// Optional group owner frequency preference. The transmitted offer uses the actual frequency.
+    pub preferred_frequency_mhz: Option<u32>,
+}
+
+impl WifiDirectOptions {
+    /// Uses the driver's platform defaults for the selected role.
+    #[must_use]
+    pub const fn new(driver: Arc<dyn WirelessDriver>) -> Self {
+        Self {
+            driver,
+            client_mode: None,
+            preferred_frequency_mhz: None,
+        }
+    }
+}
+
+/// A stage observer used while establishing a connection.
+pub type StageObserver<'a> = Box<dyn FnMut(HandoffStage) -> io::Result<()> + Send + 'a>;
+
+/// Authorization and operating options for an explicitly selected BLE link.
+pub struct ConnectOptions<'a> {
+    /// Local network to use. It must match the selected hint's network.
+    pub route: ConnectionRoute,
+    /// Expected pinned identity for resumption. If provided, first pairing is disabled.
+    pub peer: Option<PeerId>,
+    /// Permission and private input for first pairing.
+    ///
+    /// As central, supply this only after discovery authorizes first pairing for the selected
+    /// device. As peripheral, the invitation is used only if the remote attempts first pairing.
+    pub invitation: Option<Invitation<'a>>,
+    /// Listener port when selected as peripheral. Zero lets the OS select a port.
+    pub listen_port: u16,
+    /// Overall establishment deadline, including invitation entry.
+    pub deadline: Instant,
+    /// Inexpensive, thread-safe cancellation check.
+    pub cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Optional observer invoked on the calling thread. Return an error to stop establishment.
+    pub on_stage: Option<StageObserver<'a>>,
+}
+
+impl ConnectOptions<'_> {
+    /// Creates options with first pairing disabled and an automatic listener port.
+    #[must_use]
+    pub fn new(route: ConnectionRoute, deadline: Instant) -> Self {
+        Self {
+            route,
+            peer: None,
+            invitation: None,
+            listen_port: 0,
+            deadline,
+            cancelled: Arc::new(|| false),
+            on_stage: None,
+        }
+    }
+}
+
+impl PeerRuntime {
+    /// Opens an authenticated session using an explicitly selected discovery link.
+    ///
+    /// Drives the central or peripheral path according to the selected role. A supplied
+    /// peer ID requires successful resumption with that pin. A peripheral may also accept
+    /// resumption from the actual authenticated, pinned caller without an expected ID.
+    /// First pairing requires an explicitly supplied invitation.
+    ///
+    /// Call on a dedicated thread outside the async executor. Keep the executor alive
+    /// through session shutdown to wait for owned listener and wireless cleanup.
+    ///
+    /// # Errors
+    /// Returns an error if the selection, authorization, route, or authenticated handoff
+    /// fails. Takes ownership of the selected BLE activity and confirms its stop on failure.
+    pub fn connect_selected(
+        &self,
+        executor: &tokio::runtime::Runtime,
+        selected: SelectedBle,
+        options: ConnectOptions<'_>,
+    ) -> Result<HandoffSession, Error> {
+        let ConnectOptions {
+            route,
+            peer,
+            invitation,
+            listen_port,
+            deadline,
+            cancelled,
+            mut on_stage,
+        } = options;
+        let role = selected.role();
+        let hint = selected.hint();
+        let port = (role == BleRole::Peripheral).then_some(listen_port);
+        let ble = HandoffBle::Selected(selected);
+        let result = (|| {
+            if cancelled() {
+                return Err(Error::Disconnected);
+            }
+            if Instant::now() >= deadline {
+                return Err(Error::Timeout);
+            }
+            let trust_epoch = self.trust_epoch();
+            let authentication = match (peer, role) {
+                (Some(peer), _) => HandoffAuthentication::Resume(peer),
+                (None, BleRole::Peripheral) => HandoffAuthentication::Incoming { invitation },
+                (None, BleRole::Central) => {
+                    if !self.discovery_matches(hint)?.is_empty() {
+                        return Err(Error::UntrustedPeer);
+                    }
+                    HandoffAuthentication::Pair(invitation.ok_or(Error::InvitationUnavailable)?)
+                }
+            };
+            let attempt = LiveAttempt {
+                authentication,
+                deadline,
+                cancelled,
+                trust_epoch,
+            };
+            let mut stage = |stage| on_stage.as_mut().map_or(Ok(()), |observe| observe(stage));
+            match route {
+                ConnectionRoute::Lan { interface, prefix } => {
+                    let scope = LanScope::new(self.on_local_interface(interface)?, prefix)?;
+                    establish(
+                        executor,
+                        &ble,
+                        attempt,
+                        Route::Lan(&scope, port),
+                        &mut stage,
+                    )
+                }
+                ConnectionRoute::WifiDirect(options) => {
+                    let p2p = P2p {
+                        driver: options.driver,
+                        port,
+                        client_mode: if port.is_none() {
+                            options.client_mode
+                        } else {
+                            None
+                        },
+                        preferred_frequency_mhz: options.preferred_frequency_mhz,
+                        udp_unavailable: false,
+                        wrong_credentials: false,
+                    };
+                    establish(executor, &ble, attempt, Route::P2p(self, &p2p), &mut stage)
+                }
+            }
+        })();
+        if result.is_err()
+            && let HandoffBle::Selected(selected) = &ble
+        {
+            selected
+                .stop(selected.generation())
+                .map_err(|error| io::Error::new(error.kind(), "BLE stop could not be confirmed"))?;
+        }
+        result
+    }
+}
+
 /// A milestone during live handoff establishment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HandoffStage {
@@ -296,7 +471,7 @@ pub fn establish_lan(
     port: Option<u16>,
     on_stage: &mut dyn FnMut(HandoffStage) -> io::Result<()>,
 ) -> Result<HandoffSession, Error> {
-    establish(executor, request, Route::Lan(lan, port), on_stage)
+    establish_request(executor, request, Route::Lan(lan, port), on_stage)
 }
 
 /// Establishes a live session on a supervised Wi-Fi Direct lease. A port selects the group owner.
@@ -319,7 +494,7 @@ pub fn establish_p2p(
     if p2p.port.is_some() && p2p.client_mode.is_some() {
         return Err(Error::Protocol("client options require BLE central"));
     }
-    establish(executor, request, Route::P2p(runtime, p2p), on_stage)
+    establish_request(executor, request, Route::P2p(runtime, p2p), on_stage)
 }
 
 #[derive(Clone, Copy)]
@@ -328,9 +503,42 @@ enum Route<'a> {
     P2p(&'a PeerRuntime, &'a P2p),
 }
 
-fn establish(
+struct LiveAttempt<'a> {
+    authentication: HandoffAuthentication<'a>,
+    deadline: Instant,
+    cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
+    trust_epoch: u64,
+}
+
+fn establish_request(
     executor: &tokio::runtime::Runtime,
     request: HandoffRequest<'_>,
+    route: Route<'_>,
+    on_stage: &mut dyn FnMut(HandoffStage) -> io::Result<()>,
+) -> Result<HandoffSession, Error> {
+    let HandoffRequest {
+        ble,
+        authentication,
+        deadline,
+        cancelled,
+    } = request;
+    let runtime = match route {
+        Route::Lan(lan, _) => lan.runtime(),
+        Route::P2p(runtime, _) => runtime,
+    };
+    let attempt = LiveAttempt {
+        authentication,
+        deadline,
+        cancelled,
+        trust_epoch: runtime.trust_epoch(),
+    };
+    establish(executor, &ble, attempt, route, on_stage)
+}
+
+fn establish(
+    executor: &tokio::runtime::Runtime,
+    ble: &HandoffBle<'_>,
+    attempt: LiveAttempt<'_>,
     route: Route<'_>,
     on_stage: &mut dyn FnMut(HandoffStage) -> io::Result<()>,
 ) -> Result<HandoffSession, Error> {
@@ -344,12 +552,12 @@ fn establish(
     } else {
         BleRole::Central
     };
-    let HandoffRequest {
-        ble,
+    let LiveAttempt {
         authentication,
         deadline,
         cancelled,
-    } = request;
+        trust_epoch,
+    } = attempt;
     runtime.check_route()?;
     let BleSelection {
         ble,
@@ -358,7 +566,6 @@ fn establish(
         capabilities,
         selected,
     } = ble.for_route(runtime, role, is_p2p, &authentication)?;
-    let trust_epoch = runtime.trust_epoch();
     let expected = match &authentication {
         HandoffAuthentication::Pair(_) if capabilities & ADVERTISES_PAIR == 0 => {
             return Err(Error::Protocol("selected BLE service has pairing disabled"));

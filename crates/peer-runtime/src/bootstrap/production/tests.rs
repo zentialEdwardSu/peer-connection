@@ -8,11 +8,14 @@ use std::{
     thread,
 };
 
-use peer_platform::{BleDiscovery, BleEvent, LeaseLoss, LocalInterfaceLease, PathKind, Socket};
+use peer_platform::{
+    BleDiscovery, BleEvent, D1Hint, LeaseLoss, LocalInterfaceLease, PathKind, SelectedBle, Socket,
+};
 use socket2::{Domain, Protocol, Type};
 
 use super::*;
 use crate::bootstrap::{
+    ConnectOptions, ConnectionRoute, WifiDirectOptions,
     diagnostic::tests::{Driver, Duplex, Fault},
     tests::noise_tls,
 };
@@ -377,16 +380,7 @@ fn live_lan_defers_pairing_and_routes_incoming_noise_to_the_confirmed_pin() {
     }
 }
 
-#[test]
-fn live_lan_consumes_discovery_selection_and_uses_the_existing_link() {
-    let devices = Pair::paired();
-    devices.provision();
-    let radio = Arc::new(devices.tested_radio());
-    let hint = devices
-        .peripheral
-        .runtime()
-        .discovery_hint(0x18, [1, 2, 3, 4], 0, None)
-        .unwrap();
+fn selected_pair(radio: &Arc<Duplex>, hint: D1Hint) -> (SelectedBle, SelectedBle) {
     let mut server = BleDiscovery::start(
         Arc::new(Driver {
             duplex: radio.clone(),
@@ -422,7 +416,23 @@ fn live_lan_consumes_discovery_selection_and_uses_the_existing_link() {
             break link;
         }
     };
-    let server = server.select_incoming(BleGeneration(901), link).unwrap();
+    (
+        client,
+        server.select_incoming(BleGeneration(901), link).unwrap(),
+    )
+}
+
+#[test]
+fn live_lan_consumes_discovery_selection_and_uses_the_existing_link() {
+    let devices = Pair::paired();
+    devices.provision();
+    let radio = Arc::new(devices.tested_radio());
+    let hint = devices
+        .peripheral
+        .runtime()
+        .discovery_hint(0x18, [1, 2, 3, 4], 0, None)
+        .unwrap();
+    let (client, server) = selected_pair(&radio, hint);
     devices
         .central_lease
         .observations
@@ -468,6 +478,73 @@ fn live_lan_consumes_discovery_selection_and_uses_the_existing_link() {
         live_call(&client, &server).await;
         shutdown_live_pair(client, server).await;
     });
+}
+
+#[test]
+fn selected_connection_rejects_first_pair_when_the_hint_matches_a_pin() {
+    let devices = Pair::paired();
+    devices.provision();
+    let radio = Arc::new(devices.tested_radio());
+    let hint = devices
+        .peripheral
+        .runtime()
+        .discovery_hint(D1Hint::connectable_flags(false, false), [1; 4], 0, None)
+        .unwrap();
+    let (client, _server) = selected_pair(&radio, hint);
+    let mut options = ConnectOptions::new(
+        ConnectionRoute::Lan {
+            interface: devices.central_lease.clone(),
+            prefix: 16,
+        },
+        Instant::now() + Duration::from_secs(2),
+    );
+    options.invitation = Some(Invitation::Deferred(Box::new(|_, _| {
+        panic!("first pairing must be rejected before prompting")
+    })));
+    assert!(matches!(
+        devices
+            .central
+            .runtime()
+            .connect_selected(&devices.executor, client, options),
+        Err(Error::UntrustedPeer)
+    ));
+    assert!(radio.stopped(0));
+}
+
+#[test]
+fn selected_connection_reports_unconfirmed_stop_on_preflight_failure() {
+    let devices = Pair::devices(false);
+    let mut radio = devices.tested_radio();
+    radio.before_stop = Some(Box::new(|side| {
+        if side == 0 {
+            return Err(io::Error::other("private platform detail"));
+        }
+        Ok(())
+    }));
+    let radio = Arc::new(radio);
+    let hint = devices
+        .peripheral
+        .runtime()
+        .discovery_hint(D1Hint::connectable_flags(false, false), [1; 4], 0, None)
+        .unwrap();
+    let (client, _server) = selected_pair(&radio, hint);
+    let mut options = ConnectOptions::new(
+        ConnectionRoute::Lan {
+            interface: devices.central_lease.clone(),
+            prefix: 16,
+        },
+        Instant::now() + Duration::from_secs(2),
+    );
+    options.cancelled = Arc::new(|| true);
+    let result = devices
+        .central
+        .runtime()
+        .connect_selected(&devices.executor, client, options);
+    assert!(matches!(
+        result,
+        Err(Error::Io(error)) if error.to_string() == "BLE stop could not be confirmed"
+    ));
+    assert!(radio.stopped(0));
 }
 
 #[test]
@@ -1193,84 +1270,85 @@ impl P2pFixture {
 }
 
 #[test]
-fn live_p2p_retains_both_leases_and_releases_them_when_the_route_is_lost() {
+fn selected_wifi_direct_pairs_and_resumes_then_releases_both_leases_on_loss() {
     let fixture = P2pFixture::new(Some(5745));
-    let radio = Duplex::new(247, Fault::None);
-    let deadline = Instant::now() + Duration::from_secs(6);
-    let establish = |side, responder| {
-        let runtime = if responder {
-            fixture.devices.peripheral.runtime()
-        } else {
-            fixture.devices.central.runtime()
-        };
-        let driver = Driver {
-            duplex: &radio,
-            side,
-        };
-        let invitation = SpakeInvitation::new("502948", Duration::from_secs(6)).unwrap();
-        let authentication = if responder {
-            HandoffAuthentication::Incoming {
-                invitation: Some(Invitation::Ready(invitation)),
+    let central = fixture.devices.central.runtime();
+    let peripheral = fixture.devices.peripheral.runtime();
+    for pairing in [true, false] {
+        let radio = Arc::new(Duplex::new(247, Fault::None));
+        let hint = peripheral
+            .discovery_hint(D1Hint::connectable_flags(false, true), [0; 4], 0, None)
+            .unwrap();
+        let (client, server) = selected_pair(&radio, hint);
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let client_preparations = &fixture.client.preparations;
+        let prepared = client_preparations.load(Ordering::Acquire);
+        let establish = |ble: SelectedBle, side| {
+            let responder = side == 1;
+            let (runtime, driver) = if responder {
+                (peripheral, fixture.owner.clone())
+            } else {
+                (central, fixture.client.clone())
+            };
+            let mut wireless = WifiDirectOptions::new(driver);
+            wireless.client_mode = Some(P2pClientMode::LegacySta {
+                allow_uplink_change: false,
+            });
+            wireless.preferred_frequency_mhz = responder.then_some(5220);
+            let mut options = ConnectOptions::new(ConnectionRoute::WifiDirect(wireless), deadline);
+            if !responder {
+                // Only a peripheral opens a listener, regardless of this option.
+                options.listen_port = 65535;
+                options.peer = (!pairing).then(|| peripheral.peer_id());
             }
-        } else {
-            HandoffAuthentication::Pair(Invitation::Ready(invitation))
-        };
-        establish_p2p(
-            &fixture.devices.executor,
-            runtime,
-            live_request(&driver, authentication, deadline),
-            &fixture.config(responder, false, false),
-            &mut |stage| {
+            options.invitation = Some(if pairing {
+                Invitation::Ready(SpakeInvitation::new("502948", Duration::from_secs(6)).unwrap())
+            } else {
+                Invitation::Deferred(Box::new(|_, _| panic!("resumption must never prompt")))
+            });
+            let radio = &radio;
+            options.on_stage = Some(Box::new(move |stage| {
                 if stage == HandoffStage::BleStopped {
                     assert!(radio.stopped(side));
                     if !responder {
-                        assert_eq!(fixture.client.preparations.load(Ordering::Acquire), 0);
+                        assert_eq!(client_preparations.load(Ordering::Acquire), prepared);
                     }
                 }
                 Ok(())
-            },
-        )
-    };
-    let (client, server) = thread::scope(|scope| {
-        let server = scope.spawn(|| establish(1, true));
-        (
-            establish(0, false).unwrap(),
-            server.join().unwrap().unwrap(),
-        )
-    });
-    assert_eq!(client.info().path, PathKind::DirectWifi);
-    assert_eq!(client.info().frequency_mhz, Some(5745));
-    assert_eq!(server.info().frequency_mhz, Some(5745));
-    let lease = fixture
-        .client
-        .allocated
-        .lock()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .clone();
-    assert!(!lease.socket.loss.is_lost());
-    let owner = fixture
-        .owner
-        .allocated
-        .lock()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .clone();
-    assert!(!owner.socket.loss.is_lost());
-    fixture.devices.executor.block_on(async {
-        live_call(&client, &server).await;
-        lease.socket.loss.mark_lost();
-        tokio::time::timeout(Duration::from_secs(2), client.peer().wait_closed())
-            .await
-            .unwrap();
-        assert!(client.peer().call(Vec::new()).await.is_err());
-        let (client, server) = tokio::join!(client.shutdown(), server.shutdown());
-        client.unwrap();
-        server.unwrap();
-        assert!(owner.socket.loss.is_lost());
-    });
+            }));
+            runtime.connect_selected(&fixture.devices.executor, ble, options)
+        };
+        let (client, server) = thread::scope(|scope| {
+            let server = scope.spawn(|| establish(server, 1));
+            (
+                establish(client, 0).unwrap(),
+                server.join().unwrap().unwrap(),
+            )
+        });
+        assert_eq!(client.info().role, BleRole::Central);
+        assert_eq!(server.info().role, BleRole::Peripheral);
+        assert_eq!(client.info().peer_id, peripheral.peer_id());
+        assert_eq!(server.info().peer_id, central.peer_id());
+        assert_eq!(client.info().path, PathKind::DirectWifi);
+        assert_eq!(client.info().frequency_mhz, Some(5745));
+        assert_eq!(server.info().frequency_mhz, Some(5745));
+        let lease = fixture.client.allocated.lock().unwrap().clone().unwrap();
+        let owner = fixture.owner.allocated.lock().unwrap().clone().unwrap();
+        assert!(!lease.socket.loss.is_lost());
+        assert!(!owner.socket.loss.is_lost());
+        fixture.devices.executor.block_on(async {
+            live_call(&client, &server).await;
+            lease.socket.loss.mark_lost();
+            tokio::time::timeout(Duration::from_secs(2), client.peer().wait_closed())
+                .await
+                .unwrap();
+            assert!(client.peer().call(Vec::new()).await.is_err());
+            shutdown_live_pair(client, server).await;
+            assert!(owner.socket.loss.is_lost());
+        });
+        P2pFixture::assert_closed(&fixture.client);
+        P2pFixture::assert_closed(&fixture.owner);
+    }
 }
 
 #[test]

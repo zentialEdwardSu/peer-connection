@@ -21,6 +21,12 @@ pub mod handoff;
 mod pair;
 pub mod production;
 
+pub use production::{
+    HandoffInfo, HandoffSession, HandoffStage, Invitation as PairingInvitation, P2pClientMode,
+    SpakeInvitation,
+    live::{ConnectOptions, ConnectionRoute, StageObserver, WifiDirectOptions},
+};
+
 const RESUME_REQUEST_SEQUENCE: u16 = 2;
 const PAIR_REQUEST_SEQUENCE: u16 = 4;
 

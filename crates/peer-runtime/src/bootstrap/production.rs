@@ -41,7 +41,7 @@ mod tests;
 mod p2p;
 pub use p2p::{P2p, P2pClientMode, prepare_group_owner, verify_p2p_pair, verify_p2p_resume};
 
-mod live;
+pub(super) mod live;
 pub use live::{
     HandoffAuthentication, HandoffBle, HandoffInfo, HandoffRequest, HandoffSession, HandoffStage,
     Invitation, InvitationProvider, establish_lan, establish_p2p,

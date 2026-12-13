@@ -42,7 +42,7 @@ const P2P_REQUEST: BootstrapRequest = BootstrapRequest {
 /// An explicitly selected client operation for authenticated P2P handoff.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum P2pClientMode {
-    /// Native group client diagnostics. This cannot fall back to a station join.
+    /// Use a native Wi-Fi Direct group client. This cannot fall back to a station join.
     NativeGc,
     /// Join the advertised group as a legacy station through a verified platform driver.
     LegacySta {
