@@ -3,6 +3,9 @@ name = "peer-demo"
 version.workspace = true
 edition.workspace = true
 
+[dependencies]
+hex = "0.4"
+
 [target.'cfg(windows)'.dependencies]
 demo-core = { path = "../core" }
 peer-platform = { path = "../../crates/peer-platform" }

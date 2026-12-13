@@ -1,4 +1,6 @@
-use std::{net::Ipv4Addr, path::PathBuf, time::Duration};
+use hex::FromHex;
+pub use hex::encode as hex;
+use std::{collections::BTreeMap, net::Ipv4Addr, path::PathBuf, time::Duration};
 
 pub const USAGE: &str = "Usage:\n  peer-demo devices\n  peer-demo peers [show|forget --peer <64-hex-id>]\n  peer-demo connect --network lan|p2p [--interface IPv4/prefix] [--adapter GUID]\n                    [--port 0..65535] [--allow-uplink-change true|false] [--timeout-ms 5000..120000]\n  peer-demo recover --adapter GUID\n  peer-demo connect --network p2p --mode recover --adapter GUID\n  Add --state-dir <path> to select a different private state directory.";
 
@@ -81,69 +83,35 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, &'static st
 }
 
 fn connect(flags: &[&str]) -> Result<Command, &'static str> {
-    let mut network = None;
-    let mut interface = None;
-    let mut adapter = None;
-    let mut port = None;
-    let mut allow_uplink_change = None;
-    let mut timeout = None;
-    let mut recover = false;
-    let (pairs, remainder) = flags.as_chunks::<2>();
-    for [flag, value] in pairs {
-        match *flag {
-            "--network" if network.is_none() => {
-                network = Some(match *value {
-                    "lan" => Network::Lan,
-                    "p2p" => Network::P2p,
-                    _ => return Err("--network requires lan or p2p"),
-                });
-            }
-            "--interface" if interface.is_none() => {
-                let (ip, prefix) = value
-                    .split_once('/')
-                    .ok_or("--interface requires IPv4/prefix")?;
-                let ip = ip.parse().map_err(|_| "invalid IPv4 address")?;
-                let prefix = decimal::<u8>(prefix)
-                    .filter(|p| *p <= 32)
-                    .ok_or("invalid IPv4 prefix")?;
-                interface = Some((ip, prefix));
-            }
-            "--adapter" if adapter.is_none() => adapter = Some(guid(value)?),
-            "--port" if port.is_none() => port = Some(decimal::<u16>(value).ok_or("invalid port")?),
-            "--allow-uplink-change" if allow_uplink_change.is_none() => {
-                allow_uplink_change = Some(match *value {
-                    "true" => true,
-                    "false" => false,
-                    _ => return Err("--allow-uplink-change requires true or false"),
-                });
-            }
-            "--timeout-ms" if timeout.is_none() => {
-                timeout = Some(
-                    decimal::<u64>(value)
-                        .filter(|v| (5_000..=120_000).contains(v))
-                        .ok_or("timeout must be between 5000 and 120000 ms")?,
-                );
-            }
-            "--mode" if !recover && *value == "recover" => recover = true,
-            _ => return Err("unrecognized, repeated or invalid option"),
-        }
+    let (pairs, rest) = flags.as_chunks::<2>();
+    let mut opts: BTreeMap<_, _> = pairs.iter().map(|&[k, v]| (k, v)).collect();
+    if !rest.is_empty() || opts.len() != pairs.len() {
+        return Err("missing option value or repeated option");
     }
-    if !remainder.is_empty() {
-        return Err("missing option value");
-    }
-    let network = network.ok_or("connect requires --network lan or p2p")?;
-    if recover {
-        return match (
-            network,
-            adapter,
-            interface,
-            port,
-            allow_uplink_change,
-            timeout,
-        ) {
-            (Network::P2p, Some(adapter), None, None, None, None) => Ok(Command::Recover(adapter)),
+    let network = match opts.remove("--network") {
+        Some("lan") => Network::Lan,
+        Some("p2p") => Network::P2p,
+        _ => return Err("connect requires --network lan or p2p"),
+    };
+    let adapter = opts.remove("--adapter").map(guid).transpose()?;
+    if let Some(mode) = opts.remove("--mode") {
+        return match (mode, network, adapter) {
+            ("recover", Network::P2p, Some(id)) if opts.is_empty() => Ok(Command::Recover(id)),
             _ => Err("recovery mode requires --network p2p --adapter GUID"),
         };
+    }
+    let interface = opts.remove("--interface").map(subnet).transpose()?;
+    let allow_uplink_change = opts
+        .remove("--allow-uplink-change")
+        .map(str::parse)
+        .transpose()
+        .map_err(|_| "--allow-uplink-change requires true or false")?;
+    let port = decimal(opts.remove("--port").unwrap_or("0")).ok_or("invalid port")?;
+    let timeout = decimal(opts.remove("--timeout-ms").unwrap_or("120000"))
+        .filter(|v| (5_000..=120_000).contains(v))
+        .ok_or("timeout must be between 5000 and 120000 ms")?;
+    if !opts.is_empty() {
+        return Err("unrecognized option");
     }
     if (network == Network::Lan && (adapter.is_some() || allow_uplink_change.is_some()))
         || (network == Network::P2p && interface.is_some())
@@ -154,70 +122,57 @@ fn connect(flags: &[&str]) -> Result<Command, &'static str> {
         network,
         interface,
         adapter,
-        port: port.unwrap_or(0),
+        port,
         allow_uplink_change,
-        timeout: Duration::from_millis(timeout.unwrap_or(120_000)),
+        timeout: Duration::from_millis(timeout),
     }))
 }
 
-pub fn decimal<T: std::str::FromStr>(value: &str) -> Option<T> {
-    (!value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
-        .then(|| value.parse().ok())
-        .flatten()
+fn subnet(value: &str) -> Result<(Ipv4Addr, u8), &'static str> {
+    let (ip, prefix) = value
+        .split_once('/')
+        .ok_or("--interface requires IPv4/prefix")?;
+    let prefix = decimal(prefix)
+        .filter(|p| *p <= 32)
+        .ok_or("invalid IPv4 prefix")?;
+    Ok((ip.parse().map_err(|_| "invalid IPv4 address")?, prefix))
 }
 
-fn unhex<const N: usize>(value: &str) -> Option<[u8; N]> {
-    if value.len() != 2 * N || !value.bytes().all(|v| v.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut bytes = [0; N];
-    for (i, byte) in bytes.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&value[2 * i..2 * i + 2], 16).ok()?;
-    }
-    Some(bytes)
+pub fn decimal<T: std::str::FromStr>(value: &str) -> Option<T> {
+    value
+        .bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| value.parse().ok())?
 }
 
 fn peer_id(value: &str) -> Result<[u8; 32], &'static str> {
-    unhex(value).ok_or("--peer requires the full 64-hex public ID")
+    FromHex::from_hex(value).map_err(|_| "--peer requires the full 64-hex public ID")
 }
 
-pub fn guid(value: &str) -> Result<[u8; 16], &'static str> {
+fn guid(value: &str) -> Result<[u8; 16], &'static str> {
     let value = value
         .strip_prefix('{')
         .and_then(|s| s.strip_suffix('}'))
         .unwrap_or(value);
     if value.len() != 36
-        || !value.is_ascii()
-        || ![8, 13, 18, 23]
+        || [8, 13, 18, 23]
             .into_iter()
-            .all(|i| value.as_bytes()[i] == b'-')
+            .any(|i| value.as_bytes()[i] != b'-')
     {
         return Err("--adapter requires an 8-4-4-4-12 GUID");
     }
-    unhex(&value.replace('-', ""))
+    <[u8; 16]>::from_hex(value.replace('-', ""))
+        .ok()
         .filter(|id| *id != [0; 16])
         .ok_or("invalid adapter GUID")
 }
 
-pub fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut text = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(text, "{byte:02x}");
+pub fn guid_string(id: [u8; 16]) -> String {
+    let mut text = hex(id);
+    for i in [8, 13, 18, 23] {
+        text.insert(i, '-');
     }
     text
-}
-
-pub fn guid_string(id: [u8; 16]) -> String {
-    let hex = hex(&id);
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..]
-    )
 }
 
 #[cfg(test)]
@@ -242,6 +197,13 @@ mod tests {
         assert_eq!(config.timeout, Duration::from_secs(120));
         for bad in [
             "connect --network lan --to android",
+            "connect --network lan --port",
+            "connect --network lan --port +1",
+            "connect --network lan --port 0 --port 0",
+            "connect --network lan --allow-uplink-change false",
+            "connect --network lan --state-dir a --state-dir b",
+            "recover --adapter 00000000-0000-0000-0000-000000000000",
+            "recover --adapter 01234567-89ab-cdef-0123-456789abcdé",
             "connect --network lan --code 000001",
             "connect --network lan --timeout-ms 4999",
             "connect --network p2p --interface 192.0.2.7/24",
