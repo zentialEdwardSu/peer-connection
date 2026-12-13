@@ -33,6 +33,9 @@ mod network;
 mod session;
 #[cfg(any(windows, test))]
 mod wire;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod wlan;
 
 #[cfg(windows)]
 pub use ble::WindowsBle;
@@ -42,7 +45,9 @@ pub use driver::{
     WindowsWireless, WirelessPolicy,
 };
 #[cfg(windows)]
-pub use legacy_sta::{LegacyStaAssociation, LegacyStaRecovery, LegacyStaStatus};
+pub use legacy_sta::{LegacyStaAssociation, LegacyStaOutcome, LegacyStaRecovery, LegacyStaStatus};
+#[cfg(windows)]
+pub use wlan::{WindowsWlanState, windows_ready_wlan_interfaces};
 
 #[cfg(any(windows, test))]
 use std::{fmt, io};

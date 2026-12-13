@@ -128,7 +128,19 @@ impl WindowsWireless {
     /// Fails if the native bridge lacks strict station support, the adapter is busy,
     /// a recovery journal is pending, or an active profile cannot safely be interrupted.
     pub fn legacy_sta_preflight(&self, attempt: &WirelessAttempt) -> io::Result<LegacyStaStatus> {
-        self.legacy_sta_control(attempt, Kind::StaCheck)
+        self.legacy_sta_preflight_with_cancel(attempt, || false)
+    }
+
+    /// Checks the selected adapter while polling a host cancellation signal.
+    ///
+    /// # Errors
+    /// Returns a preflight error or an interruption when the host signal is set.
+    pub fn legacy_sta_preflight_with_cancel(
+        &self,
+        attempt: &WirelessAttempt,
+        cancelled: impl Fn() -> bool,
+    ) -> io::Result<LegacyStaStatus> {
+        self.legacy_sta_control(attempt, Kind::StaCheck, &cancelled)
     }
 
     /// Recovers any interrupted strict handoff on this explicitly selected adapter.
@@ -136,19 +148,38 @@ impl WindowsWireless {
     /// # Errors
     /// Fails if recovery cannot run or cannot verify that WLAN state was safely restored.
     pub fn recover_legacy_sta(&self, attempt: &WirelessAttempt) -> io::Result<LegacyStaStatus> {
-        self.legacy_sta_control(attempt, Kind::RecoverSta)
+        self.recover_legacy_sta_with_cancel(attempt, || false)
+    }
+
+    /// Recovers the selected adapter while polling a host cancellation signal.
+    ///
+    /// # Errors
+    /// Returns a recovery error or an interruption when the host signal is set.
+    pub fn recover_legacy_sta_with_cancel(
+        &self,
+        attempt: &WirelessAttempt,
+        cancelled: impl Fn() -> bool,
+    ) -> io::Result<LegacyStaStatus> {
+        self.legacy_sta_control(attempt, Kind::RecoverSta, &cancelled)
     }
 
     fn legacy_sta_control(
         &self,
         attempt: &WirelessAttempt,
         kind: Kind,
+        cancelled: &dyn Fn() -> bool,
     ) -> io::Result<LegacyStaStatus> {
+        let check = || {
+            if cancelled() {
+                attempt.cancel();
+            }
+            attempt.check()
+        };
         self.verify_plan(&WirelessPlan::new(WifiRole::LegacySta))?;
         let allow_uplink_change = self
             .legacy_sta_consent
             .ok_or_else(|| Error::status("select strict Windows station handoff", 2))?;
-        let mut slot = self.session_slot(attempt)?;
+        let mut slot = self.session_slot(&check)?;
         if slot
             .as_ref()
             .is_some_and(|session| session.has_live_lease())
@@ -156,14 +187,14 @@ impl WindowsWireless {
             return Err(Error::status("check or recover WLAN while a lease is active", 12).into());
         }
         let session = self.session(&mut slot)?;
-        let check = || attempt.check();
         session.quiesce(&check)?;
-        Self::strict_sta_caps(session, attempt)?;
+        Self::strict_sta_caps(session, attempt.generation(), &check)?;
         let mut fields = Fields::new();
         if kind == Kind::StaCheck && allow_uplink_change {
             fields.insert(Tag::StaAllowDisruption, vec![1]);
         }
         if kind == Kind::RecoverSta {
+            check()?;
             attempt.authorize_side_effect()?;
         }
         let result = session.request(kind, attempt.generation(), fields, &check, |_, _| {
@@ -193,8 +224,12 @@ impl WindowsWireless {
         Ok(status)
     }
 
-    fn strict_sta_caps(session: &Session, attempt: &WirelessAttempt) -> Result<(), Error> {
-        let caps = session.control(Kind::Query, attempt.generation(), &|| attempt.check())?;
+    fn strict_sta_caps(
+        session: &Session,
+        generation: u64,
+        check: &dyn Fn() -> io::Result<()>,
+    ) -> Result<(), Error> {
+        let caps = session.control(Kind::Query, generation, check)?;
         if caps.event.number(Tag::Modes)? & STRICT_STA_CAPS == STRICT_STA_CAPS {
             Ok(())
         } else {
@@ -237,7 +272,7 @@ impl WindowsWireless {
         if !self.verified_modes.contains(&WifiRole::P2pClient) {
             return Err(Error::status("select host-verified Windows Wi-Fi Direct", 2).into());
         }
-        let mut slot = self.session_slot(attempt)?;
+        let mut slot = self.session_slot(&|| attempt.check())?;
         if slot
             .as_ref()
             .is_some_and(|session| session.has_live_lease())
@@ -313,7 +348,7 @@ impl WindowsWireless {
         plan: &WirelessPlan,
         allow_uplink_change: bool,
     ) -> Result<Lease, Error> {
-        Self::strict_sta_caps(session, attempt)?;
+        Self::strict_sta_caps(session, attempt.generation(), &|| attempt.check())?;
         let mut fields = join_fields(attempt, plan, Kind::JoinSta, None)?;
         add_offer_fields(&mut fields, plan, None);
         // Never widen an idle preflight into permission to break a newly
@@ -345,10 +380,10 @@ impl WindowsWireless {
 
     fn session_slot(
         &self,
-        attempt: &WirelessAttempt,
+        check: &dyn Fn() -> io::Result<()>,
     ) -> io::Result<MutexGuard<'_, Option<Arc<Session>>>> {
         loop {
-            attempt.check()?;
+            check()?;
             match self.session.try_lock() {
                 Ok(slot) => return Ok(slot),
                 Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(10)),
@@ -628,7 +663,7 @@ impl WirelessDriver for WindowsWireless {
         if sta.is_none() && !self.policy.allow_uplink_change(plan) {
             return Err(Error::status("authorize Windows uplink change", 7).into());
         }
-        let mut slot = self.session_slot(attempt)?;
+        let mut slot = self.session_slot(&|| attempt.check())?;
         if slot
             .as_ref()
             .is_some_and(|session| session.has_live_lease())

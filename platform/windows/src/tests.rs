@@ -744,6 +744,36 @@ fn strict_station_releases_unverified_peer_frequency_and_overlapping_route() {
 }
 
 #[test]
+fn station_control_checks_host_cancellation_before_recovery_admission() {
+    let api = Arc::new(MockWfd {
+        modes: 9,
+        ..MockWfd::default()
+    });
+    let radio = driver(
+        api.clone(),
+        Arc::new(MockNetwork::default()),
+        &[WifiRole::LegacySta],
+        true,
+    )
+    .with_legacy_sta_handoff(false);
+
+    let preflight = attempt(28);
+    let error = radio
+        .legacy_sta_preflight_with_cancel(&preflight, || true)
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    assert!(api.operations().is_empty());
+
+    let recovery = attempt(29);
+    let error = radio
+        .recover_legacy_sta_with_cancel(&recovery, || api.operations().contains(&Kind::Query))
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    assert!(!recovery.was_authorized());
+    assert_eq!(api.operations(), [Kind::Query]);
+}
+
+#[test]
 fn strict_station_reports_recovery_on_cancel_and_restart() {
     for behavior in [Behavior::Cancel, Behavior::LateUp] {
         let api = Arc::new(MockWfd {
