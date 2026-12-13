@@ -9,7 +9,9 @@ use std::{
     time::Duration,
 };
 
-use context::{BUSY, CLOSED, FAILED, INVALID, Kind, LIMIT, OK, Outcome, PANIC, Resource, Runtime, lock};
+use context::{
+    BUSY, CLOSED, FAILED, INVALID, Kind, LIMIT, OK, Outcome, PANIC, Resource, Runtime, lock,
+};
 use peer_proto::MAX_PAYLOAD_LEN;
 use peer_runtime::TransportPolicy;
 use tokio::sync::Mutex as AsyncMutex;
