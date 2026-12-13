@@ -127,7 +127,8 @@ impl ConnectedPeer {
         request(&self.requests, |answer| Request::Call(payload, answer)).await
     }
 
-    /// Queues a one-way notification for transmission.
+    /// Queues a one-way notification for transmission. Success means local
+    /// admission only. A slow consumer backpressures the ordered control stream.
     ///
     /// # Errors
     ///
@@ -170,7 +171,9 @@ impl ConnectedPeer {
 
     /// Waits for an incoming notification, call, or pipe request.
     ///
-    /// Concurrent readers receive events from the same ordered queue.
+    /// Concurrent readers receive events from the same ordered queue. Keep
+    /// draining it while waiting for replies: unread notifications can block
+    /// subsequent control frames on either carrier.
     pub async fn next_event(&self) -> Option<Event> {
         let mut revoked = self.revoked.clone();
         let mut shutdown = self.stop.subscribe();
@@ -784,6 +787,7 @@ impl Drop for PipeState {
 }
 
 struct Actor {
+    pending_notification: Option<Event>,
     path_kind: crate::PathKind,
     core: Core,
     calls: HashMap<u64, Answer<Vec<u8>>>,
@@ -874,6 +878,7 @@ where
     let link = route.link(carrier);
     let actor_ready = Arc::new(Notify::new());
     let actor = Actor {
+        pending_notification: None,
         path_kind,
         core: Core::new_with_link(link, role),
         calls: HashMap::new(),
@@ -1083,6 +1088,7 @@ impl Actor {
         let mut next = None;
         let mut prioritise_direct = false;
         let actor_ready = self.ready.clone();
+        let events = self.events.clone();
         loop {
             self.flush_deferred();
             self.wake_writers();
@@ -1102,7 +1108,13 @@ impl Actor {
                 permit = outgoing.reserve(), if next.is_some() => {
                     permit.map_err(|_| Error::Disconnected)?.send(next.take().expect("pending outbound frame"));
                 }
-                frame = incoming.recv(), if self.direct.len() < INBOUND_QUEUE => {
+                // Bound overflow to one decoded notification. While it waits,
+                // still drive writes, local requests, cancellations and shutdown.
+                permit = events.reserve(), if self.pending_notification.is_some() => {
+                    permit.map_err(|_| Error::Disconnected)?
+                        .send(self.pending_notification.take().expect("pending notification"));
+                }
+                frame = incoming.recv(), if self.pending_notification.is_none() && self.direct.len() < INBOUND_QUEUE => {
                     let frame = frame.ok_or(Error::Disconnected)?;
                     self.deliver_frame(frame)?;
                 }
@@ -1373,7 +1385,15 @@ impl Actor {
 
     fn deliver(&mut self, event: SessionEvent) -> Result<(), Error> {
         match event {
-            SessionEvent::Notify(payload) => self.application(Event::Notification(payload))?,
+            SessionEvent::Notify(payload) => {
+                match self.events.try_send(Event::Notification(payload)) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(event)) => {
+                        self.pending_notification = Some(event);
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => return Err(Error::Disconnected),
+                }
+            }
             SessionEvent::Call { id, payload } => {
                 let requests = self.requests.upgrade().ok_or(Error::Disconnected)?;
                 let call = IncomingCall {
@@ -1472,12 +1492,6 @@ impl Actor {
             SessionEvent::Disconnected => return Err(Error::Disconnected),
         }
         Ok(())
-    }
-
-    fn application(&self, event: Event) -> Result<(), Error> {
-        self.events
-            .try_send(event)
-            .map_err(|_| Error::Protocol("incoming application queue unavailable"))
     }
 }
 

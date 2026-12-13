@@ -575,3 +575,30 @@ async fn late_replies_release_cancelled_calls_without_poisoning_the_session() ->
     })
     .await?
 }
+
+#[tokio::test]
+async fn unread_notification_burst_preserves_order_and_reverse_progress() -> Result {
+    timeout(SCENARIO_LIMIT, async {
+        let temp = tempfile::tempdir()?;
+        let client = PeerRuntime::open(temp.path().join("client"))?;
+        let server = PeerRuntime::open(temp.path().join("server"))?;
+        let mut listener = host(&server).await?;
+        enroll(&client, &server, &mut listener).await?;
+        let (local, remote) = connect(&client, server.peer_id(), &mut listener).await?;
+        for n in 0..130u8 {
+            local.notify(vec![n]).await?;
+        }
+        // Reverse traffic must work even before we start consuming the burst.
+        remote.notify(vec![255]).await?;
+        assert!(matches!(local.next_event().await, Some(Event::Notification(n)) if n == [255]));
+        for expected in 0..130u8 {
+            assert!(
+                matches!(remote.next_event().await, Some(Event::Notification(n)) if n == [expected])
+            );
+        }
+        assert!(remote.is_live());
+        close(local, remote).await;
+        Ok(())
+    })
+    .await?
+}
