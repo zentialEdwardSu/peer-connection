@@ -262,6 +262,14 @@ impl App {
     }
 
     async fn start_scan(&mut self, network: Network) -> io::Result<()> {
+        self.start_scan_with_history(network, Vec::new()).await
+    }
+
+    async fn start_scan_with_history(
+        &mut self,
+        network: Network,
+        previous_scan: Vec<Row>,
+    ) -> io::Result<()> {
         if self.scan_cleanup_failed {
             return Err(io::Error::other(
                 "previous scan cleanup could not be confirmed",
@@ -277,7 +285,7 @@ impl App {
         let ble = self.ble.clone();
         let scan = async {
             self.close_scan().await?;
-            tokio::task::spawn_blocking(move || Scan::start(ble, generation, network))
+            tokio::task::spawn_blocking(move || Scan::start(ble, generation, network, previous_scan))
                 .await
                 .map_err(io::Error::other)?
         }
@@ -409,7 +417,7 @@ impl App {
         let Some(mut scan) = self.scan.take() else {
             return Ok(());
         };
-        let (scan, ble) = tokio::task::spawn_blocking(move || {
+        let (mut scan, ble) = tokio::task::spawn_blocking(move || {
             let result = scan.poll();
             (scan, result)
         })
@@ -418,13 +426,15 @@ impl App {
         let network = scan.network;
         let restart = matches!(ble, Ok(Some(BleEvent::Stopped { .. })))
             || scan.round_expired() && ble.is_ok();
-        self.scan = Some(scan);
         if restart {
-            if let Err(error) = self.start_scan(network).await {
+            let history = scan.take_match_history();
+            self.scan = Some(scan);
+            if let Err(error) = self.start_scan_with_history(network, history).await {
                 self.error(&error).await?;
             }
             return Ok(());
         }
+        self.scan = Some(scan);
         match ble {
             Ok(Some(BleEvent::CandidateFound { candidate, .. })) => {
                 let scan = self.scan.as_mut().expect("active scan");
@@ -452,8 +462,8 @@ impl App {
             }
             _ => {}
         }
-        let (dimmed, removed) = self.scan.as_mut().expect("active scan").expire();
-        for row in dimmed {
+        let (changed, removed) = self.scan.as_mut().expect("active scan").expire();
+        for row in changed {
             self.candidate(row).await?;
         }
         for id in removed {
@@ -529,6 +539,7 @@ impl App {
         }
         self.runtime.revoke(id).await.map_err(runtime_error)?;
         if let Some(scan) = &mut self.scan {
+            scan.clear_match_history();
             for row in std::mem::take(&mut scan.rows) {
                 self.ipc
                     .event(self.generation, "candidate_lost", json!({"row":row.id.0}))

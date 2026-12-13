@@ -5,7 +5,8 @@ use std::{
 };
 
 use peer_platform::{
-    BleCandidate, BleDiscovery, BleDriver, BleEvent, BleGeneration, CandidateId, D1Hint,
+    BleCandidate, BleDiscovery, BleDriver, BleEvent, BleGeneration, CandidateId, D1Authentication,
+    D1CandidateMatches, D1Hint,
 };
 use peer_runtime::{PeerId, PeerRuntime};
 
@@ -21,6 +22,7 @@ pub(super) struct Scan {
     pub network: Network,
     pub address: Address,
     pub rows: Vec<Row>,
+    previous_scan: Vec<Row>,
     began: Instant,
 }
 
@@ -30,11 +32,12 @@ pub(super) struct Row {
     pub hint: D1Hint,
     pub rssi: Option<i16>,
     pub auth: Option<Auth>,
+    matches: D1CandidateMatches,
     seen: Instant,
     dimmed: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Auth {
     Pair,
     Resume(PeerId),
@@ -45,6 +48,7 @@ impl Scan {
         driver: Arc<dyn BleDriver>,
         generation: u64,
         network: Network,
+        previous_scan: Vec<Row>,
     ) -> io::Result<Self> {
         let generation = BleGeneration(generation);
         Ok(Self {
@@ -52,6 +56,7 @@ impl Scan {
             network,
             address: Address::current()?,
             rows: Vec::new(),
+            previous_scan,
             radio: BleDiscovery::start(driver, generation, None)?,
             began: Instant::now(),
         })
@@ -65,41 +70,49 @@ impl Scan {
         self.began.elapsed() >= Duration::from_secs(29)
     }
 
+    // A hardware scan lasts less than one maximum D1 page rotation. Carry recent
+    // match evidence across an automatic restart, without carrying selectable handles.
+    pub fn take_match_history(&mut self) -> Vec<Row> {
+        self.rows.retain(|row| row.seen.elapsed() < EXPIRE);
+        std::mem::take(&mut self.rows)
+    }
+
     pub fn found(
         &mut self,
         runtime: &PeerRuntime,
         candidate: BleCandidate,
     ) -> io::Result<Option<Row>> {
-        let Some(hint) = candidate
-            .service_data
-            .as_deref()
-            .and_then(|bytes| bytes.try_into().ok())
-            .and_then(|bytes| D1Hint::decode(bytes).ok())
-        else {
+        let Some(hint) = self.radio.candidate_hint(self.generation, candidate.id) else {
             self.rows.retain(|row| row.id != candidate.id);
             return Ok(None);
         };
-        let flags = hint.bytes()[1];
         if hint.is_p2p() != (self.network == Network::P2p)
-            || flags & 0x10 == 0
-            || flags & 0x20 != 0
-            || candidate.connectable == Some(false)
+            || !hint.can_accept()
+            || hint.directed_target().is_some()
         {
             self.rows.retain(|row| row.id != candidate.id);
             return Ok(None);
         }
-        let matches = runtime.discovery_matches(hint)?;
-        let auth = match matches.as_slice() {
-            [peer] => Some(Auth::Resume(*peer)),
-            [] if flags & 0x04 != 0 && flags & 0x40 == 0 => Some(Auth::Pair),
-            _ => None,
-        };
+        let now = Instant::now();
+        let previous = self
+            .rows
+            .iter()
+            .find(|row| row.id == candidate.id && row.matches.same_round(hint));
+        let previous = previous.or_else(|| {
+            self.previous_scan
+                .iter()
+                .find(|row| row.seen.elapsed() < EXPIRE && row.matches.same_round(hint))
+        });
+        let current = runtime.discovery_matches(hint)?;
+        let matches =
+            D1CandidateMatches::observe(previous.map(|row| row.matches), hint, &current, now);
         let row = Row {
             id: candidate.id,
             hint,
             rssi: candidate.rssi,
-            auth,
-            seen: Instant::now(),
+            auth: auth(matches, now),
+            matches,
+            seen: now,
             dimmed: false,
         };
         if let Some(previous) = self.rows.iter_mut().find(|previous| previous.id == row.id) {
@@ -113,20 +126,25 @@ impl Scan {
     }
 
     pub fn expire(&mut self) -> (Vec<Row>, Vec<CandidateId>) {
-        let mut dimmed = Vec::new();
+        let now = Instant::now();
+        let mut changed = Vec::new();
         let mut removed = Vec::new();
         self.rows.retain_mut(|row| {
-            if row.seen.elapsed() >= EXPIRE {
+            let age = now.saturating_duration_since(row.seen);
+            if age >= EXPIRE {
                 removed.push(row.id);
                 return false;
             }
-            if row.seen.elapsed() >= STALE && !row.dimmed {
-                row.dimmed = true;
-                dimmed.push(*row);
+            let dimmed = age >= STALE;
+            let auth = auth(row.matches, now);
+            if dimmed != row.dimmed || auth != row.auth {
+                row.dimmed = dimmed;
+                row.auth = auth;
+                changed.push(*row);
             }
             true
         });
-        (dimmed, removed)
+        (changed, removed)
     }
 
     pub fn select(&self, id: u64) -> io::Result<(Row, Auth)> {
@@ -141,11 +159,23 @@ impl Scan {
     pub fn close(mut self) -> io::Result<()> {
         self.radio.shutdown()
     }
+
+    pub fn clear_match_history(&mut self) {
+        self.previous_scan.clear();
+    }
+}
+
+fn auth(matches: D1CandidateMatches, now: Instant) -> Option<Auth> {
+    match matches.authentication(now) {
+        D1Authentication::Pair => Some(Auth::Pair),
+        D1Authentication::Resume(peer) => Some(Auth::Resume(peer)),
+        D1Authentication::Wait | D1Authentication::Unavailable => None,
+    }
 }
 
 impl Row {
     pub fn platform(self) -> &'static str {
-        if self.hint.bytes()[1] & 1 != 0 {
+        if self.hint.is_android() {
             "android"
         } else {
             "windows"
@@ -153,13 +183,11 @@ impl Row {
     }
 
     pub fn nonce(self) -> [u8; 4] {
-        self.hint.bytes()[2..6].try_into().expect("D1 nonce size")
+        self.hint.nonce()
     }
 
     pub fn short_mark(self) -> [u8; 2] {
-        self.hint.bytes()[4..6]
-            .try_into()
-            .expect("D1 short nonce size")
+        self.hint.short_nonce().to_be_bytes()
     }
 
     pub fn enabled(self) -> bool {
