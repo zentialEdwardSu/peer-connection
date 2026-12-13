@@ -2,9 +2,13 @@ use crate::args::decimal;
 use std::path::PathBuf;
 
 pub fn plain(value: &str) -> String {
-    value.chars().filter(|ch| {
-        !ch.is_control() && !matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-    }).collect()
+    value
+        .chars()
+        .filter(|ch| {
+            !ch.is_control()
+                && !matches!(ch, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .collect()
 }
 
 pub fn received_text(body: &str) -> String {
@@ -25,14 +29,13 @@ pub enum DiscoveryCommand {
 }
 
 pub fn discovery_command(line: &str) -> Option<DiscoveryCommand> {
-    let words: Vec<_> = line.split_whitespace().collect();
-    match words.as_slice() {
-        ["list"] => Some(DiscoveryCommand::List),
-        ["select", id] => decimal(id).map(DiscoveryCommand::Select),
-        ["accept", id] => decimal(id).map(DiscoveryCommand::Accept),
-        ["reject", id] => decimal(id).map(DiscoveryCommand::Reject),
-        ["back"] => Some(DiscoveryCommand::Back),
-        ["quit"] => Some(DiscoveryCommand::Quit),
+    match command_words(line)? {
+        ("list", None) => Some(DiscoveryCommand::List),
+        ("select", Some(id)) => decimal(id).map(DiscoveryCommand::Select),
+        ("accept", Some(id)) => decimal(id).map(DiscoveryCommand::Accept),
+        ("reject", Some(id)) => decimal(id).map(DiscoveryCommand::Reject),
+        ("back", None) => Some(DiscoveryCommand::Back),
+        ("quit", None) => Some(DiscoveryCommand::Quit),
         _ => None,
     }
 }
@@ -40,7 +43,6 @@ pub fn discovery_command(line: &str) -> Option<DiscoveryCommand> {
 #[derive(Debug, Eq, PartialEq)]
 pub enum SessionCommand<'a> {
     Text(&'a str),
-    Compose,
     File(PathBuf),
     Accept(u64),
     Reject(u64),
@@ -51,7 +53,7 @@ pub enum SessionCommand<'a> {
 
 pub fn session_command(line: &str) -> Option<SessionCommand<'_>> {
     if let Some(text) = line.strip_prefix("text ") {
-        return valid_text(text).then_some(SessionCommand::Text(text));
+        return Some(SessionCommand::Text(text));
     }
     if let Some(path) = line.strip_prefix("file ") {
         let path = path.trim();
@@ -61,20 +63,20 @@ pub fn session_command(line: &str) -> Option<SessionCommand<'_>> {
             && !quoted.chars().any(char::is_control))
         .then(|| SessionCommand::File(PathBuf::from(quoted)));
     }
-    let words: Vec<_> = line.split_whitespace().collect();
-    match words.as_slice() {
-        ["compose"] => Some(SessionCommand::Compose),
-        ["accept", id] => decimal(id).map(SessionCommand::Accept),
-        ["reject", id] => decimal(id).map(SessionCommand::Reject),
-        ["status"] => Some(SessionCommand::Status),
-        ["cancel"] => Some(SessionCommand::Cancel),
-        ["quit"] => Some(SessionCommand::Quit),
+    match command_words(line)? {
+        ("accept", Some(id)) => decimal(id).map(SessionCommand::Accept),
+        ("reject", Some(id)) => decimal(id).map(SessionCommand::Reject),
+        ("status", None) => Some(SessionCommand::Status),
+        ("cancel", None) => Some(SessionCommand::Cancel),
+        ("quit", None) => Some(SessionCommand::Quit),
         _ => None,
     }
 }
 
-pub fn valid_text(value: &str) -> bool {
-    (1..=8192).contains(&value.len()) && !value.contains('\0')
+fn command_words(line: &str) -> Option<(&str, Option<&str>)> {
+    let mut words = line.split_whitespace();
+    let command = (words.next()?, words.next());
+    words.next().is_none().then_some(command)
 }
 
 #[cfg(test)]
@@ -94,7 +96,7 @@ mod tests {
             )))
         );
         assert_eq!(session_command(r#"file "a.pdf" ; foo"#), None);
-        assert_eq!(session_command("text \0"), None);
+        assert_eq!(session_command("text \0"), Some(SessionCommand::Text("\0")));
         assert_eq!(
             discovery_command("select 12"),
             Some(DiscoveryCommand::Select(12))

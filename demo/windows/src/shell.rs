@@ -1,54 +1,14 @@
 use crate::{
     app::{Failure, Result},
-    args::hex,
-    console::{self, Console},
-    presentation::{SessionCommand, plain, received_text, session_command, valid_text},
+    console::Console,
+    presentation::{plain, received_text, session_command},
 };
 use demo_core::{Command, Session, Update};
 use peer_runtime::bootstrap::HandoffInfo;
-use std::{
-    path::Path,
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
-};
+use std::{borrow::Cow, time::Duration};
 
-type Terminal = Arc<Mutex<Console>>;
-
-struct Pending {
-    number: u64,
-    id: String,
-}
-
-struct Display {
-    pending: Option<Pending>,
-    composing: Option<(String, bool)>,
-    current: String,
-    next_number: u64,
-    progress: Option<(u64, u64)>,
-    last_progress: Instant,
-    failed: bool,
-}
-
-pub async fn run(
-    session: &mut Session,
-    info: &HandoffInfo,
-    terminal: &Terminal,
-    input: &Path,
-    disrupted: bool,
-) -> Result<()> {
-    let now = Instant::now();
-    let mut display = Display {
-        pending: None,
-        composing: None,
-        current: String::from("No active file"),
-        next_number: 0,
-        progress: None,
-        last_progress: now,
-        failed: false,
-    };
-    let mut clock = tokio::time::interval(Duration::from_millis(40));
-    clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let identity = hex(&info.peer_id);
+pub async fn run(session: &mut Session, info: &HandoffInfo, terminal: &mut Console) -> Result<()> {
+    let identity = hex::encode(info.peer_id);
     let connection = format!(
         "{} {}…{} · {:?} · {:?}{}",
         plain(session.remote()),
@@ -59,242 +19,153 @@ pub async fn run(
         info.frequency_mhz
             .map_or_else(String::new, |frequency| format!(" · {frequency} MHz"))
     );
-    status(terminal, &format!("Connected · {connection}"));
-    status(
+    let mut display = Display {
         terminal,
-        "text <message>, compose, file \"<path>\", accept <number>, reject <number>, status, cancel, quit",
-    );
+        offer_number: 0,
+        pending: None,
+        failed: false,
+    };
+    display.terminal.status(&format!(
+        "Connected · {connection}\ntext <message>, file \"<path>\", accept <number>, reject <number>, status, cancel, quit",
+    ));
+    let mut clock = tokio::time::interval(Duration::from_millis(40));
+    clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
-            update = session.next() => {
-                let Some(update) = update else { break };
-                if !display.update(update, terminal) { break; }
-            }
+            update = session.next() => match update {
+                None | Some(Update::Closed) => break,
+                Some(update) => display.update(update),
+            },
             _ = clock.tick() => {
-                if console::cancelled() { return Err(Failure::cancelled()); }
-                display.tick(terminal);
-                let line = terminal.lock().unwrap().poll(Duration::ZERO).map_err(Failure::input)?;
-                if let Some(line) = line
-                    && !display.command(&line, session, terminal, input, &connection, disrupted) {
+                if let Some(line) = display.terminal.poll(Duration::ZERO)?
+                    && !display.command(session, &line, &connection)
+                {
                     break;
                 }
             }
         }
     }
-    terminal.lock().unwrap().prompt("> ");
     if display.failed {
-        Err(Failure::new(
+        return Err(Failure::new(
             6,
             "A file or message operation failed. Check the final transfer status.",
-        ))
-    } else {
-        Ok(())
+        ));
     }
+    Ok(())
 }
 
-impl Display {
-    fn update(&mut self, event: Update, terminal: &Terminal) -> bool {
-        match event {
-            Update::Text(body) => {
-                terminal.lock().unwrap().received(&received_text(&body));
-            }
-            Update::Delivered(_) => status(terminal, "Message delivered."),
+struct Display<'a> {
+    terminal: &'a mut Console,
+    offer_number: u64,
+    pending: Option<String>,
+    failed: bool,
+}
+
+impl Display<'_> {
+    fn update(&mut self, event: Update) {
+        let notice: Cow<'_, str> = match event {
+            Update::Text(body) => return self.terminal.received(&received_text(&body)),
+            Update::Delivered(_) => "Message delivered.".into(),
             Update::Offer(offer) => {
-                self.next_number += 1;
-                let number = self.next_number;
-                self.current = format!("Waiting for a decision on file #{number}");
-                self.pending = Some(Pending {
-                    number,
-                    id: offer.id,
-                });
-                status(
-                    terminal,
-                    &format!(
-                        "Incoming file #{number} · {} · {} bytes · accept {number} or reject {number}",
-                        plain(&offer.name),
-                        offer.size
-                    ),
-                );
+                self.offer_number += 1;
+                self.pending = Some(offer.id);
+                let number = self.offer_number;
+                format!(
+                    "Incoming file #{number} · {} · {} bytes · accept {number} or reject {number}",
+                    plain(&offer.name),
+                    offer.size
+                )
+                .into()
             }
             Update::Progress { bytes, size, .. } => {
-                self.progress = Some((bytes, size));
+                let percent = bytes
+                    .saturating_mul(100)
+                    .checked_div(size)
+                    .unwrap_or(0)
+                    .min(100);
+                format!("File transfer · {bytes} / {size} bytes · {percent}%").into()
             }
             Update::Saved(path) => {
-                self.finish();
+                self.pending = None;
                 let name = path
                     .file_name()
                     .map_or_else(|| "book".to_owned(), |name| plain(&name.to_string_lossy()));
-                status(
-                    terminal,
-                    &format!("Saved {name}. Size and SHA-256 verified."),
-                );
+                format!("Saved {name}. Size and SHA-256 verified.").into()
             }
             Update::Sent(_) => {
-                self.finish();
-                status(
-                    terminal,
-                    "The peer confirmed the file was saved. Size and SHA-256 verified.",
-                );
+                self.pending = None;
+                "The peer confirmed the file was saved. Size and SHA-256 verified.".into()
             }
             Update::TransferError(reason) => {
-                self.finish();
-                self.failed |= reason != "cancelled" && reason != "rejected";
-                status(terminal, &format!("Operation ended · {}", plain(&reason)));
+                self.pending = None;
+                self.failed |= !matches!(reason.as_str(), "cancelled" | "rejected");
+                format!("Operation ended · {}", plain(&reason)).into()
             }
             Update::Error(reason) if reason == "idle_timeout" => {
-                status(terminal, "The session closed after inactivity.");
+                "The session closed after inactivity.".into()
             }
             Update::Error(reason) => {
                 self.failed = true;
-                status(
-                    terminal,
-                    &format!("Session operation ended · {}", plain(&reason)),
-                );
+                format!("Session operation ended · {}", plain(&reason)).into()
             }
-            Update::Closed => return false,
-        }
-        true
+            Update::Closed => return,
+        };
+        self.terminal.status(&notice);
     }
 
-    fn finish(&mut self) {
-        self.pending = None;
-        self.progress = None;
-        self.current = String::from("No active file");
-    }
+    fn command(&mut self, session: &Session, line: &str, connection: &str) -> bool {
+        use crate::presentation::SessionCommand::*;
 
-    fn tick(&mut self, terminal: &Terminal) {
-        if self.last_progress.elapsed() >= Duration::from_millis(250)
-            && let Some((bytes, size)) = self.progress.take()
-        {
-            let percent = bytes
-                .saturating_mul(100)
-                .checked_div(size)
-                .unwrap_or(0)
-                .min(100);
-            self.current = format!("File transfer · {bytes} / {size} bytes · {percent}%");
-            status(terminal, &self.current);
-            self.last_progress = Instant::now();
-        }
-    }
-
-    fn command(
-        &mut self,
-        line: &str,
-        session: &Session,
-        terminal: &Terminal,
-        input: &Path,
-        connection: &str,
-        disrupted: bool,
-    ) -> bool {
-        if let Some((text, started)) = &mut self.composing {
-            if line == ".end" {
-                let (text, _) = self.composing.take().expect("active compose");
-                terminal.lock().unwrap().prompt("> ");
-                if valid_text(&text) {
-                    self.send(session, terminal, Command::Text(text));
-                } else {
-                    status(terminal, "Enter 1 to 8192 UTF-8 bytes before .end.");
-                }
-            } else if text
-                .len()
-                .saturating_add(line.len())
-                .saturating_add(usize::from(*started))
-                <= 8192
-            {
-                if *started {
-                    text.push('\n');
-                }
-                text.push_str(line);
-                *started = true;
-            } else {
-                status(
-                    terminal,
-                    "This line would exceed the UTF-8 composition limit.",
-                );
-            }
-            return true;
-        }
-        match session_command(line) {
-            Some(SessionCommand::Text(text)) => {
-                self.send(session, terminal, Command::Text(text.to_owned()));
-            }
-            Some(SessionCommand::Compose) => {
-                self.composing = Some((String::new(), false));
-                status(
-                    terminal,
-                    "Type .end on its own line to send the composition.",
-                );
-                terminal.lock().unwrap().prompt("compose> ");
-            }
-            Some(SessionCommand::File(path)) => {
-                if self.send(session, terminal, Command::File(path)) {
-                    self.current = String::from("Preparing book and waiting for peer acceptance");
-                    status(terminal, &self.current);
-                }
-            }
-            Some(command @ (SessionCommand::Accept(number) | SessionCommand::Reject(number))) => {
-                if self
+        let (command, notice): (_, Option<Cow<'_, str>>) = match session_command(line) {
+            Some(Text(text)) => (Command::Text(text.to_owned()), None),
+            Some(File(path)) => (
+                Command::File(path),
+                Some("Preparing book and waiting for peer acceptance".into()),
+            ),
+            Some(command @ (Accept(number) | Reject(number))) => {
+                let Some(id) = self
                     .pending
                     .as_ref()
-                    .is_some_and(|pending| pending.number == number)
-                {
-                    let pending = self.pending.take().expect("selected offer");
-                    if matches!(command, SessionCommand::Accept(_)) {
-                        if self.send(session, terminal, Command::Accept(pending.id)) {
-                            self.current = format!("Receiving file #{number}");
-                        }
-                    } else if self.send(session, terminal, Command::Reject(pending.id)) {
-                        self.current = String::from("No active file");
-                        status(terminal, &format!("File #{number} declined."));
-                    }
+                    .filter(|_| number == self.offer_number)
+                else {
+                    self.terminal
+                        .status("That incoming file is no longer awaiting a decision.");
+                    return true;
+                };
+                if matches!(command, Accept(_)) {
+                    (Command::Accept(id.clone()), None)
                 } else {
-                    status(
-                        terminal,
-                        "That incoming file is no longer awaiting a decision.",
-                    );
+                    (
+                        Command::Reject(id.clone()),
+                        Some(format!("File #{number} declined.").into()),
+                    )
                 }
             }
-            Some(SessionCommand::Status) => {
-                status(terminal, connection);
-                status(terminal, &self.current);
-                status(
-                    terminal,
-                    &format!("Inbox · {}", plain(&input.to_string_lossy())),
+            Some(Status) => {
+                self.terminal.status(connection);
+                return true;
+            }
+            Some(Cancel) => (Command::Cancel, Some("Cancelling the active file.".into())),
+            Some(Quit) => return false,
+            None => {
+                self.terminal.status(
+                    "Invalid command. Use text, file, accept, reject, status, cancel, or quit.",
                 );
-                if disrupted {
-                    status(
-                        terminal,
-                        "Windows will check WLAN restoration at disconnect.",
-                    );
-                }
+                return true;
             }
-            Some(SessionCommand::Cancel) => {
-                if self.send(session, terminal, Command::Cancel) {
-                    status(terminal, "Cancelling the active file.");
-                }
+        };
+        let decision = matches!(command, Command::Accept(_) | Command::Reject(_));
+        if session.command(command).is_err() {
+            self.terminal
+                .status("The command could not be queued. Check session status.");
+        } else {
+            if decision {
+                self.pending = None;
             }
-            Some(SessionCommand::Quit) => return false,
-            None => status(
-                terminal,
-                "Invalid command. Use text, compose, file, accept, reject, status, cancel, or quit.",
-            ),
+            if let Some(notice) = notice {
+                self.terminal.status(&notice);
+            }
         }
         true
     }
-
-    fn send(&mut self, session: &Session, terminal: &Terminal, command: Command) -> bool {
-        if session.command(command).is_ok() {
-            true
-        } else {
-            status(
-                terminal,
-                "The command could not be queued. Check session status.",
-            );
-            false
-        }
-    }
-}
-
-fn status(terminal: &Terminal, message: &str) {
-    terminal.lock().unwrap().status(message);
 }

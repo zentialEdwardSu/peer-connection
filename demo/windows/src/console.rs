@@ -1,5 +1,5 @@
 use std::{
-    io::{self, IsTerminal as _, Write as _},
+    io::{self, Write as _},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
@@ -10,6 +10,13 @@ use windows_sys::Win32::{
 use zeroize::{Zeroize as _, Zeroizing};
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+const ERASE: &str = "\r\x1b[2K";
+
+fn checked(success: i32) -> io::Result<()> {
+    (success != 0)
+        .then_some(())
+        .ok_or_else(io::Error::last_os_error)
+}
 
 pub fn cancelled() -> bool {
     INTERRUPTED.load(Ordering::Acquire)
@@ -30,9 +37,7 @@ impl Interrupt {
     pub fn install() -> io::Result<Self> {
         INTERRUPTED.store(false, Ordering::Release);
         // SAFETY: the static callback has the Console API ABI and makes no blocking calls.
-        if unsafe { SetConsoleCtrlHandler(Some(interrupt), 1) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
+        checked(unsafe { SetConsoleCtrlHandler(Some(interrupt), 1) })?;
         Ok(Self)
     }
 }
@@ -54,16 +59,18 @@ struct Mode {
 impl Mode {
     fn change(kind: u32, configure: impl FnOnce(u32) -> u32) -> io::Result<Self> {
         let mut mode = 0;
-        // SAFETY: the kind is a standard console selector and mode is writable.
-        let handle = unsafe { GetStdHandle(kind) };
-        // SAFETY: GetConsoleMode checks the handle returned by GetStdHandle.
-        if unsafe { GetConsoleMode(handle, &raw mut mode) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: the live console handle is borrowed, and configure supplies a mode bitmask.
-        if unsafe { SetConsoleMode(handle, configure(mode)) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
+        // SAFETY: GetConsoleMode validates the standard handle and writes into mode.
+        let handle = unsafe {
+            let handle = GetStdHandle(kind);
+            checked(GetConsoleMode(handle, &raw mut mode)).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "an attached console is required",
+                )
+            })?;
+            checked(SetConsoleMode(handle, configure(mode)))?;
+            handle
+        };
         Ok(Self {
             handle: handle as usize,
             mode,
@@ -85,7 +92,7 @@ impl Drop for Mode {
 pub struct Console {
     input: Mode,
     output: Mode,
-    editing: Vec<u16>,
+    editing: Zeroizing<Vec<u16>>,
     prompt: &'static str,
     masked: bool,
     secret: Option<Zeroizing<String>>,
@@ -93,12 +100,6 @@ pub struct Console {
 
 impl Console {
     pub fn open() -> io::Result<Self> {
-        if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "an attached console is required",
-            ));
-        }
         let input = Mode::change(STD_INPUT_HANDLE, |mode| {
             (mode | ENABLE_PROCESSED_INPUT | ENABLE_EXTENDED_FLAGS)
                 & !(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT | ENABLE_QUICK_EDIT_MODE)
@@ -106,25 +107,26 @@ impl Console {
         let output = Mode::change(STD_ERROR_HANDLE, |mode| {
             mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING
         })?;
-        let result = Self {
+        let console = Self {
             input,
             output,
-            editing: Vec::new(),
+            editing: Zeroizing::default(),
             prompt: "> ",
             masked: false,
             secret: None,
         };
-        result.redraw();
-        Ok(result)
-    }
-
-    fn erase() {
-        let _ = write!(io::stderr(), "\r\x1b[2K");
+        console.redraw();
+        Ok(console)
     }
 
     fn redraw(&self) {
-        Self::erase();
+        self.redraw_with(|_| {});
+    }
+
+    fn redraw_with(&self, print: impl FnOnce(&mut io::StderrLock<'_>)) {
         let mut status = io::stderr().lock();
+        let _ = status.write_all(ERASE.as_bytes());
+        print(&mut status);
         if let Some(secret) = &self.secret {
             let _ = write!(status, "Pairing code {}", secret.as_str());
         } else {
@@ -143,35 +145,27 @@ impl Console {
         let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
         // SAFETY: output is a valid standard output handle and info has the SDK layout.
         if unsafe { GetConsoleScreenBufferInfo(self.output.handle(), &raw mut info) } != 0 {
-            // Keep one room for a potentially double-width UTF-16 unit and the prompt.
-            (usize::try_from(info.dwSize.X)
-                .unwrap_or(80)
-                .saturating_sub(self.prompt.len() + 2)
-                / 2)
-            .max(1)
+            let width = usize::try_from(info.dwSize.X).unwrap_or(80);
+            // Reserve space for the prompt and allow two columns per UTF-16 unit.
+            (width.saturating_sub(self.prompt.len() + 2) / 2).max(1)
         } else {
             32
         }
     }
 
     pub fn status(&self, message: &str) {
-        Self::erase();
-        eprintln!("{message}");
-        self.redraw();
+        self.redraw_with(|status| {
+            let _ = writeln!(status, "{message}");
+        });
     }
 
     pub fn received(&self, message: &str) {
-        Self::erase();
-        let _ = io::stderr().flush();
-        let mut output = io::stdout().lock();
-        let _ = writeln!(output, "{message}");
-        let _ = output.flush();
-        self.redraw();
-    }
-
-    pub fn prompt(&mut self, label: &'static str) {
-        self.prompt = label;
-        self.redraw();
+        self.redraw_with(|status| {
+            let _ = status.flush();
+            let mut output = io::stdout().lock();
+            let _ = writeln!(output, "{message}");
+            let _ = output.flush();
+        });
     }
 
     pub fn reveal(&mut self, code: &[u8; 6]) -> io::Result<()> {
@@ -194,7 +188,7 @@ impl Console {
                 return Err(io::ErrorKind::Interrupted.into());
             }
             let wait = deadline.saturating_duration_since(Instant::now());
-            let milliseconds = u32::try_from(wait.as_millis()).unwrap_or(1000).min(1000);
+            let milliseconds = wait.as_millis().min(1000) as u32;
             // SAFETY: the borrowed standard console input handle is waitable.
             match unsafe { WaitForSingleObject(self.input.handle(), milliseconds) } {
                 WAIT_OBJECT_0 => {}
@@ -204,21 +198,21 @@ impl Console {
             let mut record = INPUT_RECORD::default();
             let mut count = 0;
             // SAFETY: record is one writable INPUT_RECORD. No other thread reads console input.
-            if unsafe { ReadConsoleInputW(self.input.handle(), &raw mut record, 1, &raw mut count) }
-                == 0
-            {
-                return Err(io::Error::last_os_error());
+            checked(unsafe {
+                ReadConsoleInputW(self.input.handle(), &raw mut record, 1, &raw mut count)
+            })?;
+            if count != 1 || u32::from(record.EventType) != KEY_EVENT {
+                continue;
             }
-            if count == 1 && u32::from(record.EventType) == KEY_EVENT {
-                // SAFETY: the console event type identifies KeyEvent and its Unicode character.
-                let key = unsafe { record.Event.KeyEvent };
-                if key.bKeyDown != 0 {
-                    // SAFETY: ReadConsoleInputW initializes the Unicode member of KeyEvent.
-                    let unit = unsafe { key.uChar.UnicodeChar };
-                    if let Some(line) = self.key(unit, key.wRepeatCount)? {
-                        return Ok(Some(line));
-                    }
-                }
+            // SAFETY: the event type identifies KeyEvent and ReadConsoleInputW fills its Unicode member.
+            let (key, unit) = unsafe {
+                let key = record.Event.KeyEvent;
+                (key, key.uChar.UnicodeChar)
+            };
+            if key.bKeyDown != 0
+                && let Some(line) = self.key(unit, key.wRepeatCount)?
+            {
+                return Ok(Some(line));
             }
         }
         Ok(None)
@@ -231,11 +225,12 @@ impl Console {
                     io::Error::new(io::ErrorKind::InvalidData, "invalid console text")
                 });
                 self.editing.zeroize();
-                Self::erase();
-                if !self.masked {
-                    eprintln!("{}{}", self.prompt, value.as_deref().unwrap_or_default());
-                }
-                self.redraw();
+                self.redraw_with(|status| {
+                    if !self.masked {
+                        let line = value.as_deref().unwrap_or_default();
+                        let _ = writeln!(status, "{}{line}", self.prompt);
+                    }
+                });
                 return value.map(Some);
             }
             26 => return Err(io::ErrorKind::UnexpectedEof.into()),
@@ -268,20 +263,19 @@ impl Console {
         deadline: Instant,
         cancelled: &dyn Fn() -> bool,
     ) -> io::Result<Zeroizing<String>> {
-        let prev = self.prompt;
+        let prev = std::mem::replace(&mut self.prompt, label);
         self.editing.zeroize();
-        self.prompt = label;
         self.masked = masked;
         self.redraw();
         let answer = loop {
             if cancelled() {
                 break Err(io::ErrorKind::Interrupted.into());
             }
-            let now = Instant::now();
-            if now >= deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 break Err(io::ErrorKind::TimedOut.into());
             }
-            match self.poll((deadline - now).min(Duration::from_millis(100))) {
+            match self.poll(remaining.min(Duration::from_millis(100))) {
                 Ok(None) => {}
                 Ok(Some(line)) => break Ok(Zeroizing::new(line)),
                 Err(error) => break Err(error),
@@ -297,8 +291,8 @@ impl Console {
 
 impl Drop for Console {
     fn drop(&mut self) {
-        self.editing.zeroize();
-        Self::erase();
-        let _ = io::stderr().flush();
+        let mut status = io::stderr().lock();
+        let _ = status.write_all(ERASE.as_bytes());
+        let _ = status.flush();
     }
 }
