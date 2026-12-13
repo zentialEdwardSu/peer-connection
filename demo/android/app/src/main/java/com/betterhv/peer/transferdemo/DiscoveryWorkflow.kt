@@ -1,13 +1,17 @@
 package com.betterhv.peer.transferdemo
 
 import android.os.SystemClock
+import com.betterhv.peer.android.AndroidBleRole
+import com.betterhv.peer.android.AndroidDiscoveryAuthentication
 import com.betterhv.peer.android.AndroidDiscoveryCandidate
 import com.betterhv.peer.android.AndroidDiscoveryEvent
 import com.betterhv.peer.android.AndroidDiscoverySession
+import com.betterhv.peer.android.AndroidDiscoveryTarget
 import com.betterhv.peer.android.AndroidHandoffNetwork
+import com.betterhv.peer.android.AndroidHandoffSession
+import com.betterhv.peer.android.AndroidHandoffStage
 import com.betterhv.peer.android.AndroidIncomingBleLink
 import com.betterhv.peer.android.AndroidPeerSdk
-import com.betterhv.peer.android.AndroidSelectedBle
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
@@ -22,42 +26,40 @@ internal sealed interface DiscoveryAction {
     data object Refresh : DiscoveryAction
 }
 
-internal data class DiscoverySelection(val radio: AndroidSelectedBle, val expected: ByteArray?, val title: String)
-
 internal class DiscoveryWorkflow(
     private val network: AndroidHandoffNetwork,
     private val aliases: DeviceAliases,
     private val actions: Channel<DiscoveryAction>,
     private val publish: (DemoScreen.Discovery) -> Unit,
 ) {
-    private data class Candidate(val radio: AndroidDiscoveryCandidate, val seen: Long, val matches: DiscoveryMatches) {
-        fun authentication(now: Long) = matches.authentication(now, radio.hint.canPair, radio.hint.canResume)
-    }
-    private data class Directed(val mark: String, val peer: ByteArray?, val until: Long)
+    private data class Candidate(val radio: AndroidDiscoveryCandidate, val seen: Long)
+    private data class Selection(val target: AndroidDiscoveryTarget, val title: String)
 
-    suspend fun select(sdk: AndroidPeerSdk): DiscoverySelection {
-        val pages = (sdk.pairedPeers().count { it.canResume } + 1) / 2
+    suspend fun connect(
+        sdk: AndroidPeerSdk,
+        onSelected: (AndroidBleRole, String, Boolean) -> Unit,
+        enterInvitation: suspend () -> ByteArray?,
+        displayInvitation: suspend (ByteArray) -> Boolean,
+        onStage: suspend (AndroidHandoffStage) -> Unit,
+    ): AndroidHandoffSession {
         while (true) {
             currentCoroutineContext().ensureActive()
             val discovery = sdk.startDiscovery(network)
-            var consumed = false
             try {
-                val selected = scan(discovery, pages) { consumed = true }
-                if (selected != null) return selected
+                val selected = scan(discovery) ?: continue
+                onSelected(selected.target.role, selected.title, discovery.possiblePeerId(selected.target) != null)
+                return discovery.connect(selected.target, enterInvitation, displayInvitation, onStage)
             } finally {
-                if (!consumed) withContext(NonCancellable) { discovery.shutdown() }
+                withContext(NonCancellable) { discovery.shutdown() }
             }
         }
     }
 
-    private suspend fun scan(discovery: AndroidDiscoverySession, pages: Int, consume: () -> Unit): DiscoverySelection? {
+    private suspend fun scan(discovery: AndroidDiscoverySession): Selection? {
         val seen = LinkedHashMap<Long, Candidate>()
         var incoming: AndroidIncomingBleLink? = null
         var incomingAt = 0L
-        var directed: Directed? = null
-        var page = 0
-        var rotated = SystemClock.elapsedRealtime()
-        var paged = rotated
+        var directedMark: String? = null
         var notice: String? = null
         while (true) {
             currentCoroutineContext().ensureActive()
@@ -71,10 +73,7 @@ internal class DiscoveryWorkflow(
                             val id = radio.id.value
                             val now = SystemClock.elapsedRealtime()
                             if (seen.size == 32 && id !in seen) seen.remove(seen.keys.first())
-                            val history = seen[id]?.matches?.takeIf { it.nonce == radio.hint.nonce }
-                                ?: DiscoveryMatches(radio.hint.nonce, now)
-                            history.observe(radio.hint.hasMorePages, radio.possiblePeerIds)
-                            seen[id] = Candidate(radio, now, history)
+                            seen[id] = Candidate(radio, now)
                         }
                         is AndroidDiscoveryEvent.Incoming -> {
                             incoming = event.link
@@ -90,104 +89,67 @@ internal class DiscoveryWorkflow(
             }
 
             val now = SystemClock.elapsedRealtime()
-            val own = discovery.advertisedHint
             if (incoming != null && now - incomingAt >= 15_000) return null
-            if (incoming == null && own != null) {
-                when {
-                    directed?.let { it.until <= now } == true -> {
-                        discovery.updateAdvertising()
-                        directed = null
-                        page = 0
-                        paged = now
-                        notice = "邀请已过期"
-                    }
-                    directed == null && now - rotated >= 60_000 -> {
-                        discovery.updateAdvertising(rotateNonce = true)
-                        rotated = now
-                        paged = now
-                        page = 0
-                    }
-                    directed == null && own.hasMorePages && pages > 1 && now - paged >= 3_000 -> {
-                        page = (page + 1) % pages
-                        discovery.updateAdvertising(page = page)
-                        paged = now
-                    }
+            if (incoming == null) {
+                discovery.maintainAdvertising()
+                if (directedMark != null && !discovery.hasDirectedInvitation) {
+                    directedMark = null
+                    notice = "邀请已过期"
                 }
             }
 
             val candidates = seen.values.filter { candidate ->
-                val hint = candidate.radio.hint
-                now - candidate.seen < 15_000 && !hint.android && hint.network == network && hint.nonce != own?.nonce &&
-                    (hint.directedTarget == null || hint.directedTarget == own?.nonce?.toUShort()?.toInt())
+                now - candidate.seen < 15_000 && !candidate.radio.hint.android && discovery.isVisible(candidate.radio)
             }
             val duplicates = candidates.groupingBy { it.radio.hint.nonce.toUShort() }.eachCount()
             val rows = candidates.map { entry ->
                 val mark = mark(entry.radio.hint.nonce, duplicates[entry.radio.hint.nonce.toUShort()] != 1)
-                val authentication = entry.authentication(now)
-                val peer = (authentication as? DiscoveryAuthentication.Resume)?.peer
                 val age = (now - entry.seen).coerceAtLeast(0) / 1_000
-                val auth = capability(authentication)
+                val auth = capability(entry.radio.authentication)
                 val status = when {
                     age >= 8 -> "$age 秒前出现"
-                    entry.radio.hint.directedTarget != null -> "邀请你 · $auth"
+                    entry.radio.isDirectedInvitation -> "邀请你 · $auth"
                     else -> "$auth · $age 秒前"
                 }
-                val label = peer?.let(aliases::alias)?.let { "$it · $mark" } ?: "附近设备 $mark"
+                val label = entry.radio.possiblePeerId?.let(aliases::alias)?.let { "$it · $mark" } ?: "附近设备 $mark"
                 NearbyRow(entry.radio.id.value, label, status, signal(entry.radio.rssi),
-                    incoming == null && age < 8 && allowed(entry.radio, authentication, own?.canBePeripheral == true))
+                    incoming == null && age < 8 && discovery.canSelect(entry.radio))
             }
             publish(DemoScreen.Discovery(network, discovery.advertisedHint?.nonce?.let { mark(it, false) }, rows, true,
-                incoming != null, directed?.let { "已邀请 ${it.mark}，等待对方连接" } ?: notice))
+                incoming != null, directedMark?.let { "已邀请 $it，等待对方连接" } ?: notice))
 
             when (val action = actions.tryReceive().getOrNull()) {
                 null -> Unit
                 DiscoveryAction.Reject -> if (incoming != null) return null
                 DiscoveryAction.Refresh -> if (incoming == null) {
-                    if (own == null) return null
-                    discovery.updateAdvertising(rotateNonce = true)
-                    directed = null
-                    rotated = now
-                    paged = now
-                    page = 0
+                    if (discovery.advertisedHint == null) return null
+                    discovery.refreshAdvertising()
+                    directedMark = null
                     seen.clear()
                     notice = null
                 }
                 DiscoveryAction.Accept -> incoming?.let { link ->
-                    consume()
-                    return DiscoverySelection(discovery.accept(link), directed?.peer, directed?.mark ?: "附近设备")
+                    return Selection(link, directedMark ?: "附近设备")
                 }
                 is DiscoveryAction.Select -> if (incoming == null) {
                     val row = rows.firstOrNull { it.id == action.id && it.available } ?: continue
                     val entry = checkNotNull(seen[row.id])
                     val candidate = entry.radio
-                    val paired = when (val authentication = entry.authentication(now)) {
-                        is DiscoveryAuthentication.Resume -> authentication.peer
-                        DiscoveryAuthentication.Pair -> null
-                        else -> continue
-                    }
                     if (network == AndroidHandoffNetwork.LAN) {
-                        consume()
-                        return DiscoverySelection(discovery.select(candidate), paired, row.label)
+                        return Selection(candidate, row.label)
                     }
-                    discovery.updateAdvertising(targetNonce = candidate.hint.nonce.toUShort(), targetPeerId = paired)
-                    directed = Directed(mark(candidate.hint.nonce, false), paired, now + 15_000)
+                    discovery.invite(candidate)
+                    directedMark = mark(candidate.hint.nonce, false)
                 }
             }
         }
     }
 
-    private fun allowed(candidate: AndroidDiscoveryCandidate, authentication: DiscoveryAuthentication, canGo: Boolean): Boolean {
-        val hint = candidate.hint
-        if (network == AndroidHandoffNetwork.LAN && !hint.canBePeripheral || network == AndroidHandoffNetwork.P2P && !canGo) return false
-        return authentication is DiscoveryAuthentication.Resume || authentication == DiscoveryAuthentication.Pair
-    }
-
-    private fun capability(authentication: DiscoveryAuthentication): String = when (authentication) {
-        DiscoveryAuthentication.Conflict -> "标记冲突，请刷新"
-        is DiscoveryAuthentication.Resume -> "可能是已配对设备"
-        DiscoveryAuthentication.Wait -> "正在识别"
-        DiscoveryAuthentication.Pair -> "可首次配对"
-        DiscoveryAuthentication.Unavailable -> "需要已有配对记录"
+    private fun capability(authentication: AndroidDiscoveryAuthentication): String = when (authentication) {
+        AndroidDiscoveryAuthentication.RESUME -> "可能是已配对设备"
+        AndroidDiscoveryAuthentication.WAITING -> "正在识别"
+        AndroidDiscoveryAuthentication.PAIR -> "可首次配对"
+        AndroidDiscoveryAuthentication.UNAVAILABLE -> "暂不可连接"
     }
 
     private fun signal(rssi: Int?): String = when {

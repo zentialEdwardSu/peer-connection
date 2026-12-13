@@ -4,9 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.os.SystemClock
 import com.betterhv.peer.android.AndroidBleRole
-import com.betterhv.peer.android.AndroidHandoffAuthentication
 import com.betterhv.peer.android.AndroidHandoffNetwork
-import com.betterhv.peer.android.AndroidHandoffRequest
 import com.betterhv.peer.android.AndroidHandoffSession
 import com.betterhv.peer.android.AndroidHandoffStage
 import com.betterhv.peer.android.AndroidPeerSdk
@@ -221,32 +219,29 @@ internal class TransferViewModel(context: Context, private val onIdle: () -> Uni
             sdk = peerSdk
             val actions = Channel<DiscoveryAction>(16)
             operations = actions
-            val selection = DiscoveryWorkflow(network, aliases, actions) { state.value = it }.select(peerSdk)
-            operations = null
-            actions.close()
-            val radio = selection.radio
-            allowedRole = radio.role
-            val remote = selection.expected
-            state.value = DemoScreen.Verifying(network, selection.title,
-                if (remote == null) "正在建立安全连接" else "正在验证已配对设备")
-            val auth = if (remote != null) AndroidHandoffAuthentication.Resume(remote)
-            else if (radio.role == AndroidBleRole.CENTRAL) AndroidHandoffAuthentication.Pair { enterPin() }
-            else AndroidHandoffAuthentication.Incoming { code -> showPin(code) }
-
-            val live = radio.use {
-                peerSdk.establishHandoff(AndroidHandoffRequest(radio, auth)) { stage ->
-                    when (stage) {
-                        AndroidHandoffStage.ADVERTISING_READY -> verifyStage("蓝牙已就绪")
-                        AndroidHandoffStage.BLE_STOPPED -> { clearPin(); verifyStage("已释放蓝牙，正在建立网络") }
-                        AndroidHandoffStage.WIRELESS_READY -> verifyStage("直连网络已就绪，正在验证对端")
-                        AndroidHandoffStage.SESSION_READY -> verifyStage("已验证对端，正在协商应用协议")
-                    }
+            val live = DiscoveryWorkflow(network, aliases, actions) { state.value = it }.connect(
+                peerSdk,
+                onSelected = { role, title, paired ->
+                    operations = null
+                    actions.close()
+                    allowedRole = role
+                    state.value = DemoScreen.Verifying(network, title,
+                        if (paired) "正在验证已配对设备" else "正在建立安全连接")
+                },
+                enterInvitation = ::enterPin,
+                displayInvitation = { code -> showPin(code) },
+            ) { stage ->
+                when (stage) {
+                    AndroidHandoffStage.ADVERTISING_READY -> verifyStage("蓝牙已就绪")
+                    AndroidHandoffStage.BLE_STOPPED -> { clearPin(); verifyStage("已释放蓝牙，正在建立网络") }
+                    AndroidHandoffStage.WIRELESS_READY -> verifyStage("直连网络已就绪，正在验证对端")
+                    AndroidHandoffStage.SESSION_READY -> verifyStage("已验证对端，正在协商应用协议")
                 }
             }
             authenticated = live
             clearSecrets()
             draft = ""
-            val business = DemoSession(live, radio.hint.nonce, storage) { visible }
+            val business = DemoSession(live, live.info.discoveryNonce, storage) { visible }
             session = business
             business.start()
             val title = aliases.alias(live.info.peerId) ?: "设备 ${live.info.peerId.toHex().take(8).uppercase()}"
