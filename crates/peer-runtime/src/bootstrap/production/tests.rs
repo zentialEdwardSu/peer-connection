@@ -1588,14 +1588,21 @@ fn nearby_connect_and_accept_pair_then_resume_with_the_same_api() {
                 allow_uplink_change: false,
             });
             wifi.preferred_frequency_mhz = (side == 1).then_some(5220);
-            crate::PeerSdk::new(
-                runtime.clone(),
-                Arc::new(Driver {
-                    duplex: radio.clone(),
-                    side,
-                }),
-                ConnectionRoute::WifiDirect(wifi),
-            )
+            let ble = Arc::new(Driver {
+                duplex: radio.clone(),
+                side,
+            });
+            if side == 0 {
+                crate::PeerSdk::automatic(
+                    runtime.clone(),
+                    ble,
+                    fixture.devices.central_lease.clone(),
+                    16,
+                    wifi,
+                )
+            } else {
+                crate::PeerSdk::new(runtime.clone(), ble, ConnectionRoute::WifiDirect(wifi))
+            }
             .with_timeout(Duration::from_secs(6))
             .with_pairing(move |_, _, _| {
                 assert!(pair, "resumption must not prompt");
@@ -1615,6 +1622,7 @@ fn nearby_connect_and_accept_pair_then_resume_with_the_same_api() {
                 );
                 let connect = async {
                     let device = caller.discover().await.unwrap().next().await.unwrap();
+                    assert!(device.is_wifi_direct());
                     assert_eq!(
                         device.possible_peer(),
                         (!pair).then(|| peripheral.peer_id())

@@ -14,7 +14,7 @@ use crate::{
     ConnectedPeer, Error, PeerId, PeerRuntime,
     bootstrap::{
         ConnectOptions, ConnectionRoute, HandoffInfo, HandoffSession, PairingInvitation,
-        SpakeInvitation,
+        SpakeInvitation, WifiDirectOptions,
     },
 };
 use peer_platform::{
@@ -35,6 +35,7 @@ pub struct Device {
     scan: BleGeneration,
     target: Target,
     rssi: Option<i16>,
+    direct: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -48,6 +49,12 @@ impl Device {
     #[must_use]
     pub const fn incoming(&self) -> bool {
         matches!(self.target, Target::Incoming(..))
+    }
+
+    /// The offered network, for requesting authorization before connecting.
+    #[must_use]
+    pub const fn is_wifi_direct(&self) -> bool {
+        self.direct
     }
 
     /// Last received signal strength in dBm when supplied by the radio.
@@ -99,13 +106,14 @@ impl Connection {
     }
 }
 
-/// Nearby connections on one explicitly authorized platform route.
+/// Nearby connections on explicitly authorized platform routes.
 /// On dual-role radios discovery also advertises. No network switch is
 /// authorized implicitly. Keep the supplied LAN lease alive for the session.
 pub struct PeerSdk {
     runtime: PeerRuntime,
     driver: Arc<dyn BleDriver>,
     route: ConnectionRoute,
+    direct: Option<WifiDirectOptions>,
     prompt: Option<Arc<Prompt>>,
     round: Option<Round>,
     polling: Option<PollTask>,
@@ -131,11 +139,29 @@ impl PeerSdk {
             runtime,
             driver,
             route,
+            direct: None,
             prompt: None,
             round: None,
             polling: None,
             timeout: Duration::from_secs(120),
         }
+    }
+
+    /// Prefer advertising the supplied LAN and also accept nearby devices
+    /// offering Wi-Fi Direct. If the LAN lease has been lost before discovery,
+    /// advertise Wi-Fi Direct instead. Only one network fits in a D1 offer.
+    /// No automatic retry across trust failures or permission prompts occurs.
+    #[must_use]
+    pub fn automatic(
+        runtime: PeerRuntime,
+        driver: Arc<dyn BleDriver>,
+        interface: Arc<dyn peer_platform::LocalInterfaceLease>,
+        prefix: u8,
+        direct: WifiDirectOptions,
+    ) -> Self {
+        let mut sdk = Self::new(runtime, driver, ConnectionRoute::Lan { interface, prefix });
+        sdk.direct = Some(direct);
+        sdk
     }
 
     /// Supply one private invitation per new pair. The prompt runs on a blocking
@@ -167,10 +193,21 @@ impl PeerSdk {
         if self.round.is_none() && self.polling.is_none() {
             let driver = self.driver.clone();
             let runtime = self.runtime.clone();
-            let direct = matches!(self.route, ConnectionRoute::WifiDirect(_));
+            let route = self.route.clone();
+            let automatic = self.direct.is_some();
             let pair = self.prompt.is_some();
             self.round = Some(
                 worker(move || {
+                    let direct = match route {
+                        ConnectionRoute::WifiDirect(_) => true,
+                        ConnectionRoute::Lan { interface, .. } => {
+                            interface.refresh_loss();
+                            if !automatic && interface.is_lost() {
+                                return Err(Error::Disconnected);
+                            }
+                            interface.is_lost()
+                        }
+                    };
                     let scan = generation();
                     let adv = if driver.supports_dual_discovery() {
                         let flags = D1Hint::connectable_flags(false, direct)
@@ -210,10 +247,14 @@ impl PeerSdk {
         if self.round.as_ref().is_none_or(|r| r.scan != device.scan) {
             return Err(Error::Protocol("device belongs to another discovery round"));
         }
-        let round = self.round.take().ok_or(Error::Disconnected)?;
+        let mut round = self.round.take().ok_or(Error::Disconnected)?;
         let handle = tokio::runtime::Handle::current();
         let runtime = self.runtime.clone();
-        let mut options = ConnectOptions::new(self.route.clone(), deadline);
+        let route = match (&self.direct, device.direct) {
+            (Some(direct), true) => ConnectionRoute::WifiDirect(direct.clone()),
+            _ => self.route.clone(),
+        };
+        let mut options = ConnectOptions::new(route, deadline);
         let cancel = Cancel(Arc::new(AtomicBool::new(false)));
         let flag = cancel.0.clone();
         options.cancelled = Arc::new(move || flag.load(Ordering::Acquire));
@@ -231,6 +272,14 @@ impl PeerSdk {
                         return Err(Error::UntrustedPeer);
                     }
                     options.peer = peer;
+                    // D1 advertises a single route. A dual-route picker can
+                    // still join a peer offering the other authorized route.
+                    if round
+                        .advertising
+                        .is_some_and(|(local, _, _)| local.is_p2p() != hint.is_p2p())
+                    {
+                        round.radio.stop_advertising()?;
+                    }
                     round.radio.select_outgoing(device.scan, id, hint)?
                 }
             };
@@ -323,7 +372,10 @@ impl Discovery<'_> {
                 let mut round = sdk.round.take().ok_or(Error::Disconnected)?;
                 let runtime = sdk.runtime.clone();
                 let pair = sdk.prompt.is_some();
-                let direct = matches!(sdk.route, ConnectionRoute::WifiDirect(_));
+                let direct = sdk
+                    .direct
+                    .is_none()
+                    .then_some(matches!(sdk.route, ConnectionRoute::WifiDirect(_)));
                 sdk.polling = Some(tokio::task::spawn_blocking(move || {
                     let device = round.poll(&runtime, pair, direct)?;
                     Ok((round, device))
@@ -341,7 +393,7 @@ impl Round {
         &mut self,
         runtime: &PeerRuntime,
         pair: bool,
-        direct: bool,
+        direct: Option<bool>,
     ) -> Result<Option<Device>, Error> {
         if self.incoming.is_some() {
             return Ok(self.incoming);
@@ -369,7 +421,9 @@ impl Round {
                 let Some(hint) = self.radio.candidate_hint(g, id) else {
                     return Ok(None);
                 };
-                if !hint.can_accept() || hint.directed_target().is_some() || hint.is_p2p() != direct
+                if !hint.can_accept()
+                    || hint.directed_target().is_some()
+                    || direct.is_some_and(|only| hint.is_p2p() != only)
                 {
                     return Ok(None);
                 }
@@ -391,6 +445,7 @@ impl Round {
                 Ok(Some(Device {
                     scan: self.scan,
                     target: Target::Outgoing(id, hint, peer),
+                    direct: hint.is_p2p(),
                     rssi: candidate.rssi,
                 }))
             }
@@ -400,6 +455,7 @@ impl Round {
                 self.incoming = Some(Device {
                     scan: self.scan,
                     target: Target::Incoming(generation, link),
+                    direct: self.advertising.is_some_and(|(hint, _, _)| hint.is_p2p()),
                     rssi: None,
                 });
                 Ok(self.incoming)
