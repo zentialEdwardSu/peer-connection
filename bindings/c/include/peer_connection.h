@@ -43,7 +43,17 @@ enum pc_v5_event_kind {
     PC_V5_REPLY = 7,
     PC_V5_PIPE = 8,         /* Pipe handle. */
     PC_V5_PIPE_DATA = 9,
-    PC_V5_EOF = 10
+    PC_V5_EOF = 10,
+    PC_V5_PEER_CLOSED = 11, /* Close reason in detail. */
+    PC_V5_DISCOVERY_LISTENING = 12, /* Bound numeric UDP address. */
+    PC_V5_DISCOVERED = 13   /* Unverified endpoints, separated by LF. */
+};
+
+enum pc_v5_close_reason {
+    PC_V5_CLOSE_LOCAL = 1,         /* This endpoint requested shutdown. */
+    PC_V5_CLOSE_REVOKED = 2,       /* Authorization or route was withdrawn. */
+    PC_V5_CLOSE_END_OF_STREAM = 3, /* The transport ended between complete frames. */
+    PC_V5_CLOSE_FAILED = 4         /* Session, wire decoder, or transport error. */
 };
 
 typedef struct pc_v5_event {
@@ -51,8 +61,8 @@ typedef struct pc_v5_event {
     pc_v5_handle handle;
     int32_t status;
     uint32_t kind;
-    uint16_t detail;        /* Remote reason code on PC_V5_REJECTED. */
-    const uint8_t *data;    /* Owned bytes or NULL. A rejection can carry a message. */
+    uint16_t detail;        /* Remote code on PC_V5_REJECTED or pc_v5_close_reason on PC_V5_PEER_CLOSED. */
+    const uint8_t *data;    /* Owned bytes or NULL. A rejection or close can carry a message. */
     size_t len;
 } pc_v5_event;
 
@@ -82,8 +92,9 @@ typedef struct pc_v5_event {
  *
  * Release every nonzero event handle on its originating runtime, or close
  * that runtime. Dispose only frees event bytes. Releasing a call or offer
- * without replying/accepting abandons it. After reply/accept completes,
- * release the consumed call or offer. Releasing a peer closes its session.
+ * without replying, accepting, or rejecting abandons it. After a reply or
+ * pipe decision completes, release the consumed call or offer. Releasing a
+ * peer closes its session.
  * Releasing a handle signals its pending operations to stop.
  *
  * Cancellation yields PC_V5_CANCELED if the request is still pending.
@@ -100,6 +111,17 @@ int32_t pc_v5_release(const pc_v5_runtime *runtime, pc_v5_handle handle);
 
 int32_t pc_v5_listen(const pc_v5_runtime *runtime, pc_v5_request request,
                      const uint8_t *address, size_t len);
+/* Start or replace the host's UDP discovery responder. Port 0 asks the OS
+ * for a port. Submit before host_accept, which can hold the host busy.
+ * Releasing the host stops its responder. */
+int32_t pc_v5_enable_discovery(const pc_v5_runtime *runtime, pc_v5_request request,
+                               pc_v5_handle host, const uint8_t *address, size_t len);
+/* Probe the supplied numeric UDP address and collect candidates for up to
+ * window_ms. One PC_V5_DISCOVERED event contains numeric TCP endpoints, with
+ * no trailing LF or NUL. An empty result has len 0. Pair or use an existing
+ * pin to authenticate a candidate before trusting it. */
+int32_t pc_v5_discover(const pc_v5_runtime *runtime, pc_v5_request request,
+                        const uint8_t *target, size_t len, uint32_t window_ms);
 /* Obtain the invitation before submitting host_accept. While an accept is
  * waiting, invite can complete with PC_V5_BUSY. */
 int32_t pc_v5_invite(const pc_v5_runtime *runtime, pc_v5_request request, pc_v5_handle host);
@@ -125,6 +147,13 @@ int32_t pc_v5_connect_with_transport(
     const uint8_t *peer_id, size_t peer_id_len, uint32_t transport);
 
 
+/* Request session shutdown while retaining the peer handle. The request is
+ * idempotent. Release the handle separately after observing closure. */
+int32_t pc_v5_peer_close(const pc_v5_runtime *runtime, pc_v5_handle peer);
+/* Observe a peer's first terminal condition, including if it closed before
+ * submission. Completion is PC_V5_OK / PC_V5_PEER_CLOSED. PC_V5_CLOSE_FAILED
+ * carries a UTF-8 diagnostic. Releasing the handle stops pending waits. */
+int32_t pc_v5_wait_closed(const pc_v5_runtime *runtime, pc_v5_request request, pc_v5_handle peer);
 /* Receive explicitly pulls one notification, incoming call, or pipe offer. */
 int32_t pc_v5_receive(const pc_v5_runtime *runtime, pc_v5_request request, pc_v5_handle peer);
 int32_t pc_v5_call(const pc_v5_runtime *runtime, pc_v5_request request, pc_v5_handle peer,
@@ -136,6 +165,11 @@ int32_t pc_v5_notify(const pc_v5_runtime *runtime, pc_v5_request request, pc_v5_
 int32_t pc_v5_open_pipe(const pc_v5_runtime *runtime, pc_v5_request request, pc_v5_handle peer,
                         const uint8_t *name, size_t len);
 int32_t pc_v5_accept_pipe(const pc_v5_runtime *runtime, pc_v5_request request, pc_v5_handle offer);
+/* Reject an offer with a nonzero code and an optional UTF-8 message of up
+ * to 256 bytes. TCP delivers the code and message. A native QUIC pipe
+ * delivers the code in its reset. Release the offer after completion. */
+int32_t pc_v5_reject_pipe(const pc_v5_runtime *runtime, pc_v5_request request, pc_v5_handle offer,
+                          uint16_t code, const uint8_t *message, size_t len);
 /* Allow one outstanding reader and one outstanding writer/finish per pipe.
  * Overlapping operations on the same half can complete with PC_V5_BUSY.
  * Reads yield owned PC_V5_PIPE_DATA events of 1 to 131072 bytes, or

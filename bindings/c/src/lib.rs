@@ -6,9 +6,10 @@ use std::{
     net::SocketAddr,
     panic::{AssertUnwindSafe, catch_unwind},
     ptr, slice,
+    time::Duration,
 };
 
-use context::{BUSY, CLOSED, INVALID, Kind, LIMIT, OK, Outcome, PANIC, Resource, Runtime, lock};
+use context::{BUSY, CLOSED, FAILED, INVALID, Kind, LIMIT, OK, Outcome, PANIC, Resource, Runtime, lock};
 use peer_proto::MAX_PAYLOAD_LEN;
 use peer_runtime::TransportPolicy;
 use tokio::sync::Mutex as AsyncMutex;
@@ -143,6 +144,10 @@ entrypoint!(pc_v5_release(context: *const PcV5Runtime, handle: u64) {
     runtime!(context).release(handle, false)
 });
 
+entrypoint!(pc_v5_peer_close(context: *const PcV5Runtime, handle: u64) {
+    runtime!(context).close_peer(handle)
+});
+
 entrypoint!(pc_v5_pipe_reset(context: *const PcV5Runtime, pipe: u64) {
     runtime!(context).release(pipe, true)
 });
@@ -163,6 +168,24 @@ entrypoint!(pc_v5_listen(context: *const PcV5Runtime, id: u64, address: *const u
             }
             Err(error) => Outcome::error(error),
         })
+    })
+});
+
+entrypoint!(pc_v5_discover(context: *const PcV5Runtime, id: u64, address: *const u8, len: usize, window_ms: u32) {
+    let target = endpoint(address, len)?;
+    let context = runtime!(context);
+    let client = context.peer.client();
+    context.submit(id, async move {
+        Ok(client
+            .discover(target, Duration::from_millis(window_ms.into()))
+            .await
+            .map_or_else(Outcome::error, |candidates| {
+                let addresses: Vec<_> = candidates
+                    .into_iter()
+                    .map(|candidate| candidate.endpoint.to_string())
+                    .collect();
+                Outcome::bytes(Kind::Discovered, addresses.join("\n").into_bytes())
+            }))
     })
 });
 
@@ -253,8 +276,23 @@ resource_operation!(pc_v5_invite, Host(host), {
         }))
 });
 
+resource_operation!(pc_v5_enable_discovery, Host(host), address => endpoint, {
+    let mut host = host.try_lock().map_err(|_| BUSY)?;
+    Ok(host
+        .enable_discovery(address)
+        .await
+        .map_or_else(Outcome::error, |bound| {
+            Outcome::bytes(Kind::DiscoveryListening, bound.to_string().into_bytes())
+        }))
+});
+
 resource_operation!(pc_v5_receive, Peer(peer), {
     peer.next_event().await.map(Outcome::event).ok_or(CLOSED)
+});
+
+resource_operation!(pc_v5_wait_closed, Peer(peer), {
+    peer.wait_closed().await;
+    peer.close_reason().map(Outcome::peer_closed).ok_or(FAILED)
 });
 
 resource_operation!(pc_v5_call, Peer(peer), bytes => copy, {
@@ -283,6 +321,21 @@ resource_operation!(pc_v5_accept_pipe, Offer(offer), {
         .accept()
         .await
         .map_or_else(Outcome::error, Outcome::pipe))
+});
+
+entrypoint!(pc_v5_reject_pipe(context: *const PcV5Runtime, id: u64, handle: u64, code: u16, message: *const u8, len: usize) {
+    if code == 0 {
+        return Err(INVALID);
+    }
+    if len > 256 {
+        return Err(LIMIT);
+    }
+    let message = string(message, len)?;
+    runtime!(context).with_resource(id, handle, |resource| matches!(resource, Resource::Offer(..)), move |entry| async move {
+        let Resource::Offer(offer) = &entry.resource else { return Err(INVALID); };
+        let offer = lock(offer).take().ok_or(INVALID)?;
+        Ok(offer.reject(code, message).await.map_or_else(Outcome::error, Outcome::done))
+    })
 });
 
 resource_operation!(pc_v5_pipe_read, Pipe(reader, _writer), {

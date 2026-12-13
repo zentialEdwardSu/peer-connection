@@ -37,6 +37,39 @@ static void bytes(const pc_v5_event *event, const uint8_t *expected, size_t len)
     CHECK(memcmp(event->data, expected, len) == 0);
 }
 
+static void verify_pipe_rejection(pc_v5_runtime *host, pc_v5_runtime *client,
+                                  pc_v5_handle server_peer, pc_v5_handle client_peer, int tcp_only)
+{
+    const uint16_t code = 4319;
+    uint8_t message[] = "pipe declined";
+    const uint8_t invalid_utf8[] = {0xff};
+    uint8_t oversized[257] = {0};
+    CHECK(pc_v5_receive(host, 40, server_peer) == PC_V5_OK);
+    CHECK(pc_v5_open_pipe(client, 40, client_peer, SPAN("declined")) == PC_V5_OK);
+    pc_v5_event offer = completion(host, 40, PC_V5_OK, PC_V5_PIPE_OFFER);
+    CHECK(pc_v5_reject_pipe(host, 41, offer.handle, 0, message, sizeof(message) - 1) == PC_V5_INVALID);
+    CHECK(pc_v5_reject_pipe(host, 41, offer.handle, code, oversized, sizeof(oversized)) == PC_V5_LIMIT);
+    CHECK(pc_v5_reject_pipe(host, 41, offer.handle, code, invalid_utf8, sizeof(invalid_utf8)) == PC_V5_INVALID);
+    CHECK(pc_v5_reject_pipe(host, 41, offer.handle, code, message, sizeof(message) - 1) == PC_V5_OK);
+    memset(message, 0, sizeof(message));
+    done(host, 41);
+    CHECK(pc_v5_accept_pipe(host, 42, offer.handle) == PC_V5_OK);
+    pc_v5_event consumed = completion(host, 42, PC_V5_INVALID, PC_V5_DONE);
+    CHECK(pc_v5_event_dispose(&consumed) == PC_V5_OK);
+    CHECK(pc_v5_release(host, offer.handle) == PC_V5_OK);
+    CHECK(pc_v5_event_dispose(&offer) == PC_V5_OK);
+
+    pc_v5_event rejected = completion(client, 40, PC_V5_REJECTED, PC_V5_DONE);
+    CHECK(rejected.detail == code);
+    if (tcp_only || rejected.len != 0) {
+        bytes(&rejected, SPAN("pipe declined"));
+    } else {
+        CHECK(rejected.data == NULL);
+    }
+    CHECK(rejected.handle == 0);
+    CHECK(pc_v5_event_dispose(&rejected) == PC_V5_OK);
+}
+
 static void open_pair_of_pipes(pc_v5_runtime *host, pc_v5_runtime *client,
                                pc_v5_handle server_peer, pc_v5_handle client_peer,
                                pc_v5_handle *server_pipe, pc_v5_handle *client_pipe)
@@ -116,6 +149,14 @@ int main(int argc, char **argv)
     CHECK(pc_v5_listen(host, 1, SPAN("127.0.0.1:0")) == PC_V5_OK);
     pc_v5_event listener = completion(host, 1, PC_V5_OK, PC_V5_LISTENING);
     CHECK(listener.handle != 0);
+    CHECK(pc_v5_enable_discovery(host, 5, listener.handle, SPAN("127.0.0.1:0")) == PC_V5_OK);
+    pc_v5_event discovery_listener = completion(host, 5, PC_V5_OK, PC_V5_DISCOVERY_LISTENING);
+    CHECK(discovery_listener.handle == 0);
+    CHECK(pc_v5_discover(client, 5, discovery_listener.data, discovery_listener.len, 250) == PC_V5_OK);
+    CHECK(pc_v5_event_dispose(&discovery_listener) == PC_V5_OK);
+    pc_v5_event discovered = completion(client, 5, PC_V5_OK, PC_V5_DISCOVERED);
+    bytes(&discovered, listener.data, listener.len);
+    CHECK(pc_v5_event_dispose(&discovered) == PC_V5_OK);
     CHECK(pc_v5_invite(host, 2, listener.handle) == PC_V5_OK);
     pc_v5_event invite = completion(host, 2, PC_V5_OK, PC_V5_INVITATION);
     CHECK(invite.len == 6);
@@ -126,6 +167,27 @@ int main(int argc, char **argv)
     pc_v5_event paired_host = completion(host, 3, PC_V5_OK, PC_V5_CONNECTED);
     CHECK(paired_client.len == 32 && paired_host.len == 32);
     CHECK(memcmp(paired_client.data, paired_host.data, 32) != 0);
+    CHECK(pc_v5_peer_close(host, listener.handle) == PC_V5_INVALID);
+    CHECK(pc_v5_wait_closed(host, 6, listener.handle) == PC_V5_INVALID);
+    CHECK(pc_v5_wait_closed(client, 6, paired_client.handle) == PC_V5_OK);
+    CHECK(pc_v5_cancel(client, 6) == PC_V5_OK);
+    pc_v5_event canceled_close = completion(client, 6, PC_V5_CANCELED, PC_V5_DONE);
+    CHECK(pc_v5_event_dispose(&canceled_close) == PC_V5_OK);
+    CHECK(pc_v5_wait_closed(client, 6, paired_client.handle) == PC_V5_OK);
+    CHECK(pc_v5_wait_closed(host, 6, paired_host.handle) == PC_V5_OK);
+    CHECK(pc_v5_peer_close(client, paired_client.handle) == PC_V5_OK);
+    pc_v5_event closed = completion(client, 6, PC_V5_OK, PC_V5_PEER_CLOSED);
+    CHECK(closed.detail == PC_V5_CLOSE_LOCAL && closed.handle == 0 && closed.len == 0);
+    CHECK(pc_v5_event_dispose(&closed) == PC_V5_OK);
+    CHECK(pc_v5_peer_close(client, paired_client.handle) == PC_V5_OK);
+    CHECK(pc_v5_wait_closed(client, 6, paired_client.handle) == PC_V5_OK);
+    closed = completion(client, 6, PC_V5_OK, PC_V5_PEER_CLOSED);
+    CHECK(closed.detail == PC_V5_CLOSE_LOCAL);
+    CHECK(pc_v5_event_dispose(&closed) == PC_V5_OK);
+    closed = completion(host, 6, PC_V5_OK, PC_V5_PEER_CLOSED);
+    CHECK(closed.detail == PC_V5_CLOSE_END_OF_STREAM || closed.detail == PC_V5_CLOSE_FAILED);
+    CHECK((closed.len != 0) == (closed.detail == PC_V5_CLOSE_FAILED));
+    CHECK(pc_v5_event_dispose(&closed) == PC_V5_OK);
     CHECK(pc_v5_release(client, paired_client.handle) == PC_V5_OK);
     CHECK(pc_v5_release(host, paired_host.handle) == PC_V5_OK);
     CHECK(pc_v5_runtime_close(client) == PC_V5_OK);
@@ -177,6 +239,8 @@ int main(int argc, char **argv)
     pc_v5_event notification = completion(host, 13, PC_V5_OK, PC_V5_NOTIFICATION);
     bytes(&notification, SPAN("news"));
     CHECK(pc_v5_event_dispose(&notification) == PC_V5_OK);
+
+    verify_pipe_rejection(host, client, server_peer, client_peer, argc == 4);
 
     pc_v5_handle server_pipe, client_pipe;
     open_pair_of_pipes(host, client, server_peer, client_peer, &server_pipe, &client_pipe);

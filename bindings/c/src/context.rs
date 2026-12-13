@@ -8,8 +8,8 @@ use std::{
 };
 
 use peer_runtime::{
-    ConnectedPeer, Error, Event, Host, IncomingCall, IncomingPipe, PeerRuntime, Pipe, PipeReader,
-    PipeWriter,
+    CloseReason, ConnectedPeer, Error, Event, Host, IncomingCall, IncomingPipe, PeerRuntime, Pipe,
+    PipeReader, PipeWriter,
 };
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
@@ -41,6 +41,9 @@ pub enum Kind {
     Pipe = 8,
     PipeData = 9,
     Eof = 10,
+    PeerClosed = 11,
+    DiscoveryListening = 12,
+    Discovered = 13,
 }
 
 pub enum Resource {
@@ -122,6 +125,18 @@ impl Outcome {
     pub fn peer(peer: ConnectedPeer) -> Self {
         let identity = peer.peer_id().to_vec();
         Self::resource(Kind::Connected, Resource::Peer(peer), identity)
+    }
+
+    pub fn peer_closed(reason: &CloseReason) -> Self {
+        let (detail, data) = match reason {
+            CloseReason::Local => (1, Vec::new()),
+            CloseReason::Revoked => (2, Vec::new()),
+            CloseReason::EndOfStream => (3, Vec::new()),
+            CloseReason::Failed(error) => (4, error.to_string().into_bytes()),
+        };
+        let mut outcome = Self::bytes(Kind::PeerClosed, data);
+        outcome.completion.detail = detail;
+        outcome
     }
 
     pub fn pipe(pipe: Pipe) -> Self {
@@ -302,6 +317,16 @@ impl Runtime {
         }
         let entry = state.resources.remove(&handle).ok_or(INVALID)?;
         entry.stop.send_replace(true);
+        Ok(())
+    }
+
+    pub fn close_peer(&self, handle: u64) -> Result<(), i32> {
+        let state = lock(&self.shared.state);
+        let entry = state.resources.get(&handle).ok_or(INVALID)?;
+        let Resource::Peer(peer) = &entry.resource else {
+            return Err(INVALID);
+        };
+        peer.close();
         Ok(())
     }
 
