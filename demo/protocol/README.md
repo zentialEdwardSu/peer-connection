@@ -1,0 +1,30 @@
+# Demo protocol v1
+
+Use the authenticated [V5 session](../../docs/protocol-v5.md) returned by the live handoff. BLE D1 is a discovery hint. Authority to transfer comes from the authenticated session, the initial handshake and the recipient's per-book decision.
+
+## Control objects
+
+Each call, reply or notification carries a single UTF-8 JSON object, at most 32,768 encoded bytes. Reject a BOM, duplicate or unknown fields, invalid UTF-8, trailing values, arrays, nested objects and incorrect scalar types. Sizes and counters are unsigned integers. All requests carry `v:1` and `op`. Every operation except `demo.hello` and `idle` also carries `id`, the task's random 16 bytes as 32 lowercase hex characters. Keep the same ID for that file's entire lifetime. SDK request IDs are separate.
+
+| V5 operation | Additional fields | Meaning |
+| --- | --- | --- |
+| call `demo.hello` | `platform`, `network`, `seen` | Central sends the selected peripheral's four nonce bytes in lowercase hex. Match the network, nonce and [role table](../README.md#connection-roles). Reply with the peripheral's platform and network. |
+| call `text.send` | `body` | Plain text, 1–8192 UTF-8 bytes, no NUL. Delivery means queued by the remote app. |
+| call `file.offer` | `name`, `kind`, `size`, `sha256` | Match [book-v1](book-v1/README.md) and a lowercase 64-digit digest. Reserve the slot, ask the user and prepare exclusive staging before accepting. |
+| notify `file.progress` | `bytes` | Receiver's cumulative progress, monotone within the offer size. Advisory and coalescible. |
+| call `file.status` | — | Query the receiver for the current or cached state. |
+| call `file.cancel` | — | Either side may cancel. A completed publication wins the race and stays saved. |
+| notify `idle` | — | Central keepalive every 10 seconds. Does not count as user activity. |
+
+Replies carry `v:1`, boolean `ok` and the task ID where applicable. A failed call carries `error`. A successful status or cancel reply carries `state`. The states are `receiving`, `verifying`, `saved` (also `size` and `sha256`), `cancelled` and `failed` (also `error`). A successful status query can therefore report a failed transfer. The complete error vocabulary is in [wire.rs](../core/src/wire.rs).
+
+## Transfer and teardown
+
+1. Hold one file slot across both directions from preparation or offer through verification. Text can proceed concurrently. Reserve a new ID per task. Keep up to 128 recent records for 10 minutes in the session. An identical text retry returns its receipt without redisplay. A repeated active offer cannot open a second stream. Use status for a previous offer.
+2. After acceptance open exactly one `demo.file.v1/<id>` pipe. Only the matching receiver accepts it. Send raw bytes in buffers of at most 65,536 bytes, rechecking length and digest. No application framing or compression is added.
+3. Sender finishes its write half. Receiver requires EOF, validates bytes, verifies the staged file independently and commits it to the local inbox. It records the terminal result and finishes the reverse direction without sending data.
+4. Report sender success only after empty reverse EOF and a matching saved receipt. Progress and EOF alone are insufficient. If teardown fails, inspect the receiving inbox before retrying. A late cancel never removes a published book.
+
+Normal limits include 60 seconds for a decision, 15 seconds to open the stream and 30 seconds per stalled I/O step. Idle sessions expire after five minutes, reduced to two during an uplink change. Close the application session and release the handoff so the platform can restore its network.
+
+Run `python demo/protocol/generate.py` at the repository root to regenerate [request cases](messages.json) and the book corpus. Rust and Kotlin read the same files. The TCP and QUIC [loopback tests](../core/tests/loopback.rs) enroll two real runtime instances and exercise acceptance, rejection, cancellation, interleaved text, duplicate IDs, collisions and malformed streams.

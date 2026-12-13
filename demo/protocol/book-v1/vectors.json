@@ -1,0 +1,247 @@
+[
+  {
+    "file": "pdf.bin",
+    "name": "近传.PDF",
+    "result": "pdf"
+  },
+  {
+    "file": "epub.bin",
+    "name": "Book.epub",
+    "result": "epub"
+  },
+  {
+    "file": "mobi.bin",
+    "name": "Demo.MOBI",
+    "result": "mobi"
+  },
+  {
+    "file": "azw3.bin",
+    "name": "Demo.azw3",
+    "result": "azw3"
+  },
+  {
+    "file": "empty.bin",
+    "name": "zero.pdf",
+    "result": "unsupported_file_type"
+  },
+  {
+    "file": "script.bin",
+    "name": "payload.pdf",
+    "result": "unsupported_file_type"
+  },
+  {
+    "file": "prefix.bin",
+    "name": "x.pdf",
+    "result": "unsupported_file_type"
+  },
+  {
+    "file": "trailing.bin",
+    "name": "x.pdf",
+    "result": "unsupported_file_type"
+  },
+  {
+    "file": "xref.bin",
+    "name": "x.pdf",
+    "result": "unsupported_file_type"
+  },
+  {
+    "file": "wrongkind.bin",
+    "name": "x.epub",
+    "result": "unsupported_file_type"
+  },
+  {
+    "file": "zip-slip.bin",
+    "name": "x.epub",
+    "result": "unsupported_file_type"
+  },
+  {
+    "file": "wrongmime.bin",
+    "name": "x.epub",
+    "result": "unsupported_file_type"
+  },
+  {
+    "file": "truncated.bin",
+    "name": "x.epub",
+    "result": "unsupported_file_type"
+  },
+  {
+    "file": "encrypted.bin",
+    "name": "x.mobi",
+    "result": "unsupported_file_type"
+  },
+  {
+    "file": "hybrid.bin",
+    "name": "x.mobi",
+    "result": "unsupported_file_type"
+  },
+  {
+    "file": "kf8-misnamed.bin",
+    "name": "x.mobi",
+    "result": "unsupported_file_type"
+  },
+  {
+    "file": "record-order.bin",
+    "name": "x.azw3",
+    "result": "unsupported_file_type"
+  },
+  {
+    "file": "chained-db.bin",
+    "name": "x.mobi",
+    "result": "unsupported_file_type"
+  },
+  {
+    "file": "drm.bin",
+    "name": "x.azw3",
+    "result": "unsupported_file_type"
+  },
+  {
+    "file": "text-overflow.bin",
+    "name": "x.mobi",
+    "result": "unsupported_file_type"
+  },
+  {
+    "file": "exth-overflow.bin",
+    "name": "x.azw3",
+    "result": "unsupported_file_type"
+  },
+  {
+    "file": "link.bin",
+    "name": "x.epub",
+    "result": "unsupported_file_type"
+  },
+  {
+    "file": "mime-crc.bin",
+    "name": "x.epub",
+    "result": "unsupported_file_type"
+  },
+  {
+    "file": "secondary-path.bin",
+    "name": "x.epub",
+    "result": "unsupported_file_type"
+  },
+  {
+    "file": "nonlocal.bin",
+    "name": "x.epub",
+    "result": "unsupported_file_type"
+  },
+  {
+    "file": "pdf.bin",
+    "name": "bad⁦.pdf",
+    "result": "unsafe_name"
+  },
+  {
+    "file": "pdf.bin",
+    "name": "bad∕x.pdf",
+    "result": "unsafe_name"
+  },
+  {
+    "file": "pdf.bin",
+    "name": "bad x.pdf",
+    "result": "unsafe_name"
+  },
+  {
+    "file": "pdf.bin",
+    "name": "x.sh",
+    "result": "unsupported_file_type"
+  },
+  {
+    "file": "pdf.bin",
+    "name": "x.exe",
+    "result": "unsupported_file_type"
+  },
+  {
+    "file": "pdf.bin",
+    "name": "x.apk",
+    "result": "unsupported_file_type"
+  },
+  {
+    "file": "pdf.bin",
+    "name": "x.bin",
+    "result": "unsupported_file_type"
+  },
+  {
+    "file": "pdf.bin",
+    "name": "x.kfx",
+    "result": "unsupported_file_type"
+  },
+  {
+    "file": "pdf.bin",
+    "name": "x.txt",
+    "result": "unsupported_file_type"
+  },
+  {
+    "file": "pdf.bin",
+    "name": "x.zip",
+    "result": "unsupported_file_type"
+  },
+  {
+    "file": "pdf.bin",
+    "name": "book.pdf.sh",
+    "result": "unsupported_file_type"
+  },
+  {
+    "file": "pdf.bin",
+    "name": "app.sh.pdf",
+    "result": "unsupported_file_type"
+  },
+  {
+    "file": "pdf.bin",
+    "name": "a.exe.epub",
+    "result": "unsupported_file_type"
+  },
+  {
+    "file": "pdf.bin",
+    "name": "book",
+    "result": "unsupported_file_type"
+  },
+  {
+    "file": "pdf.bin",
+    "name": "../book.pdf",
+    "result": "unsafe_name"
+  },
+  {
+    "file": "pdf.bin",
+    "name": "a\\b.pdf",
+    "result": "unsafe_name"
+  },
+  {
+    "file": "pdf.bin",
+    "name": "C:book.pdf",
+    "result": "unsafe_name"
+  },
+  {
+    "file": "pdf.bin",
+    "name": ".pdf",
+    "result": "unsafe_name"
+  },
+  {
+    "file": "pdf.bin",
+    "name": "NUL.pdf",
+    "result": "unsafe_name"
+  },
+  {
+    "file": "pdf.bin",
+    "name": "Lpt1.PDF",
+    "result": "unsafe_name"
+  },
+  {
+    "file": "pdf.bin",
+    "name": "x‮.pdf",
+    "result": "unsafe_name"
+  },
+  {
+    "file": "pdf.bin",
+    "name": "x／y.pdf",
+    "result": "unsafe_name"
+  },
+  {
+    "file": "pdf.bin",
+    "name": "a.pdf ",
+    "result": "unsafe_name"
+  },
+  {
+    "file": "pdf.bin",
+    "name": "x\u0000.pdf",
+    "result": "unsafe_name"
+  }
+]

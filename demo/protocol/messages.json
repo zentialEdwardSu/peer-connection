@@ -1,0 +1,90 @@
+[
+  {
+    "valid": true,
+    "json": "{\"v\":1,\"op\":\"demo.hello\",\"platform\":\"kindle\",\"network\":\"lan\",\"seen\":\"1234abcd\"}"
+  },
+  {
+    "valid": true,
+    "json": "{\"v\":1,\"op\":\"text.send\",\"id\":\"00112233445566778899aabbccddeeff\",\"body\":\"你好 🌿\\nhello\"}"
+  },
+  {
+    "valid": true,
+    "json": "{\"v\":1,\"op\":\"file.offer\",\"id\":\"00112233445566778899aabbccddeeff\",\"name\":\"演示.pdf\",\"kind\":\"pdf\",\"size\":104857600,\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+  },
+  {
+    "valid": true,
+    "json": "{\"v\":1,\"op\":\"file.progress\",\"id\":\"00112233445566778899aabbccddeeff\",\"bytes\":0}"
+  },
+  {
+    "valid": true,
+    "json": "{\"v\":1,\"op\":\"file.status\",\"id\":\"00112233445566778899aabbccddeeff\"}"
+  },
+  {
+    "valid": true,
+    "json": "{\"v\":1,\"op\":\"file.cancel\",\"id\":\"00112233445566778899aabbccddeeff\"}"
+  },
+  {
+    "valid": true,
+    "json": "{\"v\":1,\"op\":\"idle\"}"
+  },
+  {
+    "valid": false,
+    "json": "{\"v\":1,\"op\":\"demo.hello\",\"platform\":\"ios\",\"network\":\"lan\",\"seen\":\"1234abcd\"}"
+  },
+  {
+    "valid": false,
+    "json": "{\"v\":1,\"op\":\"text.send\",\"id\":\"00112233445566778899aabbccddeeff\",\"body\":\"\"}"
+  },
+  {
+    "valid": false,
+    "json": "{\"v\":1,\"op\":\"text.send\",\"id\":\"00112233445566778899aabbccddeeff\",\"body\":\"x\\u0000y\"}"
+  },
+  {
+    "valid": false,
+    "json": "{\"v\":1,\"op\":\"text.send\",\"id\":\"00112233445566778899AABBCCDDEEFF\",\"body\":\"a\"}"
+  },
+  {
+    "valid": false,
+    "json": "{\"v\":1,\"op\":\"text.send\",\"id\":\"00112233445566778899aabbccddeeff\",\"body\":1}"
+  },
+  {
+    "valid": false,
+    "json": "{\"v\":1,\"op\":\"idle\",\"secret\":\"x\"}"
+  },
+  {
+    "valid": false,
+    "json": "{\"v\":1,\"op\":\"file.progress\",\"id\":\"00112233445566778899aabbccddeeff\",\"bytes\":1.5}"
+  },
+  {
+    "valid": false,
+    "json": "{\"v\":1,\"op\":\"file.status\",\"id\":[\"00112233445566778899aabbccddeeff\"]}"
+  },
+  {
+    "valid": false,
+    "json": "{\"v\":1,\"op\":\"unknown\"}"
+  },
+  {
+    "valid": false,
+    "json": "{\"v\":1,\"v\":1,\"op\":\"idle\"}"
+  },
+  {
+    "valid": false,
+    "json": "{\"v\":1,\"op\":\"idle\",\"op\":\"idle\"}"
+  },
+  {
+    "valid": false,
+    "json": "{\"v\":2,\"op\":\"idle\"}"
+  },
+  {
+    "valid": false,
+    "json": "{\"v\":1,\"op\":\"idle\"}{}"
+  },
+  {
+    "valid": false,
+    "json": "[]"
+  },
+  {
+    "valid": false,
+    "json": "﻿{\"v\":1,\"op\":\"idle\"}"
+  }
+]
