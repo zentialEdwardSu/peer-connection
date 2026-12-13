@@ -6,8 +6,9 @@ use crate::{
     state::Book,
 };
 use peer_platform::{
-    BleCandidate, BleDiscovery, BleDriver, BleEvent, BleGeneration, BleLinkId, BleStartState,
-    CandidateId, D1Hint, LocalInterfaceLease, SelectedBle,
+    BleDiscovery, BleDriver, BleEvent, BleGeneration, BleLinkId, BleStartState,
+    CandidateId, D1Authentication as Authentication, D1CandidateMatches, D1Hint, LocalInterfaceLease,
+    SelectedBle,
 };
 use peer_runtime::{PeerId, PeerRuntime};
 use std::{
@@ -16,14 +17,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const PAIR: u8 = 1 << 2;
-const RESUME: u8 = 1 << 3;
-const PERIPHERAL: u8 = 1 << 4;
-const DIRECTED: u8 = 1 << 5;
-const PAGED: u8 = 1 << 6;
 const ROW_TTL: Duration = Duration::from_secs(15);
 const ROUND: Duration = Duration::from_secs(60);
-const PAGE: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
 pub struct Numbers {
@@ -59,10 +54,8 @@ struct Row {
     candidate: CandidateId,
     generation: BleGeneration,
     hint: D1Hint,
-    first_seen: Instant,
     seen: Instant,
-    current: Vec<PeerId>,
-    possible: Vec<PeerId>,
+    matches: D1CandidateMatches,
 }
 
 #[derive(Clone, Copy)]
@@ -73,38 +66,10 @@ struct Incoming {
     until: Instant,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum Authentication {
-    Pair,
-    Resume(PeerId),
-    Wait,
-    Unavailable,
-}
-
 impl Row {
     fn authentication(&self) -> Authentication {
-        if self.possible.len() > 1 {
-            return Authentication::Unavailable;
-        }
-        match (self.current.as_slice(), self.possible.as_slice()) {
-            ([id], [_]) => Authentication::Resume(*id),
-            ([], [_]) => Authentication::Wait,
-            ([], [])
-                if self.hint.bytes()[1] & PAGED != 0 && self.first_seen.elapsed() < 16 * PAGE =>
-            {
-                Authentication::Wait
-            }
-            ([], []) if self.hint.bytes()[1] & PAIR != 0 => Authentication::Pair,
-            _ => Authentication::Unavailable,
-        }
+        self.matches.authentication(Instant::now())
     }
-}
-
-fn nonce(hint: D1Hint) -> [u8; 4] {
-    hint.bytes()[2..6].try_into().expect("four nonce bytes")
-}
-fn short_nonce(hint: D1Hint) -> u16 {
-    u16::from_be_bytes(hint.bytes()[4..6].try_into().expect("two nonce bytes"))
 }
 
 pub struct Discovery<'a> {
@@ -120,7 +85,7 @@ pub struct Discovery<'a> {
 
 impl Discovery<'_> {
     pub fn run(&mut self) -> Result<Action> {
-        let flags = PAIR | RESUME | PERIPHERAL | if self.network == Network::P2p { 2 } else { 0 };
+        let flags = D1Hint::connectable_flags(false, self.network == Network::P2p);
         let mut hint = self
             .runtime
             .discovery_hint(flags, [0; 4], 0, None)
@@ -129,21 +94,21 @@ impl Discovery<'_> {
         let mut round = Instant::now();
         let mut page_since = round;
         let mut page = 0;
-        let pages = self
-            .runtime
-            .paired_peers()
-            .iter()
-            .filter(|(_, resumable)| *resumable)
-            .count()
-            .div_ceil(2)
-            .max(1);
+        let pages = D1Hint::resume_page_count(
+            self.runtime
+                .paired_peers()
+                .iter()
+                .filter(|(_, resumable)| *resumable)
+                .count(),
+        );
         let mut rows = BTreeMap::new();
+        let mut previous_scan = BTreeMap::new();
         let mut incoming: Option<Incoming> = None;
         let mut invite: Option<(Instant, Option<PeerId>)> = None;
         self.status(&format!(
             "{} · local {:04X} · Scanning and available for connections",
             self.network.as_str(),
-            short_nonce(hint)
+            hint.short_nonce()
         ));
         self.status("list, select <number>, accept <number>, reject <number>, back, quit");
 
@@ -171,7 +136,15 @@ impl Discovery<'_> {
                         generation,
                         candidate,
                     })) => {
-                        self.observe(&mut rows, generation, candidate, hint)?;
+                        let observed = active.candidate_hint(generation, candidate.id);
+                        self.observe(
+                            &mut rows,
+                            &previous_scan,
+                            generation,
+                            candidate.id,
+                            observed,
+                            hint,
+                        )?;
                     }
                     Ok(Some(BleEvent::LinkReady {
                         generation, link, ..
@@ -211,7 +184,7 @@ impl Discovery<'_> {
                     page_since = now;
                     hint = self
                         .runtime
-                        .discovery_hint(flags, nonce(hint), 0, None)
+                        .discovery_hint(flags, hint.nonce(), 0, None)
                         .map_err(Failure::authentication_io)?;
                     self.status("The directed invitation expired. Discovery resumed.");
                     if let Err(error) = self.advertise(active, hint) {
@@ -229,19 +202,22 @@ impl Discovery<'_> {
                     radio = Some(self.start(hint)?);
                     round = Instant::now();
                     page_since = round;
-                    rows.clear();
+                    previous_scan = std::mem::take(&mut rows);
                     page = 0;
                     self.status(&format!(
                         "Refreshed discovery · local {:04X}",
-                        short_nonce(hint)
+                        hint.short_nonce()
                     ));
                     continue;
                 }
-                if invite.is_none() && pages > 1 && now.duration_since(page_since) >= PAGE {
+                if invite.is_none()
+                    && pages > 1
+                    && now.duration_since(page_since) >= D1Hint::PAGE_INTERVAL
+                {
                     page = (page + 1) % pages;
                     hint = self
                         .runtime
-                        .discovery_hint(flags, nonce(hint), page, None)
+                        .discovery_hint(flags, hint.nonce(), page, None)
                         .map_err(Failure::authentication_io)?;
                     if let Err(error) = self.advertise(active, hint) {
                         break Err(error);
@@ -334,10 +310,10 @@ impl Discovery<'_> {
                         }
                     };
                     if self.network == Network::Lan {
-                        let remote = short_nonce(row.hint);
+                        let remote = row.hint.short_nonce();
                         if rows
                             .values()
-                            .filter(|other| short_nonce(other.hint) == remote)
+                            .filter(|other| other.hint.short_nonce() == remote)
                             .count()
                             != 1
                         {
@@ -346,7 +322,7 @@ impl Discovery<'_> {
                         }
                         hint = self
                             .runtime
-                            .discovery_hint(flags, nonce(hint), 0, Some((remote, peer)))
+                            .discovery_hint(flags, hint.nonce(), 0, Some((remote, peer)))
                             .map_err(Failure::authentication_io)?;
                         if let Err(error) = self.advertise(active, hint) {
                             break Err(error);
@@ -417,20 +393,16 @@ impl Discovery<'_> {
     fn observe(
         &mut self,
         rows: &mut BTreeMap<u64, Row>,
+        previous_scan: &BTreeMap<u64, Row>,
         generation: BleGeneration,
-        candidate: BleCandidate,
+        candidate: CandidateId,
+        observed: Option<D1Hint>,
         local: D1Hint,
     ) -> Result<()> {
         let existing = rows.iter().find_map(|(n, row)| {
-            (row.generation == generation && row.candidate == candidate.id).then_some(*n)
+            (row.generation == generation && row.candidate == candidate).then_some(*n)
         });
-        let hint = candidate
-            .service_data
-            .as_deref()
-            .and_then(|bytes| bytes.try_into().ok())
-            .and_then(|bytes| D1Hint::decode(bytes).ok());
-        let Some(hint) =
-            hint.filter(|hint| eligible(*hint, local, self.network, candidate.connectable))
+        let Some(hint) = observed.filter(|hint| eligible(*hint, local, self.network))
         else {
             if let Some(number) = existing {
                 rows.remove(&number);
@@ -442,26 +414,25 @@ impl Discovery<'_> {
             .runtime
             .discovery_matches(hint)
             .map_err(Failure::authentication_io)?;
-        let previous = existing
-            .and_then(|number| rows.get(&number))
-            .filter(|row| nonce(row.hint) == nonce(hint));
-        let first_seen = previous.map_or(now, |row| row.first_seen);
-        let mut possible = previous.map_or_else(Vec::new, |row| row.possible.clone());
-        possible.extend(current.iter().copied());
-        possible.sort_unstable();
-        possible.dedup();
+        let previous = existing.and_then(|number| rows.get(&number));
+        let history = previous.filter(|row| row.matches.same_round(hint)).or_else(|| {
+            previous_scan.values().find(|row| {
+                row.seen.elapsed() < ROW_TTL && row.matches.same_round(hint)
+            })
+        });
+        let matches =
+            D1CandidateMatches::observe(history.map(|row| row.matches), hint, &current, now);
         let row = Row {
-            candidate: candidate.id,
+            candidate,
             generation,
             hint,
-            first_seen,
             seen: now,
-            current,
-            possible,
+            matches,
         };
         let update = previous.is_none_or(|old| {
-            old.authentication() != row.authentication()
-                || old.hint.bytes()[1] & DIRECTED != hint.bytes()[1] & DIRECTED
+            old.hint.nonce() != hint.nonce()
+                || old.authentication() != row.authentication()
+                || old.hint.directed_target() != hint.directed_target()
         });
         if rows.len() == 32 && existing.is_none() {
             return Ok(());
@@ -475,14 +446,14 @@ impl Discovery<'_> {
     }
 
     fn print_row(&self, id: u64, entry: &Row, rows: &BTreeMap<u64, Row>) {
-        let short = short_nonce(entry.hint);
+        let short = entry.hint.short_nonce();
         let mark = if rows
             .values()
-            .filter(|row| short_nonce(row.hint) == short)
+            .filter(|row| row.hint.short_nonce() == short)
             .count()
             > 1
         {
-            hex(&nonce(entry.hint)).to_uppercase()
+            hex(&entry.hint.nonce()).to_uppercase()
         } else {
             format!("{short:04X}")
         };
@@ -491,7 +462,7 @@ impl Discovery<'_> {
         } else {
             ""
         };
-        let invite = if entry.hint.bytes()[1] & DIRECTED != 0 {
+        let invite = if entry.hint.directed_target().is_some() {
             " · inviting you"
         } else {
             ""
@@ -519,19 +490,20 @@ impl Discovery<'_> {
     }
 }
 
-fn eligible(hint: D1Hint, local: D1Hint, network: Network, connectable: Option<bool>) -> bool {
-    let bytes = hint.bytes();
-    connectable != Some(false)
-        && bytes[1] & 1 != 0
+fn eligible(hint: D1Hint, local: D1Hint, network: Network) -> bool {
+    hint.is_android()
         && hint.is_p2p() == (network == Network::P2p)
-        && (network == Network::Lan || bytes[1] & PERIPHERAL != 0)
-        && (bytes[1] & DIRECTED == 0
-            || u16::from_be_bytes([bytes[6], bytes[7]]) == short_nonce(local))
+        && (network == Network::Lan || hint.can_accept())
+        && hint.directed_target().is_none_or(|target| target == local.short_nonce())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PAIR: u8 = 1 << 2;
+    const PERIPHERAL: u8 = 1 << 4;
+    const DIRECTED: u8 = 1 << 5;
 
     fn hint(flags: u8, target: [u8; 2]) -> D1Hint {
         D1Hint::decode([
@@ -547,37 +519,26 @@ mod tests {
             hint(1 | PAIR, [0, 0]),
             local,
             Network::Lan,
-            Some(true)
         ));
         assert!(!eligible(
             hint(1 | 2 | PAIR, [0, 0]),
             local,
             Network::P2p,
-            None
         ));
         assert!(eligible(
             hint(1 | 2 | PAIR | PERIPHERAL, [0, 0]),
             local,
             Network::P2p,
-            None
         ));
         assert!(!eligible(
             hint(1 | PAIR | DIRECTED, [0x12, 0x35]),
             local,
             Network::Lan,
-            None
         ));
         assert!(eligible(
             hint(1 | PAIR | DIRECTED, [0x12, 0x34]),
             local,
             Network::Lan,
-            None
-        ));
-        assert!(!eligible(
-            hint(1 | PAIR, [0, 0]),
-            local,
-            Network::Lan,
-            Some(false)
         ));
     }
 }
