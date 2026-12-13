@@ -333,7 +333,7 @@ impl App {
                     }
                     let limit = if self.c.disrupted { 120 } else { 300 };
                     if activity.elapsed() >= SECOND * limit {
-                        self.error("expired");
+                        self.error("idle_timeout");
                         break;
                     }
                     if self.c.central && keep.elapsed() >= 10 * SECOND {

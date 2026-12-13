@@ -35,7 +35,7 @@ Kindle scans only. Windows and Android can also issue directed invitations when 
 .\peer-demo.exe connect --network p2p --mode recover --adapter <GUID>
 ```
 
-Replace angle-bracket placeholders. Use `devices` to identify the adapter or subnet if automatic selection is ambiguous. The timeout range is 5,000–120,000 ms. Joining Android as a legacy station may interrupt your existing WLAN. Review the prompt or specify `--allow-uplink-change true|false`. If cleanup cannot be confirmed, run recovery as the same Windows user with the original adapter GUID and state directory. A network you changed yourself takes precedence.
+Replace angle-bracket placeholders. Use `devices` to identify the adapter or subnet if automatic selection is ambiguous. The timeout range is 5,000–120,000 ms. Joining Android as a legacy station may interrupt your existing WLAN. The CLI requests confirmation before switching an active adapter. `--allow-uplink-change false` forbids switching and `true` still requests confirmation. If cleanup cannot be confirmed, run recovery as the same Windows user with the original adapter GUID and state directory. A network you changed yourself takes precedence.
 
 | Where | Commands |
 | --- | --- |
