@@ -619,6 +619,7 @@ version = "0.1.0"
 dependencies = [
  "peer-platform",
  "peer-platform-linux",
+ "peer-proto",
  "rustix",
  "serde",
  "sha2 0.10.9",
@@ -628,6 +629,7 @@ dependencies = [
 name = "peer-platform-linux"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.3.4",
  "libc",
  "peer-platform",
  "socket2",

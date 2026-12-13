@@ -14,7 +14,11 @@ mod group;
 #[cfg(target_os = "linux")]
 mod lipc;
 #[cfg(target_os = "linux")]
+mod uplink;
+#[cfg(target_os = "linux")]
 pub use group::{GroupChannel, KindleGroupDriver, group_command};
+#[cfg(target_os = "linux")]
+pub use uplink::{KindleWlanAddress, SupervisedKindleGroupDriver};
 mod power;
 
 use peer_platform::{BleDriver, BleEvent, BleGeneration, BleLinkId, BleRole, CandidateId};
