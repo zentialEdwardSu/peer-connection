@@ -1,7 +1,5 @@
-use crate::args::hex;
 use peer_platform::KeyProtection;
 use peer_platform_windows::WindowsPlatform;
-use peer_runtime::PeerId;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::BTreeMap,
@@ -395,25 +393,6 @@ impl State {
     pub fn save_book(&self, platform: &WindowsPlatform, book: &Book) -> io::Result<()> {
         self.write(platform, "peers.bin", book)
     }
-
-    pub fn receipt(&self, platform: &WindowsPlatform, peer: PeerId, path: &Path) -> io::Result<()> {
-        let mut receipts: Vec<Receipt> = self.read(platform, "receipts.bin")?.unwrap_or_default();
-        if receipts.len() >= 128 {
-            receipts.drain(..receipts.len() - 127);
-        }
-        let name = path
-            .file_name()
-            .ok_or_else(denied)?
-            .to_string_lossy()
-            .into_owned();
-        receipts.push(Receipt {
-            from: hex(&peer),
-            name,
-            received: now(),
-            size: fs::metadata(path)?.len(),
-        });
-        self.write(platform, "receipts.bin", &receipts)
-    }
 }
 
 fn check_file(file: &File) -> io::Result<()> {
@@ -433,15 +412,6 @@ pub struct PeerEntry {
     pub platform: String,
     pub network: String,
     pub last_success: u64,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Receipt {
-    from: String,
-    name: String,
-    received: u64,
-    size: u64,
 }
 
 pub fn now() -> u64 {

@@ -7,23 +7,13 @@ use crate::{
 };
 use peer_platform::{LocalInterfaceLease, PathKind, WifiRole, WirelessAttempt, WirelessPlan};
 use peer_platform_windows::{
-    LegacyStaAssociation, LegacyStaRecovery, LegacyStaStatus, WindowsLocalInterface,
-    WindowsPhysicalAdapter, WindowsPlatform, WindowsWireless, WirelessPolicy,
-    windows_local_interfaces, windows_physical_adapters,
+    LegacyStaAssociation, LegacyStaOutcome, LegacyStaStatus, WindowsLocalInterface,
+    WindowsPhysicalAdapter, WindowsPlatform, WindowsWireless, WindowsWlanState, WirelessPolicy,
+    windows_local_interfaces, windows_physical_adapters, windows_ready_wlan_interfaces,
 };
 use std::{
-    io,
-    ptr::{null, null_mut},
     sync::Arc,
     time::{Duration, Instant},
-};
-use windows_sys::Win32::{
-    Foundation::HANDLE,
-    NetworkManagement::WiFi::{
-        WLAN_INTERFACE_INFO_LIST, WLAN_INTERFACE_STATE, WlanCloseHandle, WlanEnumInterfaces,
-        WlanFreeMemory, WlanOpenHandle, wlan_interface_state_connected,
-        wlan_interface_state_disconnected,
-    },
 };
 
 pub struct SelectedLan {
@@ -64,15 +54,13 @@ impl Route {
                 }))
             }
             Network::P2p => {
-                let wlan = interfaces().map_err(Failure::interface)?;
+                let wlan = windows_ready_wlan_interfaces().map_err(Failure::interface)?;
                 let matches: Vec<_> = windows_physical_adapters()
                     .map_err(Failure::interface)?
                     .into_iter()
                     .filter(|a| {
                         a.is_wifi
-                            && wlan
-                                .iter()
-                                .any(|(guid, state)| *guid == a.guid && usable_wlan(*state))
+                            && wlan.contains_key(&a.guid)
                             && options.adapter.is_none_or(|requested| requested == a.guid)
                     })
                     .collect();
@@ -158,68 +146,6 @@ pub fn devices() -> Result<()> {
     Ok(())
 }
 
-struct Wlan(HANDLE);
-impl Drop for Wlan {
-    fn drop(&mut self) {
-        // SAFETY: this is the unique live handle returned by WlanOpenHandle.
-        unsafe { WlanCloseHandle(self.0, null()) };
-    }
-}
-
-struct WlanList(*mut WLAN_INTERFACE_INFO_LIST);
-impl Drop for WlanList {
-    fn drop(&mut self) {
-        // SAFETY: this owns the WLAN interface list allocated by WlanEnumInterfaces.
-        unsafe { WlanFreeMemory(self.0.cast()) };
-    }
-}
-
-fn interfaces() -> io::Result<Vec<([u8; 16], WLAN_INTERFACE_STATE)>> {
-    let mut handle = null_mut();
-    let mut version = 0;
-    // SAFETY: both output locations are writable and reserved is null.
-    let error = unsafe { WlanOpenHandle(2, null(), &raw mut version, &raw mut handle) };
-    if error != 0 {
-        return Err(io::Error::from_raw_os_error(error.cast_signed()));
-    }
-    let handle = Wlan(handle);
-    let mut list = null_mut();
-    // SAFETY: handle remains open, and list is writable out storage.
-    let error = unsafe { WlanEnumInterfaces(handle.0, null(), &raw mut list) };
-    if error != 0 {
-        return Err(io::Error::from_raw_os_error(error.cast_signed()));
-    }
-    if list.is_null() {
-        return Ok(Vec::new());
-    }
-    let list = WlanList(list);
-    // SAFETY: the successful API output is a variable-length array of dwNumberOfItems SDK records.
-    let rows = unsafe {
-        std::slice::from_raw_parts(
-            (&raw const (*list.0).InterfaceInfo).cast(),
-            (*list.0).dwNumberOfItems as usize,
-        )
-    };
-    Ok(rows
-        .iter()
-        .map(
-            |row: &windows_sys::Win32::NetworkManagement::WiFi::WLAN_INTERFACE_INFO| {
-                let id = row.InterfaceGuid;
-                let mut bytes = [0; 16];
-                bytes[..4].copy_from_slice(&id.data1.to_be_bytes());
-                bytes[4..6].copy_from_slice(&id.data2.to_be_bytes());
-                bytes[6..8].copy_from_slice(&id.data3.to_be_bytes());
-                bytes[8..].copy_from_slice(&id.data4);
-                (bytes, row.isState)
-            },
-        )
-        .collect())
-}
-
-fn usable_wlan(state: WLAN_INTERFACE_STATE) -> bool {
-    state == wlan_interface_state_connected || state == wlan_interface_state_disconnected
-}
-
 struct Policy {
     role: WifiRole,
     consent: bool,
@@ -247,55 +173,25 @@ pub fn driver(
     })
 }
 
-fn station_control<T>(
-    executor: &tokio::runtime::Runtime,
-    deadline: Instant,
-    operation: impl FnOnce(&WirelessAttempt) -> io::Result<T>,
-) -> io::Result<T> {
-    let attempt = WirelessAttempt::new(1, 1, deadline);
-    let watched = attempt.clone();
-    let cancel = executor.spawn(async move {
-        while !console::cancelled() {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        watched.cancel();
-    });
-    let result = attempt.check().and_then(|()| operation(&attempt));
-    cancel.abort();
-    result
-}
-
 pub fn recover(
     platform: &WindowsPlatform,
     state: &State,
-    executor: &tokio::runtime::Runtime,
     adapter: [u8; 16],
     deadline: Instant,
 ) -> Result<&'static str> {
     let radio = driver(platform, adapter, WifiRole::LegacySta, false)?;
-    let result = station_control(executor, deadline, |attempt| {
-        radio.recover_legacy_sta(attempt)
-    });
-    let status = radio.legacy_sta_status();
-    let outcome = station_recovery(status, result.is_ok(), false);
-    match outcome {
-        Recovery::Clean(message) => {
-            state
-                .pending_clear(platform, adapter)
-                .map_err(|_| Failure::recovery(adapter))?;
-            Ok(message)
-        }
-        Recovery::Override => {
-            state
-                .pending_clear(platform, adapter)
-                .map_err(|_| Failure::recovery(adapter))?;
-            Err(Failure::new(
-                8,
-                "WLAN user_override. Windows kept your newer network connection.",
-            ))
-        }
-        Recovery::Unconfirmed => Err(Failure::recovery(adapter)),
-    }
+    let attempt = WirelessAttempt::new(1, 1, deadline);
+    let confirmed = radio
+        .recover_legacy_sta_with_cancel(&attempt, console::cancelled)
+        .is_ok();
+    finish_recovery(
+        platform,
+        state,
+        adapter,
+        radio.legacy_sta_status(),
+        confirmed,
+        false,
+    )
 }
 
 pub struct Station {
@@ -307,20 +203,16 @@ pub struct Station {
 impl Station {
     pub fn prepare(
         platform: &WindowsPlatform,
-        executor: &tokio::runtime::Runtime,
         console: &mut Console,
         adapter: &WindowsPhysicalAdapter,
         permission: Option<bool>,
         deadline: Instant,
     ) -> Result<Self> {
-        let state = interfaces()
-            .map_err(Failure::interface)?
-            .into_iter()
-            .find(|(id, _)| *id == adapter.guid)
-            .map(|(_, state)| state)
-            .filter(|state| usable_wlan(*state))
+        let interfaces = windows_ready_wlan_interfaces().map_err(Failure::interface)?;
+        let state = interfaces
+            .get(&adapter.guid)
             .ok_or_else(|| Failure::new(3, "Selected Wi-Fi adapter is busy or unavailable."))?;
-        let associated = state == wlan_interface_state_connected;
+        let associated = *state == WindowsWlanState::Connected;
         if associated && permission == Some(false) {
             return Err(Failure::new(
                 3,
@@ -345,10 +237,10 @@ impl Station {
             WifiRole::LegacySta,
             consent,
         )?);
-        let status = station_control(executor, deadline, |attempt| {
-            driver.legacy_sta_preflight(attempt)
-        })
-        .map_err(Failure::input)?;
+        let attempt = WirelessAttempt::new(1, 1, deadline);
+        let status = driver
+            .legacy_sta_preflight_with_cancel(&attempt, console::cancelled)
+            .map_err(Failure::input)?;
         let expected = if associated {
             LegacyStaAssociation::AssociatedRecoverable
         } else {
@@ -374,79 +266,37 @@ impl Station {
         established: bool,
         cleanup_ok: bool,
     ) -> Result<&'static str> {
-        match station_recovery(self.driver.legacy_sta_status(), cleanup_ok, established) {
-            Recovery::Clean(message) => {
-                state
-                    .pending_clear(platform, self.adapter)
-                    .map_err(|_| Failure::recovery(self.adapter))?;
-                Ok(message)
-            }
-            Recovery::Override => {
-                state
-                    .pending_clear(platform, self.adapter)
-                    .map_err(|_| Failure::recovery(self.adapter))?;
-                Err(Failure::new(
-                    8,
-                    "WLAN user_override. Windows kept your newer network connection.",
-                ))
-            }
-            Recovery::Unconfirmed => Err(Failure::recovery(self.adapter)),
-        }
+        finish_recovery(
+            platform,
+            state,
+            self.adapter,
+            self.driver.legacy_sta_status(),
+            cleanup_ok,
+            established,
+        )
     }
 }
 
-enum Recovery {
-    Clean(&'static str),
-    Override,
-    Unconfirmed,
-}
-
-fn station_recovery(status: LegacyStaStatus, confirmed: bool, established: bool) -> Recovery {
-    match (status.uplink_changed, status.recovery) {
-        (_, Some(LegacyStaRecovery::UserOverride)) => Recovery::Override,
-        (Some(true), Some(LegacyStaRecovery::Restored)) if confirmed => Recovery::Clean("restored"),
-        (Some(false), Some(LegacyStaRecovery::PreviouslyDisconnected)) if confirmed => {
-            Recovery::Clean("previously_disconnected")
-        }
-        (Some(false), Some(LegacyStaRecovery::Restored)) if confirmed && !established => {
-            Recovery::Clean("restored")
-        }
-        (None, None) if confirmed && !established => Recovery::Clean("journal_absent"),
-        _ => Recovery::Unconfirmed,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn restoration_requires_evidence_and_keeps_user_override_distinct() {
-        use LegacyStaRecovery::{PreviouslyDisconnected, Restored, UserOverride};
-        let evidence = |changed, recovery| LegacyStaStatus {
-            association: None,
-            uplink_changed: changed,
-            recovery,
-        };
-        assert!(matches!(
-            station_recovery(evidence(None, None), true, true),
-            Recovery::Unconfirmed
-        ));
-        assert!(matches!(
-            station_recovery(
-                evidence(Some(true), Some(PreviouslyDisconnected)),
-                true,
-                true
-            ),
-            Recovery::Unconfirmed
-        ));
-        assert!(matches!(
-            station_recovery(evidence(Some(true), Some(Restored)), true, true),
-            Recovery::Clean("restored")
-        ));
-        assert!(matches!(
-            station_recovery(evidence(None, Some(UserOverride)), false, true),
-            Recovery::Override
-        ));
-    }
+fn finish_recovery(
+    platform: &WindowsPlatform,
+    state: &State,
+    adapter: [u8; 16],
+    status: LegacyStaStatus,
+    confirmed: bool,
+    established: bool,
+) -> Result<&'static str> {
+    let result = match status.cleanup_outcome(confirmed, established) {
+        LegacyStaOutcome::Restored => Ok("restored"),
+        LegacyStaOutcome::PreviouslyDisconnected => Ok("previously_disconnected"),
+        LegacyStaOutcome::JournalAbsent => Ok("journal_absent"),
+        LegacyStaOutcome::UserOverride => Err(Failure::new(
+            8,
+            "WLAN user_override. Windows kept your newer network connection.",
+        )),
+        LegacyStaOutcome::Unconfirmed => return Err(Failure::recovery(adapter)),
+    };
+    state
+        .pending_clear(platform, adapter)
+        .map_err(|_| Failure::recovery(adapter))?;
+    result
 }

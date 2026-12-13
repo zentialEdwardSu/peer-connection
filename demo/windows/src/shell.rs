@@ -3,10 +3,8 @@ use crate::{
     args::hex,
     console::{self, Console},
     presentation::{SessionCommand, plain, received_text, session_command, valid_text},
-    state::State,
 };
 use demo_core::{Command, Session, Update};
-use peer_platform_windows::WindowsPlatform;
 use peer_runtime::bootstrap::production::HandoffInfo;
 use std::{
     path::Path,
@@ -39,8 +37,6 @@ pub async fn run(
     info: &HandoffInfo,
     terminal: &Terminal,
     input: &Path,
-    platform: &WindowsPlatform,
-    state: &State,
     disrupted: bool,
 ) -> Result<()> {
     let now = Instant::now();
@@ -77,7 +73,7 @@ pub async fn run(
         tokio::select! {
             update = session.next() => {
                 let Some(update) = update else { break };
-                if !display.update(update, terminal, info, platform, state) { break; }
+                if !display.update(update, terminal) { break; }
             }
             _ = clock.tick() => {
                 if console::cancelled() { return Err(Failure::cancelled()); }
@@ -107,14 +103,7 @@ pub async fn run(
 }
 
 impl Display {
-    fn update(
-        &mut self,
-        event: Update,
-        terminal: &Terminal,
-        info: &HandoffInfo,
-        platform: &WindowsPlatform,
-        state: &State,
-    ) -> bool {
+    fn update(&mut self, event: Update, terminal: &Terminal) -> bool {
         match event {
             Update::Text(body) => {
                 self.last_activity = Instant::now();
@@ -154,12 +143,6 @@ impl Display {
                     terminal,
                     &format!("Saved {name}. Size and SHA-256 verified."),
                 );
-                if state.receipt(platform, info.peer_id, &path).is_err() {
-                    status(
-                        terminal,
-                        "The file was saved. Its private receipt could not be recorded.",
-                    );
-                }
             }
             Update::Sent(_) => {
                 self.finish();

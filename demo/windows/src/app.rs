@@ -133,21 +133,20 @@ fn execute(args: args::Args) -> Result<()> {
         WindowsPlatform::load(path)
     }
     .map_err(|_| Failure::new(3, "The native Windows bridge could not be loaded."))?;
-    let executor = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(Failure::input)?;
     if let Command::Recover(guid) = args.command {
         let outcome = network::recover(
             &platform,
             &state,
-            &executor,
             guid,
             Instant::now() + Duration::from_secs(120),
         )?;
         println!("WLAN {outcome} · {}", guid_string(guid));
         return Ok(());
     }
+    let executor = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(Failure::input)?;
     let runtime = PeerRuntime::open_protected(state.runtime(), &platform).map_err(|_| {
         Failure::new(
             4,
@@ -285,13 +284,7 @@ fn connect(
             guid_string(pending)
         ));
         require_yes(&mut console, Instant::now() + Duration::from_secs(60))?;
-        let outcome = network::recover(
-            platform,
-            state,
-            executor,
-            pending,
-            Instant::now() + options.timeout,
-        )?;
+        let outcome = network::recover(platform, state, pending, Instant::now() + options.timeout)?;
         console.status(&format!("WLAN {outcome}"));
     }
     let route = Route::choose(&options, &mut console)?;
@@ -346,24 +339,23 @@ fn connect(
                     unreachable!()
                 };
                 let deadline = Instant::now() + options.timeout;
-                terminal
-                    .lock()
-                    .unwrap()
-                    .status("Discovery paused while Windows checks the selected station adapter.");
-                let outcome = network::recover(platform, state, executor, adapter.guid, deadline)?;
-                terminal.lock().unwrap().status(&format!("WLAN {outcome}"));
+                status(
+                    &terminal,
+                    "Discovery paused while Windows checks the selected station adapter.",
+                );
+                let outcome = network::recover(platform, state, adapter.guid, deadline)?;
+                status(&terminal, &format!("WLAN {outcome}"));
                 station = Some(Station::prepare(
                     platform,
-                    executor,
                     &mut terminal.lock().unwrap(),
                     adapter,
                     options.allow_uplink_change,
                     deadline,
                 )?);
-                terminal
-                    .lock()
-                    .unwrap()
-                    .status("Station verified. Select the device again from the refreshed list.");
+                status(
+                    &terminal,
+                    "Station verified. Select the device again from the refreshed list.",
+                );
             }
         }
     };
@@ -545,16 +537,7 @@ fn handoff(
                 "The session is active. The private device book could not be updated.",
             );
         }
-        let result = shell::run(
-            &mut session,
-            &info,
-            terminal,
-            inbox,
-            platform,
-            state,
-            disrupted,
-        )
-        .await;
+        let result = shell::run(&mut session, &info, terminal, inbox, disrupted).await;
         session.shutdown().await;
         result
     });
