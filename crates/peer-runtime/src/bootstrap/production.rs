@@ -17,13 +17,17 @@ use peer_security::{
     noise::{NoiseInitiator, NoiseResponder},
 };
 
-use crate::{Error, Host, PeerId, PeerRuntime, transport::first_pair::FirstPair};
+use crate::{
+    Error, Host, PeerId, PeerRuntime,
+    transport::first_pair::{FirstPair, FirstPairListener},
+};
 
 use super::{
     PAIR_REQUEST_SEQUENCE, RESUME_REQUEST_SEQUENCE as SEQ, SecureBootstrap,
     ble::{Activity, RecordLink, invalid},
     handoff::{
-        AcceptedHandoff, LanScope, Report, TrustSnapshot, VerificationEvidence, VerificationSession,
+        AcceptedHandoff, AssociatedHandoff, LanScope, Report, TrustSnapshot, VerificationEvidence,
+        VerificationSession,
     },
     new_handoff_id,
 };
@@ -36,6 +40,12 @@ mod tests;
 
 mod p2p;
 pub use p2p::{P2p, P2pClientMode, prepare_group_owner, verify_p2p_pair, verify_p2p_resume};
+
+mod live;
+pub use live::{
+    HandoffAuthentication, HandoffBle, HandoffInfo, HandoffRequest, HandoffSession, HandoffStage,
+    Invitation, InvitationProvider, establish_lan, establish_p2p,
+};
 
 /// Checks whether a requested frequency has an exact protocol representation.
 #[must_use]
@@ -152,6 +162,138 @@ struct BleAttempt<'a> {
     cancelled: &'a dyn Fn() -> bool,
 }
 
+#[derive(Clone, Copy)]
+struct BleSetup<'a> {
+    responder: bool,
+    mode: &'a str,
+    network: &'a str,
+    selected: bool,
+}
+
+struct BleExchange<T> {
+    pending: PendingBootstrap,
+    endpoint: SocketAddrV4,
+    state: T,
+    deadline: Instant,
+    handshake: Duration,
+    handoff: Duration,
+}
+
+enum Promotion {
+    Pair(FirstPair),
+    Resume(TrustSnapshot, PeerId),
+}
+
+impl Promotion {
+    fn sequence(&self) -> u16 {
+        match self {
+            Self::Pair(_) => PAIR_REQUEST_SEQUENCE,
+            Self::Resume(..) => SEQ,
+        }
+    }
+
+    fn check(&self, runtime: &PeerRuntime) -> Result<(), Error> {
+        match self {
+            Self::Pair(first) => first.check(),
+            Self::Resume(trust, peer) => trust.check(runtime, *peer),
+        }
+    }
+
+    fn check_channel(&self, runtime: &PeerRuntime, channel: &SecureBootstrap) -> Result<(), Error> {
+        self.check(runtime)?;
+        if let Self::Resume(trust, _) = self {
+            trust.check_channel(channel)?;
+        }
+        Ok(())
+    }
+}
+
+enum Listener {
+    First(FirstPairListener),
+    Pinned(Box<Host>),
+}
+
+impl Listener {
+    async fn open(
+        promotion: &Promotion,
+        runtime: &PeerRuntime,
+        bind: std::net::SocketAddr,
+        quic: bool,
+    ) -> Result<Self, Error> {
+        Ok(match promotion {
+            Promotion::Pair(first) => Self::First(first.on_route(runtime)?.listen(bind).await?),
+            Promotion::Resume(trust, peer) => {
+                trust.check(runtime, *peer)?;
+                Self::Pinned(Box::new(runtime.host_pinned(bind, *peer, quic).await?))
+            }
+        })
+    }
+
+    fn local_addr(&self) -> io::Result<std::net::SocketAddr> {
+        match self {
+            Self::First(listener) => listener.local_addr(),
+            Self::Pinned(host) => Ok(host.local_addr()),
+        }
+    }
+
+    fn close(executor: &tokio::runtime::Runtime, listener: Option<Self>) -> io::Result<()> {
+        if let Some(Self::Pinned(host)) = listener {
+            executor.block_on(host.shutdown())?;
+        }
+        Ok(())
+    }
+}
+
+struct AssociatedTransport {
+    handoff: AssociatedHandoff,
+    host: Option<Box<Host>>,
+}
+
+impl AssociatedTransport {
+    fn new(handoff: AssociatedHandoff, listener: Option<Listener>) -> Self {
+        let host = match listener {
+            Some(Listener::Pinned(host)) => Some(host),
+            _ => None,
+        };
+        Self { handoff, host }
+    }
+}
+
+async fn associate_transport(
+    runtime: &PeerRuntime,
+    promotion: Promotion,
+    pending: PendingBootstrap,
+    evidence: VerificationEvidence,
+    listener: &mut Option<Listener>,
+) -> Result<AssociatedHandoff, Error> {
+    let initiator = listener.is_none();
+    match promotion {
+        Promotion::Pair(first) => {
+            let first = first.on_route(runtime)?;
+            let start = Instant::now();
+            let peer = match listener.take() {
+                Some(Listener::First(listener)) => first.accept(listener, pending).await?,
+                None => first.dial(evidence.endpoint.into(), pending).await?,
+                _ => return Err(Error::Protocol("unexpected first pairing listener")),
+            };
+            evidence
+                .associate_first(peer, initiator, start.elapsed())
+                .await
+        }
+        Promotion::Resume(trust, _) => {
+            let accepted = AcceptedHandoff::new(runtime, pending, trust, evidence)?;
+            match listener.as_mut() {
+                Some(Listener::Pinned(host)) => {
+                    host.activate();
+                    accepted.associate_accept(host, None).await
+                }
+                None => accepted.associate_dial(None).await,
+                _ => Err(Error::Protocol("unexpected pinned handoff listener")),
+            }
+        }
+    }
+}
+
 impl BleAttempt<'_> {
     fn run<T>(
         &self,
@@ -171,18 +313,60 @@ impl BleAttempt<'_> {
             Instant,
         ) -> io::Result<(PendingBootstrap, SocketAddrV4, T)>,
     ) -> io::Result<(PendingBootstrap, VerificationEvidence, T)> {
+        self.exchange(
+            BleSetup {
+                responder,
+                mode,
+                network,
+                selected: false,
+            },
+            ready,
+            |link, deadline| {
+                let start = Instant::now();
+                let (channel, request) = handshake(link, responder, deadline)?;
+                let handshake = start.elapsed();
+                let start = Instant::now();
+                let (pending, endpoint, state) = handoff(link, channel, request, deadline)?;
+                Ok(BleExchange {
+                    pending,
+                    endpoint,
+                    state,
+                    deadline,
+                    handshake,
+                    handoff: start.elapsed(),
+                })
+            },
+        )
+    }
+
+    fn exchange<T>(
+        &self,
+        setup: BleSetup<'_>,
+        ready: &mut dyn FnMut(&str) -> io::Result<()>,
+        exchange: impl FnOnce(&mut RecordLink<'_, '_>, Instant) -> io::Result<BleExchange<T>>,
+    ) -> io::Result<(PendingBootstrap, VerificationEvidence, T)> {
+        let BleSetup {
+            responder,
+            mode,
+            network,
+            selected,
+        } = setup;
         require_ble_role(self.ble, responder)?;
         let started = Instant::now();
         let mut activity = Activity::new(self.ble, self.generation, self.cancelled);
         let exchange = (|| {
-            let state = activity.start(responder, self.deadline)?;
-            if responder {
-                ready(&format!(
-                    "advertising={state:?} mode={mode} network={network}"
-                ))?;
+            if selected {
+                activity.take_started();
             } else {
-                let candidate = activity.candidate(self.deadline)?;
-                activity.connect(candidate, self.deadline)?;
+                let state = activity.start(responder, self.deadline)?;
+                if responder {
+                    ready(&format!(
+                        "advertising={state:?} mode={mode} network={network}"
+                    ))?;
+                } else {
+                    let candidate = activity.candidate(self.deadline)?;
+                    activity.connect(candidate, self.deadline)?;
+                }
             }
             let mut link = activity.link(!responder, self.mtu, self.deadline)?;
             let cold = started.elapsed();
@@ -194,11 +378,14 @@ impl BleAttempt<'_> {
             if !responder {
                 link.settle(Duration::from_millis(125), deadline)?;
             }
-            let start = Instant::now();
-            let (channel, request) = handshake(&mut link, responder, deadline)?;
-            let handshake = start.elapsed();
-            let start = Instant::now();
-            let (pending, endpoint, state) = handoff(&mut link, channel, request, deadline)?;
+            let BleExchange {
+                pending,
+                endpoint,
+                state,
+                deadline,
+                handshake,
+                handoff,
+            } = exchange(&mut link, deadline)?;
             let evidence = VerificationEvidence::new(
                 &pending,
                 endpoint,
@@ -206,7 +393,7 @@ impl BleAttempt<'_> {
                 self.deadline,
                 cold,
                 handshake,
-                start.elapsed(),
+                handoff,
             );
             let close = deadline
                 .min(pending.deadline())
@@ -273,6 +460,18 @@ fn spake(
         request.capabilities.bits(),
         |local, remote| SpakeExchange::start(role, local, remote, invitation, local_peer, epoch),
     )?;
+    let request = pair_request(link, &mut channel, local_peer, request, responder, deadline)?;
+    Ok((channel, request))
+}
+
+fn pair_request(
+    link: &mut RecordLink<'_, '_>,
+    channel: &mut SecureBootstrap,
+    local_peer: PeerId,
+    request: BootstrapRequest,
+    responder: bool,
+    deadline: Instant,
+) -> io::Result<BootstrapRequest> {
     let request = if responder {
         let record = link.receive(deadline)?;
         channel
@@ -292,7 +491,7 @@ fn spake(
         link.send(&record, deadline)?;
         request
     };
-    Ok((channel, request))
+    Ok(request)
 }
 
 fn noise(
@@ -303,15 +502,41 @@ fn noise(
     responder: bool,
     deadline: Instant,
 ) -> io::Result<(SecureBootstrap, BootstrapRequest)> {
+    let (channel, request, _) = noise_with_peer(
+        link,
+        runtime,
+        Some(peer),
+        request,
+        responder,
+        deadline,
+        None,
+    )?;
+    Ok((channel, request))
+}
+
+fn noise_with_peer(
+    link: &mut RecordLink<'_, '_>,
+    runtime: &PeerRuntime,
+    peer: Option<PeerId>,
+    request: BootstrapRequest,
+    responder: bool,
+    deadline: Instant,
+    first: Option<peer_proto::bootstrap::Record>,
+) -> io::Result<(SecureBootstrap, BootstrapRequest, PeerId)> {
     let (identity, pins) = runtime.bootstrap_identity();
     if responder {
-        let init = link.receive_flight(RecordKind::ResumeInit, deadline)?;
-        let (noise, reply) =
-            NoiseResponder::reply(identity, pins, Some(peer), &init).map_err(auth)?;
+        let init = if let Some(record) = first {
+            super::decode_handshake(RecordKind::ResumeInit, &record).map_err(auth)?;
+            record.payload
+        } else {
+            link.receive_flight(RecordKind::ResumeInit, deadline)?
+        };
+        let (noise, reply) = NoiseResponder::reply(identity, pins, peer, &init).map_err(auth)?;
         link.send_flight(RecordKind::ResumeReply, &reply, deadline)?;
         let request = link.receive(deadline)?;
-        SecureBootstrap::confirm_resume(noise, &request).map_err(auth)
+        SecureBootstrap::confirm_resume_peer(noise, &request).map_err(auth)
     } else {
+        let peer = peer.ok_or_else(|| invalid("outgoing resumption requires an expected pin"))?;
         let (noise, init) = NoiseInitiator::start(identity, pins, peer).map_err(auth)?;
         link.send_flight(RecordKind::ResumeInit, &init, deadline)?;
         let reply = link.receive_flight(RecordKind::ResumeReply, deadline)?;
@@ -320,7 +545,7 @@ fn noise(
             .seal(SEQ, &BootstrapMessage::Request(request))
             .map_err(auth)?;
         link.send(&record, deadline)?;
-        Ok((channel, request))
+        Ok((channel, request, peer))
     }
 }
 
@@ -334,12 +559,7 @@ fn lan_exchange(
     deadline: Instant,
 ) -> io::Result<(PendingBootstrap, SocketAddrV4, ())> {
     let pair = sequence == PAIR_REQUEST_SEQUENCE;
-    if request.capabilities != REQUEST.capabilities
-        || request.mode != REQUEST.mode
-        || request.peer_id.is_some() != pair
-    {
-        return Err(invalid("wireless request is outside the LAN-only policy"));
-    }
+    check_lan_request(request, pair)?;
     let endpoint = if let Some(endpoint) = listener {
         lan.runtime().check_route()?;
         let handoff_id = new_handoff_id().map_err(auth)?;
@@ -393,6 +613,16 @@ fn lan_exchange(
         endpoint
     };
     Ok((channel.into_pending().map_err(auth)?, endpoint, ()))
+}
+
+fn check_lan_request(request: BootstrapRequest, pair: bool) -> io::Result<()> {
+    if request.capabilities != REQUEST.capabilities
+        || request.mode != REQUEST.mode
+        || request.peer_id.is_some() != pair
+    {
+        return Err(invalid("wireless request is outside the LAN-only policy"));
+    }
+    Ok(())
 }
 
 fn auth(_: impl std::fmt::Debug) -> io::Error {
@@ -615,16 +845,18 @@ pub fn verify_pair(
         },
     )?;
     report("stage=ble_stopped mode=pair route=lan")?;
+    let mut listener = listener.map(Listener::First);
     let result = cancellable(executor, &*pair.cancelled, async {
-        let start = Instant::now();
-        let session = if let Some(listener) = listener {
-            first.accept(listener, pending).await?
-        } else {
-            first.dial(evidence.endpoint.into(), pending).await?
-        };
-        evidence
-            .verify_first(session, endpoint.is_none(), bytes, start.elapsed())
-            .await
+        associate_transport(
+            lan.runtime(),
+            Promotion::Pair(first),
+            pending,
+            evidence,
+            &mut listener,
+        )
+        .await?
+        .verify(bytes)
+        .await
     });
     if result.is_err() {
         report("pair=incomplete inspect_both_stores=true")?;

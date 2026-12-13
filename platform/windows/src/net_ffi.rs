@@ -12,9 +12,9 @@ use windows_sys::{
     Win32::{
         NetworkManagement::{
             IpHelper::{
-                FreeMibTable, GetIfEntry2, GetIpForwardTable2, GetUnicastIpAddressTable,
-                MIB_IF_ROW2, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2, MIB_UNICASTIPADDRESS_ROW,
-                MIB_UNICASTIPADDRESS_TABLE,
+                FreeMibTable, GetIfEntry2, GetIfTable2, GetIpForwardTable2,
+                GetUnicastIpAddressTable, MIB_IF_ROW2, MIB_IF_TABLE2, MIB_IPFORWARD_ROW2,
+                MIB_IPFORWARD_TABLE2, MIB_UNICASTIPADDRESS_ROW, MIB_UNICASTIPADDRESS_TABLE,
             },
             Ndis::{IfOperStatusUp, NET_LUID_LH},
         },
@@ -87,6 +87,37 @@ pub(crate) fn interface_row(luid: u64) -> io::Result<MIB_IF_ROW2> {
     // SAFETY: row is writable SDK storage initialized with the interface LUID key.
     win32(unsafe { GetIfEntry2(&raw mut row) })?;
     Ok(row)
+}
+
+pub(crate) struct InterfaceTable(NonNull<MIB_IF_TABLE2>);
+
+impl InterfaceTable {
+    pub(crate) fn load() -> io::Result<Self> {
+        let mut table = std::ptr::null_mut();
+        // SAFETY: IP Helper writes the table pointer on success.
+        win32(unsafe { GetIfTable2(&raw mut table) })?;
+        NonNull::new(table)
+            .map(Self)
+            .ok_or_else(|| io::Error::other("empty Windows interface table"))
+    }
+
+    pub(crate) fn rows(&self) -> &[MIB_IF_ROW2] {
+        // SAFETY: the table contains NumEntries initialized SDK rows until FreeMibTable.
+        unsafe {
+            let table = self.0.as_ptr();
+            std::slice::from_raw_parts(
+                (&raw const (*table).Table).cast(),
+                (*table).NumEntries as usize,
+            )
+        }
+    }
+}
+
+impl Drop for InterfaceTable {
+    fn drop(&mut self) {
+        // SAFETY: the successful table allocation is owned exclusively by self.
+        unsafe { FreeMibTable(self.0.as_ptr().cast()) };
+    }
 }
 
 pub(crate) fn canonical(guid: GUID) -> [u8; 16] {

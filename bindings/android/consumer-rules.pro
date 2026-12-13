@@ -4,3 +4,9 @@
 -keep class com.betterhv.peer.android.AndroidLeaseDetails { *; }
 -keep class com.betterhv.peer.android.AndroidBleEvent { *; }
 -keep class com.betterhv.peer.android.AndroidBleOnlyPlatform { *; }
+-keep class com.betterhv.peer.android.AndroidPairedPeer { *; }
+-keep class com.betterhv.peer.android.NativeDiscoveryStart { *; }
+-keep class com.betterhv.peer.android.NativeDiscoverySelection { *; }
+-keep class com.betterhv.peer.android.NativeDiscoveryEvent { *; }
+-keep class com.betterhv.peer.android.NativeHandoffCallbacks { *; }
+-keep class com.betterhv.peer.android.NativeHandoffResult { *; }

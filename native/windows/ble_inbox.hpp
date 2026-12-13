@@ -12,7 +12,8 @@ constexpr int max_hint = 31;
 constexpr size_t max_events = 64;
 constexpr size_t max_bytes = 2560;
 
-enum event_kind { record = 1, ready = 2, closed = 3, mtu = 4, overflow = 5, failed = 6, candidate = 7 };
+enum event_kind { record = 1, ready = 2, closed = 3, mtu = 4, overflow = 5, failed = 6, candidate = 7,
+    discovery_candidate = 8 };
 enum start_result { start_failed = -1, started = 0, without_hint = 1 };
 
 struct event {
@@ -36,6 +37,17 @@ public:
 
     bool push(uint64_t generation, event value) {
         if (!current(generation)) return false;
+        if (value.kind == discovery_candidate) {
+            for (auto& pending : discoveries_) {
+                if (pending.link == value.link) {
+                    pending = std::move(value);
+                    return true;
+                }
+            }
+            if (discoveries_.size() == 32) discoveries_.pop_front();
+            discoveries_.push_back(std::move(value));
+            return true;
+        }
         if (events_.size() == max_events || bytes_ + value.payload.size() > max_bytes) {
             fail(generation, overflow, value.link);
             return false;
@@ -48,28 +60,35 @@ public:
     void fail(uint64_t generation, int kind, uint64_t link = 0) {
         if (!current(generation)) return;
         events_.clear();
+        discoveries_.clear();
         bytes_ = 0;
         terminal_ = {kind, link, {}};
     }
 
     const event* front() const {
         if (terminal_.kind != 0) return terminal_consumed_ ? nullptr : &terminal_;
-        return events_.empty() ? nullptr : &events_.front();
+        if (!events_.empty()) return &events_.front();
+        return discoveries_.empty() ? nullptr : &discoveries_.front();
     }
 
     void pop() {
         if (terminal_.kind != 0) {
             terminal_consumed_ = true;
-        } else {
+        } else if (!events_.empty()) {
             bytes_ -= events_.front().payload.size();
             events_.pop_front();
+        } else {
+            discoveries_.pop_front();
         }
     }
+
+    void clear_discoveries() { discoveries_.clear(); }
 
 private:
     uint64_t generation_ = 0;
     size_t bytes_ = 0;
     std::deque<event> events_;
+    std::deque<event> discoveries_;
     event terminal_{};
     bool terminal_consumed_ = false;
 };

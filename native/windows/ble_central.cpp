@@ -77,6 +77,32 @@ void require(bool valid) {
 std::vector<uint8_t> encode_mtu(uint16_t value) {
     return {static_cast<uint8_t>(value), static_cast<uint8_t>(value >> 8)};
 }
+
+std::optional<nl_ble::discovery_hint> advertised_hint(BluetoothLEAdvertisement const& advertisement) {
+    std::optional<nl_ble::discovery_hint> hint;
+    const auto merge = [&hint](auto candidate) {
+        if (!candidate) return true;
+        if (hint && *hint != *candidate) return false;
+        hint = *candidate;
+        return true;
+    };
+    for (auto const& uuid : advertisement.ServiceUuids()) {
+        if (!merge(nl_ble::discovery_from_uuid(uuid))) return std::nullopt;
+    }
+    for (auto const& section : advertisement.DataSections()) {
+        const auto type = section.DataType();
+        if (type != 0x06 && type != 0x07) continue;
+        const auto buffer = section.Data();
+        if (!buffer || buffer.Length() == 0 || buffer.Length() > 254 || buffer.Length() % 16 != 0) continue;
+        std::vector<uint8_t> bytes(buffer.Length());
+        DataReader::FromBuffer(buffer).ReadBytes(bytes);
+        const auto data = std::span<const uint8_t>(bytes);
+        for (size_t offset = 0; offset < data.size(); offset += 16) {
+            if (!merge(nl_ble::discovery_from_ad_uuid(data.subspan(offset).first<16>()))) return std::nullopt;
+        }
+    }
+    return hint;
+}
 }
 
 namespace nl_ble {
@@ -86,12 +112,17 @@ struct central::state : std::enable_shared_from_this<state> {
         BluetoothAddressType type;
         bool operator==(const address&) const = default;
     };
+    struct selection {
+        address remote;
+        guid uuid;
+    };
 
-    explicit state(sink publish) : publish(std::move(publish)) {}
+    explicit state(sink publish, bool discovery) : publish(std::move(publish)), discovery(discovery) {}
 
     std::mutex mutex;
     std::condition_variable changed;
     sink publish;
+    const bool discovery;
     std::atomic<bool> retired{false};
     bool started = false;
     bool finished = false;
@@ -103,7 +134,8 @@ struct central::state : std::enable_shared_from_this<state> {
     bool peer_closed = false;
     att_link att;
     candidate_table<address> candidates;
-    std::optional<address> target;
+    discovery_candidates<address> dynamic_candidates;
+    std::optional<selection> target;
     uint64_t link = 0;
     std::vector<uint8_t> pending_write;
     bool writing = false;
@@ -145,10 +177,22 @@ struct central::state : std::enable_shared_from_this<state> {
                 if (!self) return;
                 std::lock_guard lock(self->mutex);
                 if (self->retired || !self->scanning || self->target) return;
-                const auto uuids = args.Advertisement().ServiceUuids();
-                const auto service_matches = std::find(uuids.begin(), uuids.end(), service_uuid) != uuids.end();
                 const address observed{args.BluetoothAddress(), args.BluetoothAddressType()};
                 if (observed.value == 0) return;
+                if (self->discovery) {
+                    const auto hint = advertised_hint(args.Advertisement());
+                    if (!hint) return;
+                    const auto connectable = args.AdvertisementType() == BluetoothLEAdvertisementType::ScanResponse
+                        ? connectability::unknown : args.IsConnectable() ? connectability::yes : connectability::no;
+                    if (const auto update = self->dynamic_candidates.observe(observed,
+                            {*hint, args.RawSignalStrengthInDBm(), connectable}, clock_type::now(),
+                            [] { return ++next_candidate; })) {
+                        self->emit({discovery_candidate, update->first, update->second.encode()});
+                    }
+                    return;
+                }
+                const auto uuids = args.Advertisement().ServiceUuids();
+                const auto service_matches = std::find(uuids.begin(), uuids.end(), service_uuid) != uuids.end();
                 if (const auto id = self->candidates.observe(service_matches, observed, [] { return ++next_candidate; }))
                     self->emit({candidate, id, {}});
             } catch (...) {
@@ -223,7 +267,8 @@ struct central::state : std::enable_shared_from_this<state> {
         watcher = nullptr;
     }
 
-    void establish(address remote) {
+    void establish(selection selected) {
+        const auto remote = selected.remote;
         stop_watcher();
         { std::lock_guard lock(mutex); require(!retired && !watcher_status.aborted); }
         stage = "gatt_connect";
@@ -234,7 +279,7 @@ struct central::state : std::enable_shared_from_this<state> {
             : BluetoothLEDevice::FromBluetoothAddressAsync(remote.value, remote.type);
         device = await_operation(open, deadline, cancelled);
         require(static_cast<bool>(device));
-        auto services = await_operation(device.GetGattServicesForUuidAsync(service_uuid, BluetoothCacheMode::Uncached),
+        auto services = await_operation(device.GetGattServicesForUuidAsync(selected.uuid, BluetoothCacheMode::Uncached),
             deadline, cancelled);
         require(services.Status() == GattCommunicationStatus::Success && services.Services().Size() == 1);
         service = services.Services().GetAt(0);
@@ -384,7 +429,8 @@ struct central::state : std::enable_shared_from_this<state> {
             try {
                 stop_watcher();
                 release_link();
-                cleaned = true;
+                std::lock_guard lock(mutex);
+                cleaned = !discovery || !start_called || (watcher_status.confirmed && !watcher_status.aborted);
             } catch (...) { trace_failure(stage); }
             uninit_apartment();
         } catch (...) { trace_failure(stage); }
@@ -395,7 +441,7 @@ struct central::state : std::enable_shared_from_this<state> {
     }
 };
 
-central::central(sink publish) : state_(std::make_shared<state>(std::move(publish))),
+central::central(sink publish, bool dynamic_discovery) : state_(std::make_shared<state>(std::move(publish), dynamic_discovery)),
     worker_([state = state_] { state->run(); }) {}
 
 central::~central() {
@@ -409,14 +455,27 @@ bool central::started() {
     return state_->started && !state_->watcher_status.aborted && !state_->retired;
 }
 
-bool central::connect(uint64_t id) {
+bool central::connect(uint64_t id, std::optional<discovery_hint> const& expected) {
     std::lock_guard lock(state_->mutex);
-    if (state_->retired || !state_->scanning || state_->target || state_->watcher_status.aborted) return false;
-    state_->target = state_->candidates.select(id);
-    if (!state_->target) return false;
+    if (state_->retired || !state_->scanning || state_->target || state_->watcher_status.aborted ||
+        state_->discovery != expected.has_value()) return false;
+    if (expected) {
+        const auto selected = state_->dynamic_candidates.select(id, *expected, clock_type::now());
+        if (!selected) return false;
+        state_->target = state::selection{selected->address, discovery_uuid(selected->hint)};
+    } else {
+        const auto remote = state_->candidates.select(id);
+        if (!remote) return false;
+        state_->target = state::selection{*remote, service_uuid};
+    }
     state_->link = ++next_link;
     state_->changed.notify_all();
     return true;
+}
+
+bool central::has_selection() {
+    std::lock_guard lock(state_->mutex);
+    return state_->target.has_value();
 }
 
 bool central::write(uint64_t link, const uint8_t* bytes, int length) {

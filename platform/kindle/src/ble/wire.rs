@@ -16,6 +16,7 @@ const MAX_BODY: usize = 1024;
 const MAX_FRAME: usize = HEADER + MAX_BODY;
 const VERSION: u8 = 1;
 
+#[derive(Clone, Copy)]
 pub(super) struct Frame<'a> {
     pub kind: u8,
     pub request: u32,

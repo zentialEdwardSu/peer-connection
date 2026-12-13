@@ -88,6 +88,10 @@ impl<'a> Activity<'a> {
         }
     }
 
+    pub(super) fn take_started(&mut self) {
+        self.started = true;
+    }
+
     pub(super) fn candidate(&mut self, deadline: Instant) -> io::Result<CandidateId> {
         loop {
             match self.next(deadline, "BLE scan timed out")? {

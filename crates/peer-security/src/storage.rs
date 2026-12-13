@@ -21,6 +21,7 @@ use zeroize::Zeroizing;
 
 use crate::{AuthenticatedPin, Error, PeerId, peer_id_from_spki};
 
+mod discovery;
 mod noise_psk;
 pub(crate) use noise_psk::NoisePin;
 
@@ -195,6 +196,7 @@ struct Database {
 struct PinRecords {
     serial: u64,
     entries: BTreeMap<PeerId, PinRecord>,
+    discovery: Option<discovery::Keys>,
 }
 
 impl PinRecords {
@@ -437,6 +439,7 @@ impl PinStore {
             .map_err(Error::Io)?
             .persist(&self.0.path)
             .map_err(|error| Error::Io(error.error))?;
+        next.discovery = None;
         *pins = next;
         sync_parent(&self.0.path).map_err(Error::CommittedNotSynced)?;
         Ok(true)

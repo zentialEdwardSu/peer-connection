@@ -1,3 +1,4 @@
+import com.android.build.api.variant.HostTestBuilder
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import org.jetbrains.kotlin.gradle.tasks.KotlinJvmCompile
 
@@ -49,6 +50,10 @@ val rustJni = tasks.register<BuildRustJni>("buildRustJni") {
     commandLine(listOf("cargo", "ndk", "--platform", "29") + targets +
         listOf("-o", libraries.get().asFile.absolutePath,
             "build", "--offline", "--locked", "--release", "-p", "peer-platform-android"))
+}
+
+androidComponents.beforeVariants(androidComponents.selector().withBuildType("release")) { variant ->
+    variant.hostTests[HostTestBuilder.UNIT_TEST_TYPE]?.enable = true
 }
 
 androidComponents.onVariants { variant ->

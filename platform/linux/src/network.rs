@@ -30,7 +30,52 @@ pub struct Interface {
 /// # Errors
 /// Returns the Linux interface enumeration error.
 pub fn interfaces() -> io::Result<Vec<Interface>> {
-    os::interfaces()
+    os::interfaces(|_, _, _| {})
+}
+
+impl Interface {
+    /// Read the kernel prefix of this assigned IPv4 address, without guessing a default.
+    ///
+    /// # Errors
+    /// Returns an enumeration error or rejects missing and non-contiguous netmasks.
+    pub fn ipv4_prefix_len(&self, address: Ipv4Addr) -> io::Result<u8> {
+        let mut prefix = None;
+        os::interfaces(|index, ip, mask| {
+            if index == self.index && ip == address {
+                prefix = mask_prefix(mask);
+            }
+        })?;
+        prefix.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::AddrNotAvailable, "missing interface prefix")
+        })
+    }
+}
+
+fn mask_prefix(network_mask: u32) -> Option<u8> {
+    let mask = u32::from_be(network_mask);
+    if mask.leading_ones() + mask.trailing_zeros() != 32 {
+        return None;
+    }
+    u8::try_from(mask.leading_ones()).ok()
+}
+
+#[test]
+fn kernel_mask_is_contiguous_and_in_network_order() {
+    for (octets, prefix) in [
+        ([0; 4], Some(0)),
+        ([255; 4], Some(32)),
+        ([255, 255, 252, 0], Some(22)),
+        ([255, 0, 255, 0], None),
+    ] {
+        assert_eq!(mask_prefix(u32::from_ne_bytes(octets)), prefix);
+    }
+    let local = interfaces()
+        .unwrap()
+        .into_iter()
+        .find(|i| i.name == "lo")
+        .unwrap();
+    assert!(local.ipv4_prefix_len(Ipv4Addr::LOCALHOST).is_ok());
+    assert!(local.ipv4_prefix_len(Ipv4Addr::BROADCAST).is_err());
 }
 
 /// Detects the Scribe's secondary wireless netdev without changing radio state.
@@ -310,7 +355,9 @@ mod os {
         }
     }
 
-    pub(super) fn interfaces() -> io::Result<Vec<Interface>> {
+    pub(super) fn interfaces(
+        mut observe: impl FnMut(u32, Ipv4Addr, u32),
+    ) -> io::Result<Vec<Interface>> {
         let mut head = std::ptr::null_mut();
         // SAFETY: head is valid writable storage for the list pointer.
         if unsafe { libc::getifaddrs(&raw mut head) } != 0 {
@@ -362,6 +409,18 @@ mod os {
                     .and_then(|addr| match i32::from(addr.sa_family) {
                         libc::AF_INET => {
                             let addr = node.ifa_addr.cast::<libc::sockaddr_in>().read_unaligned();
+                            if !node.ifa_netmask.is_null() {
+                                // SAFETY: getifaddrs pairs this AF_INET row with a sockaddr_in mask.
+                                let mask = node
+                                    .ifa_netmask
+                                    .cast::<libc::sockaddr_in>()
+                                    .read_unaligned();
+                                observe(
+                                    index,
+                                    Ipv4Addr::from(addr.sin_addr.s_addr.to_ne_bytes()),
+                                    mask.sin_addr.s_addr,
+                                );
+                            }
                             Some(SocketAddr::from((
                                 Ipv4Addr::from(addr.sin_addr.s_addr.to_ne_bytes()),
                                 0,

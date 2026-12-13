@@ -7,6 +7,7 @@ import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.os.ParcelUuid
+import java.util.UUID
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withTimeoutOrNull
@@ -123,8 +124,9 @@ class BleReceiverScanner(context: Context, private val profile: BleProfileConfig
   /** Continuous discovery owned by a single caller; cancellation removes this callback. */
   @SuppressLint("MissingPermission")
   internal suspend fun scan(
+    dynamic: Boolean,
     onStarted: () -> Unit,
-    onPeer: (DiscoveredBlePeer) -> Unit,
+    onPeer: (DiscoveredBlePeer, UUID?) -> Unit,
     onStopFailure: (Throwable) -> Unit,
   ) {
     val adapter = manager?.adapter ?: throw BleUnsupportedException("Bluetooth is unavailable")
@@ -134,7 +136,17 @@ class BleReceiverScanner(context: Context, private val profile: BleProfileConfig
       override fun onScanResult(callbackType: Int, result: ScanResult) {
         if (failed.isCompleted) return
         try {
-          result.toPeer()?.let(onPeer)
+          if (dynamic) {
+            val record = result.scanRecord ?: return
+            val choices = record.serviceUuids.orEmpty().mapNotNull { service ->
+              DynamicBleHint.fromUuid(service.uuid)?.let { service.uuid to it }
+            }.distinctBy { it.first }
+            val (service, hint) = choices.singleOrNull() ?: return
+            onPeer(DiscoveredBlePeer(result.device.address, hint, null, hint,
+              rssi = result.rssi, connectable = result.isConnectable), service)
+          } else {
+            result.toPeer()?.let { onPeer(it, null) }
+          }
         } catch (failure: Exception) {
           failed.completeExceptionally(failure)
         }

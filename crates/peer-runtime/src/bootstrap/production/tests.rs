@@ -8,7 +8,7 @@ use std::{
     thread,
 };
 
-use peer_platform::{LeaseLoss, LocalInterfaceLease, PathKind, Socket};
+use peer_platform::{BleDiscovery, BleEvent, LeaseLoss, LocalInterfaceLease, PathKind, Socket};
 use socket2::{Domain, Protocol, Type};
 
 use super::*;
@@ -232,6 +232,242 @@ fn first_attempt(driver: &dyn BleDriver) -> super::Pair<'_> {
         deadline: Instant::now() + Duration::from_secs(12),
         cancelled: Arc::new(|| false),
     }
+}
+
+fn live_request<'a>(
+    ble: &'a dyn BleDriver,
+    authentication: HandoffAuthentication<'a>,
+    deadline: Instant,
+) -> HandoffRequest<'a> {
+    HandoffRequest {
+        ble: HandoffBle::Direct {
+            ble,
+            generation: BleGeneration(901),
+            mtu: Mtu::Negotiated,
+        },
+        authentication,
+        deadline,
+        cancelled: Arc::new(|| false),
+    }
+}
+
+async fn live_call(client: &HandoffSession, server: &HandoffSession) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let (response, ()) = tokio::join!(client.peer().call(b"application".to_vec()), async {
+            let Some(crate::Event::Call(call)) = server.peer().next_event().await else {
+                panic!("application call never arrived");
+            };
+            assert_eq!(call.payload(), b"application");
+            call.reply(b"confirmed".to_vec()).await.unwrap();
+        });
+        assert_eq!(response.unwrap(), b"confirmed");
+    })
+    .await
+    .unwrap();
+}
+
+async fn shutdown_live_pair(client: HandoffSession, server: HandoffSession) {
+    let peer = client.peer().clone();
+    let (client, server) = tokio::join!(client.shutdown(), server.shutdown());
+    client.unwrap();
+    server.unwrap();
+    assert!(!peer.is_live());
+    assert!(peer.call(Vec::new()).await.is_err());
+}
+
+#[test]
+fn live_lan_defers_pairing_and_routes_incoming_noise_to_the_confirmed_pin() {
+    let devices = Pair::devices(false);
+    let server_peer = devices.peripheral.runtime().peer_id();
+    for pairing in [true, false] {
+        let radio = devices.tested_radio();
+        let (advertising, ready) = mpsc::channel();
+        let (display, input) = mpsc::channel();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let (client, server) = thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                let driver = Driver {
+                    duplex: &radio,
+                    side: 1,
+                };
+                let invitation = Invitation::Deferred(Box::new(move |_, _| {
+                    assert!(pairing, "resumption requested a pairing code");
+                    let invitation = SpakeInvitation::generate(Duration::from_secs(4)).unwrap();
+                    display.send(invitation.code().unwrap().to_owned()).unwrap();
+                    Ok(invitation)
+                }));
+                establish_lan(
+                    &devices.executor,
+                    &devices.peripheral,
+                    live_request(
+                        &driver,
+                        HandoffAuthentication::Incoming {
+                            invitation: Some(invitation),
+                        },
+                        deadline,
+                    ),
+                    Some(0),
+                    &mut |stage| {
+                        if stage == HandoffStage::AdvertisingReady {
+                            advertising.send(()).unwrap();
+                        }
+                        Ok(())
+                    },
+                )
+            });
+            ready.recv_timeout(Duration::from_secs(2)).unwrap();
+            devices
+                .central_lease
+                .observations
+                .stop_required
+                .store(true, Ordering::Release);
+            let driver = Driver {
+                duplex: &radio,
+                side: 0,
+            };
+            let authentication = if pairing {
+                HandoffAuthentication::Pair(Invitation::Deferred(Box::new(move |until, _| {
+                    let code = input
+                        .recv_timeout(until.saturating_duration_since(Instant::now()))
+                        .unwrap();
+                    Ok(SpakeInvitation::new(
+                        std::str::from_utf8(&code).unwrap(),
+                        Duration::from_secs(4),
+                    )
+                    .unwrap())
+                })))
+            } else {
+                HandoffAuthentication::Resume(server_peer)
+            };
+            let mut stages = Vec::new();
+            let client = establish_lan(
+                &devices.executor,
+                &devices.central,
+                live_request(&driver, authentication, deadline),
+                None,
+                &mut |stage| {
+                    stages.push(stage);
+                    Ok(())
+                },
+            );
+            assert_eq!(
+                stages,
+                [HandoffStage::BleStopped, HandoffStage::SessionReady]
+            );
+            (client.unwrap(), server.join().unwrap().unwrap())
+        });
+        assert_eq!(client.info().peer_id, server_peer);
+        assert_eq!(server.info().peer_id, devices.central.runtime().peer_id());
+        assert_eq!(client.info().path, PathKind::Lan);
+        if pairing {
+            thread::sleep(
+                deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(25),
+            );
+        }
+        devices.executor.block_on(async {
+            live_call(&client, &server).await;
+            if !pairing {
+                devices.central.runtime().revoke(server_peer).await.unwrap();
+                tokio::time::timeout(Duration::from_secs(2), client.peer().wait_closed())
+                    .await
+                    .unwrap();
+            }
+            shutdown_live_pair(client, server).await;
+        });
+    }
+}
+
+#[test]
+fn live_lan_consumes_discovery_selection_and_uses_the_existing_link() {
+    let devices = Pair::paired();
+    devices.provision();
+    let radio = Arc::new(devices.tested_radio());
+    let hint = devices
+        .peripheral
+        .runtime()
+        .discovery_hint(0x18, [1, 2, 3, 4], 0, None)
+        .unwrap();
+    let mut server = BleDiscovery::start(
+        Arc::new(Driver {
+            duplex: radio.clone(),
+            side: 1,
+        }),
+        BleGeneration(900),
+        Some((BleGeneration(901), hint)),
+    )
+    .unwrap();
+    let mut client = BleDiscovery::start(
+        Arc::new(Driver {
+            duplex: radio.clone(),
+            side: 0,
+        }),
+        BleGeneration(901),
+        None,
+    )
+    .unwrap();
+    let candidate = loop {
+        if let BleEvent::CandidateFound { candidate, .. } =
+            client.next_event(Duration::from_secs(2)).unwrap().unwrap()
+        {
+            break candidate.id;
+        }
+    };
+    let client = client
+        .select_outgoing(BleGeneration(901), candidate, hint)
+        .unwrap();
+    let link = loop {
+        if let BleEvent::LinkReady { link, .. } =
+            server.next_event(Duration::from_secs(2)).unwrap().unwrap()
+        {
+            break link;
+        }
+    };
+    let server = server.select_incoming(BleGeneration(901), link).unwrap();
+    devices
+        .central_lease
+        .observations
+        .stop_required
+        .store(true, Ordering::Release);
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let establish = |lan, ble, authentication, port| {
+        establish_lan(
+            &devices.executor,
+            lan,
+            HandoffRequest {
+                ble: HandoffBle::Selected(ble),
+                authentication,
+                deadline,
+                cancelled: Arc::new(|| false),
+            },
+            port,
+            &mut |stage| {
+                assert_ne!(stage, HandoffStage::AdvertisingReady);
+                Ok(())
+            },
+        )
+    };
+    let (client, server) = thread::scope(|scope| {
+        let server = scope.spawn(|| {
+            establish(
+                &devices.peripheral,
+                server,
+                HandoffAuthentication::Incoming { invitation: None },
+                Some(0),
+            )
+        });
+        let client = establish(
+            &devices.central,
+            client,
+            HandoffAuthentication::Resume(devices.peripheral.runtime().peer_id()),
+            None,
+        );
+        (client.unwrap(), server.join().unwrap().unwrap())
+    });
+    assert!(radio.stopped(0) && radio.stopped(1));
+    devices.executor.block_on(async {
+        live_call(&client, &server).await;
+        shutdown_live_pair(client, server).await;
+    });
 }
 
 #[test]
@@ -870,20 +1106,7 @@ impl P2pFixture {
                 duplex: radio,
                 side,
             };
-            let p2p = P2p {
-                driver: if responder {
-                    self.owner.clone()
-                } else {
-                    self.client.clone()
-                },
-                port: responder.then_some(0),
-                client_mode: (!responder).then_some(P2pClientMode::LegacySta {
-                    allow_uplink_change: self.allow_uplink_change,
-                }),
-                preferred_frequency_mhz: responder.then_some(5220),
-                udp_unavailable: no_udp,
-                wrong_credentials: wrong && !responder,
-            };
+            let p2p = self.config(responder, wrong, no_udp);
             let mut report = |line: &str| {
                 assert!(!line.contains("fixture-password") && !line.contains("502948"));
                 if line.starts_with("stage=ble_stopped") {
@@ -942,6 +1165,23 @@ impl P2pFixture {
         })
     }
 
+    fn config(&self, responder: bool, wrong: bool, no_udp: bool) -> P2p {
+        P2p {
+            driver: if responder {
+                self.owner.clone()
+            } else {
+                self.client.clone()
+            },
+            port: responder.then_some(0),
+            client_mode: (!responder).then_some(P2pClientMode::LegacySta {
+                allow_uplink_change: self.allow_uplink_change,
+            }),
+            preferred_frequency_mhz: responder.then_some(5220),
+            udp_unavailable: no_udp,
+            wrong_credentials: wrong && !responder,
+        }
+    }
+
     fn assert_closed(driver: &GroupDriver) {
         let lease = driver.allocated.lock().unwrap().take().unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -950,6 +1190,87 @@ impl P2pFixture {
         }
         assert!(lease.socket.loss.is_lost(), "wireless lease not closed");
     }
+}
+
+#[test]
+fn live_p2p_retains_both_leases_and_releases_them_when_the_route_is_lost() {
+    let fixture = P2pFixture::new(Some(5745));
+    let radio = Duplex::new(247, Fault::None);
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let establish = |side, responder| {
+        let runtime = if responder {
+            fixture.devices.peripheral.runtime()
+        } else {
+            fixture.devices.central.runtime()
+        };
+        let driver = Driver {
+            duplex: &radio,
+            side,
+        };
+        let invitation = SpakeInvitation::new("502948", Duration::from_secs(6)).unwrap();
+        let authentication = if responder {
+            HandoffAuthentication::Incoming {
+                invitation: Some(Invitation::Ready(invitation)),
+            }
+        } else {
+            HandoffAuthentication::Pair(Invitation::Ready(invitation))
+        };
+        establish_p2p(
+            &fixture.devices.executor,
+            runtime,
+            live_request(&driver, authentication, deadline),
+            &fixture.config(responder, false, false),
+            &mut |stage| {
+                if stage == HandoffStage::BleStopped {
+                    assert!(radio.stopped(side));
+                    if !responder {
+                        assert_eq!(fixture.client.preparations.load(Ordering::Acquire), 0);
+                    }
+                }
+                Ok(())
+            },
+        )
+    };
+    let (client, server) = thread::scope(|scope| {
+        let server = scope.spawn(|| establish(1, true));
+        (
+            establish(0, false).unwrap(),
+            server.join().unwrap().unwrap(),
+        )
+    });
+    assert_eq!(client.info().path, PathKind::DirectWifi);
+    assert_eq!(client.info().frequency_mhz, Some(5745));
+    assert_eq!(server.info().frequency_mhz, Some(5745));
+    let lease = fixture
+        .client
+        .allocated
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .clone();
+    assert!(!lease.socket.loss.is_lost());
+    let owner = fixture
+        .owner
+        .allocated
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .clone();
+    assert!(!owner.socket.loss.is_lost());
+    fixture.devices.executor.block_on(async {
+        live_call(&client, &server).await;
+        lease.socket.loss.mark_lost();
+        tokio::time::timeout(Duration::from_secs(2), client.peer().wait_closed())
+            .await
+            .unwrap();
+        assert!(client.peer().call(Vec::new()).await.is_err());
+        let (client, server) = tokio::join!(client.shutdown(), server.shutdown());
+        client.unwrap();
+        server.unwrap();
+        assert!(owner.socket.loss.is_lost());
+    });
 }
 
 #[test]

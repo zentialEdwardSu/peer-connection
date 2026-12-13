@@ -142,6 +142,21 @@ def wait_for(marker_name):
     assert marker_name in trace(), trace()
 
 
+with session("ipc-d1") as conn:
+    hint = bytes.fromhex("d11f81734ab2107c55e9")
+    conn.send(6, 1)
+    conn.event(started, 1, data=b"")
+    conn.event(candidate, 1, 1, struct.pack("!h", -51) + hint)
+    conn.send(2, 2, 1, hint)
+    conn.event(ready, 2, 1)
+    conn.send(4, 3, 1)
+    conn.event(closed, 3, 1, b"")
+    conn.stop(4)
+    conn.finish()
+    assert_order("scan-stop", "connect", "discover", "subscribe")
+    owns_link_cleanup()
+print("ipc: D1 exact UUID discovery, lookup, subscription and confirmed stop")
+
 for stream in (False, True):
     mtu = 247 if stream else 23
     with session(stream=stream, use_fd=stream, mtu=mtu) as conn:

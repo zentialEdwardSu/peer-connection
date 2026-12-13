@@ -1,6 +1,6 @@
 use std::{io, time::Instant};
 
-use peer_proto::bootstrap::RecordKind;
+use peer_proto::bootstrap::{Record, RecordKind};
 use peer_security::bootstrap::{
     BootstrapError, BootstrapHello, BootstrapRole, SpakeConfirmation, SpakeExchange,
 };
@@ -8,6 +8,7 @@ use peer_security::bootstrap::{
 use super::{
     SecureBootstrap,
     ble::{RecordLink, invalid},
+    decode_handshake,
 };
 
 pub(super) fn exchange(
@@ -17,6 +18,23 @@ pub(super) fn exchange(
     capabilities: u16,
     start: impl FnOnce(BootstrapHello, BootstrapHello) -> Result<SpakeExchange, BootstrapError>,
 ) -> io::Result<SecureBootstrap> {
+    let (local, remote) = hello(link, deadline, role, capabilities, None)?;
+    finish(
+        link,
+        deadline,
+        role,
+        start(local, remote).map_err(rejected)?,
+        None,
+    )
+}
+
+pub(super) fn hello(
+    link: &mut RecordLink<'_, '_>,
+    deadline: Instant,
+    role: BootstrapRole,
+    capabilities: u16,
+    first: Option<Record>,
+) -> io::Result<(BootstrapHello, BootstrapHello)> {
     let local = BootstrapHello::generate(capabilities).map_err(rejected)?;
     let initiator = role == BootstrapRole::Initiator;
     if initiator {
@@ -27,14 +45,31 @@ pub(super) fn exchange(
     } else {
         RecordKind::PairHelloA
     };
-    let remote = BootstrapHello::decode(&link.receive_flight(kind, deadline)?).map_err(rejected)?;
+    let payload = if let Some(record) = first {
+        decode_handshake(kind, &record)
+            .map_err(|_| invalid("unexpected secure BLE handshake flight"))?;
+        record.payload
+    } else {
+        link.receive_flight(kind, deadline)?
+    };
+    let remote = BootstrapHello::decode(&payload).map_err(rejected)?;
     if remote.capabilities() != capabilities {
         return Err(invalid("unexpected secure BLE pairing capabilities"));
     }
     if !initiator {
         link.send_flight(RecordKind::PairHelloB, &local.encode(), deadline)?;
     }
-    let spake = start(local, remote).map_err(rejected)?;
+    Ok((local, remote))
+}
+
+pub(super) fn finish(
+    link: &mut RecordLink<'_, '_>,
+    deadline: Instant,
+    role: BootstrapRole,
+    spake: SpakeExchange,
+    point: Option<Vec<u8>>,
+) -> io::Result<SecureBootstrap> {
+    let initiator = role == BootstrapRole::Initiator;
     if initiator {
         link.send_flight(
             RecordKind::SpakePointA,
@@ -47,7 +82,10 @@ pub(super) fn exchange(
     } else {
         RecordKind::SpakePointA
     };
-    let point = link.receive_flight(kind, deadline)?;
+    let point = match point {
+        Some(point) => point,
+        None => link.receive_flight(kind, deadline)?,
+    };
     if !initiator {
         link.send_flight(
             RecordKind::SpakePointB,

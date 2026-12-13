@@ -94,8 +94,17 @@ enum class AndroidTransportPolicy(internal val nativeValue: Int) {
 }
 
 /** Application-facing V5 runtime with Android-owned platform adapters. */
-class AndroidPeerSdk private constructor(handle: Long) : AndroidHandle(handle) {
+class AndroidPeerSdk private constructor(handle: Long, private val handoff: AndroidHandoffEnvironment? = null) : AndroidHandle(handle) {
   suspend fun peerId(): ByteArray = io { NativeBridge.peerId(it, false) }
+
+  suspend fun pairedPeers(): List<AndroidPairedPeer> = io { NativeBridge.pairedPeers(it).asList() }
+
+  suspend fun startDiscovery(network: AndroidHandoffNetwork, pair: Boolean = true, resume: Boolean = true): AndroidDiscoverySession =
+    ioOwned { AndroidDiscoverySession(NativeBridge.startDiscovery(it, network == AndroidHandoffNetwork.P2P, pair, resume), network) }
+
+  suspend fun establishHandoff(request: AndroidHandoffRequest, onStage: suspend (AndroidHandoffStage) -> Unit = {}): AndroidHandoffSession =
+    checkNotNull(handoff) { "Open the SDK for handoff before using a selected discovery link" }
+      .establish(liveHandle(), request, onStage)
 
   suspend fun revoke(peerId: ByteArray): Boolean = io { NativeBridge.revoke(it, peerId) }
 
@@ -179,6 +188,31 @@ class AndroidPeerSdk private constructor(handle: Long) : AndroidHandle(handle) {
 
   companion object {
     private val wirelessRequestIds = AtomicLong()
+
+    /** Opens the app's one runtime with confirmed BLE stop and supervised Wi-Fi Direct enabled. */
+    suspend fun openForHandoff(
+      context: Context,
+      directory: File = File(context.noBackupFilesDir, "peer-demo-v1"),
+      wrappingKeyAlias: String = DEFAULT_WRAPPING_KEY_ALIAS,
+      verifiedWifiRoles: Set<AndroidWifiRole> = emptySet(),
+      goNetworkNameLabel: String? = null,
+      consent: suspend (WirelessApproval) -> Boolean = { false },
+    ): AndroidPeerSdk = ownedIo {
+      require(wrappingKeyAlias.isNotBlank())
+      val routes = AndroidHandoffRoutes(context.applicationContext)
+      val adapter = AndroidPlatform(context, consent, AndroidIdentityProtection(wrappingKeyAlias),
+        preserveUplink = true, awaitRadioStop = true, unsubscribeOnDisconnect = true,
+        uplinkPreserved = routes::preserved, goNetworkNameLabel = goNetworkNameLabel?.let(::GoNetworkNameLabel),
+        handoffRoutes = routes)
+      try {
+        val configured = verifiedWifiRoles.fold(0) { mask, role -> mask or role.capabilityFlag }
+        val flags = (configured and (AndroidWifiRole.GROUP_OWNER.capabilityFlag or adapter.handoffClientFlags())) or 4 or 16
+        AndroidPeerSdk(NativeBridge.open(directory.absolutePath, adapter, flags), AndroidHandoffEnvironment(adapter, routes))
+      } catch (failure: Throwable) {
+        adapter.close()
+        throw failure
+      }
+    }
 
     /**
      * Opens one SDK in app-private storage. The consent handler runs on the main thread,
@@ -360,7 +394,7 @@ private fun InetSocketAddress.numeric(): String {
   } else "$ip:$port"
 }
 
-private suspend fun <T : AutoCloseable?> ownedIo(operation: () -> T): T {
+internal suspend fun <T : AutoCloseable?> ownedIo(operation: () -> T): T {
   var result: T? = null
   return try {
     withContext(Dispatchers.IO) { operation().also { result = it } }

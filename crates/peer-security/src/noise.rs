@@ -226,6 +226,26 @@ impl NoiseResponder {
         ))
     }
 
+    /// Authenticate the Request and return the identity of the matching current pin.
+    /// Diagnostic channels have no authenticated pin and cannot use this entry point.
+    ///
+    /// # Errors
+    /// Rejects missing pins, replay, stale trust or invalid ciphertext.
+    pub fn confirm_with_peer(
+        self,
+        sequence: u16,
+        ciphertext: &[u8],
+    ) -> Result<(BootstrapChannel, Zeroizing<Vec<u8>>, PeerId), NoiseError> {
+        let peer = self
+            .confirmation
+            .as_ref()
+            .ok_or(NoiseError::Authentication)?
+            .pin
+            .peer;
+        let (channel, plaintext) = self.confirm(sequence, ciphertext)?;
+        Ok((channel, plaintext, peer))
+    }
+
     /// Confirm possession of both the current PSK and ephemeral key with a valid Request.
     /// Only a successful call releases the channel for responding to the Request.
     ///

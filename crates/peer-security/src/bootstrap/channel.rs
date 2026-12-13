@@ -234,6 +234,22 @@ impl BootstrapChannel {
         self.0 = None;
     }
 
+    /// Check the confirmed Noise pin before preparing a listener or wireless group.
+    ///
+    /// # Errors
+    /// Rejects closed, diagnostic, or SPAKE2 channels and replaced or revoked pins.
+    pub fn validate_resume_epoch(&self, epoch: u64) -> Result<(), BootstrapError> {
+        let session = self.0.as_ref().ok_or(BootstrapError::State)?;
+        let Cipher::Noise(transport) = &session.cipher else {
+            return Err(BootstrapError::Authentication);
+        };
+        let pin = transport.pin().ok_or(BootstrapError::Authentication)?;
+        if session.revocation_epoch != epoch {
+            return Err(BootstrapError::Revoked);
+        }
+        pin.ensure_current().map_err(|_| BootstrapError::Revoked)
+    }
+
     /// Encrypt an application record and advance the exact directional sequence.
     ///
     /// # Errors

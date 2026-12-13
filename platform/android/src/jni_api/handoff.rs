@@ -19,11 +19,11 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-struct LanLease {
-    source: Ipv4Addr,
-    index: u32,
-    network: u64,
-    loss: LeaseLoss,
+pub(super) struct LanLease {
+    pub(super) source: Ipv4Addr,
+    pub(super) index: u32,
+    pub(super) network: u64,
+    pub(super) loss: LeaseLoss,
 }
 
 impl LanLease {

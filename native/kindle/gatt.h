@@ -5,6 +5,9 @@
 
 #include <stdio.h>
 
+/* Single-generation IPC helper only. Set before registering any GATT callbacks. */
+void ace_gatt_select_d1(const uint8_t uuid[16]);
+
 struct ace_runtime;
 struct ace_call;
 

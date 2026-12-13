@@ -10,8 +10,52 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.UUID
 
 class BleDriverTest {
+  @Test
+  fun dynamicUuidKeepsTheExactServiceAndRejectsMalformedHints() {
+    val hint = byteArrayOf(0xd1.toByte(), 0x1f, 0x81.toByte(), 0x73, 0x4a, 0xb2.toByte(), 0x10, 0x7c, 0x55, 0xe9.toByte())
+    val service = UUID.fromString("d36f7a91-9452-d11f-8173-4ab2107c55e9")
+    assertEquals(service, DynamicBleHint.uuid(hint))
+    assertArrayEquals(hint, DynamicBleHint.fromUuid(service))
+    for (invalid in listOf(
+      "b6e4f100-77b7-4d35-9f52-3b4be45c3010",
+      "d36f7a91-9452-d21f-8173-4ab2107c55e9",
+      "d36f7a91-9452-d19f-8173-4ab2107c55e9",
+      "d36f7a91-9452-d113-8173-4ab2107c55e9",
+      "d36f7a91-9452-d11f-0000-0000107c55e9",
+    )) assertNull(DynamicBleHint.fromUuid(UUID.fromString(invalid)))
+  }
+
+  @Test
+  fun dynamicCandidateRefreshesAndRejectsAnOlderExactService() {
+    var now = 0L
+    var id = 0L
+    val cache = BleCandidateCache({ ++id }, { now })
+    val service = UUID.fromString("d36f7a91-9452-d11f-8173-4ab2107c55e9")
+    val replacement = UUID.fromString("d36f7a91-9452-d11f-8173-4ab311223344")
+    fun hit(uuid: UUID, rssi: Int = -55): DiscoveredBlePeer {
+      val hint = checkNotNull(DynamicBleHint.fromUuid(uuid))
+      return DiscoveredBlePeer("address", hint, null, hint, rssi = rssi, connectable = true)
+    }
+
+    val first = checkNotNull(cache.update(hit(service), service))
+    now = 1_999
+    assertNull(cache.update(hit(service, -60), service))
+    now = 2_000
+    assertEquals(first.id, checkNotNull(cache.update(hit(service, -60), service)).id)
+    assertEquals(service, cache.selection(first.id, service)?.service)
+    assertNull(cache.connectable(first.id))
+
+    val update = checkNotNull(cache.update(hit(replacement), replacement))
+    assertEquals(first.id, update.id)
+    assertNull(cache.selection(first.id, service))
+    assertEquals(replacement, cache.selection(first.id, replacement)?.service)
+    now = 17_000
+    assertNull(cache.selection(first.id, replacement))
+  }
+
   @Test
   fun candidateCacheExpiresEvictsAndRejectsNonconnectableEntries() {
     var now = 0L

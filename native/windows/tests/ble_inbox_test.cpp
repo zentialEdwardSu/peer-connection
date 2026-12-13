@@ -1,4 +1,5 @@
 #include "ble_advertising.hpp"
+#include "ble_discovery.hpp"
 #include <iostream>
 
 using namespace nl_ble;
@@ -95,6 +96,58 @@ bool advertising_hint_policy() {
         outcome(status::partial, false, false) == result::missing_uuid;
 }
 
+bool dynamic_candidates() {
+    using namespace std::chrono_literals;
+    const discovery_hint android{0xd1, 0x1f, 0x81, 0x73, 0x4a, 0xb2, 0x10, 0x7c, 0x55, 0xe9};
+    const winrt::guid uuid{L"d36f7a91-9452-d11f-8173-4ab2107c55e9"};
+    constexpr std::array<uint8_t, 16> air{0xe9, 0x55, 0x7c, 0x10, 0xb2, 0x4a, 0x73, 0x81, 0x1f, 0xd1,
+        0x52, 0x94, 0x91, 0x7a, 0x6f, 0xd3};
+    auto malformed = android;
+    malformed[1] |= 0x80;
+    if (discovery_uuid(android) != uuid || discovery_from_uuid(uuid) != android ||
+        discovery_from_ad_uuid(air) != android || decode_discovery_hint(malformed) ||
+        discovery_from_uuid(winrt::guid{L"b6e4f100-77b7-4d35-9f52-3b4be45c3010"})) return false;
+    malformed = android;
+    std::fill_n(malformed.begin() + 2, 4, 0);
+    if (decode_discovery_hint(malformed)) return false;
+
+    discovery_candidates<int> table;
+    uint64_t next = 0;
+    const auto allocate = [&] { return ++next; };
+    const discovery_candidates<int>::clock::time_point now{};
+    const auto first = table.observe(8, {android, -65, connectability::yes}, now, allocate);
+    const auto response = table.observe(8, {android, -70, connectability::unknown}, now + 1s, allocate);
+    const auto refresh = table.observe(8, {android, -72, connectability::unknown}, now + 2s, allocate);
+    if (!first || response || !refresh || refresh->first != first->first ||
+        refresh->second.connectable != connectability::yes || refresh->second.rssi != -72) return false;
+
+    auto newer = android;
+    newer[5] = 0xb3;
+    const auto updated = table.observe(8, {newer, -65, connectability::yes}, now + 3s, allocate);
+    if (!updated || updated->first != first->first || table.select(first->first, android, now + 3s) ||
+        table.select(first->first, newer, now + 18s)) return false;
+    const auto selected = table.select(first->first, newer, now + 4s);
+    if (!selected || selected->address != 8 || discovery_uuid(selected->hint) == uuid) return false;
+    const auto denied = table.observe(8, {newer, -65, connectability::no}, now + 5s, allocate);
+    return denied && denied->first != first->first && !table.select(denied->first, newer, now + 5s);
+}
+
+bool dynamic_updates_cannot_mask_terminals() {
+    inbox queue;
+    queue.start(2);
+    for (int i = 0; i < 80; ++i) {
+        if (!queue.push(2, {discovery_candidate, 9, {static_cast<uint8_t>(i)}})) return false;
+    }
+    if (!queue.push(2, {ready, 7, {23, 0}}) || !queue.front() || queue.front()->kind != ready) return false;
+    queue.pop();
+    if (!queue.front() || queue.front()->kind != discovery_candidate || queue.front()->link != 9 ||
+            queue.front()->payload != std::vector<uint8_t>{79}) return false;
+    queue.fail(2, failed);
+    if (!queue.front() || queue.front()->kind != failed) return false;
+    queue.pop();
+    return !queue.front() && !queue.push(1, {discovery_candidate, 9, {}});
+}
+
 int main() {
     if (!scope_and_order() || !overflow_is_terminal()) {
         std::cerr << "BLE event ordering, generation scope or terminal overflow failed\n";
@@ -102,6 +155,10 @@ int main() {
     }
     if (!advertising_startup() || !advertising_hint_policy()) {
         std::cerr << "BLE advertising startup, abort handling or hint policy failed\n";
+        return 1;
+    }
+    if (!dynamic_candidates() || !dynamic_updates_cannot_mask_terminals()) {
+        std::cerr << "BLE dynamic UUID, candidate selection or event priority failed\n";
         return 1;
     }
     std::cout << "BLE event ordering, generation scope and terminal overflow PASS\n";

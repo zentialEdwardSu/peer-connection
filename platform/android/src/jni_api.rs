@@ -27,7 +27,8 @@ use peer_runtime::{
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
 use crate::android::{
-    AndroidPlatform, LeaseInfo, Request, address, as_jlong, as_u64, invalid, lock, message,
+    AndroidPlatform, DUAL_DISCOVERY_FLAG, LeaseInfo, Request, address, as_jlong, as_u64, invalid,
+    lock, message,
 };
 
 type JResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -37,6 +38,7 @@ struct App {
     platform: Arc<AndroidPlatform>,
     slot: AttemptScope,
     pending: Mutex<Option<ScheduledPreparation>>,
+    discovery_active: AtomicBool,
 }
 
 struct ScheduledPreparation {
@@ -134,6 +136,10 @@ enum Resource {
     Call(Arc<Mutex<Option<IncomingCall>>>),
     IncomingPipe(Arc<Mutex<Option<IncomingPipe>>>),
     Pipe(Arc<PipeHandle>),
+    Discovery(Arc<discovery::DiscoveryHandle>),
+    Selection(Arc<Mutex<Option<discovery::Selection>>>),
+    HandoffRequest(Arc<live_handoff::PendingHandoff>),
+    Handoff(Arc<Mutex<Option<live_handoff::LiveHandoff>>>),
 }
 
 struct Entry {
@@ -195,6 +201,15 @@ fn ble_platform(handle: Handle) -> io::Result<Arc<AndroidPlatform>> {
         _ => Err(invalid("invalid BLE platform handle")),
     }
 }
+fn legacy_ble_platform(handle: Handle) -> io::Result<Arc<AndroidPlatform>> {
+    let platform = ble_platform(handle)?;
+    if platform.supports_dual_discovery() {
+        return Err(invalid(
+            "Use the discovery session for BLE on this Android SDK",
+        ));
+    }
+    Ok(platform)
+}
 fn host(handle: Handle) -> io::Result<(Handle, Arc<HostHandle>)> {
     match lookup(handle)? {
         (owner, Resource::Host(host)) => Ok((owner, host)),
@@ -247,32 +262,48 @@ fn close_resource(resource: Resource) {
                 scope.app.platform.close();
             }
         }
+        Resource::Discovery(discovery) => cleanup_background(move || drop(discovery)),
+        Resource::Selection(selection) => cleanup_background(move || drop(lock(&selection).take())),
+        Resource::HandoffRequest(request) => {
+            request.cancel();
+            cleanup_background(move || request.release_selection());
+        }
+        Resource::Handoff(session) => cleanup_background(move || drop(lock(&session).take())),
         _ => {}
     }
 }
+
+fn cleanup_background(cleanup: impl FnOnce() + Send + 'static) {
+    if let Ok(executor) = executor() {
+        executor.spawn_blocking(cleanup);
+    } else {
+        std::thread::spawn(cleanup);
+    }
+}
+
 fn close(handle: Handle) {
     let removed = {
         let mut entries = lock(entries());
         let Some(entry) = entries.remove(&handle) else {
             return;
         };
-        if entry.owner == handle {
+        let mut resources = vec![entry.resource];
+        let mut parents = vec![handle];
+        while let Some(parent) = parents.pop() {
             let children: Vec<_> = entries
                 .iter()
-                .filter_map(|(&id, child)| (child.owner == handle).then_some(id))
+                .filter_map(|(&id, child)| (child.owner == parent).then_some(id))
                 .collect();
-            let mut resources: Vec<_> = children
-                .into_iter()
-                .filter_map(|id| entries.remove(&id))
-                .map(|entry| entry.resource)
-                .collect();
-            resources.push(entry.resource);
-            resources
-        } else {
-            vec![entry.resource]
+            for id in children {
+                if let Some(child) = entries.remove(&id) {
+                    parents.push(id);
+                    resources.push(child.resource);
+                }
+            }
         }
+        resources
     };
-    for resource in removed {
+    for resource in removed.into_iter().rev() {
         close_resource(resource);
     }
 }
@@ -412,13 +443,14 @@ jni!(
             env.new_global_ref(adapter)?,
             id,
             flags,
-            false,
+            flags & DUAL_DISCOVERY_FLAG != 0,
         ));
         let runtime = PeerRuntime::open_protected(directory, platform.as_ref())?;
         let app = Arc::new(App {
             platform,
             slot: AttemptScope::default(),
             pending: Mutex::default(),
+            discovery_active: AtomicBool::default(),
         });
         lock(entries()).insert(
             id,
@@ -1240,7 +1272,7 @@ jni!(
     (),
     |env| {
         let generation = BleGeneration(as_u64(generation));
-        let platform = ble_platform(handle)?;
+        let platform = legacy_ble_platform(handle)?;
         match role {
             0 => platform.start_scan(generation)?,
             1 => platform
@@ -1255,7 +1287,7 @@ jni!(
     Java_com_betterhv_peer_android_NativeBridge_bleStop(handle: jlong, generation: jlong) -> (),
     (),
     |_env| {
-        ble_platform(handle)?.stop(BleGeneration(as_u64(generation)))?;
+        legacy_ble_platform(handle)?.stop(BleGeneration(as_u64(generation)))?;
         Ok(())
     }
 );
@@ -1268,7 +1300,7 @@ jni!(
     ) -> (),
     (),
     |_env| {
-        ble_platform(handle)?.connect(
+        legacy_ble_platform(handle)?.connect(
             BleGeneration(as_u64(generation)),
             CandidateId(as_u64(candidate)),
         )?;
@@ -1285,7 +1317,7 @@ jni!(
     ) -> (),
     (),
     |env| {
-        ble_platform(handle)?.send(
+        legacy_ble_platform(handle)?.send(
             BleGeneration(as_u64(generation)),
             BleLinkId(as_u64(link)),
             &bytes(env, &input, 512)?,
@@ -1302,7 +1334,7 @@ jni!(
     ) -> (),
     (),
     |_env| {
-        ble_platform(handle)?
+        legacy_ble_platform(handle)?
             .disconnect(BleGeneration(as_u64(generation)), BleLinkId(as_u64(link)))?;
         Ok(())
     }
@@ -1400,7 +1432,7 @@ jni!(
     Java_com_betterhv_peer_android_NativeBridge_pollBle(handle: jlong, timeout: jlong) -> jobject,
     std::ptr::null_mut(),
     |env| {
-        let Some(event) = ble_platform(handle)?.next_event(duration(timeout)?)? else {
+        let Some(event) = legacy_ble_platform(handle)?.next_event(duration(timeout)?)? else {
             return Ok(std::ptr::null_mut());
         };
         let mut id = 0;
@@ -1495,7 +1527,7 @@ jni!(
     ) -> jstring,
     std::ptr::null_mut(),
     |env| {
-        let platform = ble_platform(handle)?;
+        let platform = legacy_ble_platform(handle)?;
         let challenge = bytes(env, &challenge, crate::ble_diagnostic::CHALLENGE_BYTES)?;
         let result = crate::ble_diagnostic::run(
             &*platform,
@@ -1672,6 +1704,12 @@ fn run_ble_bootstrap(
 
 #[path = "jni_api/handoff.rs"]
 mod handoff;
+
+#[path = "jni_api/discovery.rs"]
+mod discovery;
+
+#[path = "jni_api/live_handoff.rs"]
+mod live_handoff;
 
 fn with_ble_progress(
     env: &mut JNIEnv<'_>,

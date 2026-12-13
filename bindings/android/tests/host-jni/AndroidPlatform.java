@@ -1,5 +1,7 @@
 package com.betterhv.peer.android;
 
+import java.util.Arrays;
+
 /** Desktop test double for the three platform callbacks used by the socket smoke. */
 public final class AndroidPlatform {
     private boolean closed;
@@ -10,6 +12,30 @@ public final class AndroidPlatform {
     private int largestWrite;
     private boolean disconnectCalled;
     private boolean scanFailed;
+    volatile long discoveryScan;
+    volatile long discoveryAdvertisement;
+    byte[] discoveryCandidate;
+    boolean connectedExactDiscovery;
+
+    public void bleStartDiscovery(long handle, long generation, int role, byte[] hint) {
+        bleHandle = handle;
+        if (role == 0 && hint == null) discoveryScan = generation;
+        else if (role == 1 && hint != null && hint.length == 10) discoveryAdvertisement = generation;
+        else throw new AssertionError("invalid discovery leg");
+        NativeBridge.bleEvent(handle, generation, 0, 0, null, null, 0, 0);
+    }
+
+    public void bleConnectDiscovered(long generation, long candidate, byte[] hint) {
+        if (generation != discoveryScan || candidate != 7 || discoveryAdvertisement != 0 ||
+                !Arrays.equals(hint, discoveryCandidate)) throw new AssertionError("not the selected discovery service");
+        connectedExactDiscovery = true;
+        NativeBridge.bleEvent(bleHandle, generation, 2, 8, null, null, 247, 0);
+    }
+
+    boolean reportDiscoveryCandidate(byte[] hint) {
+        discoveryCandidate = hint.clone();
+        return NativeBridge.bleEvent(bleHandle, discoveryScan, 1, 7, hint, null, -45, 1);
+    }
 
     public byte[] protect(byte[] bytes) {
         return bytes.clone();
@@ -62,6 +88,8 @@ public final class AndroidPlatform {
 
     public void bleStop(long generation) {
         if (generation == bleGeneration) bleGeneration = 0;
+        if (generation == discoveryScan) discoveryScan = 0;
+        if (generation == discoveryAdvertisement) discoveryAdvertisement = 0;
     }
 
     int writes() { return writes; }

@@ -199,6 +199,19 @@ exports! {
 }
 
 exports! {
+    BleDiscovery {
+        nl_ble_discovery_supported_v5: unsafe extern "C" fn() -> i32,
+        nl_ble_discovery_scan_start_v5: unsafe extern "C" fn(u64) -> i32,
+        nl_ble_discovery_advertise_v5: unsafe extern "C" fn(u64, *const u8, i32) -> i32,
+        nl_ble_discovery_connect_v5: unsafe extern "C" fn(u64, u64, *const u8, i32) -> i32,
+        nl_ble_discovery_send_v5: unsafe extern "C" fn(u64, u64, *const u8, i32) -> i32,
+        nl_ble_discovery_disconnect_v5: unsafe extern "C" fn(u64, u64) -> i32,
+        nl_ble_discovery_stop_confirmed_v5: unsafe extern "C" fn(u64) -> i32,
+        nl_ble_discovery_poll_v5: unsafe extern "C" fn(*mut u64, *mut i32, *mut u64, *mut u8, i32, *mut i32, i32) -> i32,
+    }
+}
+
+exports! {
     WfdExports {
         pt_wfd_abi_version: unsafe extern "C" fn() -> u32,
         pt_wfd_open: unsafe extern "C" fn(u32, *const u8, *mut u64) -> i32,
@@ -240,6 +253,7 @@ pub(crate) struct Dll {
     ble: Option<BleExports>,
     confirmed_ble_stop: Option<ConfirmedBleStop>,
     central: Option<BleCentral>,
+    discovery: Option<BleDiscovery>,
     wfd: Arc<WfdDll>,
     calls: Mutex<()>,
     initialized: AtomicBool,
@@ -253,6 +267,9 @@ impl Dll {
         let radio = RadioExports::load(&library)?;
         let ble = BleExports::load(&library).ok();
         let central = ble.as_ref().and_then(|_| BleCentral::load(&library).ok());
+        let discovery = central
+            .as_ref()
+            .and_then(|_| BleDiscovery::load(&library).ok());
         let confirmed_ble_stop = match ConfirmedBleStop::load(&library) {
             Ok(stop) => Some(stop),
             Err(error) if require_ble_stop_confirmation => return Err(error),
@@ -268,6 +285,7 @@ impl Dll {
             ble,
             confirmed_ble_stop,
             central,
+            discovery,
             wfd,
             calls: Mutex::new(()),
             initialized: AtomicBool::new(false),
@@ -434,6 +452,16 @@ impl Dll {
             .into()
         })
     }
+
+    fn discovery_exports(&self) -> Result<&BleDiscovery, Error> {
+        self.discovery.as_ref().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "Windows BLE discovery v5 unavailable",
+            )
+            .into()
+        })
+    }
 }
 
 impl RadioApi for Dll {
@@ -557,6 +585,130 @@ impl RadioApi for Dll {
                 }))
             }
             _ => Err(malformed_output("poll Windows BLE")),
+        }
+    }
+
+    fn discovery_supported(&self) -> bool {
+        let _lock = self.calls.lock().unwrap();
+        self.discovery.as_ref().is_some_and(|discovery| {
+            // SAFETY: the loaded versioned export has no parameters.
+            unsafe { (discovery.nl_ble_discovery_supported_v5)() == 1 }
+        })
+    }
+
+    fn discovery_available(&self) -> bool {
+        self.discovery.is_some()
+    }
+
+    fn discovery_scan(&self, generation: peer_platform::BleGeneration) -> Result<(), Error> {
+        let bridge = self.discovery_exports()?;
+        self.checked("start Windows BLE discovery scan", || {
+            // SAFETY: the bridge operates on the scalar generation and remains loaded.
+            unsafe { (bridge.nl_ble_discovery_scan_start_v5)(generation.0) }
+        })
+    }
+
+    fn discovery_advertise(
+        &self,
+        generation: peer_platform::BleGeneration,
+        hint: [u8; 10],
+    ) -> Result<(), Error> {
+        let bridge = self.discovery_exports()?;
+        self.checked("start Windows BLE discovery advertiser", || {
+            // SAFETY: the ten-byte buffer remains live through the synchronous call.
+            unsafe { (bridge.nl_ble_discovery_advertise_v5)(generation.0, hint.as_ptr(), 10) }
+        })
+    }
+
+    fn discovery_connect(
+        &self,
+        generation: peer_platform::BleGeneration,
+        candidate: peer_platform::CandidateId,
+        hint: [u8; 10],
+    ) -> Result<(), Error> {
+        let bridge = self.discovery_exports()?;
+        self.checked("connect to Windows BLE discovery candidate", || {
+            // SAFETY: the native bridge validates the handles and reads ten bytes during the call.
+            unsafe {
+                (bridge.nl_ble_discovery_connect_v5)(generation.0, candidate.0, hint.as_ptr(), 10)
+            }
+        })
+    }
+
+    fn discovery_send(
+        &self,
+        generation: peer_platform::BleGeneration,
+        link: BleLinkId,
+        bytes: &[u8],
+    ) -> Result<(), Error> {
+        let bridge = self.discovery_exports()?;
+        let len = length(bytes.len())?;
+        self.checked("send Windows BLE discovery GATT value", || {
+            // SAFETY: bytes remains readable for len bytes until the call returns.
+            unsafe { (bridge.nl_ble_discovery_send_v5)(generation.0, link.0, bytes.as_ptr(), len) }
+        })
+    }
+
+    fn discovery_disconnect(
+        &self,
+        generation: peer_platform::BleGeneration,
+        link: BleLinkId,
+    ) -> Result<(), Error> {
+        let bridge = self.discovery_exports()?;
+        self.checked("disconnect Windows BLE discovery link", || {
+            // SAFETY: the native bridge validates both scalar handles.
+            unsafe { (bridge.nl_ble_discovery_disconnect_v5)(generation.0, link.0) }
+        })
+    }
+
+    fn discovery_stop(&self, generation: peer_platform::BleGeneration) -> Result<(), Error> {
+        let bridge = self.discovery_exports()?;
+        self.checked("confirm Windows BLE discovery stop", || {
+            // SAFETY: the native bridge validates the scalar generation.
+            unsafe { (bridge.nl_ble_discovery_stop_confirmed_v5)(generation.0) }
+        })
+    }
+
+    fn discovery_poll(
+        &self,
+        payload: &mut [u8; MAX_VALUE],
+        timeout: i32,
+    ) -> Result<Option<(peer_platform::BleGeneration, BlePoll)>, Error> {
+        let bridge = self.discovery_exports()?;
+        let mut generation = 0;
+        let mut kind = 0;
+        let mut link = 0;
+        let mut used = 0;
+        let capacity = length(payload.len())?;
+        // SAFETY: the out-pointers are writable and nonoverlapping, and payload holds capacity bytes.
+        let result = unsafe {
+            (bridge.nl_ble_discovery_poll_v5)(
+                &raw mut generation,
+                &raw mut kind,
+                &raw mut link,
+                payload.as_mut_ptr(),
+                capacity,
+                &raw mut used,
+                timeout,
+            )
+        };
+        match result {
+            0 => Ok(None),
+            1 if generation != 0 => {
+                let len = usize::try_from(used)
+                    .ok()
+                    .filter(|len| *len <= payload.len())
+                    .ok_or_else(|| malformed_output("poll Windows BLE discovery"))?;
+                Ok(Some((
+                    peer_platform::BleGeneration(generation),
+                    BlePoll {
+                        kind,
+                        link: BleLinkId(link),
+                        len,
+                    },
+                )))
+            }
+            _ => Err(malformed_output("poll Windows BLE discovery")),
         }
     }
 }
@@ -693,6 +845,31 @@ mod tests {
             dll.wfd().open(&[0; 16]).unwrap_err(),
             Error::status("open WFD context", 26)
         );
+    }
+
+    #[test]
+    fn discovery_v5_exports_load_without_opening_a_radio() {
+        let Some(path) = std::env::var_os("PEER_WINDOWS_DISCOVERY_DLL_TEST") else {
+            return;
+        };
+        let dll = Dll::load(Path::new(&path), false).unwrap();
+        let discovery = dll.discovery_exports().unwrap();
+        // SAFETY: a zero generation and null outputs are rejected before using WinRT.
+        unsafe {
+            assert_eq!((discovery.nl_ble_discovery_scan_start_v5)(0), -1);
+            assert_eq!(
+                (discovery.nl_ble_discovery_poll_v5)(
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                ),
+                -1
+            );
+        }
     }
 
     #[test]

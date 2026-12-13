@@ -124,6 +124,25 @@ impl TrustSnapshot {
         }
         Ok(())
     }
+
+    pub(super) fn capture_at(
+        runtime: &PeerRuntime,
+        peer: PeerId,
+        runtime_epoch: u64,
+    ) -> Result<Self, Error> {
+        let snapshot = Self::capture(runtime, peer)?;
+        if snapshot.runtime_epoch != runtime_epoch {
+            return Err(Error::UntrustedPeer);
+        }
+        Ok(snapshot)
+    }
+
+    pub(super) fn check_channel(self, channel: &super::SecureBootstrap) -> Result<(), Error> {
+        channel
+            .0
+            .validate_resume_epoch(self.peer_epoch)
+            .map_err(|_| Error::UntrustedPeer)
+    }
 }
 
 /// A successful production Resume, issued only after its BLE generation stopped.
@@ -182,6 +201,13 @@ impl AcceptedHandoff {
     /// Rejects expired or revoked handoffs, wrong routes, connection and verification failures.
     pub async fn dial(self, warm: Option<ConnectedPeer>, bytes: u64) -> Result<Report, Error> {
         validate_bytes(bytes)?;
+        self.associate_dial(warm).await?.verify(bytes).await
+    }
+
+    pub(super) async fn associate_dial(
+        self,
+        warm: Option<ConnectedPeer>,
+    ) -> Result<AssociatedHandoff, Error> {
         self.check()?;
         let start = Instant::now();
         let deadline = self.evidence.deadline.into();
@@ -226,9 +252,14 @@ impl AcceptedHandoff {
         .await
         .map_err(|_| Error::Timeout)?;
         probe?;
-        self.evidence
-            .transfer(peer, true, reused, bytes, connect, rpc_start)
-            .await
+        Ok(AssociatedHandoff {
+            session,
+            evidence: self.evidence,
+            initiator: true,
+            reused,
+            connect,
+            rpc_start,
+        })
     }
 
     /// Confirms the one-shot handoff RPC on the responder's authenticated listener.
@@ -242,6 +273,14 @@ impl AcceptedHandoff {
         bytes: u64,
     ) -> Result<Report, Error> {
         validate_bytes(bytes)?;
+        self.associate_accept(host, warm).await?.verify(bytes).await
+    }
+
+    pub(super) async fn associate_accept(
+        self,
+        host: &mut Host,
+        warm: Option<ConnectedPeer>,
+    ) -> Result<AssociatedHandoff, Error> {
         self.check()?;
         if !host.matches_runtime(&self.runtime)
             || host.local_addr() != self.evidence.endpoint.into()
@@ -288,9 +327,42 @@ impl AcceptedHandoff {
         })
         .await
         .map_err(|_| Error::Timeout)??;
+        Ok(AssociatedHandoff {
+            session: peer,
+            evidence: self.evidence,
+            initiator: false,
+            reused,
+            connect,
+            rpc_start,
+        })
+    }
+}
+
+pub(super) struct AssociatedHandoff {
+    pub(super) session: VerificationSession,
+    evidence: VerificationEvidence,
+    initiator: bool,
+    reused: bool,
+    connect: Duration,
+    rpc_start: Instant,
+}
+
+impl AssociatedHandoff {
+    pub(super) async fn verify(self, bytes: u64) -> Result<Report, Error> {
         self.evidence
-            .transfer(&peer.0, false, reused, bytes, connect, rpc_start)
+            .transfer(
+                &self.session.0,
+                self.initiator,
+                self.reused,
+                bytes,
+                self.connect,
+                self.rpc_start,
+            )
             .await
+    }
+
+    pub(super) fn frequency_mhz(&self) -> Option<u32> {
+        self.evidence.frequency.map(|(mhz, _, _)| mhz)
     }
 }
 
@@ -346,15 +418,14 @@ impl VerificationEvidence {
         [SERVICE, &self.id, &self.plan].concat()
     }
 
-    pub(super) async fn verify_first(
+    pub(super) async fn associate_first(
         self,
         peer: ConnectedPeer,
         initiator: bool,
-        bytes: u64,
         connect: Duration,
-    ) -> Result<Report, Error> {
-        let peer = VerificationSession(peer);
-        let peer = &peer.0;
+    ) -> Result<AssociatedHandoff, Error> {
+        let session = VerificationSession(peer);
+        let peer = &session.0;
         let rpc_start = Instant::now();
         timeout_at(self.deadline.into(), async {
             if initiator {
@@ -386,8 +457,14 @@ impl VerificationEvidence {
         })
         .await
         .map_err(|_| Error::Timeout)??;
-        self.transfer(peer, initiator, false, bytes, connect, rpc_start)
-            .await
+        Ok(AssociatedHandoff {
+            session,
+            evidence: self,
+            initiator,
+            reused: false,
+            connect,
+            rpc_start,
+        })
     }
 
     async fn transfer(

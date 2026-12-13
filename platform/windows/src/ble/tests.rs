@@ -13,6 +13,18 @@ struct MockRadio {
     central_stops: Mutex<usize>,
     reject_start: AtomicBool,
     reject_stop: AtomicBool,
+    discovery: Option<Mutex<MockDiscovery>>,
+}
+
+type DiscoveryFrame = (BleGeneration, i32, BleLinkId, Vec<u8>);
+
+#[derive(Default)]
+struct MockDiscovery {
+    scan: Option<BleGeneration>,
+    advertiser: Option<(BleGeneration, [u8; 10])>,
+    frames: VecDeque<DiscoveryFrame>,
+    candidate_hint: [u8; 10],
+    writes: Vec<(BleGeneration, BleLinkId, Vec<u8>)>,
 }
 
 impl MockRadio {
@@ -101,10 +113,264 @@ impl RadioApi for MockRadio {
         thread::sleep(Duration::from_millis(1));
         Ok(None)
     }
+
+    fn discovery_supported(&self) -> bool {
+        self.discovery.is_some()
+    }
+
+    fn discovery_scan(&self, generation: BleGeneration) -> Result<(), Error> {
+        self.discovery.as_ref().unwrap().lock().unwrap().scan = Some(generation);
+        Ok(())
+    }
+
+    fn discovery_advertise(&self, generation: BleGeneration, hint: [u8; 10]) -> Result<(), Error> {
+        self.discovery.as_ref().unwrap().lock().unwrap().advertiser = Some((generation, hint));
+        Ok(())
+    }
+
+    fn discovery_connect(
+        &self,
+        generation: BleGeneration,
+        candidate: CandidateId,
+        hint: [u8; 10],
+    ) -> Result<(), Error> {
+        let mut discovery = self.discovery.as_ref().unwrap().lock().unwrap();
+        if discovery.scan != Some(generation)
+            || discovery.advertiser.is_some()
+            || candidate != CandidateId(91)
+            || discovery.candidate_hint != hint
+        {
+            return Err(stale().into());
+        }
+        discovery
+            .frames
+            .push_back((generation, 2, LINK, vec![23, 0]));
+        Ok(())
+    }
+
+    fn discovery_send(
+        &self,
+        generation: BleGeneration,
+        link: BleLinkId,
+        data: &[u8],
+    ) -> Result<(), Error> {
+        self.discovery
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .writes
+            .push((generation, link, data.to_vec()));
+        Ok(())
+    }
+
+    fn discovery_disconnect(
+        &self,
+        generation: BleGeneration,
+        link: BleLinkId,
+    ) -> Result<(), Error> {
+        self.discovery
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .frames
+            .push_back((generation, 3, link, vec![]));
+        Ok(())
+    }
+
+    fn discovery_stop(&self, generation: BleGeneration) -> Result<(), Error> {
+        if self.reject_stop.load(Ordering::Acquire) {
+            return Err(io::Error::other("mock discovery stop is unconfirmed").into());
+        }
+        let mut discovery = self.discovery.as_ref().unwrap().lock().unwrap();
+        if discovery.scan == Some(generation) {
+            discovery.scan = None;
+        }
+        if discovery
+            .advertiser
+            .is_some_and(|(owner, _)| owner == generation)
+        {
+            discovery.advertiser = None;
+        }
+        Ok(())
+    }
+
+    fn discovery_poll(
+        &self,
+        payload: &mut [u8; MAX_VALUE],
+        _: i32,
+    ) -> Result<Option<(BleGeneration, BlePoll)>, Error> {
+        let frame = self
+            .discovery
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .frames
+            .pop_front();
+        if let Some((generation, kind, link, data)) = frame {
+            payload[..data.len()].copy_from_slice(&data);
+            return Ok(Some((
+                generation,
+                BlePoll {
+                    kind,
+                    link,
+                    len: data.len(),
+                },
+            )));
+        }
+        thread::sleep(Duration::from_millis(1));
+        Ok(None)
+    }
 }
 
 const GEN: BleGeneration = BleGeneration(1);
 const LINK: BleLinkId = BleLinkId(17);
+
+#[test]
+fn discovery_preserves_scan_generation_through_advertiser_stop_and_exact_takeover() {
+    let radio = Arc::new(MockRadio {
+        central: true,
+        confirmed_stop: true,
+        discovery: Some(Mutex::default()),
+        ..MockRadio::default()
+    });
+    let ble = WindowsBle::new(radio.clone(), true, Arc::new(()));
+    let mock = radio.discovery.as_ref().unwrap();
+    let adv = BleGeneration(2);
+    let hint = [0xd1, 0x1f, 0x81, 0x73, 0x4a, 0xb2, 0x10, 0x7c, 0x55, 0xe9];
+    let mut updated = hint;
+    updated[5] += 1;
+    let advertise_candidate = |hint: [u8; 10]| {
+        let mut state = mock.lock().unwrap();
+        state.candidate_hint = hint;
+        let mut payload = hint.to_vec();
+        payload.extend((-64i16).to_le_bytes());
+        payload.push(2);
+        state.frames.push_back((GEN, 8, BleLinkId(91), payload));
+    };
+
+    assert!(ble.supports_dual_discovery());
+    ble.start_discovery_scan(GEN).unwrap();
+    assert_eq!(
+        next(&ble),
+        BleEvent::Started {
+            generation: GEN,
+            state: BleStartState::Ready
+        }
+    );
+    ble.start_discovery_advertising(adv, hint).unwrap();
+    assert_eq!(
+        next(&ble),
+        BleEvent::Started {
+            generation: adv,
+            state: BleStartState::Ready
+        }
+    );
+    assert!(ble.start_scan(BleGeneration(3)).is_err());
+    assert!(ble.connect_discovered(GEN, CandidateId(91), hint).is_err());
+    advertise_candidate(hint);
+    assert!(
+        matches!(next(&ble), BleEvent::CandidateFound { generation: GEN, candidate }
+        if candidate.id == CandidateId(91) && candidate.service_data == Some(hint.to_vec()) &&
+            candidate.rssi == Some(-64) && candidate.connectable == Some(true))
+    );
+
+    radio.reject_stop.store(true, Ordering::Release);
+    assert!(ble.stop(adv).is_err());
+    advertise_candidate(updated);
+    assert!(
+        matches!(next(&ble), BleEvent::CandidateFound { generation: GEN, candidate }
+        if candidate.id == CandidateId(91) && candidate.service_data == Some(updated.to_vec()))
+    );
+    radio.reject_stop.store(false, Ordering::Release);
+    ble.stop(adv).unwrap();
+    assert_eq!(next(&ble), BleEvent::Stopped { generation: adv });
+    assert!(ble.connect_discovered(GEN, CandidateId(91), hint).is_err());
+    mock.lock()
+        .unwrap()
+        .frames
+        .push_back((adv, 2, LINK, vec![23, 0]));
+    ble.connect_discovered(GEN, CandidateId(91), updated)
+        .unwrap();
+    assert_eq!(
+        next(&ble),
+        BleEvent::LinkReady {
+            generation: GEN,
+            link: LINK,
+            mtu: 23
+        }
+    );
+    assert!(ble.send(adv, LINK, b"retired").is_err());
+    ble.send(GEN, LINK, b"record").unwrap();
+    assert_eq!(
+        mock.lock().unwrap().writes,
+        [(GEN, LINK, b"record".to_vec())]
+    );
+    ble.disconnect(GEN, LINK).unwrap();
+    assert_eq!(
+        next(&ble),
+        BleEvent::LinkClosed {
+            generation: GEN,
+            link: LINK
+        }
+    );
+    ble.stop(GEN).unwrap();
+    assert_eq!(next(&ble), BleEvent::Stopped { generation: GEN });
+}
+
+#[test]
+fn discovery_preserves_an_inbound_link_when_watcher_stops() {
+    let radio = Arc::new(MockRadio {
+        central: true,
+        confirmed_stop: true,
+        discovery: Some(Mutex::default()),
+        ..MockRadio::default()
+    });
+    let ble = WindowsBle::new(radio.clone(), true, Arc::new(()));
+    let mock = radio.discovery.as_ref().unwrap();
+    let adv = BleGeneration(2);
+    let hint = [0xd1, 0x1e, 0x11, 0x22, 0x33, 0x44, 0xaa, 0xbb, 0xcc, 0xdd];
+    ble.start_discovery_scan(GEN).unwrap();
+    assert_eq!(next(&ble).generation(), GEN);
+    ble.start_discovery_advertising(adv, hint).unwrap();
+    assert_eq!(next(&ble).generation(), adv);
+    mock.lock()
+        .unwrap()
+        .frames
+        .push_back((adv, 2, LINK, vec![23, 0]));
+    assert_eq!(
+        next(&ble),
+        BleEvent::LinkReady {
+            generation: adv,
+            link: LINK,
+            mtu: 23
+        }
+    );
+    ble.stop(GEN).unwrap();
+    assert_eq!(next(&ble), BleEvent::Stopped { generation: GEN });
+    assert!(ble.start_discovery_scan(BleGeneration(3)).is_err());
+    mock.lock()
+        .unwrap()
+        .frames
+        .push_back((adv, 1, LINK, b"request".to_vec()));
+    assert_eq!(
+        next(&ble),
+        BleEvent::RecordReceived {
+            generation: adv,
+            link: LINK,
+            bytes: b"request".to_vec()
+        }
+    );
+    ble.send(adv, LINK, b"reply").unwrap();
+    assert_eq!(
+        mock.lock().unwrap().writes,
+        [(adv, LINK, b"reply".to_vec())]
+    );
+    ble.stop(adv).unwrap();
+    assert_eq!(next(&ble), BleEvent::Stopped { generation: adv });
+}
 
 #[test]
 fn central_maps_candidates_and_dispatches_only_gatt_writes() {

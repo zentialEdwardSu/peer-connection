@@ -61,6 +61,19 @@ internal object NativeBridge {
   @JvmStatic external fun bleBootstrapPeripheral(handle: Long, generation: Long, mode: String, mtu: Int, rounds: Int,
     filesDirectory: String, progress: Consumer<String>)
   @JvmStatic external fun pollBle(handle: Long, timeout: Long): AndroidBleEvent?
+
+  @JvmStatic external fun pairedPeers(handle: Long): Array<AndroidPairedPeer>
+  @JvmStatic external fun startDiscovery(handle: Long, p2p: Boolean, pair: Boolean, resume: Boolean): NativeDiscoveryStart
+  @JvmStatic external fun pollDiscovery(handle: Long, timeout: Long): NativeDiscoveryEvent?
+  @JvmStatic external fun updateDiscovery(handle: Long, rotate: Boolean, page: Int, target: Int, pinned: ByteArray?): ByteArray
+  @JvmStatic external fun selectDiscovery(handle: Long, incoming: Boolean, id: Long, hint: ByteArray?): NativeDiscoverySelection
+  @JvmStatic external fun shutdownDiscovery(handle: Long)
+  @JvmStatic external fun scheduleHandoff(handle: Long, selection: Long, timeout: Long): Long
+  @JvmStatic external fun cancelHandoff(handle: Long)
+  @JvmStatic external fun provideHandoffInvitation(handle: Long, allowed: Boolean, input: ByteArray?): Boolean
+  @JvmStatic external fun establishHandoff(handle: Long, mode: Int, peer: ByteArray?, source: ByteArray?,
+    prefix: Int, index: Int, network: Long, port: Int, callback: NativeHandoffCallbacks): NativeHandoffResult
+  @JvmStatic external fun shutdownHandoff(handle: Long)
 }
 
 internal data class NativePeerEvent(val kind: Int, val token: Long, val payload: ByteArray?, val name: String?)

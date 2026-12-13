@@ -361,7 +361,7 @@ static void add_candidate(struct ace_scan_result *result, const struct ace_scan_
 {
     struct kindle_beacon_ad ad;
     kindle_beacon_describe(packet, options->target_uuid, &ad);
-    bool matched = ad.matched_target &&
+    bool matched = (options->dynamic_d1 ? ad.has_d1 && !ad.ambiguous_d1 : ad.matched_target) &&
         (options->target_address == NULL ||
          memcmp(packet->address, options->target_address->bytes, sizeof packet->address) == 0);
     if (options->only_matches && !matched)
@@ -381,7 +381,7 @@ static void add_candidate(struct ace_scan_result *result, const struct ace_scan_
             if (matched || !candidate->matched) {
                 struct kindle_beacon_ad prior;
                 kindle_beacon_describe(&candidate->packet, options->target_uuid, &prior);
-                if ((matched && !candidate->matched) || prior.service_data == NULL ||
+                if (options->dynamic_d1 || (matched && !candidate->matched) || prior.service_data == NULL ||
                     (ad.service_data != NULL &&
                      (!prior.service_data_matches || ad.service_data_matches))) {
                     candidate->packet = *packet;

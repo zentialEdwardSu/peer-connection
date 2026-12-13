@@ -112,6 +112,7 @@ internal class BleSenderPeripheral(
   private var control: BluetoothGattCharacteristic? = null
   private var descriptor: BluetoothGattDescriptor? = null
   private var advertising = false
+  private var startingAdvertising = false
   private var advertisingReady: (() -> Unit)? = null
   private var pending: PeripheralNotification<BluetoothDevice>? = null
   private var notificationCompletionLost = false
@@ -251,8 +252,10 @@ internal class BleSenderPeripheral(
   private val advertiseCallback = object : AdvertisingSetCallback() {
     override fun onAdvertisingSetStarted(set: AdvertisingSet?, txPower: Int, status: Int) {
       synchronized(lock) {
+        startingAdvertising = false
         if (closed) {
-          if (set != null) runCatching { manager?.adapter?.bluetoothLeAdvertiser?.stopAdvertisingSet(this) }
+          if (set == null && status != ADVERTISE_SUCCESS) advertisingStopped.complete(Unit)
+          else runCatching { manager?.adapter?.bluetoothLeAdvertiser?.stopAdvertisingSet(this) }
           return
         }
         advertising = status == ADVERTISE_SUCCESS && set != null
@@ -317,6 +320,7 @@ internal class BleSenderPeripheral(
       val response = advertisedHint?.let { AdvertiseData.Builder().addServiceData(uuid, it).build() }
       advertisingReady = { onReady(hint == null || advertisedHint != null) }
       advertiser.startAdvertisingSet(parameters, data, response, null, null, advertiseCallback)
+      startingAdvertising = true
     }
     if (withTimeout(START_TIMEOUT_MS) { advertisingStarted.await() } != AdvertisingSetCallback.ADVERTISE_SUCCESS) {
       throw BleLinkException("BLE advertising start failed")
@@ -399,9 +403,10 @@ internal class BleSenderPeripheral(
     pending?.cancel()
     pending = null
     peers.clear()
+    val needsStop = advertising || startingAdvertising
     try {
       val advertiser = manager?.adapter?.bluetoothLeAdvertiser
-      check(!advertising || advertiser != null) { "BLE advertising stop unavailable" }
+      check(!needsStop || advertiser != null) { "BLE advertising stop unavailable" }
       advertiser?.stopAdvertisingSet(advertiseCallback)
     } finally {
       val opened = server
@@ -410,7 +415,7 @@ internal class BleSenderPeripheral(
       descriptor = null
       opened?.close()
     }
-    advertising
+    needsStop
   }
 
   private companion object {

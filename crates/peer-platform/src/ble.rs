@@ -125,6 +125,45 @@ impl BleEvent {
 /// keep native addresses private and give each new link a fresh handle within its generation.
 /// A stale operation cannot stop or modify a newer generation.
 pub trait BleDriver: Send + Sync {
+    /// Whether this driver can scan and advertise D1 concurrently.
+    fn supports_dual_discovery(&self) -> bool {
+        false
+    }
+
+    /// Scan only for dynamic D1 services. Candidate updates carry ten hint bytes in `service_data`.
+    /// The driver must roll back partial starts before returning an error.
+    ///
+    /// # Errors
+    /// Returns Unsupported by default, or an error if scanning cannot start.
+    fn start_discovery_scan(&self, _generation: BleGeneration) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Register and advertise the exact D1 service UUID with the standard control characteristic.
+    /// The driver must roll back partial starts before returning an error.
+    ///
+    /// # Errors
+    /// Returns Unsupported by default, or an error if advertising cannot start.
+    fn start_discovery_advertising(
+        &self,
+        _generation: BleGeneration,
+        _hint: [u8; 10],
+    ) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Connect to the selected candidate only while its exact D1 service still matches.
+    ///
+    /// # Errors
+    /// Returns Unsupported by default, or an error on stale selection or connection failure.
+    fn connect_discovered(
+        &self,
+        _generation: BleGeneration,
+        _candidate: CandidateId,
+        _hint: [u8; 10],
+    ) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
     /// Supported roles.
     fn roles(&self) -> Vec<BleRole>;
 

@@ -33,6 +33,9 @@ struct kindle_beacon_ad {
     size_t service_data_len;
     bool service_data_matches;
     bool matched_target;
+    bool has_d1;
+    bool ambiguous_d1;
+    uint8_t d1_uuid[16];
 };
 
 extern const uint8_t kindle_bootstrap_service_uuid[16];

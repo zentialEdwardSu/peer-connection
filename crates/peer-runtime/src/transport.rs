@@ -134,6 +134,14 @@ impl TransportConfig {
 }
 
 impl PeerRuntime {
+    pub(crate) fn close_owned_wireless(&self) -> io::Result<()> {
+        self.1.close_owned_wireless()
+    }
+
+    pub(crate) async fn route_lost(&self) {
+        self.1.lost().await;
+    }
+
     /// Opens or creates the device's durable state directory.
     ///
     /// Call once per state directory and share the returned runtime across
@@ -377,6 +385,38 @@ impl PeerRuntime {
         self.0.pins.contains(peer)
     }
 
+    /// Current pinned public IDs and whether each has BLE resumption material.
+    #[must_use]
+    pub fn paired_peers(&self) -> Vec<(PeerId, bool)> {
+        self.0.pins.paired_peers()
+    }
+
+    /// Create a D1 page using current trust. A zero nonce requests a fresh random nonce.
+    /// A directed hint carries the low nonce bits and a short tag or random filler.
+    /// An optional target ID selects a local key and is never transmitted.
+    ///
+    /// # Errors
+    /// Fails on invalid input, unavailable entropy or unusable pins.
+    pub fn discovery_hint(
+        &self,
+        flags: u8,
+        nonce: [u8; 4],
+        page: usize,
+        target: Option<(u16, Option<PeerId>)>,
+    ) -> io::Result<peer_platform::D1Hint> {
+        self.0
+            .pins
+            .discovery_hint(&self.0.identity, flags, nonce, page, target)
+    }
+
+    /// Return possible local matches only. Require Noise before trusting an identity.
+    ///
+    /// # Errors
+    /// Fails when resumption material cannot be read.
+    pub fn discovery_matches(&self, hint: peer_platform::D1Hint) -> io::Result<Vec<PeerId>> {
+        self.0.pins.discovery_matches(&self.0.identity, hint)
+    }
+
     pub(crate) fn bootstrap_identity(&self) -> (&Identity, &PinStore) {
         (&self.0.identity, &self.0.pins)
     }
@@ -470,6 +510,7 @@ impl PeerRuntime {
         let pairing = Arc::new(Mutex::new(Invitations::default()));
         let tasks = self.clone();
         let invitations = pairing.clone();
+        let mut listeners = Vec::with_capacity(2);
         #[cfg(feature = "quic")]
         let quic = if with_quic {
             match self
@@ -494,21 +535,22 @@ impl PeerRuntime {
             let runtime = self.clone();
             let incoming = incoming.clone();
             let stop = stop.clone();
-            tokio::spawn(async move {
+            listeners.push(tokio::spawn(async move {
                 if ready.wait_for(|active| *active).await.is_ok() {
                     multipath::serve(runtime, endpoint, incoming, expected, stop).await;
                 }
-            });
+            }));
             (Some(address), Some(udp))
         } else {
             (None, None)
         };
-        tokio::spawn(async move {
+        listeners.push(tokio::spawn(async move {
             if ready.wait_for(|active| *active).await.is_ok() {
                 serve(tasks, listener, incoming, invitations, expected, stop).await;
             }
-        });
+        }));
         Ok(Host {
+            listeners,
             route: self.1.clone(),
             address,
             #[cfg(feature = "quic")]
@@ -715,6 +757,7 @@ impl InvitationIssuer {
 
 /// Listens for normal pinned sessions and explicitly authorized pairing.
 pub struct Host {
+    listeners: Vec<JoinHandle<()>>,
     route: SocketRoute,
     address: SocketAddr,
     #[cfg(feature = "quic")]
@@ -729,6 +772,25 @@ pub struct Host {
 }
 
 impl Host {
+    pub(crate) async fn shutdown(mut self) -> io::Result<()> {
+        self.shutdown.send_replace(true);
+        // Release any pinned listener still waiting for admission. Its stop flag
+        // is already set, so it cannot admit a new peer.
+        self.activate();
+        self.accepted.close();
+        if let Some(task) = self.discovery.take() {
+            task.abort();
+            let _ = task.await;
+        }
+        let mut result = Ok(());
+        for task in self.listeners.drain(..) {
+            if let Err(error) = task.await {
+                result = Err(io::Error::other(error));
+            }
+        }
+        result
+    }
+
     pub(crate) fn activate(&self) {
         self.start.send_replace(true);
     }

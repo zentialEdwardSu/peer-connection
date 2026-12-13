@@ -1,6 +1,7 @@
 //! Authenticated BLE to supervised Wi-Fi Direct handoff.
 
 use std::{
+    cell::RefCell,
     io,
     net::{IpAddr, SocketAddr, SocketAddrV4},
     sync::{Arc, Mutex},
@@ -18,18 +19,18 @@ use peer_proto::bootstrap::{
 };
 use peer_security::bootstrap::PendingBootstrap;
 
-use crate::{
-    Error, Host, PeerId, PeerRuntime,
-    transport::first_pair::{FirstPair, FirstPairListener},
-};
+use crate::{Error, PeerRuntime, transport::first_pair::FirstPair};
 
 use super::{
     super::{
         ble::RecordLink,
-        handoff::{AcceptedHandoff, Report, TrustSnapshot, VerificationEvidence, validate_bytes},
+        handoff::{Report, TrustSnapshot, VerificationEvidence, validate_bytes},
     },
-    BleAttempt, PAIR_REQUEST_SEQUENCE, Pair, Resume, SEQ, SecureBootstrap, auth, cancellable,
-    invalid, new_handoff_id, noise, spake,
+    AssociatedTransport, BleAttempt, BleExchange, BleSetup, HandoffStage, Listener,
+    PAIR_REQUEST_SEQUENCE, Pair, Promotion, Resume, SecureBootstrap, associate_transport, auth,
+    cancellable, invalid,
+    live::{Authenticated, Handshake},
+    new_handoff_id, noise, spake,
 };
 
 const P2P_REQUEST: BootstrapRequest = BootstrapRequest {
@@ -66,22 +67,9 @@ pub struct P2p {
     pub wrong_credentials: bool,
 }
 
-enum Promotion<'a> {
-    Pair(&'a FirstPair),
-    Resume(TrustSnapshot, PeerId),
-}
-
-enum Listener {
-    First(FirstPairListener),
-    Pinned(Box<Host>),
-}
-
 impl Listener {
     fn endpoint(&self) -> io::Result<SocketAddrV4> {
-        match match self {
-            Self::First(listener) => listener.local_addr()?,
-            Self::Pinned(host) => host.local_addr(),
-        } {
+        match self.local_addr()? {
             SocketAddr::V4(address) if address.ip().is_private() && address.port() != 0 => {
                 Ok(address)
             }
@@ -123,7 +111,8 @@ impl Frequency {
 
 struct Group {
     runtime: PeerRuntime,
-    listener: Listener,
+    listener: Option<Listener>,
+    endpoint: SocketAddrV4,
     frequency: Frequency,
 }
 
@@ -137,6 +126,125 @@ struct Handoff<'a> {
     runtime: &'a PeerRuntime,
     attempt: &'a BleAttempt<'a>,
     p2p: &'a P2p,
+    live: bool,
+}
+
+struct NetworkPromotion {
+    promotion: Promotion,
+    pending: PendingBootstrap,
+    evidence: VerificationEvidence,
+    listener: Option<Listener>,
+    frequency: Frequency,
+}
+
+pub(super) fn establish(
+    executor: &tokio::runtime::Runtime,
+    runtime: &PeerRuntime,
+    p2p: &P2p,
+    attempt: &BleAttempt<'_>,
+    selected: bool,
+    handshake: Handshake<'_>,
+    on_stage: &mut dyn FnMut(HandoffStage) -> io::Result<()>,
+) -> Result<(PeerRuntime, AssociatedTransport), Error> {
+    let handoff = Handoff {
+        executor,
+        runtime,
+        attempt,
+        p2p,
+        live: true,
+    };
+    let owner = RefCell::new(None::<PeerRuntime>);
+    let mut prepared_listener = None;
+    let cancelled = || {
+        (attempt.cancelled)()
+            || owner
+                .borrow()
+                .as_ref()
+                .is_some_and(|runtime| runtime.check_route().is_err())
+    };
+    let ble = BleAttempt {
+        cancelled: &cancelled,
+        ..*attempt
+    };
+    let exchange = ble.exchange(
+        BleSetup {
+            responder: p2p.port.is_some(),
+            mode: "live",
+            network: "p2p",
+            selected,
+        },
+        &mut |_| on_stage(HandoffStage::AdvertisingReady),
+        |link, deadline| {
+            let start = Instant::now();
+            let Authenticated {
+                promotion,
+                channel,
+                request,
+                deadline,
+            } = handshake.run(link, P2P_REQUEST, deadline)?;
+            let handshake = start.elapsed();
+            let start = Instant::now();
+            promotion.check_channel(runtime, &channel).map_err(auth)?;
+            let (pending, endpoint, network) = exchange(
+                link,
+                channel,
+                request,
+                promotion.sequence(),
+                deadline,
+                || {
+                    let port = p2p.port.ok_or_else(|| invalid("missing GO port"))?;
+                    let mut group = handoff.open_group_listener(&promotion, port, |runtime| {
+                        *owner.borrow_mut() = Some(runtime.clone());
+                        Ok(())
+                    })?;
+                    prepared_listener = group.listener.take();
+                    Ok(group)
+                },
+                p2p,
+            )?;
+            Ok(BleExchange {
+                pending,
+                endpoint,
+                state: (promotion, network),
+                deadline,
+                handshake,
+                handoff: start.elapsed(),
+            })
+        },
+    );
+    let result = (|| {
+        let (pending, evidence, (promotion, mut network)) = exchange?;
+        on_stage(HandoffStage::BleStopped)?;
+        if let Network::Owner(group) = &mut network {
+            group.listener = prepared_listener.take();
+        }
+        let deadline = attempt.deadline.min(pending.deadline());
+        let (runtime, listener, frequency) = handoff.prepare_network(network, deadline)?;
+        let associated = handoff.on_network(
+            &runtime,
+            NetworkPromotion {
+                promotion,
+                pending,
+                evidence,
+                listener,
+                frequency,
+            },
+            &mut |_| on_stage(HandoffStage::WirelessReady),
+            async |transport| Ok(transport),
+        );
+        if associated.is_err() {
+            runtime.close_owned_wireless()?;
+        }
+        Ok((runtime, associated?))
+    })();
+    if result.is_err() {
+        let listener = Listener::close(executor, prepared_listener);
+        let lease = owner
+            .into_inner()
+            .map_or(Ok(()), |owner| owner.close_owned_wireless());
+        listener.and(lease)?;
+    }
+    result
 }
 
 /// Performs first pairing over the supervised Wi-Fi Direct lease.
@@ -152,7 +260,13 @@ pub fn verify_p2p_pair(
     report: &mut dyn FnMut(&str) -> io::Result<()>,
 ) -> Result<Report, Error> {
     let first = FirstPair::begin(runtime, pair.deadline, pair.cancelled.clone())?;
-    let cancelled = || first.check().is_err();
+    let epoch = first.epoch();
+    let cancelled = || {
+        (pair.cancelled)()
+            || runtime.trust_epoch() != epoch
+            || runtime.check_route().is_err()
+            || Instant::now() >= pair.deadline
+    };
     let attempt = BleAttempt {
         ble: pair.ble,
         generation: pair.generation,
@@ -165,16 +279,17 @@ pub fn verify_p2p_pair(
         runtime,
         attempt: &attempt,
         p2p,
+        live: false,
     }
     .run(
-        Promotion::Pair(&first),
+        Promotion::Pair(first),
         bytes,
         report,
         |link, responder, deadline| {
             spake(
                 link,
                 runtime.peer_id(),
-                first.epoch(),
+                epoch,
                 pair.invitation,
                 P2P_REQUEST,
                 responder,
@@ -210,6 +325,7 @@ pub fn verify_p2p_resume(
         runtime,
         attempt: &attempt,
         p2p,
+        live: false,
     }
     .run(
         Promotion::Resume(trust, resume.peer),
@@ -224,7 +340,7 @@ pub fn verify_p2p_resume(
 impl Handoff<'_> {
     fn run(
         &self,
-        promotion: Promotion<'_>,
+        promotion: Promotion,
         bytes: u64,
         report: &mut dyn FnMut(&str) -> io::Result<()>,
         handshake: impl FnOnce(
@@ -233,21 +349,17 @@ impl Handoff<'_> {
             Instant,
         ) -> io::Result<(SecureBootstrap, BootstrapRequest)>,
     ) -> Result<Report, Error> {
-        let Self {
-            executor,
-            runtime,
-            attempt,
-            p2p,
-        } = *self;
+        let Self { attempt, p2p, .. } = *self;
         validate_bytes(bytes)?;
         let responder = p2p.port.is_some();
         if responder && (p2p.wrong_credentials || p2p.client_mode.is_some()) {
             return Err(Error::Protocol("client options require BLE central"));
         }
-        let (mode, sequence) = match promotion {
-            Promotion::Pair(_) => ("pair", PAIR_REQUEST_SEQUENCE),
-            Promotion::Resume(..) => ("resume", SEQ),
+        let mode = match promotion {
+            Promotion::Pair(_) => "pair",
+            Promotion::Resume(..) => "resume",
         };
+        let sequence = promotion.sequence();
         let owner_loss = Mutex::new(None::<LeaseLoss>);
         let cancelled = || {
             (attempt.cancelled)()
@@ -276,18 +388,13 @@ impl Handoff<'_> {
                     deadline,
                     || {
                         let port = p2p.port.ok_or_else(|| invalid("missing GO port"))?;
-                        let group = cancellable(
-                            executor,
-                            attempt.cancelled,
-                            open_group_listener(runtime, p2p, &promotion, attempt, port),
-                        )
-                        .map_err(wireless_error)?;
-                        let lease = group
-                            .runtime
-                            .wireless_lease()
-                            .ok_or(io::ErrorKind::NotConnected)?;
-                        *owner_loss.lock().expect("owner loss") = Some(lease.loss().clone());
-                        Ok(group)
+                        self.open_group_listener(&promotion, port, |runtime| {
+                            let lease = runtime
+                                .wireless_lease()
+                                .ok_or(io::ErrorKind::NotConnected)?;
+                            *owner_loss.lock().expect("owner loss") = Some(lease.loss().clone());
+                            Ok(())
+                        })
                     },
                     p2p,
                 )
@@ -299,40 +406,93 @@ impl Handoff<'_> {
 
     fn finish(
         &self,
-        promotion: Promotion<'_>,
+        promotion: Promotion,
         pending: PendingBootstrap,
-        mut evidence: VerificationEvidence,
+        evidence: VerificationEvidence,
         network: Network,
         bytes: u64,
         report: &mut dyn FnMut(&str) -> io::Result<()>,
     ) -> Result<Report, Error> {
-        let Self {
-            executor,
-            attempt,
-            p2p,
-            ..
-        } = *self;
-        let responder = p2p.port.is_some();
-        let legacy_sta = matches!(p2p.client_mode, Some(P2pClientMode::LegacySta { .. }));
+        let legacy_sta = matches!(self.p2p.client_mode, Some(P2pClientMode::LegacySta { .. }));
         let pair = matches!(promotion, Promotion::Pair(_));
-        let deadline = attempt.deadline.min(pending.deadline());
-        let (scoped, listener, frequency) = match network {
-            Network::Owner(group) => (group.runtime, Some(group.listener), group.frequency),
+        let deadline = self.attempt.deadline.min(pending.deadline());
+        let (runtime, listener, frequency) = self.prepare_network(network, deadline)?;
+        let result = self.on_network(
+            &runtime,
+            NetworkPromotion {
+                promotion,
+                pending,
+                evidence,
+                listener,
+                frequency,
+            },
+            report,
+            async move |transport| transport.handoff.verify(bytes).await,
+        );
+        let cleanup = runtime.close_owned_wireless();
+        if cleanup.is_err() && legacy_sta {
+            report("stage=wireless_cleanup_failed route=p2p")?;
+        }
+        if result.is_err() && pair {
+            report("pair=incomplete inspect_both_stores=true")?;
+        }
+        let verified = result?;
+        cleanup?;
+        if legacy_sta && (self.attempt.cancelled)() {
+            return Err(Error::Disconnected);
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::Timeout);
+        }
+        Ok(verified)
+    }
+
+    fn prepare_network(
+        &self,
+        network: Network,
+        deadline: Instant,
+    ) -> Result<(PeerRuntime, Option<Listener>, Frequency), Error> {
+        Ok(match network {
+            Network::Owner(group) => (
+                group.runtime,
+                Some(
+                    group
+                        .listener
+                        .ok_or(Error::Protocol("missing Wi-Fi Direct listener"))?,
+                ),
+                group.frequency,
+            ),
             Network::Client(plan, offered) => (self.prepare_client(plan, deadline)?, None, offered),
-        };
-        let lease = scoped.wireless_lease().ok_or(Error::Disconnected)?;
+        })
+    }
+
+    fn on_network<T>(
+        &self,
+        runtime: &PeerRuntime,
+        handoff: NetworkPromotion,
+        ready: &mut dyn FnMut(&str) -> io::Result<()>,
+        complete: impl AsyncFnOnce(AssociatedTransport) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let NetworkPromotion {
+            promotion,
+            pending,
+            mut evidence,
+            mut listener,
+            frequency,
+        } = handoff;
         let result = (|| {
-            let frequency = if responder {
+            let lease = runtime.wireless_lease().ok_or(Error::Disconnected)?;
+            let frequency = if listener.is_some() {
                 frequency
             } else {
                 validate_client_lease(lease, frequency.mhz, (*evidence.endpoint.ip()).into())?
             };
-            if p2p.wrong_credentials {
+            if self.p2p.wrong_credentials {
                 return Err(Error::Protocol(
                     "invalid wireless credential unexpectedly joined",
                 ));
             }
-            report(match (lease.role(), p2p.client_mode) {
+            ready(match (lease.role(), self.p2p.client_mode) {
                 (WifiRole::P2pClient, _) => "stage=wireless_ready route=p2p client=native_gc",
                 (WifiRole::LegacySta, Some(P2pClientMode::LegacySta { .. })) => {
                     "stage=wireless_ready route=p2p client=legacy_sta"
@@ -340,42 +500,20 @@ impl Handoff<'_> {
                 _ => "stage=wireless_ready route=p2p",
             })?;
             evidence.set_frequency(frequency.mhz, frequency.band, frequency.channel);
+            let deadline = self.attempt.deadline.min(pending.deadline());
             let mut loss = lease.loss().subscribe();
-            cancellable(executor, attempt.cancelled, async {
+            cancellable(self.executor, self.attempt.cancelled, async {
                 let network = async {
                     tokio::time::timeout_at(deadline.into(), async {
-                        match (promotion, listener) {
-                            (Promotion::Pair(first), listener) => {
-                                let scoped = first.on_route(&scoped)?;
-                                let start = Instant::now();
-                                let session = match listener {
-                                    Some(Listener::First(listener)) => {
-                                        scoped.accept(listener, pending).await?
-                                    }
-                                    None => scoped.dial(evidence.endpoint.into(), pending).await?,
-                                    _ => {
-                                        return Err(Error::Protocol(
-                                            "unexpected Wi-Fi Direct listener",
-                                        ));
-                                    }
-                                };
-                                evidence
-                                    .verify_first(session, !responder, bytes, start.elapsed())
-                                    .await
-                            }
-                            (Promotion::Resume(trust, _), listener) => {
-                                let accepted =
-                                    AcceptedHandoff::new(&scoped, pending, trust, evidence)?;
-                                match listener {
-                                    Some(Listener::Pinned(mut host)) => {
-                                        host.activate();
-                                        accepted.accept(&mut host, None, bytes).await
-                                    }
-                                    None => accepted.dial(None, bytes).await,
-                                    _ => Err(Error::Protocol("unexpected Wi-Fi Direct listener")),
-                                }
-                            }
-                        }
+                        let handoff = associate_transport(
+                            runtime,
+                            promotion,
+                            pending,
+                            evidence,
+                            &mut listener,
+                        )
+                        .await?;
+                        complete(AssociatedTransport::new(handoff, listener.take())).await
                     })
                     .await
                     .map_err(|_| Error::Timeout)?
@@ -387,22 +525,10 @@ impl Handoff<'_> {
                 }
             })
         })();
-        let cleanup = lease.close();
-        if cleanup.is_err() && legacy_sta {
-            report("stage=wireless_cleanup_failed route=p2p")?;
+        if result.is_err() {
+            Listener::close(self.executor, listener)?;
         }
-        if result.is_err() && pair {
-            report("pair=incomplete inspect_both_stores=true")?;
-        }
-        let verified = result?;
-        cleanup?;
-        if legacy_sta && (attempt.cancelled)() {
-            return Err(Error::Disconnected);
-        }
-        if Instant::now() >= deadline {
-            return Err(Error::Timeout);
-        }
-        Ok(verified)
+        result
     }
 
     fn prepare_client(
@@ -415,6 +541,7 @@ impl Handoff<'_> {
             runtime,
             attempt,
             p2p,
+            ..
         } = *self;
         if p2p.wrong_credentials {
             let passphrase = plan
@@ -442,12 +569,67 @@ impl Handoff<'_> {
                 attempt.cancelled,
             ))
         } else {
-            cancellable(
-                executor,
-                attempt.cancelled,
-                prepare_route(runtime, p2p.driver.clone(), radio, plan),
-            )
+            self.prepare_preserving_uplink(plan, radio)
         }
+    }
+
+    fn prepare_preserving_uplink(
+        &self,
+        plan: WirelessPlan,
+        radio: WirelessAttempt,
+    ) -> Result<PeerRuntime, Error> {
+        let route = prepare_route(
+            self.runtime,
+            self.p2p.driver.clone(),
+            radio,
+            plan,
+            self.live.then_some(self.attempt.cancelled),
+        );
+        if self.live {
+            self.executor.block_on(route)
+        } else {
+            cancellable(self.executor, self.attempt.cancelled, route)
+        }
+    }
+
+    fn open_group_listener(
+        &self,
+        promotion: &Promotion,
+        port: u16,
+        on_owned: impl FnOnce(&PeerRuntime) -> io::Result<()>,
+    ) -> io::Result<Group> {
+        let attempt = self.attempt;
+        promotion.check(self.runtime).map_err(wireless_error)?;
+        let mut plan = WirelessPlan::new(WifiRole::P2pGo);
+        plan.frequency_mhz = self.p2p.preferred_frequency_mhz;
+        let radio =
+            WirelessAttempt::new(attempt.generation.0, attempt.generation.0, attempt.deadline);
+        let runtime = self
+            .prepare_preserving_uplink(plan, radio)
+            .map_err(wireless_error)?;
+        on_owned(&runtime)?;
+        cancellable(self.executor, attempt.cancelled, async {
+            tokio::time::timeout_at(attempt.deadline.into(), async {
+                let lease = runtime.wireless_lease().ok_or(Error::Disconnected)?;
+                let frequency = Frequency::observed(lease)?;
+                let IpAddr::V4(address) = lease.local_addr() else {
+                    return Err(Error::Protocol("Wi-Fi Direct GO requires IPv4"));
+                };
+                let bind = SocketAddrV4::new(address, port).into();
+                let listener =
+                    Listener::open(promotion, &runtime, bind, !self.p2p.udp_unavailable).await?;
+                let endpoint = listener.endpoint()?;
+                Ok(Group {
+                    runtime,
+                    listener: Some(listener),
+                    endpoint,
+                    frequency,
+                })
+            })
+            .await
+            .map_err(|_| Error::Timeout)?
+        })
+        .map_err(wireless_error)
     }
 }
 
@@ -473,6 +655,7 @@ async fn prepare_route(
     driver: Arc<dyn WirelessDriver>,
     attempt: WirelessAttempt,
     plan: WirelessPlan,
+    cancelled: Option<&dyn Fn() -> bool>,
 ) -> Result<PeerRuntime, Error> {
     let role = plan.role;
     if !driver.capabilities().can_keep_uplink {
@@ -480,21 +663,28 @@ async fn prepare_route(
             "wireless driver cannot preserve the current uplink",
         ));
     }
-    let runtime = runtime
-        .prepare_wireless(
-            driver,
-            vec![plan],
-            ConnectionPolicy {
-                allowed_roles: vec![role],
-                allow_uplink_change: false,
-            },
-            attempt,
-        )
-        .await?;
+    let policy = ConnectionPolicy {
+        allowed_roles: vec![role],
+        allow_uplink_change: false,
+    };
+    let runtime = if let Some(cancelled) = cancelled {
+        runtime
+            .prepare_wireless_drained(driver, plan, policy, attempt, cancelled)
+            .await?
+    } else {
+        runtime
+            .prepare_wireless(driver, vec![plan], policy, attempt)
+            .await?
+    };
     if runtime
         .wireless_lease()
         .is_none_or(|lease| lease.path_kind() != PathKind::DirectWifi)
     {
+        if cancelled.is_some() {
+            tokio::task::spawn_blocking(move || runtime.close_owned_wireless())
+                .await
+                .map_err(io::Error::other)??;
+        }
         return Err(Error::Protocol("expected a Wi-Fi Direct lease"));
     }
     Ok(runtime)
@@ -513,45 +703,7 @@ pub async fn prepare_group_owner(
 ) -> Result<PeerRuntime, Error> {
     let mut plan = WirelessPlan::new(WifiRole::P2pGo);
     plan.frequency_mhz = preferred_frequency_mhz;
-    prepare_route(runtime, driver, attempt, plan).await
-}
-
-async fn open_group_listener(
-    runtime: &PeerRuntime,
-    p2p: &P2p,
-    promotion: &Promotion<'_>,
-    attempt: &BleAttempt<'_>,
-    port: u16,
-) -> Result<Group, Error> {
-    let runtime = prepare_group_owner(
-        runtime,
-        p2p.driver.clone(),
-        WirelessAttempt::new(attempt.generation.0, attempt.generation.0, attempt.deadline),
-        p2p.preferred_frequency_mhz,
-    )
-    .await?;
-    let lease = runtime.wireless_lease().ok_or(Error::Disconnected)?;
-    let frequency = Frequency::observed(lease)?;
-    let IpAddr::V4(address) = lease.local_addr() else {
-        return Err(Error::Protocol("Wi-Fi Direct GO requires IPv4"));
-    };
-    let bind = SocketAddrV4::new(address, port).into();
-    let listener = match promotion {
-        Promotion::Pair(first) => Listener::First(first.on_route(&runtime)?.listen(bind).await?),
-        Promotion::Resume(trust, peer) => {
-            trust.check(&runtime, *peer)?;
-            Listener::Pinned(Box::new(
-                runtime
-                    .host_pinned(bind, *peer, !p2p.udp_unavailable)
-                    .await?,
-            ))
-        }
-    };
-    Ok(Group {
-        runtime,
-        listener,
-        frequency,
-    })
+    prepare_route(runtime, driver, attempt, plan, None).await
 }
 
 fn exchange(
@@ -607,7 +759,7 @@ fn exchange(
             .runtime
             .wireless_lease()
             .ok_or(io::ErrorKind::NotConnected)?;
-        let endpoint = group.listener.endpoint()?;
+        let endpoint = group.endpoint;
         let credentials = lease
             .credentials()
             .ok_or_else(|| invalid("missing Wi-Fi Direct credentials"))?;
@@ -670,7 +822,7 @@ fn validate_offer(
     Ok(())
 }
 
-fn wireless_error(error: Error) -> io::Error {
+pub(super) fn wireless_error(error: Error) -> io::Error {
     match error {
         Error::Io(error) => error,
         Error::Timeout => io::ErrorKind::TimedOut.into(),

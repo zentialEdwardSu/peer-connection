@@ -1,6 +1,7 @@
 use std::{
     collections::VecDeque,
     fs,
+    ops::Deref,
     sync::{
         Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -37,6 +38,8 @@ pub(in crate::bootstrap) enum Fault {
 #[derive(Default)]
 struct Radio {
     generations: [Option<BleGeneration>; 2],
+    peripheral_scan: Option<BleGeneration>,
+    advertised_hint: Option<[u8; 10]>,
     events: [VecDeque<BleEvent>; 2],
     starts: [usize; 2],
     stops: [usize; 2],
@@ -55,11 +58,12 @@ impl Radio {
 
     fn publish_candidate(&mut self) {
         if self.generations[1].is_some() {
+            let service_data = self.advertised_hint.map(|hint| hint.to_vec());
             self.event(0, |generation| BleEvent::CandidateFound {
                 generation,
                 candidate: BleCandidate {
                     id: CANDIDATE,
-                    service_data: None,
+                    service_data,
                     manufacturer_data: None,
                     rssi: None,
                     connectable: Some(true),
@@ -88,7 +92,8 @@ pub(in crate::bootstrap) struct Duplex {
     mtu: u16,
     fault: Fault,
     pub(in crate::bootstrap) confirmed_stop: bool,
-    pub(in crate::bootstrap) before_stop: Option<Box<dyn Fn(usize) -> io::Result<()> + Sync>>,
+    pub(in crate::bootstrap) before_stop:
+        Option<Box<dyn Fn(usize) -> io::Result<()> + Send + Sync>>,
 }
 
 impl Duplex {
@@ -108,12 +113,12 @@ impl Duplex {
     }
 }
 
-pub(in crate::bootstrap) struct Driver<'a> {
-    pub(in crate::bootstrap) duplex: &'a Duplex,
+pub(in crate::bootstrap) struct Driver<D> {
+    pub(in crate::bootstrap) duplex: D,
     pub(in crate::bootstrap) side: usize,
 }
 
-impl Driver<'_> {
+impl<D: Deref<Target = Duplex>> Driver<D> {
     fn start(&self, generation: BleGeneration) {
         let mut radio = self.duplex.radio.lock().unwrap();
         assert!(radio.generations[self.side].replace(generation).is_none());
@@ -132,9 +137,50 @@ impl Driver<'_> {
     }
 }
 
-impl BleDriver for Driver<'_> {
+impl<D: Deref<Target = Duplex> + Send + Sync> BleDriver for Driver<D> {
     fn supports_confirmed_stop(&self) -> bool {
         self.duplex.confirmed_stop
+    }
+
+    fn supports_dual_discovery(&self) -> bool {
+        self.side == 1
+    }
+
+    fn start_discovery_scan(&self, generation: BleGeneration) -> io::Result<()> {
+        if self.side == 0 {
+            return self.start_scan(generation);
+        }
+        let mut radio = self.duplex.radio.lock().unwrap();
+        assert!(radio.peripheral_scan.replace(generation).is_none());
+        radio.events[1].push_back(BleEvent::Started {
+            generation,
+            state: BleStartState::Ready,
+        });
+        self.duplex.events.notify_all();
+        Ok(())
+    }
+
+    fn start_discovery_advertising(
+        &self,
+        generation: BleGeneration,
+        hint: [u8; 10],
+    ) -> io::Result<()> {
+        assert_eq!(self.side, 1);
+        self.duplex.radio.lock().unwrap().advertised_hint = Some(hint);
+        self.start_advertising(generation, None)
+    }
+
+    fn connect_discovered(
+        &self,
+        generation: BleGeneration,
+        candidate: CandidateId,
+        hint: [u8; 10],
+    ) -> io::Result<()> {
+        assert_eq!(
+            self.duplex.radio.lock().unwrap().advertised_hint,
+            Some(hint)
+        );
+        self.connect(generation, candidate)
     }
 
     fn roles(&self) -> Vec<BleRole> {
@@ -271,6 +317,14 @@ impl BleDriver for Driver<'_> {
     }
 
     fn stop(&self, generation: BleGeneration) -> io::Result<()> {
+        if self.side == 1 {
+            let mut radio = self.duplex.radio.lock().unwrap();
+            if radio.peripheral_scan == Some(generation) {
+                radio.peripheral_scan = None;
+                return Ok(());
+            }
+            radio.advertised_hint = None;
+        }
         let stopped = self
             .duplex
             .before_stop

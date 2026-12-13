@@ -3,15 +3,19 @@
 import android.content.Context
 import android.os.SystemClock
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import java.util.UUID
 
 internal class BleUnavailableException(message: String) : BleLinkException(message)
 
@@ -31,33 +35,41 @@ internal class AndroidBleController(
     val generation: Long,
     val role: AndroidBleRole,
     val candidates: BleCandidateCache,
+    val dynamic: Boolean,
   ) {
     var job: Job? = null
     var server: BleSenderPeripheral? = null
     var scanStopFailure: Throwable? = null
+    var linkCloseFailure: Throwable? = null
     var connecting = false
+    var retired = false
+    val released = CompletableDeferred<Result<Unit>>()
     val links = mutableMapOf<Long, Link>()
   }
 
   private val lock = Any()
   private val scanner = BleReceiverScanner(context)
   private var nextId = 0L
-  private var active: Session? = null
+  private val sessions = mutableMapOf<AndroidBleRole, Session>()
+  private var closed = false
   private var lastScanStart: Long? = null
 
   private fun allocate(): Long = Math.incrementExact(nextId).also { nextId = it }
 
-  fun start(handle: Long, generation: Long, role: AndroidBleRole, hint: ByteArray?) {
+  fun start(handle: Long, generation: Long, role: AndroidBleRole, hint: ByteArray?, dynamic: Boolean = false) {
+    val service = if (dynamic && role == AndroidBleRole.PERIPHERAL) DynamicBleHint.uuid(checkNotNull(hint)) else null
     val session = synchronized(lock) {
-      check(active == null) { "BLE generation is already active" }
-      Session(handle, generation, role, BleCandidateCache(::allocate, SystemClock::elapsedRealtime))
-        .also { active = it }
+      check(!closed && role !in sessions && (sessions.isEmpty() || dynamic && sessions.values.all { it.dynamic })) {
+        "BLE generation is already active"
+      }
+      Session(handle, generation, role, BleCandidateCache(::allocate, SystemClock::elapsedRealtime), dynamic)
+        .also { sessions[role] = it }
     }
     val job = scope.launch(start = CoroutineStart.LAZY) {
       try {
         when (role) {
           AndroidBleRole.CENTRAL -> scan(session)
-          AndroidBleRole.PERIPHERAL -> advertise(session, hint)
+          AndroidBleRole.PERIPHERAL -> advertise(session, if (dynamic) null else hint, service)
         }
       } catch (failure: TimeoutCancellationException) {
         fail(session, failure)
@@ -68,7 +80,7 @@ internal class AndroidBleController(
       }
     }
     synchronized(lock) {
-      if (active === session) {
+      if (isActive(session)) {
         session.job = job
         job.start()
       } else {
@@ -83,14 +95,15 @@ internal class AndroidBleController(
     }
     if (wait > 0) delay(wait)
     synchronized(lock) {
-      if (active !== session) return
+      if (!isActive(session)) return
       lastScanStart = SystemClock.elapsedRealtime()
     }
     scanner.scan(
+      dynamic = session.dynamic,
       onStarted = { synchronized(lock) { emit(session, STARTED) } },
-      onPeer = { peer ->
+      onPeer = { peer, service ->
         synchronized(lock) {
-          if (active === session) session.candidates.update(peer)?.let { entry ->
+          if (isActive(session) && (!session.dynamic || !session.connecting)) session.candidates.update(peer, service)?.let { entry ->
             emit(session, CANDIDATE, id = entry.id, data = entry.peer.serviceData, extra = entry.peer.manufacturerData,
               value = entry.peer.rssi ?: MISSING_RSSI,
               flag = entry.peer.connectable?.let { if (it) 1 else 0 } ?: -1)
@@ -101,10 +114,10 @@ internal class AndroidBleController(
     )
   }
 
-  private suspend fun advertise(session: Session, hint: ByteArray?) {
+  private suspend fun advertise(session: Session, hint: ByteArray?, service: UUID?) {
     val server = BleSenderPeripheral(context, hint, object : ControlPeripheralListener {
       override fun onSubscribed(peer: String, mtu: Int): Long = synchronized(lock) {
-        if (active !== session) return 0
+        if (!isActive(session) || session.dynamic && session.links.isNotEmpty()) return 0
         val id = allocate()
         session.links[id] = Link(id)
         emit(session, READY, id, value = mtu)
@@ -132,9 +145,9 @@ internal class AndroidBleController(
       override fun onFailure(failure: Exception) {
         fail(session, failure)
       }
-    })
+    }, service?.let { BleProfileConfig(serviceUuid = it) } ?: BleProfileConfig())
     synchronized(lock) {
-      if (active !== session) return
+      if (!isActive(session)) return
       session.server = server
     }
     server.start { withHint -> synchronized(lock) {
@@ -142,22 +155,30 @@ internal class AndroidBleController(
     } }
   }
 
-  fun connect(generation: Long, candidate: Long) {
+  fun connect(generation: Long, candidate: Long, hint: ByteArray? = null) {
     synchronized(lock) {
       val session = requireSession(generation)
       check(session.role == AndroidBleRole.CENTRAL)
       check(!session.connecting && session.links.isEmpty()) { "A Central link already exists" }
-      val peer = requireNotNull(session.candidates.connectable(candidate)) { "BLE candidate is stale or not connectable" }
+      check(session.dynamic == (hint != null)) { "BLE candidate belongs to a different discovery mode" }
+      val selection = requireNotNull(session.candidates.selection(candidate, hint?.let(DynamicBleHint::uuid))) {
+        "BLE candidate is stale or not connectable"
+      }
+      val profile = selection.service?.let { BleProfileConfig(serviceUuid = it) } ?: BleProfileConfig()
       val link = Link(allocate())
       session.links[link.id] = link
       session.connecting = true
       link.job = scope.launch {
         var client: BleProtocolClient? = null
         try {
-          client = BleProtocolClient.connect(context, peer.address)
+          if (session.dynamic) {
+            session.job?.cancelAndJoin()
+            session.scanStopFailure?.let { throw BleLinkException("BLE scanner stop failed", it) }
+          }
+          client = BleProtocolClient.connect(context, selection.peer.address, profile = profile)
           val connected = client
           synchronized(lock) {
-            if (active !== session || session.links[link.id] !== link) return@launch
+            if (!isActive(session) || session.links[link.id] !== link) return@launch
             link.client = connected
             session.connecting = false
             val initialMtu = connected.observeMtu { mtu ->
@@ -181,6 +202,11 @@ internal class AndroidBleController(
           failLink(session, link, failure)
         } finally {
           client?.close()
+          if (session.dynamic && client != null) withContext(NonCancellable) {
+            runCatching { client.awaitGattClose() }.onFailure { failure ->
+              synchronized(lock) { session.linkCloseFailure = failure }
+            }
+          }
           finishLink(session, link)
         }
       }
@@ -221,14 +247,20 @@ internal class AndroidBleController(
     if (session.role == AndroidBleRole.PERIPHERAL) {
       session.server?.disconnect(id)
     } else {
-      if (unsubscribeOnDisconnect) {
-        // A B4 round ends after the final Control write. Give the peripheral an explicit CCCD disable.
-        runCatching { runBlocking { link.client?.unsubscribe() } }
+      val unsubscribe = runCatching {
+        if (unsubscribeOnDisconnect || session.dynamic) runBlocking { link.client?.unsubscribe() }
       }
-      finishLink(session, link)
-      link.job?.cancel()
-      link.client?.close()
-      if (awaitRadioStop) runBlocking { link.job?.join() }
+      try {
+        finishLink(session, link)
+        link.job?.cancel()
+        link.client?.close()
+        if (awaitRadioStop) runBlocking {
+          link.job?.join()
+          link.client?.awaitGattClose()
+        }
+      } finally {
+        if (session.dynamic) unsubscribe.getOrThrow()
+      }
     }
   }
 
@@ -249,48 +281,64 @@ internal class AndroidBleController(
 
   fun stop(generation: Long) {
     val session = synchronized(lock) {
-      active?.takeIf { it.generation == generation }?.also { active = null }
+      sessions.values.firstOrNull { it.generation == generation }?.also(::detach)
     }
     if (awaitRadioStop && session == null) throw BleLinkException("BLE generation stopped without confirmation")
-    session?.let { release(it, awaitRadioStop) }
+    if (session != null) {
+      try {
+        runBlocking { session.released.await().getOrThrow() }
+      } finally {
+        synchronized(lock) { sessions.remove(session.role, session) }
+      }
+    }
   }
 
   override fun close() {
-    val session = synchronized(lock) { active.also { active = null } }
-    session?.let { release(it) }
+    synchronized(lock) {
+      closed = true
+      sessions.values.forEach(::detach)
+      sessions.clear()
+    }
   }
 
   private fun requireSession(generation: Long): Session =
-    checkNotNull(active?.takeIf { it.generation == generation }) { "BLE generation is stale" }
+    checkNotNull(sessions.values.firstOrNull { it.generation == generation && !it.retired }) { "BLE generation is stale" }
+
+  private fun isActive(session: Session): Boolean = sessions[session.role] === session && !session.retired
 
   private fun fail(session: Session, failure: Exception) {
     synchronized(lock) {
-      if (active !== session) return
+      if (!isActive(session)) return
       emit(session, FAILED, value = failureCode(failure))
-      if (active === session) detach(session)
+      detach(session)
     }
   }
 
   // Takes no Android locks synchronously from a GATT/advertising callback.
   private fun detach(session: Session) {
-    active = null
-    scope.launch(Dispatchers.IO + NonCancellable) { release(session) }
+    if (session.retired) return
+    session.retired = true
+    scope.launch(Dispatchers.IO + NonCancellable) {
+      session.released.complete(runCatching { release(session) })
+      if (!awaitRadioStop) synchronized(lock) { sessions.remove(session.role, session) }
+    }
   }
 
-  private fun release(session: Session, awaitStop: Boolean = false) {
+  private suspend fun release(session: Session) {
     session.job?.cancel()
     val links = synchronized(lock) { session.links.values.toList().also { session.links.clear() } }
     for (link in links) {
       link.job?.cancel()
       link.client?.close()
     }
-    if (awaitStop) {
-      runBlocking {
-        session.server?.stop()
-        session.job?.join()
-        for (link in links) link.job?.join()
-      }
-      session.scanStopFailure?.let { throw BleLinkException("BLE scanner stop failed") }
+    if (awaitRadioStop) {
+      val advertising = runCatching { session.server?.stop() }
+      session.job?.join()
+      for (link in links) link.job?.join()
+      for (link in links) link.client?.awaitGattClose()
+      session.scanStopFailure?.let { throw BleLinkException("BLE scanner stop failed", it) }
+      synchronized(lock) { session.linkCloseFailure }?.let { throw BleLinkException("BLE GATT client close failed", it) }
+      advertising.getOrThrow()
     } else {
       session.server?.close()
     }
@@ -299,7 +347,7 @@ internal class AndroidBleController(
   // All callbacks are serialized by the controller lock and invalidated by session identity.
   private fun emit(session: Session, kind: Int, id: Long = 0, data: ByteArray? = null,
     extra: ByteArray? = null, value: Int = 0, flag: Int = 0) {
-    if (active === session && !NativeBridge.bleEvent(session.handle, session.generation, kind, id,
+    if (isActive(session) && !NativeBridge.bleEvent(session.handle, session.generation, kind, id,
         data, extra, value, flag)) detach(session)
   }
 

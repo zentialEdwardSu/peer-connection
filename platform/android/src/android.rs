@@ -15,14 +15,15 @@ use jni::{
     objects::{GlobalRef, JByteArray, JObject, JValue},
 };
 use peer_platform::{
-    BleDriver, BleEvent, BleFailure, BleGeneration, BleLinkId, BleRole, CandidateId, KeyProtection,
-    LeaseLoss, Socket, WifiCapabilities, WifiCredentials, WifiRole, WirelessAttempt,
+    BleDriver, BleEvent, BleFailure, BleGeneration, BleLinkId, BleRole, CandidateId, D1Hint,
+    KeyProtection, LeaseLoss, Socket, WifiCapabilities, WifiCredentials, WifiRole, WirelessAttempt,
     WirelessDriver, WirelessImpact, WirelessLease, WirelessPlan,
 };
 
 use crate::sockets;
 
 pub(crate) type Request = (u64, u64);
+pub(crate) const DUAL_DISCOVERY_FLAG: i32 = 16;
 const POLL: Duration = Duration::from_millis(50);
 
 /// Android implementation of the V5 wireless, BLE and key-protection contracts.
@@ -36,6 +37,7 @@ pub struct AndroidPlatform {
     active: Arc<Mutex<HashMap<Request, LeaseLoss>>>,
     ble: Arc<BleQueue>,
     await_radio_stop: bool,
+    dual_discovery: bool,
     preserve_uplink: bool,
     ble_operations: Mutex<()>,
     closed: AtomicBool,
@@ -98,13 +100,67 @@ impl Pending {
 struct BleState {
     generation: Option<BleGeneration>,
     active: bool,
+    dynamic: bool,
+    stopped: bool,
     queued_bytes: usize,
     events: std::collections::VecDeque<BleEvent>,
 }
 
 #[derive(Default)]
+struct BleActivities {
+    legs: [BleState; 2],
+    last_generation: Option<BleGeneration>,
+    next_leg: usize,
+}
+
+impl BleActivities {
+    fn begin(&mut self, generation: BleGeneration, role: BleRole, dynamic: bool) -> io::Result<()> {
+        let index = usize::from(role == BleRole::Peripheral);
+        if self.legs.iter().enumerate().any(|(other, leg)| {
+            let owned = leg.active || (leg.dynamic && leg.generation.is_some() && !leg.stopped);
+            owned && (other == index || !dynamic || !leg.dynamic)
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Android BLE already started",
+            ));
+        }
+        if self
+            .last_generation
+            .is_some_and(|previous| generation.0 <= previous.0)
+        {
+            return Err(invalid("BLE generations must increase"));
+        }
+        self.last_generation = Some(generation);
+        self.legs[index] = BleState {
+            generation: Some(generation),
+            active: true,
+            dynamic,
+            ..BleState::default()
+        };
+        Ok(())
+    }
+
+    fn activity(&mut self, generation: BleGeneration) -> Option<&mut BleState> {
+        self.legs
+            .iter_mut()
+            .find(|leg| leg.generation == Some(generation))
+    }
+
+    fn pop(&mut self) -> Option<BleEvent> {
+        for index in [self.next_leg, 1 - self.next_leg] {
+            if let Some(event) = self.legs[index].pop() {
+                self.next_leg = 1 - index;
+                return Some(event);
+            }
+        }
+        None
+    }
+}
+
+#[derive(Default)]
 struct BleQueue {
-    state: Mutex<BleState>,
+    state: Mutex<BleActivities>,
     changed: Condvar,
 }
 
@@ -216,6 +272,7 @@ impl AndroidPlatform {
             active: Arc::default(),
             ble: Arc::default(),
             await_radio_stop,
+            dual_discovery: flags & DUAL_DISCOVERY_FLAG != 0,
             preserve_uplink,
             ble_operations: Mutex::default(),
             closed: AtomicBool::default(),
@@ -495,15 +552,15 @@ impl AndroidPlatform {
 
     fn clear_ble(&self) {
         let mut state = lock(&self.ble.state);
-        state.active = false;
-        state.events.clear();
-        state.queued_bytes = 0;
+        state.legs = Default::default();
         self.ble.changed.notify_all();
     }
 
     pub(crate) fn ble_event(&self, generation: BleGeneration, event: BleEvent) -> bool {
         let mut state = lock(&self.ble.state);
-        let active = state.push(generation, event);
+        let active = state
+            .activity(generation)
+            .is_some_and(|leg| leg.push(generation, event));
         self.ble.changed.notify_all();
         active
     }
@@ -513,34 +570,29 @@ impl AndroidPlatform {
         generation: BleGeneration,
         role: BleRole,
         hint: Option<&[u8]>,
+        dynamic: bool,
     ) -> io::Result<()> {
         let _operations = lock(&self.ble_operations);
         self.open()?;
         {
             let mut state = lock(&self.ble.state);
-            if state.active {
+            if dynamic && !self.dual_discovery {
                 return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "Android BLE already started",
+                    io::ErrorKind::Unsupported,
+                    "Android dual discovery is not configured",
                 ));
             }
-            if state
-                .generation
-                .is_some_and(|previous| generation.0 <= previous.0)
-            {
-                return Err(invalid("BLE generations must increase"));
-            }
-            *state = BleState {
-                generation: Some(generation),
-                active: true,
-                ..BleState::default()
-            };
+            state.begin(generation, role, dynamic)?;
         }
         let result = self.java(|env, java| {
             let hint = optional_array(env, hint)?;
             env.call_method(
                 java,
-                "bleStart",
+                if dynamic {
+                    "bleStartDiscovery"
+                } else {
+                    "bleStart"
+                },
                 "(JJI[B)V",
                 &[
                     JValue::Long(self.handle),
@@ -552,15 +604,19 @@ impl AndroidPlatform {
             .v()
         });
         if result.is_err() {
-            self.clear_ble();
+            let mut state = lock(&self.ble.state);
+            if let Some(leg) = state.activity(generation) {
+                *leg = BleState::default();
+            }
+            self.ble.changed.notify_all();
         }
         result
     }
 
     fn check_ble(&self, generation: BleGeneration) -> io::Result<()> {
         self.open()?;
-        let state = lock(&self.ble.state);
-        if state.active && state.generation == Some(generation) {
+        let mut state = lock(&self.ble.state);
+        if state.activity(generation).is_some_and(|leg| leg.active) {
             Ok(())
         } else {
             Err(invalid("BLE generation is stale"))
@@ -815,6 +871,20 @@ impl BleState {
             return false;
         }
         let payload = event_payload(&event);
+        if self.dynamic
+            && let BleEvent::CandidateFound { candidate, .. } = &event
+        {
+            if let Some(existing) = self.events.iter_mut().find(|queued| {
+                matches!(queued, BleEvent::CandidateFound { candidate: observed, .. } if observed.id == candidate.id)
+            }) {
+                self.queued_bytes = self.queued_bytes - event_payload(existing) + payload;
+                *existing = event;
+                return true;
+            }
+            if self.events.len() >= MAX_EVENTS || self.queued_bytes + payload > MAX_PAYLOAD_BYTES {
+                return true;
+            }
+        }
         if self.events.len() >= MAX_EVENTS || self.queued_bytes + payload > MAX_PAYLOAD_BYTES {
             self.active = false;
             self.events.clear();
@@ -855,12 +925,29 @@ impl BleDriver for AndroidPlatform {
         vec![BleRole::Central, BleRole::Peripheral]
     }
 
+    fn supports_dual_discovery(&self) -> bool {
+        self.dual_discovery && self.await_radio_stop
+    }
+
     fn start_scan(&self, generation: BleGeneration) -> io::Result<()> {
-        self.start_ble(generation, BleRole::Central, None)
+        self.start_ble(generation, BleRole::Central, None, false)
     }
 
     fn start_advertising(&self, generation: BleGeneration, hint: Option<&[u8]>) -> io::Result<()> {
-        self.start_ble(generation, BleRole::Peripheral, hint)
+        self.start_ble(generation, BleRole::Peripheral, hint, false)
+    }
+
+    fn start_discovery_scan(&self, generation: BleGeneration) -> io::Result<()> {
+        self.start_ble(generation, BleRole::Central, None, true)
+    }
+
+    fn start_discovery_advertising(
+        &self,
+        generation: BleGeneration,
+        hint: [u8; 10],
+    ) -> io::Result<()> {
+        D1Hint::decode(hint)?;
+        self.start_ble(generation, BleRole::Peripheral, Some(&hint), true)
     }
 
     fn connect(&self, generation: BleGeneration, candidate: CandidateId) -> io::Result<()> {
@@ -871,6 +958,30 @@ impl BleDriver for AndroidPlatform {
                 "bleConnect",
                 "(JJ)V",
                 &request_values((generation.0, candidate.0)),
+            )?
+            .v()
+        })
+    }
+
+    fn connect_discovered(
+        &self,
+        generation: BleGeneration,
+        candidate: CandidateId,
+        hint: [u8; 10],
+    ) -> io::Result<()> {
+        D1Hint::decode(hint)?;
+        self.check_ble(generation)?;
+        self.java(|env, java| {
+            let hint = env.auto_local(env.byte_array_from_slice(&hint)?);
+            env.call_method(
+                java,
+                "bleConnectDiscovered",
+                "(JJ[B)V",
+                &[
+                    JValue::Long(as_jlong(generation.0)),
+                    JValue::Long(as_jlong(candidate.0)),
+                    JValue::Object(hint.as_ref()),
+                ],
             )?
             .v()
         })
@@ -914,12 +1025,15 @@ impl BleDriver for AndroidPlatform {
         let _operations = lock(&self.ble_operations);
         {
             let mut state = lock(&self.ble.state);
-            if state.generation != Some(generation) {
+            let Some(leg) = state.activity(generation) else {
+                return Ok(());
+            };
+            if leg.stopped {
                 return Ok(());
             }
-            state.active = false;
-            state.events.clear();
-            state.queued_bytes = 0;
+            leg.active = false;
+            leg.events.clear();
+            leg.queued_bytes = 0;
             self.ble.changed.notify_all();
         }
         self.java(|env, java| {
@@ -932,26 +1046,25 @@ impl BleDriver for AndroidPlatform {
             .v()
         })?;
         let mut state = lock(&self.ble.state);
-        state.events.push_back(BleEvent::Stopped { generation });
+        if let Some(leg) = state.activity(generation) {
+            leg.stopped = true;
+            leg.events.push_back(BleEvent::Stopped { generation });
+        }
         self.ble.changed.notify_all();
         Ok(())
     }
 
     fn next_event(&self, timeout: Duration) -> io::Result<Option<BleEvent>> {
         let state = lock(&self.ble.state);
-        let generation = state.generation;
         let (mut state, _) = self
             .ble
             .changed
             .wait_timeout_while(state, timeout, |state| {
-                state.active && state.generation == generation && state.events.is_empty()
+                state.legs.iter().any(|leg| leg.active)
+                    && state.legs.iter().all(|leg| leg.events.is_empty())
             })
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(if state.generation == generation {
-            state.pop()
-        } else {
-            None
-        })
+        Ok(state.pop())
     }
 }
 
@@ -967,6 +1080,73 @@ impl KeyProtection for AndroidPlatform {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use peer_platform::{BleCandidate, BleStartState};
+
+    #[test]
+    fn dual_discovery_coalesces_candidate_updates_and_keeps_failures_leg_local() {
+        let scan = BleGeneration(1);
+        let advertisement = BleGeneration(2);
+        let mut state = BleActivities::default();
+        state.begin(scan, BleRole::Central, true).unwrap();
+        assert!(
+            state
+                .begin(advertisement, BleRole::Peripheral, false)
+                .is_err()
+        );
+        state
+            .begin(advertisement, BleRole::Peripheral, true)
+            .unwrap();
+        assert!(state.activity(BleGeneration(3)).is_none());
+        let started = BleEvent::Started {
+            generation: advertisement,
+            state: BleStartState::Ready,
+        };
+        assert!(
+            state
+                .activity(advertisement)
+                .unwrap()
+                .push(advertisement, started.clone())
+        );
+        for rssi in -100..-20 {
+            let found = BleEvent::CandidateFound {
+                generation: scan,
+                candidate: BleCandidate {
+                    id: CandidateId(7),
+                    service_data: Some(vec![1; 10]),
+                    manufacturer_data: None,
+                    rssi: Some(rssi),
+                    connectable: Some(true),
+                },
+            };
+            assert!(state.activity(scan).unwrap().push(scan, found));
+        }
+        let Some(BleEvent::CandidateFound { candidate, .. }) = state.pop() else {
+            panic!("missing latest observation")
+        };
+        assert_eq!(candidate.rssi, Some(-21));
+        assert_eq!(state.pop(), Some(started));
+        assert!(state.pop().is_none());
+
+        let failed = BleEvent::Failed {
+            generation: scan,
+            link: None,
+            reason: BleFailure::Platform,
+        };
+        assert!(!state.activity(scan).unwrap().push(scan, failed.clone()));
+        assert_eq!(state.pop(), Some(failed));
+        assert!(state.activity(advertisement).unwrap().active);
+        assert!(
+            state
+                .begin(BleGeneration(3), BleRole::Central, true)
+                .is_err()
+        );
+        state.activity(scan).unwrap().stopped = true;
+        state
+            .begin(BleGeneration(3), BleRole::Central, true)
+            .unwrap();
+        assert!(state.activity(scan).is_none());
+        assert!(state.activity(advertisement).unwrap().active);
+    }
 
     #[test]
     fn ble_queue_rejects_stale_events_and_surfaces_byte_overflow() {

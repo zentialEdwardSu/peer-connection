@@ -67,6 +67,7 @@ struct ace_scan_options {
     bool stop_on_match;
     bool require_match;
     bool only_matches;
+    bool dynamic_d1;
     bool (*on_progress)(const struct ace_scan_result *, void *);
     void *progress_context;
 };

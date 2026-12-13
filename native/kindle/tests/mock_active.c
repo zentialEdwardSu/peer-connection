@@ -36,7 +36,7 @@ static aceBT_bleGattCharacteristicsValue_t pending_unsubscribe;
 static void *borrowed_db;
 static size_t page_size;
 static aceBT_bdAddr_t address = {{0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6}};
-static const aceBT_uuid_t service_uuid = {
+static aceBT_uuid_t service_uuid = {
     {0x10, 0x30, 0x5c, 0xe4, 0x4b, 0x3b, 0x52, 0x9f,
      0x35, 0x4d, 0xb7, 0x77, 0x00, 0xf1, 0xe4, 0xb6}, ACE_BT_UUID_128
 };
@@ -285,6 +285,15 @@ static void send_scan_results(void)
     packet.payload[36] = 0xca;
     packet.payload[37] = 0xfe;
     packet.payload[38] = 0x01;
+    if (scenario("ipc-d1")) {
+        static const uint8_t android_d1[] = {
+            0xe9, 0x55, 0x7c, 0x10, 0xb2, 0x4a, 0x73, 0x81,
+            0x1f, 0xd1, 0x52, 0x94, 0x91, 0x7a, 0x6f, 0xd3,
+        };
+        memcpy(service_uuid.uu, android_d1, 16);
+        memcpy(packet.payload + 2, android_d1, 16);
+        packet.payload_len = 18;
+    }
     beacon_callbacks->scan_results_cb(&scan_token, &packet);
     packet.rssi = -51;
     beacon_callbacks->scan_results_cb(&scan_token, &packet);

@@ -35,11 +35,19 @@ enum {
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2 && ATOMIC_BOOL_LOCK_FREE == 2 &&
                ATOMIC_POINTER_LOCK_FREE == 2, "callback queue requires lock-free atomics");
 
-static const aceBT_uuid_t service_uuid = {
+static aceBT_uuid_t service_uuid = {
     .uu = {0x10, 0x30, 0x5c, 0xe4, 0x4b, 0x3b, 0x52, 0x9f,
            0x35, 0x4d, 0xb7, 0x77, 0x00, 0xf1, 0xe4, 0xb6},
     .type = ACE_BT_UUID_128
 };
+/* A dedicated helper process serves one candidate and never switches while registered.
+ * ACE uses little-endian UUIDs for discovery, database callbacks and the cloned service. */
+void ace_gatt_select_d1(const uint8_t uuid[16])
+{
+    for (size_t i = 0; i < 16; ++i)
+        service_uuid.uu[i] = uuid[15 - i];
+}
+
 static const aceBT_uuid_t control_uuid = {
     .uu = {0x10, 0x30, 0x5c, 0xe4, 0x4b, 0x3b, 0x52, 0x9f,
            0x35, 0x4d, 0xb7, 0x77, 0x10, 0xf1, 0xe4, 0xb6},

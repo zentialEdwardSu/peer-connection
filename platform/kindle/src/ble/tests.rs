@@ -13,6 +13,61 @@ const LINK: BleLinkId = BleLinkId(42);
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 #[test]
+fn dynamic_candidate_replacement_and_exact_service() {
+    let mock = Mock::new("d1");
+    let driver = mock.driver();
+    launch_mock(|| driver.start_discovery_scan(GENERATION)).unwrap();
+    assert!(matches!(next(&driver), BleEvent::Started { .. }));
+    let hint = [0xd1, 0x1f, 0x81, 0x73, 0x4a, 0xb2, 0x10, 0x7c, 0x55, 0xe9];
+    loop {
+        let BleEvent::CandidateFound { candidate, .. } = next(&driver) else {
+            panic!("missing candidate")
+        };
+        if candidate.rssi == Some(-51) {
+            assert_eq!(candidate.service_data.unwrap(), hint);
+            assert!(driver.connect(GENERATION, candidate.id).is_err());
+            let mut stale = hint;
+            stale[9] ^= 1;
+            assert!(
+                driver
+                    .connect_discovered(GENERATION, candidate.id, stale)
+                    .is_err()
+            );
+            driver
+                .connect_discovered(GENERATION, candidate.id, hint)
+                .unwrap();
+            break;
+        }
+    }
+    assert!(matches!(next(&driver), BleEvent::LinkReady { .. }));
+    driver.stop(GENERATION).unwrap();
+}
+
+#[test]
+fn dynamic_scan_round_confirms_helper_exit() {
+    let mock = Mock::new("round-ended");
+    let driver = mock.driver();
+    launch_mock(|| driver.start_discovery_scan(GENERATION)).unwrap();
+    assert!(matches!(
+        next(&driver),
+        BleEvent::Stopped { .. } | BleEvent::Started { .. }
+    ));
+    if driver
+        .shared
+        .run
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .socket
+        .is_some()
+    {
+        assert!(matches!(next(&driver), BleEvent::Stopped { .. }));
+    }
+    driver.stop(GENERATION).unwrap();
+}
+
+#[test]
 fn closing_accepts_the_current_links_unsolicited_close() {
     let phase = Phase::Closing(LINK, 12);
     assert!(closes(phase, LINK, 0));

@@ -1,7 +1,7 @@
 mod wire;
 
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     io,
     os::unix::process::CommandExt as _,
     path::PathBuf,
@@ -23,6 +23,8 @@ const CONNECT: u8 = 2;
 const SEND: u8 = 3;
 const DISCONNECT: u8 = 4;
 const STOP: u8 = 5;
+const START_D1: u8 = 6;
+const ROUND_ENDED: u8 = 0x8a;
 const STARTED: u8 = 0x81;
 const CANDIDATE: u8 = 0x82;
 const LINK_READY: u8 = 0x83;
@@ -43,7 +45,7 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_secs(8);
 /// Link readiness measurements for one Kindle BLE diagnostic round.
 #[derive(Clone, Copy)]
 pub struct KindleBleTiming {
-    /// Wall time from before helper launch through receipt of LinkReady.
+    /// Wall time from before helper launch through receipt of `LinkReady`.
     pub cold_start: Duration,
     /// Optional helper measurements for scan, connect, parameters, discovery, MTU, and subscribe.
     pub phases_ms: Option<[u32; 6]>,
@@ -122,7 +124,9 @@ struct Run {
     write_error: Option<(io::ErrorKind, Instant)>,
     terminal: Option<io::ErrorKind>,
     failure: Option<KindleBleFailure>,
-    candidates: HashSet<CandidateId>,
+    dynamic: bool,
+    round_ended: bool,
+    candidates: HashMap<CandidateId, Option<[u8; 10]>>,
     events: VecDeque<BleEvent>,
 }
 
@@ -150,13 +154,13 @@ impl KindleBleDriver {
         })
     }
 
-    /// Returns the LinkReady timing for the specified generation, when available.
+    /// Returns the `LinkReady` timing for the specified generation, when available.
     #[must_use]
     pub fn timing(&self, generation: BleGeneration) -> Option<KindleBleTiming> {
         self.shared
             .run
             .lock()
-            .unwrap()
+            .ok()?
             .as_ref()
             .filter(|run| run.generation == generation)
             .and_then(|run| run.timing)
@@ -168,7 +172,7 @@ impl KindleBleDriver {
         self.shared
             .run
             .lock()
-            .unwrap()
+            .ok()?
             .as_ref()
             .filter(|run| run.generation == generation)
             .and_then(|run| run.failure)
@@ -178,6 +182,15 @@ impl KindleBleDriver {
         &self,
         generation: BleGeneration,
         pair: impl FnOnce() -> io::Result<(Socket, std::os::fd::OwnedFd)>,
+    ) -> io::Result<()> {
+        self.start_mode(generation, pair, false)
+    }
+
+    fn start_mode(
+        &self,
+        generation: BleGeneration,
+        pair: impl FnOnce() -> io::Result<(Socket, std::os::fd::OwnedFd)>,
+        dynamic: bool,
     ) -> io::Result<()> {
         let mut worker = self.worker.lock().unwrap();
         let mut slot = self.shared.run.lock().unwrap();
@@ -220,7 +233,9 @@ impl KindleBleDriver {
             write_error: None,
             terminal: None,
             failure: None,
-            candidates: HashSet::new(),
+            dynamic,
+            round_ended: false,
+            candidates: HashMap::new(),
             events: VecDeque::new(),
         };
         let shared = Arc::clone(&self.shared);
@@ -229,9 +244,14 @@ impl KindleBleDriver {
                 .name("kindle-ble-ipc".into())
                 .spawn(move || read_events(&shared, &socket, child))?,
         );
-        let result = run.command(START, 0, &[]);
+        let result = run.command(if dynamic { START_D1 } else { START }, 0, &[]);
         *slot = Some(run);
         self.shared.changed.notify_all();
+        if dynamic && result.is_err() {
+            drop(slot);
+            drop(worker);
+            self.stop(generation)?;
+        }
         result.map(|_| ())
     }
 
@@ -248,6 +268,28 @@ impl KindleBleDriver {
     }
 }
 
+impl KindleBleDriver {
+    fn select(
+        &self,
+        generation: BleGeneration,
+        candidate: CandidateId,
+        hint: Option<[u8; 10]>,
+    ) -> io::Result<()> {
+        self.with_active(generation, |run| {
+            if run.phase != Phase::Scanning || run.candidates.get(&candidate) != Some(&hint) {
+                return Err(stale());
+            }
+            let bytes = hint.as_ref().map_or(&[][..], <[u8; 10]>::as_slice);
+            let request = run.command(CONNECT, candidate.0, bytes)?;
+            run.phase = Phase::Connecting(request);
+            run.events
+                .retain(|event| !matches!(event, BleEvent::CandidateFound { .. }));
+            run.candidates.clear();
+            Ok(())
+        })
+    }
+}
+
 impl BleDriver for KindleBleDriver {
     fn supports_confirmed_stop(&self) -> bool {
         true
@@ -261,6 +303,19 @@ impl BleDriver for KindleBleDriver {
         self.start(generation, Socket::preferred_pair)
     }
 
+    fn start_discovery_scan(&self, generation: BleGeneration) -> io::Result<()> {
+        self.start_mode(generation, Socket::preferred_pair, true)
+    }
+
+    fn connect_discovered(
+        &self,
+        generation: BleGeneration,
+        candidate: CandidateId,
+        hint: [u8; 10],
+    ) -> io::Result<()> {
+        self.select(generation, candidate, Some(hint))
+    }
+
     fn start_advertising(
         &self,
         _generation: BleGeneration,
@@ -270,17 +325,7 @@ impl BleDriver for KindleBleDriver {
     }
 
     fn connect(&self, generation: BleGeneration, candidate: CandidateId) -> io::Result<()> {
-        self.with_active(generation, |run| {
-            if run.phase != Phase::Scanning || !run.candidates.contains(&candidate) {
-                return Err(stale());
-            }
-            let request = run.command(CONNECT, candidate.0, &[])?;
-            run.phase = Phase::Connecting(request);
-            run.events
-                .retain(|event| !matches!(event, BleEvent::CandidateFound { .. }));
-            run.candidates.clear();
-            Ok(())
-        })
+        self.select(generation, candidate, None)
     }
 
     fn send(&self, generation: BleGeneration, link: BleLinkId, bytes: &[u8]) -> io::Result<()> {
@@ -390,6 +435,12 @@ impl BleDriver for KindleBleDriver {
             };
             if let Some(event) = run.events.pop_front() {
                 return Ok(Some(event));
+            }
+            if run.round_ended && run.stop.is_none() && run.terminal.is_none() {
+                drop(slot);
+                self.stop(generation)?;
+                slot = self.shared.run.lock().unwrap();
+                continue;
             }
             if let Some(kind) = run.terminal {
                 return Err(run.terminal_error(kind));
@@ -516,36 +567,10 @@ impl Run {
             }
             return Ok(());
         }
+        if matches!(kind, STARTED | ROUND_ENDED | CANDIDATE) {
+            return self.discovery_event(kind, request, object, body);
+        }
         let event = match (kind, self.phase) {
-            (STARTED, Phase::Starting) if request == 1 && object == 0 && body.is_empty() => {
-                self.phase = Phase::Scanning;
-                BleEvent::Started {
-                    generation,
-                    state: BleStartState::Ready,
-                }
-            }
-            (CANDIDATE, phase)
-                if request == 1 && object != 0 && body.len() >= 2 && phase != Phase::Starting =>
-            {
-                let id = CandidateId(object);
-                if phase != Phase::Scanning || self.candidates.contains(&id) {
-                    return Ok(());
-                }
-                if self.candidates.len() >= MAX_CANDIDATES {
-                    return Err(self.overflow());
-                }
-                self.candidates.insert(id);
-                BleEvent::CandidateFound {
-                    generation,
-                    candidate: BleCandidate {
-                        id,
-                        service_data: (body.len() > 2).then(|| body[2..].to_vec()),
-                        manufacturer_data: None,
-                        rssi: Some(i16::from_be_bytes([body[0], body[1]])),
-                        connectable: None,
-                    },
-                }
-            }
             (LINK_READY, Phase::Connecting(expected)) if request == expected && object != 0 => {
                 let (mtu, phases_ms) = ready(body)?;
                 self.phase = Phase::Linked(link, mtu);
@@ -612,6 +637,70 @@ impl Run {
         self.push(event)
     }
 
+    fn discovery_event(
+        &mut self,
+        kind: u8,
+        request: u32,
+        object: u64,
+        body: &[u8],
+    ) -> io::Result<()> {
+        let generation = self.generation;
+        let event = match (kind, self.phase) {
+            (STARTED, Phase::Starting) if request == 1 && object == 0 && body.is_empty() => {
+                self.phase = Phase::Scanning;
+                BleEvent::Started {
+                    generation,
+                    state: BleStartState::Ready,
+                }
+            }
+            (ROUND_ENDED, Phase::Scanning)
+                if self.dynamic && request == 1 && object == 0 && body.is_empty() =>
+            {
+                self.phase = Phase::Closed;
+                self.round_ended = true;
+                self.candidates.clear();
+                self.events.clear();
+                return Ok(());
+            }
+            (CANDIDATE, phase)
+                if request == 1 && object != 0 && body.len() >= 2 && phase != Phase::Starting =>
+            {
+                let id = CandidateId(object);
+                if phase != Phase::Scanning || (!self.dynamic && self.candidates.contains_key(&id))
+                {
+                    return Ok(());
+                }
+                if !self.candidates.contains_key(&id) && self.candidates.len() >= MAX_CANDIDATES {
+                    return Err(self.overflow());
+                }
+                let hint = if self.dynamic {
+                    let hint = peer_platform::D1Hint::decode(
+                        body[2..].try_into().map_err(|_| invalid())?,
+                    )?;
+                    self.events.retain(
+                        |e| !matches!(e,BleEvent::CandidateFound{candidate,..} if candidate.id==id),
+                    );
+                    Some(hint.bytes())
+                } else {
+                    None
+                };
+                self.candidates.insert(id, hint);
+                BleEvent::CandidateFound {
+                    generation,
+                    candidate: BleCandidate {
+                        id,
+                        service_data: (body.len() > 2).then(|| body[2..].to_vec()),
+                        manufacturer_data: None,
+                        rssi: Some(i16::from_be_bytes([body[0], body[1]])),
+                        connectable: None,
+                    },
+                }
+            }
+            _ => return Err(invalid()),
+        };
+        self.push(event)
+    }
+
     fn fail(&mut self, request: u32, object: u64, body: &[u8]) -> io::Result<()> {
         let failure = failure(body)?;
         let (link, outstanding) = match self.phase {
@@ -632,7 +721,7 @@ impl Run {
         if request != 0
             && !stopping
             && Some(request) != outstanding
-            && !sent.as_ref().is_some_and(|send| send.request == request)
+            && sent.as_ref().is_none_or(|send| send.request != request)
         {
             return Err(invalid());
         }
@@ -679,11 +768,11 @@ fn failure(body: &[u8]) -> io::Result<KindleBleFailure> {
                 _ => return Err(invalid()),
             };
             let status = i32::from_be_bytes([*s0, *s1, *s2, *s3]);
-            let state = u32::from_be_bytes([*t0, *t1, *t2, *t3]);
+            let link_state = u32::from_be_bytes([*t0, *t1, *t2, *t3]);
             Some(KindleBleFailureDetails {
                 stage,
                 status: (status != i32::MIN).then_some(status),
-                state: (state != u32::MAX).then_some(state),
+                state: (link_state != u32::MAX).then_some(link_state),
                 attempts: *attempts,
             })
         }

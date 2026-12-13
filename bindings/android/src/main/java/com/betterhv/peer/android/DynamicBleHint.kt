@@ -1,0 +1,27 @@
+package com.betterhv.peer.android
+
+import java.nio.ByteBuffer
+import java.util.UUID
+
+/** GATT uses the dynamic UUID as the actual service, while Control and CCCD stay fixed. */
+internal object DynamicBleHint {
+  private const val PREFIX = -0x2c90856e6bae0000L // d36f7a91-9452
+  private const val PREFIX_MASK = -0x10000L
+
+  fun uuid(hint: ByteArray): UUID {
+    require(valid(hint)) { "Invalid D1 discovery hint" }
+    val bytes = ByteBuffer.wrap(hint)
+    return UUID(PREFIX or (bytes.short.toLong() and 0xffff), bytes.long)
+  }
+
+  fun fromUuid(uuid: UUID): ByteArray? {
+    val high = uuid.mostSignificantBits
+    if (high and PREFIX_MASK != PREFIX) return null
+    return ByteBuffer.allocate(10).putShort(high.toShort()).putLong(uuid.leastSignificantBits)
+      .array().takeIf(::valid)
+  }
+
+  private fun valid(hint: ByteArray): Boolean = hint.size == 10 && hint[0] == 0xd1.toByte() &&
+    hint[1].toInt() and 0x80 == 0 && hint[1].toInt() and 0x0c != 0 &&
+    (2..5).any { hint[it] != 0.toByte() }
+}

@@ -50,6 +50,7 @@ class BleProtocolClient private constructor(
   private val writeLock = Mutex()
   private val instanceLock = Any()
   private val disconnected = CompletableDeferred<Unit>()
+  private val gattClosed = CompletableDeferred<Result<Unit>>()
   @Volatile private var gatt: BluetoothGatt? = null
   @Volatile private var control: BluetoothGattCharacteristic? = null
   @Volatile private var subscribed = false
@@ -303,6 +304,8 @@ class BleProtocolClient private constructor(
   @SuppressLint("MissingPermission")
   override fun close() = closeWithFailure(null)
 
+  internal suspend fun awaitGattClose() = gattClosed.await().getOrThrow()
+
   @SuppressLint("MissingPermission")
   private fun closeWithFailure(failure: Throwable?) {
     val active = synchronized(instanceLock) {
@@ -314,8 +317,9 @@ class BleProtocolClient private constructor(
     incoming.close(failure)
     disconnected.complete(Unit)
     control = null
-    runCatching { active?.disconnect() }
-    runCatching { active?.close() }
+    val disconnectFailure = runCatching { active?.disconnect() }.exceptionOrNull()
+    val closeFailure = runCatching { active?.close() }.exceptionOrNull()
+    gattClosed.complete((closeFailure ?: disconnectFailure)?.let { Result.failure(it) } ?: Result.success(Unit))
   }
 
   companion object {

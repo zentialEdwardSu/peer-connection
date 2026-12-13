@@ -419,7 +419,7 @@ fn wrap_psk(
     Ok(wrapped)
 }
 
-fn unwrap_psk(
+pub(super) fn unwrap_psk(
     identity: &Identity,
     peer: PeerId,
     epoch: u64,

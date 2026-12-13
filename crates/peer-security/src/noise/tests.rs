@@ -214,6 +214,46 @@ fn pump(src: &mut Connection, dst: &mut Connection) {
 const REQUEST: &[u8] = &[0, 1, 1, 0];
 
 #[test]
+fn d1_matches_both_directions_and_invalidates_revoked_material() {
+    let pair = Pair::new();
+    let a = pair.a.peer_id();
+    let b = pair.b.peer_id();
+    assert_eq!(pair.a_pins.paired_peers(), vec![(b, false)]);
+    pair.provision();
+    assert_eq!(pair.a_pins.paired_peers(), vec![(b, true)]);
+    let normal = pair
+        .a_pins
+        .discovery_hint(&pair.a, 0x1e, [0; 4], 0, None)
+        .unwrap();
+    assert_eq!(
+        pair.b_pins.discovery_matches(&pair.b, normal).unwrap(),
+        vec![a]
+    );
+    let directed = pair
+        .b_pins
+        .discovery_hint(&pair.b, 0x1f, [1; 4], 0, Some((0x1234, Some(a))))
+        .unwrap();
+    assert_eq!(directed.bytes()[1], 0x3f);
+    assert_eq!(directed.bytes()[6..8], [0x12, 0x34]);
+    assert_eq!(
+        pair.a_pins.discovery_matches(&pair.a, directed).unwrap(),
+        vec![b]
+    );
+    pair.a_pins.revoke_noise_psk(b).unwrap();
+    assert_eq!(
+        pair.a_pins.discovery_matches(&pair.a, directed).unwrap(),
+        Vec::<[u8; 32]>::new()
+    );
+    assert!(
+        pair.a_pins
+            .discovery_hint(&pair.a, 0x1e, [2; 4], 0, Some((1, Some(b))))
+            .is_err()
+    );
+    pair.a_pins.revoke(b).unwrap();
+    assert_eq!(pair.a_pins.paired_peers(), Vec::<([u8; 32], bool)>::new());
+}
+
+#[test]
 fn authenticates_request_once_and_never_reuses_reply_keys() {
     let pair = Pair::new();
     assert!(matches!(
@@ -230,9 +270,21 @@ fn authenticates_request_once_and_never_reuses_reply_keys() {
     let mut a = a.finish(&reply).unwrap();
     let request = a.seal(BootstrapKind::Request, 2, REQUEST).unwrap();
     assert!(b_other.confirm(2, &request).is_err());
-    let (_, plaintext) = b.confirm(2, &request).unwrap();
+    let (channel, plaintext, peer) = b.confirm_with_peer(2, &request).unwrap();
+    assert_eq!(peer, pair.a.peer_id());
     assert_eq!(&**plaintext, REQUEST);
     assert!(matches!(pair.reply(&init), Err(NoiseError::Replay)));
+    let epoch = pair.b_pins.noise_epoch(peer).unwrap();
+    channel.validate_resume_epoch(epoch).unwrap();
+    assert!(matches!(
+        channel.validate_resume_epoch(epoch.wrapping_add(1)),
+        Err(BootstrapError::Revoked)
+    ));
+    pair.provision();
+    assert!(matches!(
+        channel.validate_resume_epoch(epoch),
+        Err(BootstrapError::Revoked)
+    ));
 }
 
 #[test]

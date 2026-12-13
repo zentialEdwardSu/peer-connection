@@ -24,7 +24,8 @@ mod net_ffi;
 pub use ffi::MobileHotspot;
 #[cfg(windows)]
 pub use local::{
-    WindowsIpv4Gateway, WindowsLocalInterface, windows_ipv4_gateways, windows_local_interfaces,
+    WindowsIpv4Gateway, WindowsLocalInterface, WindowsPhysicalAdapter, windows_ipv4_gateways,
+    windows_local_interfaces, windows_physical_adapters,
 };
 #[cfg(any(windows, test))]
 mod network;

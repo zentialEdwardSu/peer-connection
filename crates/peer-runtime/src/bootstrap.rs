@@ -10,6 +10,7 @@ use peer_proto::bootstrap::{
     self, BootstrapMessage, BootstrapRequest, HandoffId, Record, RecordKind,
 };
 use peer_security::{
+    PeerId,
     bootstrap::{BootstrapChannel, BootstrapError, BootstrapKind, PendingBootstrap},
     noise::{NoiseError, NoiseResponder},
 };
@@ -92,17 +93,49 @@ impl SecureBootstrap {
         responder: NoiseResponder,
         record: &Record,
     ) -> Result<(Self, BootstrapRequest), Error> {
+        Self::check_resume_record(record)?;
+        let (channel, plaintext) = responder.confirm(record.sequence, &record.payload)?;
+        Ok((
+            Self(channel),
+            Self::decode_resume_request(record.kind, &plaintext)?,
+        ))
+    }
+
+    /// Authenticates the first Request of a pinned Noise exchange and returns its verified peer.
+    ///
+    /// # Errors
+    /// Rejects a malformed or unauthenticated Request and exchanges without a pinned identity.
+    pub fn confirm_resume_peer(
+        responder: NoiseResponder,
+        record: &Record,
+    ) -> Result<(Self, BootstrapRequest, PeerId), Error> {
+        Self::check_resume_record(record)?;
+        let (channel, plaintext, peer) =
+            responder.confirm_with_peer(record.sequence, &record.payload)?;
+        Ok((
+            Self(channel),
+            Self::decode_resume_request(record.kind, &plaintext)?,
+            peer,
+        ))
+    }
+
+    fn check_resume_record(record: &Record) -> Result<(), Error> {
         if record.kind != RecordKind::EncryptedRequest || record.sequence != RESUME_REQUEST_SEQUENCE
         {
             return Err(BootstrapError::State.into());
         }
         record.kind.validate_length(record.payload.len())?;
-        let (channel, plaintext) = responder.confirm(record.sequence, &record.payload)?;
-        let BootstrapMessage::Request(request) = BootstrapMessage::decode(record.kind, &plaintext)?
-        else {
+        Ok(())
+    }
+
+    fn decode_resume_request(
+        kind: RecordKind,
+        plaintext: &[u8],
+    ) -> Result<BootstrapRequest, Error> {
+        let BootstrapMessage::Request(request) = BootstrapMessage::decode(kind, plaintext)? else {
             return Err(BootstrapError::State.into());
         };
-        Ok((Self(channel), request))
+        Ok(request)
     }
 
     /// Encodes and protects the next outbound record using zeroizing plaintext storage.

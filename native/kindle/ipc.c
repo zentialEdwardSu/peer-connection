@@ -25,9 +25,9 @@ enum {
 };
 
 enum ipc_type {
-    START_SCAN = 1, CONNECT, SEND, DISCONNECT, STOP,
+    START_SCAN = 1, CONNECT, SEND, DISCONNECT, STOP, START_D1,
     STARTED = 0x81, CANDIDATE_FOUND, LINK_READY, MTU_CHANGED, RECORD_RECEIVED,
-    LINK_CLOSED, STOPPED, FAILED, SENT,
+    LINK_CLOSED, STOPPED, FAILED, SENT, ROUND_ENDED,
 };
 
 enum ipc_phase {
@@ -60,6 +60,10 @@ struct ipc_state {
     uint8_t input[4 + IPC_MAX_PACKET];
     size_t input_size;
     bool started;
+    bool dynamic_d1;
+    uint8_t services[ACE_SCAN_CANDIDATE_CAP][16];
+    double reported_ms[ACE_SCAN_CANDIDATE_CAP];
+    unsigned int reported_count[ACE_SCAN_CANDIDATE_CAP];
     size_t candidate_count;
     aceBT_bdAddr_t candidates[ACE_SCAN_CANDIDATE_CAP];
     uint16_t mtu;
@@ -169,7 +173,8 @@ static void receive_request(struct ipc_state *ipc, const uint8_t *packet, size_t
     ipc->generation = generation;
     ipc->last_request = request;
     if (body_size != size - IPC_HEADER || body_size > IPC_ATT_MAX ||
-        (type == SEND ? body_size == 0 : body_size != 0))
+        (type == SEND ? body_size == 0 :
+         body_size != (type == CONNECT && ipc->dynamic_d1 ? 10u : 0u)))
         goto invalid;
     if (type == STOP && object == 0 && ipc->phase != WAIT_START) {
         ipc->stop_request = request;
@@ -179,11 +184,14 @@ static void receive_request(struct ipc_state *ipc, const uint8_t *packet, size_t
         goto invalid;
     switch (type) {
     case START_SCAN:
+    case START_D1:
         if (ipc->phase != WAIT_START || object != 0)
             goto invalid;
         break;
     case CONNECT:
         if (ipc->phase != SCANNING || object == 0 || object > ipc->candidate_count)
+            goto invalid;
+        if (ipc->dynamic_d1 && memcmp(packet + IPC_HEADER, ipc->services[object - 1] + 6, 10))
             goto invalid;
         break;
     case SEND:
@@ -277,8 +285,12 @@ static bool on_scan_progress(const struct ace_scan_result *scan, void *context)
         fail_ipc(ipc, ACE_IPC_OVERFLOW, 0);
         return false;
     }
-    while (ipc->candidate_count < scan->candidate_count) {
-        const struct ace_scan_candidate *candidate = &scan->candidates[ipc->candidate_count];
+    double now = ace_now_ms();
+    for (size_t i = ipc->dynamic_d1 ? 0 : ipc->candidate_count; i < scan->candidate_count; ++i) {
+        const struct ace_scan_candidate *candidate = &scan->candidates[i];
+        if (ipc->dynamic_d1 && i < ipc->candidate_count &&
+            ipc->reported_count[i] == candidate->seen_count)
+            continue;
         const kindle_beacon_result_t *packet = &candidate->packet;
         struct kindle_beacon_ad ad;
         kindle_beacon_describe(packet, kindle_bootstrap_service_uuid, &ad);
@@ -290,11 +302,21 @@ static bool on_scan_progress(const struct ace_scan_result *scan, void *context)
             rssi = INT16_MAX;
         put_be(data, 2, (uint16_t)(int16_t)rssi);
         size_t service_size = ad.service_data_matches ? ad.service_data_len : 0;
-        if (service_size != 0)
+        if (ipc->dynamic_d1) {
+            ipc->reported_count[i] = candidate->seen_count;
+            if (i < ipc->candidate_count && !memcmp(ipc->services[i], ad.d1_uuid, 16) &&
+                now - ipc->reported_ms[i] < 2000)
+                continue;
+            ipc->reported_ms[i] = now;
+            memcpy(ipc->services[i], ad.d1_uuid, 16);
+            service_size = 10;
+            memcpy(data + 2, ad.d1_uuid + 6, 10);
+        } else if (service_size != 0)
             memcpy(data + 2, ad.service_data, service_size);
-        memcpy(ipc->candidates[ipc->candidate_count].bytes, packet->address, sizeof packet->address);
-        ++ipc->candidate_count;
-        if (!emit(ipc, CANDIDATE_FOUND, ipc->start_request, ipc->candidate_count,
+        memcpy(ipc->candidates[i].bytes, packet->address, sizeof packet->address);
+        if (i == ipc->candidate_count)
+            ++ipc->candidate_count;
+        if (!emit(ipc, CANDIDATE_FOUND, ipc->start_request, i + 1,
                   data, 2 + service_size))
             return false;
     }
@@ -395,7 +417,8 @@ int ace_ipc_run(int fd, ace_ipc_open_fn open_session, ace_ipc_close_fn close_ses
     bool link_open = false;
     while (ipc.pending.type == 0 && ace_poll(&runtime, DBL_MAX, false)) {
     }
-    if (ipc.pending.type != START_SCAN)
+    ipc.dynamic_d1 = ipc.pending.type == START_D1;
+    if (!ipc.dynamic_d1 && ipc.pending.type != START_SCAN)
         goto cleanup;
     ipc.phase = SCANNING;
     ipc.start_request = ipc.active_request = ipc.pending.id;
@@ -415,6 +438,7 @@ int ace_ipc_run(int fd, ace_ipc_open_fn open_session, ace_ipc_close_fn close_ses
     struct ace_scan_result scan;
     const struct ace_scan_options scan_options = {
         .target_uuid = kindle_bootstrap_service_uuid,
+        .dynamic_d1 = ipc.dynamic_d1,
         .duration_ms = IPC_SCAN_MS,
         .only_matches = true,
         .on_progress = on_scan_progress,
@@ -429,6 +453,14 @@ int ace_ipc_run(int fd, ace_ipc_open_fn open_session, ace_ipc_close_fn close_ses
     if (!scanned || ace_stop_requested(&runtime))
         goto cleanup;
     ipc.active_request = 0;
+    if (ipc.dynamic_d1 && ipc.pending.type == 0) {
+        ipc.phase = CLOSED;
+        if (emit(&ipc, ROUND_ENDED, ipc.start_request, 0, NULL, 0)) {
+            while (ace_poll(&runtime, DBL_MAX, false)) {
+            }
+        }
+        goto cleanup;
+    }
     if (ipc.candidate_count == 0) {
         fail_ipc(&ipc, ACE_IPC_UNAVAILABLE, 0);
         goto cleanup;
@@ -441,6 +473,14 @@ int ace_ipc_run(int fd, ace_ipc_open_fn open_session, ace_ipc_close_fn close_ses
     ipc.phase = CONNECTING;
     ipc.active_request = ipc.pending.id;
     aceBT_bdAddr_t *target = &ipc.candidates[ipc.pending.object - 1];
+    if (ipc.dynamic_d1) {
+        const uint8_t *uuid = ipc.services[ipc.pending.object - 1];
+        if (memcmp(ipc.pending.body, uuid + 6, 10)) {
+            fail_ipc(&ipc, ACE_IPC_UNAVAILABLE, ipc.active_request);
+            goto cleanup;
+        }
+        ace_gatt_select_d1(uuid);
+    }
     ipc.pending.type = 0;
     if (!ace_gatt_register(&runtime, &gatt_reg)) {
         if (gatt_reg.attempted && gatt_reg.status != 0)

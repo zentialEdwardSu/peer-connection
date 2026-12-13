@@ -60,10 +60,18 @@ def main():
         assert select.select([endpoint], [], [], 2)[0]
         return
     kind, req, gen, obj, body = receive()
-    assert (kind, req, obj, body) == (1, 1, 0, b"")
+    dynamic = SCENARIO in ("d1", "round-ended")
+    assert (kind, req, obj, body) == (6 if dynamic else 1, 1, 0, b"")
     emit(0xff, 0, gen - 1)
     emit(0x81, req, gen)
-    emit(0x82, req, gen, 12, struct.pack(">h", -51) + b"\x01\x02")
+    hint = bytes.fromhex("d11f81734ab2107c55e9")
+    if SCENARIO == "round-ended":
+        emit(0x8a, req, gen)
+    elif dynamic:
+        emit(0x82, req, gen, 12, struct.pack(">h", -70) + bytes.fromhex("d11e11223344aabbccdd"))
+        emit(0x82, req, gen, 12, struct.pack(">h", -51) + hint)
+    else:
+        emit(0x82, req, gen, 12, struct.pack(">h", -51) + b"\x01\x02")
     if SCENARIO == "failure-wins-write":
         while not (here / "trigger").is_file():
             time.sleep(0.005)
@@ -77,7 +85,7 @@ def main():
         assert req == last + 1 and message_gen == gen
         last = req
         if kind == 2:
-            assert obj == 12 and not body
+            assert obj == 12 and body == (hint if dynamic else b"")
             if SCENARIO in ("failed-connect", "failed-connect-eof"):
                 emit(0x88, req, gen, payload=struct.pack(">BBiIB", 5, 2, 10, 3, 2))
                 if SCENARIO == "failed-connect":

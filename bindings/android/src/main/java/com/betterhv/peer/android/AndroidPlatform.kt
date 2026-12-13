@@ -33,6 +33,7 @@ internal class AndroidPlatform(
   private val uplinkPreserved: () -> Boolean = { true },
   private val wirelessStage: (String) -> Unit = {},
   goNetworkNameLabel: GoNetworkNameLabel? = null,
+  private val handoffRoutes: AndroidHandoffRoutes? = null,
 ) : AutoCloseable {
   private data class Request(val id: Long, val generation: Long)
 
@@ -48,8 +49,12 @@ internal class AndroidPlatform(
   fun bleStart(handle: Long, generation: Long, role: Int, hint: ByteArray?) =
     ble.start(handle, generation, AndroidBleRole.entries[role], hint)
 
+  fun bleStartDiscovery(handle: Long, generation: Long, role: Int, hint: ByteArray?) =
+    ble.start(handle, generation, AndroidBleRole.entries[role], hint, dynamic = true)
+
   fun bleStop(generation: Long) = ble.stop(generation)
   fun bleConnect(generation: Long, candidate: Long) = ble.connect(generation, candidate)
+  fun bleConnectDiscovered(generation: Long, candidate: Long, hint: ByteArray) = ble.connect(generation, candidate, hint)
   fun bleWrite(generation: Long, link: Long, data: ByteArray) = ble.write(generation, link, data)
   fun bleDisconnect(generation: Long, link: Long) = ble.disconnect(generation, link)
 
@@ -172,5 +177,6 @@ internal class AndroidPlatform(
     scope.cancel()
     leases.values.forEach(WirelessBinding::close)
     leases.clear()
+    handoffRoutes?.close()
   }
 }

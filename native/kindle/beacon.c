@@ -36,13 +36,22 @@ static int32_t read_signed_le32(const uint8_t *source)
 }
 
 static bool describe_uuid(struct kindle_beacon_ad *ad, const uint8_t *data, size_t width,
-                          const uint8_t *target_uuid)
+                          const uint8_t *target_uuid, bool list)
 {
     uint8_t uuid[16];
     memcpy(uuid, base_uuid, sizeof uuid);
     size_t end = width == sizeof uuid ? sizeof uuid : 4;
     for (size_t i = 0; i < width; ++i)
         uuid[end - i - 1] = data[i];
+    /* D1 is accepted only in a 128-bit UUID list, never via service data. */
+    static const uint8_t prefix[] = {0xd3, 0x6f, 0x7a, 0x91, 0x94, 0x52, 0xd1};
+    if (list && width == 16 && !memcmp(uuid, prefix, sizeof prefix) &&
+        !(uuid[7] & 0x80) && (uuid[7] & 0x0c) && read_le32(uuid + 8) != 0) {
+        if (ad->has_d1 && memcmp(uuid, ad->d1_uuid, sizeof uuid))
+            ad->ambiguous_d1 = true;
+        memcpy(ad->d1_uuid, uuid, sizeof uuid);
+        ad->has_d1 = true;
+    }
     bool matched = target_uuid != NULL && memcmp(uuid, target_uuid, sizeof uuid) == 0;
     ad->matched_target |= matched;
     for (size_t i = 0; i < ad->uuid_count; ++i) {
@@ -82,12 +91,12 @@ static bool parse_ad(const uint8_t *payload, size_t size, const uint8_t *target_
             if (data_size % width != 0)
                 return false;
             for (size_t i = 0; i < data_size; i += width)
-                describe_uuid(ad, data + i, width, target_uuid);
+                describe_uuid(ad, data + i, width, target_uuid, true);
         } else if (type == 0x16 || type == 0x20 || type == 0x21) {
             size_t width = type == 0x16 ? 2 : type == 0x20 ? 4 : 16;
             if (data_size < width)
                 return false;
-            bool matched = describe_uuid(ad, data, width, target_uuid);
+            bool matched = describe_uuid(ad, data, width, target_uuid, false);
             if (ad->service_data == NULL || (matched && !ad->service_data_matches)) {
                 ad->service_data = data + width;
                 ad->service_data_len = data_size - width;

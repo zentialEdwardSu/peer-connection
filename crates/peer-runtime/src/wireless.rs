@@ -2,7 +2,7 @@ use std::{
     future::pending,
     io,
     net::{IpAddr, SocketAddr, UdpSocket},
-    sync::{Arc, Weak},
+    sync::{Arc, OnceLock, Weak},
 };
 
 use peer_platform::{
@@ -60,6 +60,7 @@ struct HeldLease {
     lease: Arc<dyn LocalInterfaceLease>,
     wireless: Option<Arc<dyn WirelessLease>>,
     owned: bool,
+    closed: OnceLock<Result<(), io::ErrorKind>>,
     generation: u64,
 }
 
@@ -83,7 +84,7 @@ impl Drop for HeldLease {
                 let _ = self.0.close();
             }
         }
-        if !self.owned {
+        if !self.owned || self.closed.get().is_some() {
             return;
         }
         let release = Release(self.lease.clone());
@@ -142,6 +143,7 @@ impl PeerRuntime {
             lease,
             wireless,
             owned: false,
+            closed: OnceLock::new(),
             generation: 0,
         })));
         route.check()?;
@@ -204,11 +206,9 @@ impl PeerRuntime {
         attempt.cancel();
         if let Ok(route) = task.await.map_err(io::Error::other)? {
             // The worker may have finished just before cancellation won the select.
-            tokio::task::spawn_blocking(move || {
-                route.0.as_ref().expect("prepared lease").lease.close()
-            })
-            .await
-            .map_err(io::Error::other)??;
+            tokio::task::spawn_blocking(move || route.close_owned_wireless())
+                .await
+                .map_err(io::Error::other)??;
         }
         Err(interrupted)
     }
@@ -256,6 +256,7 @@ fn prepare_on_worker(
                 lease: Arc::new(WirelessInterface(lease.clone())),
                 wireless: Some(lease.clone()),
                 owned: true,
+                closed: OnceLock::new(),
                 generation: attempt.generation(),
             });
             return Ok(SocketRoute(Some(held)));
@@ -268,6 +269,15 @@ fn prepare_on_worker(
 }
 
 impl SocketRoute {
+    pub(crate) fn close_owned_wireless(&self) -> io::Result<()> {
+        let Some(held) = self.0.as_ref().filter(|held| held.owned) else {
+            return Ok(());
+        };
+        held.closed
+            .get_or_init(|| held.lease.close().map_err(|e| e.kind()))
+            .map_err(Into::into)
+    }
+
     pub(crate) fn lan_source(&self) -> Option<IpAddr> {
         self.0
             .as_ref()

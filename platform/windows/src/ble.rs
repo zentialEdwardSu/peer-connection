@@ -51,6 +51,43 @@ pub(crate) trait RadioApi: Send + Sync + 'static {
         payload: &mut [u8; MAX_VALUE],
         timeout_ms: i32,
     ) -> Result<Option<BlePoll>, Error>;
+
+    fn discovery_supported(&self) -> bool {
+        false
+    }
+    fn discovery_available(&self) -> bool {
+        self.discovery_supported()
+    }
+    fn discovery_scan(&self, _: BleGeneration) -> Result<(), Error> {
+        Err(unsupported().into())
+    }
+    fn discovery_advertise(&self, _: BleGeneration, _: [u8; 10]) -> Result<(), Error> {
+        Err(unsupported().into())
+    }
+    fn discovery_connect(
+        &self,
+        _: BleGeneration,
+        _: CandidateId,
+        _: [u8; 10],
+    ) -> Result<(), Error> {
+        Err(unsupported().into())
+    }
+    fn discovery_send(&self, _: BleGeneration, _: BleLinkId, _: &[u8]) -> Result<(), Error> {
+        Err(unsupported().into())
+    }
+    fn discovery_disconnect(&self, _: BleGeneration, _: BleLinkId) -> Result<(), Error> {
+        Err(unsupported().into())
+    }
+    fn discovery_stop(&self, _: BleGeneration) -> Result<(), Error> {
+        Err(unsupported().into())
+    }
+    fn discovery_poll(
+        &self,
+        _: &mut [u8; MAX_VALUE],
+        _: i32,
+    ) -> Result<Option<(BleGeneration, BlePoll)>, Error> {
+        Err(unsupported().into())
+    }
 }
 
 /// Windows BLE bridge with one dedicated native event reader.
@@ -58,6 +95,8 @@ pub struct WindowsBle {
     api: Arc<dyn RadioApi>,
     supported: bool,
     central_supported: bool,
+    discovery_supported: bool,
+    discovery: discovery::Discovery,
     worker: Mutex<Option<Reader>>,
     events: Arc<Events>,
     _permit: Arc<()>,
@@ -114,8 +153,11 @@ struct Reader {
 
 impl WindowsBle {
     pub(crate) fn new(api: Arc<dyn RadioApi>, supported: bool, permit: Arc<()>) -> Self {
+        let central_supported = api.central_supported();
         Self {
-            central_supported: api.central_supported(),
+            central_supported,
+            discovery_supported: supported && central_supported && api.discovery_supported(),
+            discovery: discovery::Discovery::default(),
             api,
             supported,
             worker: Mutex::default(),
@@ -129,8 +171,12 @@ impl WindowsBle {
         generation: BleGeneration,
         link: BleLinkId,
         action: impl FnOnce(BleRole) -> Result<T, Error>,
+        discovery_action: impl FnOnce() -> Result<T, Error>,
     ) -> io::Result<T> {
         let worker = self.worker.lock().unwrap();
+        if self.discovery.owns(generation) {
+            return self.discovery.with_link(generation, link, discovery_action);
+        }
         let reader = worker
             .as_ref()
             .filter(|reader| reader.generation == generation && !reader.thread.is_finished())
@@ -160,6 +206,7 @@ impl WindowsBle {
         if generation.0 <= inbox.last_generation {
             return Err(invalid("Windows BLE generations must increase"));
         }
+        self.discovery.leave()?;
         *inbox = Inbox {
             last_generation: generation.0,
             ..Inbox::default()
@@ -218,11 +265,70 @@ impl WindowsBle {
         });
         Ok(())
     }
+
+    fn start_discovery_role(
+        &self,
+        generation: BleGeneration,
+        hint: Option<[u8; 10]>,
+    ) -> io::Result<()> {
+        let role_supported = if hint.is_some() {
+            self.supported
+        } else {
+            self.central_supported
+        };
+        if !role_supported || !self.api.discovery_available() {
+            return Err(unsupported());
+        }
+        if let Some(hint) = hint {
+            peer_platform::D1Hint::decode(hint)?;
+        }
+        let worker = self.worker.lock().unwrap();
+        let mut inbox = self.events.inbox.lock().unwrap();
+        if worker.is_some() || inbox.unconfirmed.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Previous Windows BLE activity has not been confirmed stopped",
+            ));
+        }
+        if generation.0 <= inbox.last_generation {
+            return Err(invalid("Windows BLE generations must increase"));
+        }
+        inbox.last_generation = generation.0;
+        self.discovery.start(&self.api, generation, hint)
+    }
 }
 
 impl BleDriver for WindowsBle {
     fn supports_confirmed_stop(&self) -> bool {
         self.api.supports_confirmed_stop()
+    }
+
+    fn supports_dual_discovery(&self) -> bool {
+        self.discovery_supported
+    }
+
+    fn start_discovery_scan(&self, generation: BleGeneration) -> io::Result<()> {
+        self.start_discovery_role(generation, None)
+    }
+
+    fn start_discovery_advertising(
+        &self,
+        generation: BleGeneration,
+        hint: [u8; 10],
+    ) -> io::Result<()> {
+        self.start_discovery_role(generation, Some(hint))
+    }
+
+    fn connect_discovered(
+        &self,
+        generation: BleGeneration,
+        candidate: CandidateId,
+        hint: [u8; 10],
+    ) -> io::Result<()> {
+        peer_platform::D1Hint::decode(hint)?;
+        let _worker = self.worker.lock().unwrap();
+        self.discovery
+            .connect(&*self.api, generation, candidate, hint)
     }
 
     fn roles(&self) -> Vec<BleRole> {
@@ -270,18 +376,31 @@ impl BleDriver for WindowsBle {
         if bytes.is_empty() || bytes.len() > MAX_VALUE {
             return Err(invalid("invalid Windows GATT value length"));
         }
-        self.with_generation(generation, link, |role| match role {
-            BleRole::Central => self.api.write(link, bytes),
-            BleRole::Peripheral => self.api.notify(link, bytes),
-        })
+        self.with_generation(
+            generation,
+            link,
+            |role| match role {
+                BleRole::Central => self.api.write(link, bytes),
+                BleRole::Peripheral => self.api.notify(link, bytes),
+            },
+            || self.api.discovery_send(generation, link, bytes),
+        )
     }
 
     fn disconnect(&self, generation: BleGeneration, link: BleLinkId) -> io::Result<()> {
-        self.with_generation(generation, link, |_| self.api.disconnect(link))
+        self.with_generation(
+            generation,
+            link,
+            |_| self.api.disconnect(link),
+            || self.api.discovery_disconnect(generation, link),
+        )
     }
 
     fn stop(&self, generation: BleGeneration) -> io::Result<()> {
         let mut worker = self.worker.lock().unwrap();
+        if self.discovery.owns(generation) {
+            return self.discovery.stop(&*self.api, generation);
+        }
         if !worker
             .as_ref()
             .is_some_and(|reader| reader.generation == generation)
@@ -336,6 +455,9 @@ impl BleDriver for WindowsBle {
     }
 
     fn next_event(&self, timeout: Duration) -> io::Result<Option<BleEvent>> {
+        if self.discovery.engaged() {
+            return Ok(self.discovery.next_event(timeout));
+        }
         let inbox = self.events.inbox.lock().unwrap();
         let generation = inbox.last_generation;
         let (mut inbox, _) = self
@@ -357,6 +479,7 @@ impl BleDriver for WindowsBle {
 
 impl Drop for WindowsBle {
     fn drop(&mut self) {
+        self.discovery.shutdown(&*self.api);
         let generation = self
             .worker
             .get_mut()
@@ -528,5 +651,6 @@ fn unsupported() -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported, "Windows BLE role unavailable")
 }
 
+mod discovery;
 #[cfg(test)]
 mod tests;

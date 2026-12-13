@@ -37,6 +37,7 @@ public final class HostJniSmoke {
             check(!Arrays.equals(hostIdentity, clientIdentity), "independent identities");
             verifyWirelessRequestReuse(server);
             verifyBleBridge();
+            DiscoverySmoke.verify(directory.resolve("production-discovery"));
             BleEchoSmoke.verify(io);
             BleBootstrapSmoke.verify(directory, io);
             verifyBleHandoffBridge(directory);
@@ -53,6 +54,8 @@ public final class HostJniSmoke {
             long accepted = accepting.get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
             check(Arrays.equals(hostIdentity, NativeBridge.peerId(paired, true)), "server authentication");
             check(Arrays.equals(clientIdentity, NativeBridge.peerId(accepted, true)), "client authentication");
+            AndroidPairedPeer[] peers = NativeBridge.pairedPeers(client);
+            check(peers.length == 1 && Arrays.equals(hostIdentity, peers[0].getPeerId()), "paired peers JNI identity");
             NativeBridge.close(paired);
             NativeBridge.close(accepted);
             NativeBridge.close(client);

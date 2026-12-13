@@ -12,7 +12,10 @@ use std::{
     sync::Arc,
 };
 use windows_sys::Win32::{
-    NetworkManagement::{IpHelper::IF_TYPE_SOFTWARE_LOOPBACK, Ndis::IfOperStatusUp},
+    NetworkManagement::{
+        IpHelper::{IF_TYPE_IEEE80211, IF_TYPE_SOFTWARE_LOOPBACK, MIB_IF_ROW2},
+        Ndis::{IfOperStatusUp, NdisPhysicalMediumNative802_11, NdisPhysicalMediumWirelessLan},
+    },
     Networking::WinSock::IpDadStatePreferred,
 };
 
@@ -37,6 +40,53 @@ pub struct WindowsIpv4Gateway {
     pub gateway: Ipv4Addr,
     /// Binding used for discovery and handshake.
     pub interface: WindowsLocalInterface,
+}
+
+/// OS identity of a hardware network adapter, independent of IP configuration.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WindowsPhysicalAdapter {
+    /// OS adapter alias.
+    pub name: String,
+    /// Interface index.
+    pub index: u32,
+    /// Interface GUID in RFC 4122 byte order.
+    pub guid: [u8; 16],
+    /// Whether the underlying medium is Wi-Fi.
+    pub is_wifi: bool,
+}
+
+/// Lists hardware network adapters, including disconnected adapters.
+///
+/// # Errors
+/// Fails when Windows cannot enumerate its interface table.
+pub fn windows_physical_adapters() -> io::Result<Vec<WindowsPhysicalAdapter>> {
+    let mut result: Vec<_> = net_ffi::InterfaceTable::load()?
+        .rows()
+        .iter()
+        .filter_map(physical_adapter)
+        .collect();
+    result.sort_unstable_by_key(|adapter| adapter.index);
+    Ok(result)
+}
+
+fn adapter_name(alias: &[u16]) -> String {
+    let end = alias.iter().position(|c| *c == 0).unwrap_or(alias.len());
+    String::from_utf16_lossy(&alias[..end])
+}
+
+fn physical_adapter(row: &MIB_IF_ROW2) -> Option<WindowsPhysicalAdapter> {
+    // HardwareInterface is the first bit in the IP Helper status bitfield.
+    if row.InterfaceAndOperStatusFlags._bitfield & 1 == 0 || row.InterfaceIndex == 0 {
+        return None;
+    }
+    Some(WindowsPhysicalAdapter {
+        name: adapter_name(&row.Alias),
+        index: row.InterfaceIndex,
+        guid: net_ffi::canonical(row.InterfaceGuid),
+        is_wifi: row.Type == IF_TYPE_IEEE80211
+            || row.PhysicalMediumType == NdisPhysicalMediumNative802_11
+            || row.PhysicalMediumType == NdisPhysicalMediumWirelessLan,
+    })
 }
 
 /// Enumerates live non-loopback IPv4 interfaces using IP Helper.
@@ -75,14 +125,9 @@ pub fn windows_local_interfaces() -> io::Result<Vec<WindowsLocalInterface>> {
             Some(AdapterKind::WifiDirect) => PathKind::DirectWifi,
             None => PathKind::Lan,
         };
-        let len = row
-            .Alias
-            .iter()
-            .position(|c| *c == 0)
-            .unwrap_or(row.Alias.len());
         let index = row.InterfaceIndex;
         result.push(WindowsLocalInterface {
-            name: String::from_utf16_lossy(&row.Alias[..len]),
+            name: adapter_name(&row.Alias),
             address,
             index,
             kind,
@@ -144,6 +189,12 @@ fn gateway_source<'a>(
 }
 
 impl WindowsLocalInterface {
+    /// Actual on-link prefix length from the assigned IPv4 address.
+    #[must_use]
+    pub const fn prefix_len(&self) -> u8 {
+        self.prefix_len
+    }
+
     /// Opens a lease on this exact adapter and IP without changing system routing.
     /// # Errors
     /// Fails if the address is no longer present.
@@ -239,6 +290,7 @@ mod tests {
         let a = fixture("192.0.2.10", 24);
         let b = fixture("192.0.2.74", 26);
         let c = fixture("192.0.2.75", 26);
+        assert_eq!(b.prefix_len(), 26);
         let gw = "192.0.2.65".parse().unwrap();
         assert_eq!(
             gateway_source([&a, &b].into_iter(), gw).unwrap().address,
@@ -246,5 +298,29 @@ mod tests {
         );
         assert!(gateway_source([&a, &b, &c].into_iter(), gw).is_none());
         assert!(gateway_source([&a, &b].into_iter(), "198.51.100.1".parse().unwrap()).is_none());
+    }
+
+    #[test]
+    fn physical_adapter_excludes_virtual_and_retains_unconfigured_wifi() {
+        let mut row = MIB_IF_ROW2 {
+            InterfaceGuid: windows_sys::core::GUID::from_u128(
+                0x12345678_1234_4321_2468_001122334455,
+            ),
+            InterfaceIndex: 9,
+            Type: IF_TYPE_IEEE80211,
+            ..Default::default()
+        };
+        row.Alias[..5].copy_from_slice(&[0x57, 0x69, 0x46, 0x69, 0]);
+        assert!(physical_adapter(&row).is_none());
+        row.InterfaceAndOperStatusFlags._bitfield = 1;
+        assert_eq!(
+            physical_adapter(&row),
+            Some(WindowsPhysicalAdapter {
+                name: "WiFi".into(),
+                index: 9,
+                guid: 0x12345678_1234_4321_2468_001122334455_u128.to_be_bytes(),
+                is_wifi: true,
+            })
+        );
     }
 }

@@ -40,6 +40,25 @@ NL_API int32_t nl_ble_connect_v4(uint64_t candidate);
 NL_API int32_t nl_ble_write_v4(uint64_t link, const uint8_t* value, int32_t length);
 /* On timeout the generation remains retired and must be reaped by a later stop. */
 NL_API int32_t nl_ble_central_stop_confirmed_v4();
+
+/* Concurrent dynamic UUID discovery on the default BLE adapter. The caller owns
+ * distinct nonzero generations and must confirm stop before replacing each leg.
+ * This profile never shares an active generation with the legacy fixed UUID APIs. */
+NL_API int32_t nl_ble_discovery_supported_v5();
+NL_API int32_t nl_ble_discovery_scan_start_v5(uint64_t generation);
+NL_API int32_t nl_ble_discovery_advertise_v5(uint64_t generation, const uint8_t* hint, int32_t length);
+/* Stops the watcher during takeover and looks up the selected candidate's exact
+ * UUID. Rejects candidates whose current D1 differs from the supplied 10 bytes. */
+NL_API int32_t nl_ble_discovery_connect_v5(uint64_t generation, uint64_t candidate, const uint8_t* hint, int32_t length);
+NL_API int32_t nl_ble_discovery_send_v5(uint64_t generation, uint64_t link, const uint8_t* value, int32_t length);
+NL_API int32_t nl_ble_discovery_disconnect_v5(uint64_t generation, uint64_t link);
+NL_API int32_t nl_ble_discovery_stop_confirmed_v5(uint64_t generation);
+/* Same poll contract and link events as v2, with their originating generation.
+ * Candidate event 8 carries 10 D1 bytes, i16 LE RSSI, then connectability
+ * (0 unknown, 1 no, 2 yes). The candidate handle is in the link output. */
+NL_API int32_t nl_ble_discovery_poll_v5(uint64_t* generation, int32_t* type, uint64_t* link, uint8_t* payload,
+    int32_t capacity, int32_t* length, int32_t timeout_ms);
+
 NL_API int32_t nl_lan_info(char* ipv4, int32_t ipv4_capacity, uint8_t* ssid, int32_t ssid_capacity);
 NL_API int32_t nl_protect(const uint8_t* input, int32_t input_length, uint8_t* output, int32_t output_capacity);
 NL_API int32_t nl_unprotect(const uint8_t* input, int32_t input_length, uint8_t* output, int32_t output_capacity);
