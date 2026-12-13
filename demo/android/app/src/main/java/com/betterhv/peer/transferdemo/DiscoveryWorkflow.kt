@@ -30,7 +30,9 @@ internal class DiscoveryWorkflow(
     private val actions: Channel<DiscoveryAction>,
     private val publish: (DemoScreen.Discovery) -> Unit,
 ) {
-    private data class Candidate(val radio: AndroidDiscoveryCandidate, val seen: Long)
+    private data class Candidate(val radio: AndroidDiscoveryCandidate, val seen: Long, val matches: DiscoveryMatches) {
+        fun authentication(now: Long) = matches.authentication(now, radio.hint.canPair, radio.hint.canResume)
+    }
     private data class Directed(val mark: String, val peer: ByteArray?, val until: Long)
 
     suspend fun select(sdk: AndroidPeerSdk): DiscoverySelection {
@@ -65,9 +67,14 @@ internal class DiscoveryWorkflow(
                     when (val event = discovery.nextEvent(if (index == 0) 180 else 1)) {
                         null -> break
                         is AndroidDiscoveryEvent.Candidate -> {
-                            val id = event.candidate.id.value
+                            val radio = event.candidate
+                            val id = radio.id.value
+                            val now = SystemClock.elapsedRealtime()
                             if (seen.size == 32 && id !in seen) seen.remove(seen.keys.first())
-                            seen[id] = Candidate(event.candidate, SystemClock.elapsedRealtime())
+                            val history = seen[id]?.matches?.takeIf { it.nonce == radio.hint.nonce }
+                                ?: DiscoveryMatches(radio.hint.nonce, now)
+                            history.observe(radio.hint.hasMorePages, radio.possiblePeerIds)
+                            seen[id] = Candidate(radio, now, history)
                         }
                         is AndroidDiscoveryEvent.Incoming -> {
                             incoming = event.link
@@ -83,7 +90,6 @@ internal class DiscoveryWorkflow(
             }
 
             val now = SystemClock.elapsedRealtime()
-            seen.entries.removeAll { now - it.value.seen >= 15_000 }
             val own = discovery.advertisedHint
             if (incoming != null && now - incomingAt >= 15_000) return null
             if (incoming == null && own != null) {
@@ -111,15 +117,16 @@ internal class DiscoveryWorkflow(
 
             val candidates = seen.values.filter { candidate ->
                 val hint = candidate.radio.hint
-                !hint.android && hint.network == network && hint.nonce != own?.nonce &&
+                now - candidate.seen < 15_000 && !hint.android && hint.network == network && hint.nonce != own?.nonce &&
                     (hint.directedTarget == null || hint.directedTarget == own?.nonce?.toUShort()?.toInt())
             }
             val duplicates = candidates.groupingBy { it.radio.hint.nonce.toUShort() }.eachCount()
             val rows = candidates.map { entry ->
                 val mark = mark(entry.radio.hint.nonce, duplicates[entry.radio.hint.nonce.toUShort()] != 1)
-                val peer = entry.radio.possiblePeerIds.singleOrNull()
+                val authentication = entry.authentication(now)
+                val peer = (authentication as? DiscoveryAuthentication.Resume)?.peer
                 val age = (now - entry.seen).coerceAtLeast(0) / 1_000
-                val auth = capability(entry.radio, peer)
+                val auth = capability(authentication)
                 val status = when {
                     age >= 8 -> "$age 秒前出现"
                     entry.radio.hint.directedTarget != null -> "邀请你 · $auth"
@@ -127,7 +134,7 @@ internal class DiscoveryWorkflow(
                 }
                 val label = peer?.let(aliases::alias)?.let { "$it · $mark" } ?: "附近设备 $mark"
                 NearbyRow(entry.radio.id.value, label, status, signal(entry.radio.rssi),
-                    incoming == null && age < 8 && allowed(entry.radio, peer, own?.canBePeripheral == true))
+                    incoming == null && age < 8 && allowed(entry.radio, authentication, own?.canBePeripheral == true))
             }
             publish(DemoScreen.Discovery(network, discovery.advertisedHint?.nonce?.let { mark(it, false) }, rows, true,
                 incoming != null, directed?.let { "已邀请 ${it.mark}，等待对方连接" } ?: notice))
@@ -151,8 +158,13 @@ internal class DiscoveryWorkflow(
                 }
                 is DiscoveryAction.Select -> if (incoming == null) {
                     val row = rows.firstOrNull { it.id == action.id && it.available } ?: continue
-                    val candidate = checkNotNull(seen[row.id]).radio
-                    val paired = candidate.possiblePeerIds.singleOrNull()?.takeIf { candidate.hint.canResume }
+                    val entry = checkNotNull(seen[row.id])
+                    val candidate = entry.radio
+                    val paired = when (val authentication = entry.authentication(now)) {
+                        is DiscoveryAuthentication.Resume -> authentication.peer
+                        DiscoveryAuthentication.Pair -> null
+                        else -> continue
+                    }
                     if (network == AndroidHandoffNetwork.LAN) {
                         consume()
                         return DiscoverySelection(discovery.select(candidate), paired, row.label)
@@ -164,20 +176,18 @@ internal class DiscoveryWorkflow(
         }
     }
 
-    private fun allowed(candidate: AndroidDiscoveryCandidate, peer: ByteArray?, canGo: Boolean): Boolean {
+    private fun allowed(candidate: AndroidDiscoveryCandidate, authentication: DiscoveryAuthentication, canGo: Boolean): Boolean {
         val hint = candidate.hint
-        if (candidate.possiblePeerIds.size > 1) return false
         if (network == AndroidHandoffNetwork.LAN && !hint.canBePeripheral || network == AndroidHandoffNetwork.P2P && !canGo) return false
-        return if (peer != null) hint.canResume else hint.canPair && !hint.hasMorePages
+        return authentication is DiscoveryAuthentication.Resume || authentication == DiscoveryAuthentication.Pair
     }
 
-    private fun capability(candidate: AndroidDiscoveryCandidate, peer: ByteArray?): String = when {
-        candidate.possiblePeerIds.size > 1 -> "标记冲突，请刷新"
-        peer != null && candidate.hint.canResume -> "可能是已配对设备"
-        peer != null -> "该设备未开放恢复"
-        candidate.hint.hasMorePages -> "正在识别"
-        candidate.hint.canPair -> "可首次配对"
-        else -> "需要已有配对记录"
+    private fun capability(authentication: DiscoveryAuthentication): String = when (authentication) {
+        DiscoveryAuthentication.Conflict -> "标记冲突，请刷新"
+        is DiscoveryAuthentication.Resume -> "可能是已配对设备"
+        DiscoveryAuthentication.Wait -> "正在识别"
+        DiscoveryAuthentication.Pair -> "可首次配对"
+        DiscoveryAuthentication.Unavailable -> "需要已有配对记录"
     }
 
     private fun signal(rssi: Int?): String = when {
