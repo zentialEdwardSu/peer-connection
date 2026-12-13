@@ -79,6 +79,20 @@ class DemoProtocolTest {
         }
     }
 
+    @Test fun rejectedOfferIsNotAReplayableReceipt() {
+        val ledger = RecentTransactions { 0L }
+        val id = "a".repeat(32)
+        val offer = DemoMessage.Offer(BookOffer(id, "test.pdf", BookKind.PDF, 100, "1".repeat(64)))
+        val rejected = BookOutcome.failed(DemoError.REJECTED)
+        ledger.remember(offer, rejected)
+        assertEquals(DemoError.CONFLICT, ledger.replay(offer)?.error)
+        assertEquals(rejected, ledger[id]?.file)
+        val text = DemoMessage.Text("b".repeat(32), "hello")
+        ledger.remember(text)
+        assertEquals(DemoReply(text.id), ledger.replay(text))
+        assertEquals(DemoError.CONFLICT, ledger.replay(text.copy(body = "changed"))?.error)
+    }
+
     @Test fun duplicateReceiptsAreBoundedAndExpire() {
         var now = 0L
         val ledger = RecentTransactions { now }

@@ -78,7 +78,6 @@ internal class DemoSession(
         var offer: BookOffer? = null
         var accepted = false
         var announced = false
-        var started = false
         var completed: BookOutcome? = null
         var progress = 0L
     }
@@ -228,9 +227,7 @@ internal class DemoSession(
 
     private fun incomingText(text: DemoMessage.Text): DemoReply {
         if (!state.value.ready || closing.get()) return DemoReply(text.id, DemoError.MISMATCH)
-        history[text.id]?.let { seen ->
-            return DemoReply(text.id, if (seen.fingerprint == RecentTransactions.fingerprint(text)) seen.reply else DemoError.CONFLICT)
-        }
+        history.replay(text)?.let { return it }
         if (file?.id == text.id) return DemoReply(text.id, DemoError.CONFLICT)
         addLine(false, text.body)
         history.remember(text)
@@ -376,7 +373,6 @@ internal class DemoSession(
                 gate.withLock {
                     if (work.cancelled) throw DemoFailure(DemoError.CANCELLED)
                     work.pipe = pipe
-                    work.started = true
                 }
                 val result = SessionFiles.send(pipe, source, { bytes -> progress(work, bytes, FilePhase.SENDING) }) {
                     request(DemoMessage.Status(work.id)).outcome
@@ -459,7 +455,6 @@ internal class DemoSession(
                 gate.withLock {
                     if (work.cancelled) throw DemoFailure(DemoError.CANCELLED)
                     work.pipe = pipe
-                    work.started = true
                 }
                 val updates = Channel<Long>(Channel.CONFLATED)
                 val reporter = scope.launch {
@@ -518,7 +513,7 @@ internal class DemoSession(
                 opened?.close()
                 if (work.ticket.isCompleted) runCatching { work.ticket.await().close() } else work.ticket.cancel()
                 gate.withLock {
-                    history.remember(declaration, outcome, if (replied) null else reason)
+                    history.remember(declaration, outcome)
                     release(work)
                 }
             }
@@ -528,10 +523,7 @@ internal class DemoSession(
     private fun admit(work: Receiving, declaration: DemoMessage.Offer): DemoError? {
         if (!state.value.ready || closing.get()) return DemoError.MISMATCH
         val id = declaration.book.id
-        history[id]?.let { prior ->
-            return if (prior.fingerprint != RecentTransactions.fingerprint(declaration)) DemoError.CONFLICT
-            else prior.reply ?: DemoError.CONFLICT
-        }
+        history.replay(declaration)?.let { return it.error }
         val existing = file
         if (existing != null) {
             return if (existing.id == id && existing.offer != declaration.book) DemoError.CONFLICT else DemoError.BUSY
