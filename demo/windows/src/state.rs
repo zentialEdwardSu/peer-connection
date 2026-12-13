@@ -1,36 +1,34 @@
 use peer_platform::KeyProtection;
-use peer_platform_windows::WindowsPlatform;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
-    collections::BTreeMap,
     ffi::{OsString, c_void},
     fs::{self, File, OpenOptions},
     io::{self, Read as _, Write as _},
-    mem::size_of,
+    mem::{MaybeUninit, size_of},
     os::windows::{
         ffi::{OsStrExt as _, OsStringExt as _},
         fs::{MetadataExt as _, OpenOptionsExt as _},
+        io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle},
     },
     path::{Component, Path, PathBuf, Prefix},
     ptr::null_mut,
-    time::{SystemTime, UNIX_EPOCH},
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, HANDLE, LocalFree},
+    Foundation::LocalFree,
     Security::{
         ACE_HEADER, ACL,
         Authorization::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-            GetNamedSecurityInfoW, SE_FILE_OBJECT,
+            GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
         },
         DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetSecurityDescriptorControl,
         GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, GetTokenInformation,
-        OWNER_SECURITY_INFORMATION, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, TOKEN_QUERY,
-        TOKEN_USER, TokenUser,
+        OWNER_SECURITY_INFORMATION, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE,
+        TOKEN_QUERY, TOKEN_USER, TokenUser,
     },
     Storage::FileSystem::{
         CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        READ_CONTROL,
     },
     System::{
         Com::CoTaskMemFree,
@@ -41,16 +39,13 @@ use windows_sys::Win32::{
 use zeroize::Zeroizing;
 
 const MAX_BLOB: u64 = 256 * 1024;
+const PENDING: &str = "pending-wlan.bin";
 
 fn denied() -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
         "choose a private local state directory owned by this account",
     )
-}
-
-fn wide(path: &Path) -> Vec<u16> {
-    path.as_os_str().encode_wide().chain([0]).collect()
 }
 
 fn wide_owned(pointer: *const u16) -> io::Result<OsString> {
@@ -70,116 +65,93 @@ fn wide_owned(pointer: *const u16) -> io::Result<OsString> {
     Ok(OsString::from_wide(units))
 }
 
-struct Local(*mut c_void);
+struct Local<T = c_void>(*mut T);
 
-impl Drop for Local {
+impl<T> Drop for Local<T> {
     fn drop(&mut self) {
         // SAFETY: this owns a LocalAlloc-backed resource returned by Windows, or a null pointer.
-        unsafe { LocalFree(self.0) };
-    }
-}
-
-struct Token(HANDLE);
-
-impl Drop for Token {
-    fn drop(&mut self) {
-        // SAFETY: the handle was obtained from OpenProcessToken and is uniquely owned here.
-        unsafe { CloseHandle(self.0) };
+        unsafe { LocalFree(self.0.cast()) };
     }
 }
 
 fn owner_sid() -> io::Result<OsString> {
+    #[repr(C)]
+    struct UserBuffer {
+        user: TOKEN_USER,
+        sid: [u8; SECURITY_MAX_SID_SIZE as usize],
+    }
+
     let mut token = null_mut();
-    // SAFETY: the pseudo handle refers to the current process and token receives one handle.
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let token = Token(token);
-    let mut len = 0;
-    // SAFETY: the null buffer with length zero requests the required size.
-    unsafe { GetTokenInformation(token.0, TokenUser, null_mut(), 0, &raw mut len) };
-    if len < u32::try_from(size_of::<TOKEN_USER>()).unwrap_or(u32::MAX) {
-        return Err(denied());
-    }
-    let mut buf = vec![0usize; (len as usize).div_ceil(size_of::<usize>())];
-    // SAFETY: buf is aligned and writable for len bytes until the SID has been copied.
-    if unsafe {
-        GetTokenInformation(
-            token.0,
+    let mut buffer = MaybeUninit::<UserBuffer>::uninit();
+    let mut written = 0;
+    let mut text = Local(null_mut());
+    // SAFETY: OpenProcessToken transfers an owned handle. The aligned buffer holds a
+    // TOKEN_USER and a maximum-length SID, and we use its SID only on success.
+    unsafe {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let token = OwnedHandle::from_raw_handle(token);
+        if GetTokenInformation(
+            token.as_raw_handle(),
             TokenUser,
-            buf.as_mut_ptr().cast(),
-            len,
-            &raw mut len,
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
+            buffer.as_mut_ptr().cast(),
+            size_of::<UserBuffer>() as u32,
+            &raw mut written,
+        ) == 0
+            || ConvertSidToStringSidW((*buffer.as_ptr()).user.User.Sid, &raw mut text.0) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
     }
-    // SAFETY: success initialized a TOKEN_USER and its embedded SID within buf.
-    let sid = unsafe { (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
-    let mut text = null_mut();
-    // SAFETY: sid is valid for the call and text is an out-pointer for a LocalAlloc string.
-    if unsafe { ConvertSidToStringSidW(sid, &raw mut text) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let _owned = Local(text.cast());
-    wide_owned(text)
+    wide_owned(text.0)
 }
 
 fn private_descriptor() -> io::Result<Local> {
     let user = owner_sid()?;
-    let sddl = format!(
-        "O:{}D:P(A;OICI;FA;;;{})(A;OICI;FA;;;SY)",
-        user.to_string_lossy(),
-        user.to_string_lossy()
-    );
+    let user = user.to_string_lossy();
+    let sddl = format!("O:{user}D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)");
     let sddl: Vec<_> = sddl.encode_utf16().chain([0]).collect();
-    let mut descriptor = null_mut();
+    let mut descriptor = Local(null_mut());
     // SAFETY: sddl is NUL terminated and descriptor receives a LocalAlloc security descriptor.
     if unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
             sddl.as_ptr(),
-            1,
-            &raw mut descriptor,
+            SDDL_REVISION_1,
+            &raw mut descriptor.0,
             null_mut(),
         )
     } == 0
     {
         return Err(io::Error::last_os_error());
     }
-    Ok(Local(descriptor))
+    Ok(descriptor)
 }
 
-fn verify_directory(path: &Path, expected: &Local) -> io::Result<()> {
+fn verify_directory(directory: &File, expected: &Local) -> io::Result<()> {
     let mut owner = null_mut();
     let mut acl = null_mut();
-    let mut descriptor = null_mut();
-    // SAFETY: the path is NUL terminated and each out-pointer is writable. The directory is pinned.
-    let result = unsafe {
-        GetNamedSecurityInfoW(
-            wide(path).as_ptr(),
+    let mut actual = Local(null_mut());
+    let mut expected_owner = null_mut();
+    let mut expected_acl = null_mut();
+    let mut control = 0;
+    let mut revision = 0;
+    let mut present = 0;
+    let mut defaulted = 0;
+    // SAFETY: the file is pinned with READ_CONTROL. Both descriptors remain live
+    // while their owner and ACL pointers are compared, and all out-pointers are writable.
+    let valid = unsafe {
+        GetSecurityInfo(
+            directory.as_raw_handle(),
             SE_FILE_OBJECT,
             OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
             &raw mut owner,
             null_mut(),
             &raw mut acl,
             null_mut(),
-            &raw mut descriptor,
-        )
-    };
-    if result != 0 {
-        return Err(denied());
-    }
-    let actual = Local(descriptor);
-    let mut expected_owner = null_mut();
-    let mut expected_acl = null_mut();
-    let mut present = 0;
-    let mut defaulted = 0;
-    let mut control = 0;
-    let mut revision = 0;
-    // SAFETY: both live descriptors and their writable out-parameters have the Windows layout.
-    let valid = unsafe {
-        GetSecurityDescriptorControl(actual.0, &raw mut control, &raw mut revision) != 0
+            &raw mut actual.0,
+        ) == 0
+            && GetSecurityDescriptorControl(actual.0, &raw mut control, &raw mut revision) != 0
             && control & SE_DACL_PROTECTED != 0
             && GetSecurityDescriptorOwner(expected.0, &raw mut expected_owner, &raw mut defaulted)
                 != 0
@@ -192,21 +164,16 @@ fn verify_directory(path: &Path, expected: &Local) -> io::Result<()> {
                 &raw mut expected_acl,
                 &raw mut defaulted,
             ) != 0
+            && matching_acls(acl, expected_acl)
     };
-    if valid && matching_acls(acl, expected_acl) {
-        Ok(())
-    } else {
-        Err(denied())
-    }
+    valid.then_some(()).ok_or_else(denied)
 }
 
-fn matching_acls(actual: *const ACL, expected: *const ACL) -> bool {
-    if actual.is_null() || expected.is_null() {
-        return false;
-    }
-    // SAFETY: the callers hold the live security descriptors which own these ACLs.
+/// Both ACLs must be null or belong to live descriptors supplied by Windows.
+unsafe fn matching_acls(actual: *const ACL, expected: *const ACL) -> bool {
+    // SAFETY: neither pointer is dereferenced until the null checks pass.
     unsafe {
-        if (*actual).AceCount != (*expected).AceCount {
+        if actual.is_null() || expected.is_null() || (*actual).AceCount != (*expected).AceCount {
             return false;
         }
         (0..u32::from((*actual).AceCount)).all(|index| {
@@ -225,34 +192,32 @@ fn matching_acls(actual: *const ACL, expected: *const ACL) -> bool {
     }
 }
 
-fn pin(path: &Path) -> io::Result<File> {
-    let directory = OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
-    let metadata = directory.metadata()?;
-    if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(denied());
-    }
-    Ok(directory)
+fn pin(path: &Path, access: u32) -> io::Result<File> {
+    open_checked(
+        path,
+        OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES | access)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE),
+        true,
+    )
 }
 
 fn create_private(path: &Path, descriptor: &Local) -> io::Result<File> {
     let attrs = SECURITY_ATTRIBUTES {
-        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or_default(),
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: descriptor.0,
         bInheritHandle: 0,
     };
-    // SAFETY: the NUL-terminated path and SECURITY_ATTRIBUTES remain valid throughout the call.
-    if unsafe { CreateDirectoryW(wide(path).as_ptr(), &raw const attrs) } == 0 {
+    let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: wide is NUL-terminated and attrs borrows the live descriptor.
+    if unsafe { CreateDirectoryW(wide.as_ptr(), &raw const attrs) } == 0 {
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::AlreadyExists {
             return Err(error);
         }
     }
-    let guard = pin(path)?;
-    verify_directory(path, descriptor)?;
+    let guard = pin(path, READ_CONTROL)?;
+    verify_directory(&guard, descriptor)?;
     Ok(guard)
 }
 
@@ -272,12 +237,12 @@ impl State {
         let root = std::path::absolute(root)?;
         let mut components = root.components();
         if !matches!(components.next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
-            || root.parent().is_none()
             || components.any(|component| match component {
                 Component::ParentDir => true,
                 Component::Normal(name) => {
-                    name.to_string_lossy().contains([':', '\0'])
-                        || name.to_string_lossy().ends_with([' ', '.'])
+                    let bytes = name.as_encoded_bytes();
+                    bytes.iter().any(|byte| matches!(byte, b':' | 0))
+                        || matches!(bytes.last(), Some(b' ' | b'.'))
                 }
                 _ => false,
             })
@@ -289,25 +254,26 @@ impl State {
         let parents: Vec<_> = parent.ancestors().filter(|a| a.has_root()).collect();
         let mut guards = Vec::new();
         for ancestor in parents.into_iter().rev() {
-            match pin(ancestor) {
+            match pin(ancestor, 0) {
                 Ok(guard) => guards.push(guard),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     fs::create_dir(ancestor)?;
-                    guards.push(pin(ancestor)?);
+                    guards.push(pin(ancestor, 0)?);
                 }
                 Err(error) => return Err(error),
             }
         }
         guards.push(create_private(&root, &descriptor)?);
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .share_mode(0)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(root.join("peer-demo.lock"))?;
-        check_file(&lock)?;
+        let lock = open_checked(
+            &root.join("peer-demo.lock"),
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(0),
+            false,
+        )?;
         guards.push(create_private(&root.join("runtime"), &descriptor)?);
         Ok(Self {
             root,
@@ -320,104 +286,81 @@ impl State {
         self.root.join("runtime")
     }
 
-    fn read<T: DeserializeOwned>(
-        &self,
-        platform: &WindowsPlatform,
-        name: &str,
-    ) -> io::Result<Option<T>> {
-        let handle = OpenOptions::new()
-            .read(true)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(self.root.join(name));
-        let file = match handle {
+    pub fn pending(&self, platform: &impl KeyProtection) -> io::Result<Option<[u8; 16]>> {
+        let file = match open_checked(
+            &self.root.join(PENDING),
+            OpenOptions::new().read(true),
+            false,
+        ) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
-        check_file(&file)?;
         let mut bytes = Vec::new();
         file.take(MAX_BLOB + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_BLOB {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "private data is too large",
-            ));
-        }
-        let plain = Zeroizing::new(platform.unprotect(&bytes)?);
+        let plain = Zeroizing::new(platform.unprotect(bounded(&bytes)?)?);
         serde_json::from_slice(&plain)
             .map(Some)
             .map_err(io::Error::other)
     }
 
-    fn write<T: Serialize>(
+    pub fn pending_begin(
         &self,
-        platform: &WindowsPlatform,
-        name: &str,
-        value: &T,
+        platform: &impl KeyProtection,
+        adapter: [u8; 16],
     ) -> io::Result<()> {
-        let plain = Zeroizing::new(serde_json::to_vec(value).map_err(io::Error::other)?);
+        let plain = Zeroizing::new(serde_json::to_vec(&adapter).map_err(io::Error::other)?);
         let encrypted = platform.protect(&plain)?;
-        if encrypted.len() as u64 > MAX_BLOB {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "private data is too large",
-            ));
-        }
+        let blob = bounded(&encrypted)?;
         let mut temp = tempfile::NamedTempFile::new_in(&self.root)?;
-        temp.write_all(&encrypted)?;
+        temp.write_all(blob)?;
         temp.as_file().sync_all()?;
-        temp.persist(self.root.join(name))
+        temp.persist(self.root.join(PENDING))
             .map_err(|error| error.error)?;
         Ok(())
     }
 
-    pub fn pending(&self, platform: &WindowsPlatform) -> io::Result<Option<[u8; 16]>> {
-        self.read(platform, "pending-wlan.bin")
-    }
-
-    pub fn pending_begin(&self, platform: &WindowsPlatform, adapter: [u8; 16]) -> io::Result<()> {
-        self.write(platform, "pending-wlan.bin", &adapter)
-    }
-
-    pub fn pending_clear(&self, platform: &WindowsPlatform, adapter: [u8; 16]) -> io::Result<()> {
+    pub fn pending_clear(
+        &self,
+        platform: &impl KeyProtection,
+        adapter: [u8; 16],
+    ) -> io::Result<()> {
         if self.pending(platform)? == Some(adapter) {
-            fs::remove_file(self.root.join("pending-wlan.bin"))?;
+            fs::remove_file(self.root.join(PENDING))?;
         }
         Ok(())
     }
-
-    pub fn book(&self, platform: &WindowsPlatform) -> io::Result<Book> {
-        Ok(self.read(platform, "peers.bin")?.unwrap_or_default())
-    }
-
-    pub fn save_book(&self, platform: &WindowsPlatform, book: &Book) -> io::Result<()> {
-        self.write(platform, "peers.bin", book)
-    }
 }
 
-fn check_file(file: &File) -> io::Result<()> {
+fn bounded(blob: &[u8]) -> io::Result<&[u8]> {
+    if blob.len() as u64 > MAX_BLOB {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "private data is too large",
+        ));
+    }
+    Ok(blob)
+}
+
+fn open_checked(path: &Path, options: &mut OpenOptions, directory: bool) -> io::Result<File> {
+    let flags = if directory {
+        FILE_FLAG_BACKUP_SEMANTICS
+    } else {
+        0
+    };
+    let file = options
+        .custom_flags(flags | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
     let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+    let valid_type = if directory {
+        metadata.is_dir()
+    } else {
+        metadata.is_file()
+    };
+    if !valid_type || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(denied());
     }
-    Ok(())
-}
-
-pub type Book = BTreeMap<String, PeerEntry>;
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct PeerEntry {
-    pub alias: Option<String>,
-    pub platform: String,
-    pub network: String,
-    pub last_success: u64,
-}
-
-pub fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs())
+    Ok(file)
 }
 
 pub fn downloads() -> io::Result<PathBuf> {
@@ -433,7 +376,7 @@ pub fn downloads() -> io::Result<PathBuf> {
     unsafe { CoTaskMemFree(raw.cast()) };
     let inbox = PathBuf::from(folder?).join("PeerDemo");
     fs::create_dir_all(&inbox)?;
-    let _directory = pin(&inbox)?;
+    pin(&inbox, 0)?;
     Ok(inbox)
 }
 
@@ -443,11 +386,7 @@ pub fn dll_path() -> io::Result<PathBuf> {
         .parent()
         .ok_or_else(denied)?
         .join("notelink_windows.dll");
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(&path)?;
-    check_file(&file)?;
+    open_checked(&path, OpenOptions::new().read(true), false)?;
     Ok(path)
 }
 
