@@ -409,12 +409,11 @@ fn entry<T: Copy>(
         Ok(Err(error)) => error,
         Err(_) => Box::new(message("Android JNI operation panicked")),
     };
-    if !env.exception_check().unwrap_or(true) {
-        if let Err(error) = throw_error(&mut env, error.as_ref()) {
-            if !env.exception_check().unwrap_or(true) {
-                let _ = env.throw_new("java/io/IOException", error.to_string());
-            }
-        }
+    if !env.exception_check().unwrap_or(true)
+        && let Err(error) = throw_error(&mut env, error.as_ref())
+        && !env.exception_check().unwrap_or(true)
+    {
+        let _ = env.throw_new("java/io/IOException", error.to_string());
     }
     default
 }
@@ -1080,7 +1079,7 @@ fn read_pipe<T>(
     let timeout = duration(timeout)?;
     // The blocking future runs on this JNI thread, including the output callback.
     executor()?.block_on(run_operation(handle, operation, async {
-        Ok(tokio::time::timeout(
+        tokio::time::timeout(
             timeout,
             pipe.run(async {
                 let mut read = pipe.reader.lock().await;
@@ -1093,7 +1092,7 @@ fn read_pipe<T>(
                 output(&scratch[..count])
             }),
         )
-        .await??)
+        .await?
     }))
 }
 
