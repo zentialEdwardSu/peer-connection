@@ -530,3 +530,48 @@ async fn rejected_pipe_on_tcp_fallback_leaves_control_usable_until_revocation() 
     })
     .await?
 }
+
+// A reply to a cancelled future is still a valid V5 reply. A marker sent
+// after all replies establishes ordering without assuming any network speed.
+#[tokio::test]
+async fn late_replies_release_cancelled_calls_without_poisoning_the_session() -> Result {
+    timeout(SCENARIO_LIMIT, async {
+        let temp = tempfile::tempdir()?;
+        let client = PeerRuntime::open(temp.path().join("client"))?;
+        let server = PeerRuntime::open(temp.path().join("server"))?;
+        let mut listener = host(&server).await?;
+        enroll(&client, &server, &mut listener).await?;
+        let (local, remote) = connect(&client, server.peer_id(), &mut listener).await?;
+        let mut held = Vec::new();
+        for _ in 0..peer_core::MAX_PENDING_CALLS {
+            let caller = local.clone();
+            let task = tokio::spawn(async move { caller.call(vec![1]).await });
+            let Some(Event::Call(call)) = remote.next_event().await else {
+                return Err("missing call".into());
+            };
+            held.push(call);
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+        }
+        assert!(matches!(
+            local.call(vec![2]).await,
+            Err(Error::Session(peer_core::SessionError::QuotaExceeded))
+        ));
+        for call in held {
+            call.reply(vec![3]).await?;
+        }
+        remote.notify(vec![4]).await?;
+        assert!(matches!(local.next_event().await, Some(Event::Notification(n)) if n == [4]));
+        let (reply, sent) = tokio::join!(local.call(vec![5]), async {
+            let Some(Event::Call(call)) = remote.next_event().await else {
+                return Err(Error::Disconnected);
+            };
+            call.reply(vec![6]).await
+        });
+        sent?;
+        assert_eq!(reply?, [6]);
+        close(local, remote).await;
+        Ok(())
+    })
+    .await?
+}
