@@ -109,6 +109,32 @@ impl Connection {
 /// Nearby connections on explicitly authorized platform routes.
 /// On dual-role radios discovery also advertises. No network switch is
 /// authorized implicitly. Keep the supplied LAN lease alive for the session.
+///
+/// A caller can use the same API for a file, an in-memory slice, or another
+/// asynchronous source. This example assumes the receiver accepts the named
+/// stream and responds to the application's receipt request after saving.
+///
+/// ```no_run
+/// use peer_runtime::{Device, PeerSdk};
+/// use std::time::Duration;
+/// use tokio::io::{AsyncRead, copy};
+///
+/// async fn send(
+///     sdk: &mut PeerSdk,
+///     selected: Device,
+///     mut source: impl AsyncRead + Unpin,
+/// ) -> Result<Vec<u8>, peer_runtime::Error> {
+///     let connection = sdk.connect(selected).await?;
+///     let result = async {
+///         let mut pipe = connection.open_pipe("book").await?;
+///         copy(&mut source, &mut pipe).await?;
+///         pipe.finish().await?;
+///         connection.call_with_timeout(b"receipt".to_vec(), Duration::from_secs(30)).await
+///     }.await;
+///     connection.close().await?;
+///     result
+/// }
+/// ```
 pub struct PeerSdk {
     runtime: PeerRuntime,
     driver: Arc<dyn BleDriver>,

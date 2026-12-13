@@ -102,6 +102,45 @@ The [V5 performance audit](docs/v5-protocol-performance-audit.zh-CN.md#4-分平�
 
 ## Rust SDK
 
+For nearby devices, configure the radio and authorized network once. `PeerSdk::new`
+uses one LAN or Wi-Fi Direct route. `PeerSdk::automatic` can join either offered
+route when both are configured. It advertises LAN while that lease is live.
+The D1 advertisement identifies a single route. A failed pairing never silently
+changes the network or retries under a different identity.
+
+With a configured SDK, a picker can pass its selection directly to the connection call.
+
+```rust
+let device = sdk.discover().await?.next().await?;
+let connection = sdk.connect(device).await?;
+let response = connection.call(b"hello".to_vec()).await?;
+connection.close().await?;
+```
+
+On a listening device, use `sdk.accept().await?`. Install a `with_pairing`
+callback to enable new pairings. Without it, only existing pins can resume.
+Check the device and obtain permission in the UI before connecting. An observed
+hint never authenticates a device. Keep polling discovery while displaying the
+picker, or release it with `stop_discovery().await`.
+
+Use [the compiled nearby example](crates/peer-runtime/src/nearby.rs) for the
+complete stream pattern. A `Pipe` implements Tokio `AsyncRead` and `AsyncWrite`.
+Use `tokio::io::copy` to transfer bytes and `finish()` to half-close. A saved
+file receipt, a file name, and a decision to accept belong to the application.
+Explicit `abort()` stops both directions. Dropping an unfinished writer can
+reset a stream. Flush buffered writes or finish before expecting the peer to read them.
+
+Drain `next_event()` concurrently with other work. A burst of unread notifications
+backpressures subsequent control frames. `call_with_timeout` includes admission
+and reply time. Dropping a call cannot retract a request already on the wire.
+Its slot remains reserved until a reply or disconnection. After `wait_closed()`,
+inspect `close_reason()` for the terminal condition. Awaiting `Connection::close`
+also waits for owned listener and Wi-Fi cleanup.
+
+Apps with their own picker can pass a validated selection to
+`PeerRuntime::connect_selected` on a blocking thread, as the Windows and Kindle
+clients do. For direct IP connections, the lower-level APIs remain available.
+
 Open a `PeerRuntime` per device identity directory. The host opens a TCP listener with `host` or a TCP and UDP listener on the same port with `host_quic`. Share the host's single-use invitation code out of band. Use `client().pair` for the first connection and `client().connect` with the expected peer ID for subsequent connections. The host receives sessions through `accept`. Both peers can call, notify, and open or accept duplex pipes. QUIC is a default feature of `peer-runtime`.
 
 Applications can pass an OS key protector to `PeerRuntime::open_protected`. Windows provides DPAPI. The Android SDK wraps its Ed25519 identity with an Android Keystore AES-GCM key. The identity directory also contains the pin database and must be private to the user or application.
