@@ -11,7 +11,6 @@ use peer_platform_windows::{
     WindowsPhysicalAdapter, WindowsPlatform, WindowsWireless, WirelessPolicy,
     windows_local_interfaces, windows_physical_adapters,
 };
-use peer_runtime::{PeerRuntime, bootstrap::handoff::LanScope};
 use std::{
     io,
     ptr::{null, null_mut},
@@ -28,8 +27,8 @@ use windows_sys::Win32::{
 };
 
 pub struct SelectedLan {
-    pub scope: LanScope,
     pub lease: Arc<dyn LocalInterfaceLease>,
+    pub prefix: u8,
 }
 
 pub enum Route {
@@ -38,7 +37,7 @@ pub enum Route {
 }
 
 impl Route {
-    pub fn choose(options: &Connect, runtime: &PeerRuntime, console: &mut Console) -> Result<Self> {
+    pub fn choose(options: &Connect, console: &mut Console) -> Result<Self> {
         match options.network {
             Network::Lan => {
                 let matches: Vec<_> = lan_interfaces()?
@@ -59,13 +58,10 @@ impl Route {
                     interface.prefix_len()
                 ));
                 let lease = interface.open().map_err(Failure::interface)?;
-                let bound = runtime
-                    .on_local_interface(lease.clone())
-                    .map_err(Failure::interface)?;
-                let scope = LanScope::new(bound, interface.prefix_len()).map_err(|_| {
-                    Failure::new(3, "The selected LAN prefix or interface is unavailable.")
-                })?;
-                Ok(Self::Lan(SelectedLan { scope, lease }))
+                Ok(Self::Lan(SelectedLan {
+                    lease,
+                    prefix: interface.prefix_len(),
+                }))
             }
             Network::P2p => {
                 let wlan = interfaces().map_err(Failure::interface)?;

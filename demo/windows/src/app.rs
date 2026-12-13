@@ -11,9 +11,9 @@ use peer_platform::{BleDriver, BleRole, WifiRole};
 use peer_platform_windows::WindowsPlatform;
 use peer_runtime::{
     Error, PeerRuntime,
-    bootstrap::production::{
-        HandoffAuthentication, HandoffBle, HandoffRequest, HandoffSession, HandoffStage,
-        Invitation, P2p, P2pClientMode, SpakeInvitation, establish_lan, establish_p2p,
+    bootstrap::{
+        ConnectOptions, ConnectionRoute, HandoffSession, HandoffStage, P2pClientMode,
+        PairingInvitation, SpakeInvitation, WifiDirectOptions,
     },
 };
 use std::{
@@ -294,7 +294,7 @@ fn connect(
         )?;
         console.status(&format!("WLAN {outcome}"));
     }
-    let route = Route::choose(&options, runtime, &mut console)?;
+    let route = Route::choose(&options, &mut console)?;
     let monitor = if let Route::Lan(lan) = &route {
         let lease = lan.lease.clone();
         Some(executor.spawn(async move {
@@ -373,9 +373,9 @@ fn connect(
     )
 }
 
-fn deferred(terminal: &Terminal, side: BleRole) -> Invitation<'static> {
+fn deferred(terminal: &Terminal, side: BleRole) -> PairingInvitation<'static> {
     let terminal = terminal.clone();
-    Invitation::Deferred(Box::new(move |deadline, is_cancelled| {
+    PairingInvitation::Deferred(Box::new(move |deadline, is_cancelled| {
         if side == BleRole::Peripheral {
             let invitation =
                 SpakeInvitation::generate(deadline.saturating_duration_since(Instant::now()))
@@ -429,15 +429,17 @@ fn handoff(
     } else {
         None
     };
-    let port = (role == BleRole::Peripheral).then_some(options.port);
     if let Some(station) = &station
         && state.pending_begin(platform, station.adapter).is_err()
     {
         discard_selection(&selection)?;
         return Err(Failure::recovery(station.adapter));
     }
-    let wireless = match route {
-        Route::Lan(_) => None,
+    let connection_route = match route {
+        Route::Lan(lan) => ConnectionRoute::Lan {
+            interface: lan.lease.clone(),
+            prefix: lan.prefix,
+        },
         Route::P2p(adapter) => {
             let (driver, client_mode) = match (&station, role) {
                 (Some(station), BleRole::Central) => (
@@ -463,34 +465,19 @@ fn handoff(
                     ));
                 }
             };
-            Some(P2p {
-                driver,
-                port,
-                client_mode,
-                preferred_frequency_mhz: None,
-                udp_unavailable: false,
-                wrong_credentials: false,
-            })
+            let mut wireless = WifiDirectOptions::new(driver);
+            wireless.client_mode = client_mode;
+            ConnectionRoute::WifiDirect(wireless)
         }
     };
-    let authentication = match (selection.peer, role) {
-        (Some(peer), _) => HandoffAuthentication::Resume(peer),
-        (None, BleRole::Central) => HandoffAuthentication::Pair(deferred(terminal, role)),
-        (None, BleRole::Peripheral) => HandoffAuthentication::Incoming {
-            invitation: Some(deferred(terminal, role)),
-        },
-    };
-    let nonce = selection.ble.hint().bytes()[2..6]
-        .try_into()
-        .expect("four-byte D1 nonce");
-    let request = HandoffRequest {
-        ble: HandoffBle::Selected(selection.ble),
-        authentication,
-        deadline: Instant::now() + options.timeout,
-        cancelled: Arc::new(console::cancelled),
-    };
+    let nonce = selection.ble.hint().nonce();
+    let mut connection = ConnectOptions::new(connection_route, Instant::now() + options.timeout);
+    connection.peer = selection.peer;
+    connection.invitation = selection.peer.is_none().then(|| deferred(terminal, role));
+    connection.listen_port = options.port;
+    connection.cancelled = Arc::new(console::cancelled);
     status(terminal, "Authenticating the selected connection.");
-    let mut on_stage = |stage| {
+    connection.on_stage = Some(Box::new(|stage| {
         let mut console = terminal.lock().unwrap();
         console.clear_secret();
         let message = match stage {
@@ -503,12 +490,8 @@ fn handoff(
         };
         console.status(message);
         Ok(())
-    };
-    let established = match (route, wireless.as_ref()) {
-        (Route::Lan(lan), _) => establish_lan(executor, &lan.scope, request, port, &mut on_stage),
-        (_, Some(wireless)) => establish_p2p(executor, runtime, request, wireless, &mut on_stage),
-        _ => unreachable!(),
-    };
+    }));
+    let established = runtime.connect_selected(executor, selection.ble, connection);
     terminal.lock().unwrap().clear_secret();
     let established = match established {
         Ok(session) => session,

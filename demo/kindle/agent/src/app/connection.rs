@@ -17,11 +17,8 @@ use peer_platform_linux::BoundInterface;
 use peer_runtime::{
     Error, PeerRuntime,
     bootstrap::{
-        handoff::LanScope,
-        production::{
-            HandoffAuthentication, HandoffBle, HandoffRequest, HandoffSession, HandoffStage,
-            Invitation, P2p, SpakeInvitation, establish_lan, establish_p2p,
-        },
+        ConnectOptions, ConnectionRoute, HandoffSession, HandoffStage, PairingInvitation,
+        SpakeInvitation, WifiDirectOptions,
     },
 };
 use tokio::{runtime::Runtime, sync::mpsc as channel};
@@ -163,15 +160,21 @@ fn connect(
     let _guard = context.power.acquire_transfer(CONNECT_BUDGET)?;
     let network = scan.network;
     let address = scan.address;
-    let group = if network == Network::P2p {
-        Some(Arc::new(GroupDriver::new(address, cancelled.clone())?))
-    } else {
-        None
-    };
     let lan = if network == Network::Lan {
         Some(address.lease()?)
     } else {
         None
+    };
+    let route = if let Some(lan) = &lan {
+        ConnectionRoute::Lan {
+            interface: lan.clone(),
+            prefix: address.prefix,
+        }
+    } else {
+        ConnectionRoute::WifiDirect(WifiDirectOptions::new(Arc::new(GroupDriver::new(
+            address,
+            cancelled.clone(),
+        )?)))
     };
     let ble = scan
         .radio
@@ -191,48 +194,25 @@ fn connect(
                 || lan.as_ref().is_some_and(|lan| lan.loss().is_lost())
         })
     };
-    let authentication = match auth {
-        Auth::Resume(peer) => HandoffAuthentication::Resume(peer),
+    let mut connection = ConnectOptions::new(route, deadline);
+    connection.cancelled = check_cancelled.clone();
+    match auth {
+        Auth::Resume(peer) => connection.peer = Some(peer),
         Auth::Pair => {
-            HandoffAuthentication::Pair(Invitation::Deferred(Box::new(move |until, stop| {
-                invite(events, &code, until, stop)
-            })))
+            connection.invitation =
+                Some(PairingInvitation::Deferred(Box::new(move |until, stop| {
+                    invite(events, &code, until, stop)
+                })));
         }
-    };
-    let request = HandoffRequest {
-        ble: HandoffBle::Selected(ble),
-        authentication,
-        deadline,
-        cancelled: check_cancelled.clone(),
-    };
-    let mut stage = |stage| {
+    }
+    connection.on_stage = Some(Box::new(|stage| {
         events
             .blocking_send(ConnectEvent::Stage(stage))
             .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
-    };
-    let live = if let Some(lan) = &lan {
-        let scope = LanScope::new(
-            context.runtime.on_local_interface(lan.clone())?,
-            address.prefix,
-        )?;
-        establish_lan(&context.executor, &scope, request, None, &mut stage)?
-    } else {
-        let p2p = P2p {
-            driver: group.expect("P2P driver"),
-            port: None,
-            client_mode: None,
-            preferred_frequency_mhz: None,
-            udp_unavailable: false,
-            wrong_credentials: false,
-        };
-        establish_p2p(
-            &context.executor,
-            &context.runtime,
-            request,
-            &p2p,
-            &mut stage,
-        )?
-    };
+    }));
+    let live = context
+        .runtime
+        .connect_selected(&context.executor, ble, connection)?;
     let config = Config {
         platform: "kindle".into(),
         network: network.name().into(),
