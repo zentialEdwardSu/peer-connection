@@ -661,7 +661,7 @@ mod tests {
             D1CandidateMatches::observe(Some(first), second, &[], began + Duration::from_secs(30));
         let sweep = began + D1Hint::RESUME_SWEEP;
         assert_eq!(
-            second.authentication(sweep - Duration::from_millis(1)),
+            second.authentication(sweep.checked_sub(Duration::from_millis(1)).unwrap()),
             D1Authentication::Wait,
         );
         assert_eq!(second.authentication(sweep), D1Authentication::Pair);
