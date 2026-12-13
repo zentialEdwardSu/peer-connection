@@ -20,7 +20,7 @@ Replies carry `v:1`, boolean `ok` and the task ID where applicable. A failed cal
 
 ## Transfer and teardown
 
-1. Hold one file slot across both directions from preparation or offer through verification. Text can proceed concurrently. Reserve a new ID per task. Keep up to 128 recent records for 10 minutes in the session. An identical text retry returns its receipt without redisplay. A repeated active offer cannot open a second stream. Use status for a previous offer.
+1. Hold one file slot across both directions from preparation or offer through verification. Text can proceed concurrently. Reserve a new ID per task. Keep up to 128 recent records for 10 minutes in the session. An identical text retry returns its receipt without redisplay. A repeated active offer cannot open a second stream. After an offer ends, reusing its ID returns `conflict`, including after rejection. Use `file.status` to retrieve its result.
 2. After acceptance open exactly one `demo.file.v1/<id>` pipe. Only the matching receiver accepts it. Send raw bytes in buffers of at most 65,536 bytes, rechecking length and digest. No application framing or compression is added.
 3. Sender finishes its write half. Receiver requires EOF, validates bytes, verifies the staged file independently and commits it to the local inbox. It records the terminal result and finishes the reverse direction without sending data.
 4. Report sender success only after empty reverse EOF and a matching saved receipt. Progress and EOF alone are insufficient. If teardown fails, inspect the receiving inbox before retrying. A late cancel never removes a published book.

@@ -52,6 +52,19 @@ async fn hostile(p: &ConnectedPeer, receiver: &mut Session, inbox: &Path) {
     assert_eq!(request(p, changed).await["error"], "conflict");
     assert!(p.open_pipe(&format!("demo.file.v1/{id}")).await.is_err());
     let before = fs::read_dir(inbox).unwrap().count();
+    let rejected = json!({"v":1,"id":"ac".repeat(16),"op":"file.offer","kind":"pdf",
+        "size":100,"name":"test.pdf","sha256":"1".repeat(64)});
+    let (answer, ()) = tokio::join!(request(p, rejected.clone()), async {
+        let Update::Offer(o) = next(receiver).await else {
+            panic!("missing offer")
+        };
+        receiver.command(Command::Reject(o.id)).unwrap();
+    });
+    assert_eq!(answer["error"], "rejected");
+    assert!(matches!(next(receiver).await, Update::TransferError(e) if e == "rejected"));
+    assert_eq!(request(p, rejected).await["error"], "conflict");
+    let status = request(p, json!({"v":1,"id":"ac".repeat(16),"op":"file.status"})).await;
+    assert_eq!(status["error"], "rejected");
     // Abort a live stream after the receiver has written data. The control
     // channel must still serve status and the next offer on either carrier.
     let id = "ab".repeat(16);
