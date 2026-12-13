@@ -1,7 +1,7 @@
 use crate::{
     app::{Failure, Result},
     args::Network,
-    console::{self, Console},
+    console::Console,
     presentation::{DiscoveryCommand, discovery_command},
 };
 use hex::encode_upper;
@@ -71,7 +71,7 @@ pub struct Discovery<'a> {
     pub network: Network,
     pub runtime: &'a PeerRuntime,
     pub terminal: &'a mut Console,
-    pub numbers: &'a mut Numbers,
+    pub numbers: Numbers,
     pub driver: Arc<dyn BleDriver>,
     pub station_ready: bool,
     pub lan: Option<&'a dyn LocalInterfaceLease>,
@@ -87,7 +87,7 @@ impl Discovery<'_> {
                 .map_err(Failure::authentication_io)
         };
         let mut hint = make_hint([0; 4], 0, None)?;
-        let mut radio = Some(self.start(hint)?);
+        let mut active = self.start(hint)?;
         let mut round = Instant::now();
         let mut page_since = round;
         let mut page = 0;
@@ -109,11 +109,7 @@ impl Discovery<'_> {
         ));
         self.status(COMMANDS);
 
-        let result = (|| loop {
-            let active = radio.as_mut().expect("active discovery");
-            if console::cancelled() {
-                return Err(Failure::cancelled());
-            }
+        loop {
             if self.lan.is_some_and(|lease| lease.loss().is_lost()) {
                 return Err(Failure::new(5, "The selected LAN interface was lost."));
             }
@@ -122,7 +118,7 @@ impl Discovery<'_> {
 
             if let Some(pending) = incoming.filter(|pending| now >= pending.until) {
                 self.status(&format!("Incoming connection #{} expired.", pending.row));
-                self.reset_advertiser(active, hint)?;
+                self.reset_advertiser(&mut active, hint)?;
                 incoming = None;
             }
             if incoming.is_none() {
@@ -178,11 +174,9 @@ impl Discovery<'_> {
             }
             if incoming.is_none() && invite.is_none() {
                 if now.duration_since(round) >= ROUND {
-                    active
-                        .shutdown()
-                        .map_err(|error| Failure::discovery_cleanup(&error))?;
+                    active.shutdown().map_err(Failure::discovery_cleanup)?;
                     hint = make_hint([0; 4], 0, None)?;
-                    radio = Some(self.start(hint)?);
+                    active = self.start(hint)?;
                     round = Instant::now();
                     page_since = round;
                     previous_scan = std::mem::take(&mut rows);
@@ -202,7 +196,7 @@ impl Discovery<'_> {
                         (page + 1) % pages
                     };
                     hint = make_hint(hint.nonce(), page, None)?;
-                    self.advertise(active, hint)?;
+                    self.advertise(&mut active, hint)?;
                     page_since = now;
                 }
             }
@@ -232,26 +226,19 @@ impl Discovery<'_> {
                         ));
                     }
                 }
-                Some(DiscoveryCommand::Back | DiscoveryCommand::Quit) => break Ok(Action::Exit),
+                Some(DiscoveryCommand::Back | DiscoveryCommand::Quit) => {
+                    active.shutdown().map_err(Failure::discovery_cleanup)?;
+                    return Ok(Action::Exit);
+                }
                 Some(DiscoveryCommand::Accept(id))
                     if incoming.is_some_and(|link| link.row == id) =>
                 {
                     let pending = incoming.expect("matching inbound link");
-                    active.stop_scan().map_err(|_| {
-                        Failure::new(
-                            7,
-                            "Could not confirm the scanner stopped before inbound takeover.",
-                        )
-                    })?;
-                    let selected = radio
-                        .take()
-                        .expect("owned discovery")
+                    let ble = active
                         .select_incoming(pending.generation, pending.link)
-                        .map_err(|_| {
-                            Failure::new(5, "The incoming connection is no longer available.")
-                        })?;
-                    break Ok(Action::Selected(Selection {
-                        ble: selected,
+                        .map_err(selection_error)?;
+                    return Ok(Action::Selected(Selection {
+                        ble,
                         peer: invite.and_then(|(_, peer)| peer),
                         remote: invite.map(|_| "android"),
                     }));
@@ -259,7 +246,7 @@ impl Discovery<'_> {
                 Some(DiscoveryCommand::Reject(id))
                     if incoming.is_some_and(|link| link.row == id) =>
                 {
-                    self.reset_advertiser(active, hint)?;
+                    self.reset_advertiser(&mut active, hint)?;
                     incoming = None;
                     self.status("Incoming connection rejected.");
                 }
@@ -287,26 +274,14 @@ impl Discovery<'_> {
                     };
                     if self.network == Network::P2p {
                         if !self.station_ready {
+                            active.shutdown().map_err(Failure::discovery_cleanup)?;
                             return Ok(Action::PrepareStation);
                         }
-                        active.stop_advertising().map_err(|_| {
-                            Failure::new(
-                                7,
-                                "Could not confirm advertising stopped before outbound takeover.",
-                            )
-                        })?;
-                        let selected = radio
-                            .take()
-                            .expect("owned discovery")
+                        let ble = active
                             .select_outgoing(row.generation, row.candidate, row.hint)
-                            .map_err(|_| {
-                                Failure::new(
-                                    5,
-                                    "The advertised service changed before connection. Start discovery again.",
-                                )
-                            })?;
+                            .map_err(selection_error)?;
                         return Ok(Action::Selected(Selection {
-                            ble: selected,
+                            ble,
                             peer,
                             remote: Some("android"),
                         }));
@@ -319,34 +294,20 @@ impl Discovery<'_> {
                         continue;
                     }
                     hint = make_hint(hint.nonce(), 0, Some((remote, peer)))?;
-                    self.advertise(active, hint)?;
+                    self.advertise(&mut active, hint)?;
                     invite = Some((Instant::now() + ROW_TTL, peer));
                     self.status("Invitation sent. The other device must accept and connect back.");
                 }
                 _ => self.status(COMMANDS),
             }
-        })();
-        if let Some(mut radio) = radio {
-            radio
-                .shutdown()
-                .map_err(|error| Failure::discovery_cleanup(&error))?;
         }
-        result
     }
 
     fn start(&mut self, hint: D1Hint) -> Result<BleDiscovery> {
         let scan = self.numbers.generation();
         let adv = self.numbers.generation();
-        BleDiscovery::start(self.driver.clone(), scan, Some((adv, hint))).map_err(|_| {
-            // Confirm both stops after a partially successful start.
-            let scan_stop = self.driver.stop(scan);
-            let adv_stop = self.driver.stop(adv);
-            if scan_stop.is_err() || adv_stop.is_err() {
-                Failure::new(7, "BLE discovery cleanup could not be confirmed.")
-            } else {
-                Failure::new(3, "Concurrent Windows BLE discovery could not be started.")
-            }
-        })
+        BleDiscovery::start(self.driver.clone(), scan, Some((adv, hint)))
+            .map_err(|_| Failure::new(3, "Cannot start concurrent BLE discovery."))
     }
 
     fn advertise(&mut self, radio: &mut BleDiscovery, hint: D1Hint) -> Result<()> {
@@ -444,6 +405,14 @@ impl Discovery<'_> {
 
     fn status(&self, message: &str) {
         self.terminal.status(message);
+    }
+}
+
+fn selection_error(error: std::io::Error) -> Failure {
+    if error.kind() == std::io::ErrorKind::NotConnected {
+        Failure::new(5, "BLE selection expired. Start discovery again.")
+    } else {
+        Failure::new(7, "Could not complete BLE takeover.")
     }
 }
 

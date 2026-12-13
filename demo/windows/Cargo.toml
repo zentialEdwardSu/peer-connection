@@ -11,7 +11,6 @@ demo-core = { path = "../core" }
 peer-platform = { path = "../../crates/peer-platform" }
 peer-platform-windows = { path = "../../platform/windows" }
 peer-runtime = { path = "../../crates/peer-runtime" }
-serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

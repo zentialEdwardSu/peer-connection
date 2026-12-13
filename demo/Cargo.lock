@@ -511,7 +511,6 @@ dependencies = [
  "peer-platform",
  "peer-platform-windows",
  "peer-runtime",
- "serde",
  "serde_json",
  "tempfile",
  "tokio",

@@ -1,16 +1,19 @@
 use crate::{
-    app::{Failure, Result},
-    args::{Connect, Network, decimal, guid_string},
+    app::{Failure, Result, require_yes},
+    args::{Connect, Network, guid_string},
     console::{self, Console},
     presentation::plain,
     state::State,
 };
-use peer_platform::{LocalInterfaceLease, PathKind, WifiRole, WirelessAttempt, WirelessPlan};
-use peer_platform_windows::{
-    LegacyStaAssociation, LegacyStaOutcome, LegacyStaStatus, WindowsLocalInterface,
-    WindowsPhysicalAdapter, WindowsPlatform, WindowsWireless, WindowsWlanState, WirelessPolicy,
-    windows_local_interfaces, windows_physical_adapters, windows_ready_wlan_interfaces,
+use peer_platform::{
+    BleRole, LocalInterfaceLease, PathKind, WifiRole, WirelessAttempt, WirelessPlan,
 };
+use peer_platform_windows::{
+    LegacyStaOutcome, WindowsLocalInterface, WindowsPhysicalAdapter, WindowsPlatform,
+    WindowsWireless, WindowsWlanState, WirelessPolicy, windows_local_interfaces,
+    windows_physical_adapters, windows_ready_wlan_interfaces,
+};
+use peer_runtime::bootstrap::{ConnectionRoute, P2pClientMode, WifiDirectOptions};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -30,118 +33,129 @@ impl Route {
     pub fn choose(options: &Connect, console: &mut Console) -> Result<Self> {
         match options.network {
             Network::Lan => {
-                let matches: Vec<_> = lan_interfaces()?
-                    .into_iter()
-                    .filter(|i| {
-                        options
-                            .interface
-                            .is_none_or(|requested| requested == (i.address, i.prefix_len()))
-                    })
-                    .collect();
-                let interface = choose(console, matches, |i| {
-                    format!("{} {}/{}", plain(&i.name), i.address, i.prefix_len())
-                })?;
-                console.status(&format!(
-                    "LAN · {} {}/{}",
-                    plain(&interface.name),
-                    interface.address,
-                    interface.prefix_len()
-                ));
-                let lease = interface.open().map_err(Failure::interface)?;
+                let matches = lan_interfaces()?.filter(|i| {
+                    options
+                        .interface
+                        .is_none_or(|v| v == (i.address, i.prefix_len()))
+                });
+                let interface = choose(console, "LAN", matches, describe_lan)?;
+                let lease = interface.open()?;
                 Ok(Self::Lan(SelectedLan {
                     lease,
                     prefix: interface.prefix_len(),
                 }))
             }
             Network::P2p => {
-                let wlan = windows_ready_wlan_interfaces().map_err(Failure::interface)?;
-                let matches: Vec<_> = windows_physical_adapters()
-                    .map_err(Failure::interface)?
-                    .into_iter()
-                    .filter(|a| {
-                        a.is_wifi
-                            && wlan.contains_key(&a.guid)
-                            && options.adapter.is_none_or(|requested| requested == a.guid)
-                    })
-                    .collect();
-                let adapter = choose(console, matches, |a| {
-                    format!("{} {}", plain(&a.name), guid_string(a.guid))
-                })?;
-                console.status(&format!(
-                    "P2P · {} {}",
-                    plain(&adapter.name),
-                    guid_string(adapter.guid)
-                ));
-                Ok(Self::P2p(adapter))
+                let wlan = windows_ready_wlan_interfaces()?;
+                let matches = windows_physical_adapters()?.into_iter().filter(|a| {
+                    a.is_wifi
+                        && wlan.contains_key(&a.guid)
+                        && options.adapter.is_none_or(|id| id == a.guid)
+                });
+                choose(console, "P2P", matches, describe_adapter).map(Self::P2p)
             }
         }
+    }
+
+    pub fn monitor(&self, executor: &tokio::runtime::Runtime) -> tokio::task::JoinSet<()> {
+        let mut tasks = tokio::task::JoinSet::new();
+        if let Self::Lan(lan) = self {
+            let lease = lan.lease.clone();
+            tasks.spawn_on(
+                async move {
+                    while !lease.is_lost() {
+                        let interface = lease.clone();
+                        if tokio::task::spawn_blocking(move || interface.refresh_loss())
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                },
+                executor.handle(),
+            );
+        }
+        tasks
+    }
+
+    pub fn authorize(
+        &self,
+        platform: &WindowsPlatform,
+        state: &State,
+        role: BleRole,
+        station: Option<&Station>,
+    ) -> Result<ConnectionRoute> {
+        let wireless = match self {
+            Self::Lan(lan) => {
+                return Ok(ConnectionRoute::Lan {
+                    interface: lan.lease.clone(),
+                    prefix: lan.prefix,
+                });
+            }
+            Self::P2p(adapter) if role == BleRole::Peripheral => WifiDirectOptions::new(Arc::new(
+                driver(platform, adapter.guid, WifiRole::P2pGo, false)?,
+            )),
+            Self::P2p(_) => {
+                let station = station.ok_or_else(|| {
+                    Failure::new(3, "Station consent and recovery verification are required.")
+                })?;
+                state
+                    .pending_begin(platform, station.adapter)
+                    .map_err(|_| Failure::recovery(station.adapter))?;
+                let mut options = WifiDirectOptions::new(station.driver.clone());
+                options.client_mode = Some(P2pClientMode::LegacySta {
+                    allow_uplink_change: station.consent,
+                });
+                options
+            }
+        };
+        Ok(ConnectionRoute::WifiDirect(wireless))
     }
 }
 
 fn choose<T>(
     console: &mut Console,
-    mut values: Vec<T>,
-    describe: impl Fn(&T) -> String,
+    kind: &str,
+    values: impl Iterator<Item = T>,
+    describe: fn(&T) -> String,
 ) -> Result<T> {
-    if values.len() == 1 {
-        return Ok(values.pop().expect("one interface"));
-    }
-    if values.is_empty() {
+    let mut values = values;
+    let item = values
+        .next()
+        .ok_or_else(|| Failure::new(3, "No matching interface. Run peer-demo devices."))?;
+    if values.next().is_some() {
         return Err(Failure::new(
             3,
-            "No usable interface matches this selection. Run peer-demo devices.",
+            "Multiple interfaces. Run peer-demo devices and specify --interface or --adapter.",
         ));
     }
-    console.status("Choose a local interface.");
-    for (index, value) in values.iter().enumerate() {
-        console.status(&format!("  {}  {}", index + 1, describe(value)));
-    }
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        let answer = console
-            .ask("interface> ", false, deadline, &console::cancelled)
-            .map_err(Failure::input)?;
-        if matches!(answer.trim(), "quit" | "back") {
-            return Err(Failure::cancelled());
-        }
-        if let Some(index) = decimal::<usize>(answer.trim())
-            .and_then(|n| n.checked_sub(1))
-            .filter(|n| *n < values.len())
-        {
-            return Ok(values.swap_remove(index));
-        }
-        console.status("Enter one of the listed numbers, or back.");
-    }
+    console.status(&format!("{kind} · {}", describe(&item)));
+    Ok(item)
 }
 
-fn lan_interfaces() -> Result<Vec<WindowsLocalInterface>> {
-    Ok(windows_local_interfaces()
-        .map_err(Failure::interface)?
-        .into_iter()
-        .filter(|i| {
-            i.kind == PathKind::Lan
-                && (1..=32).contains(&i.prefix_len())
-                && !i.address.is_link_local()
-        })
-        .collect())
+fn lan_interfaces() -> Result<impl Iterator<Item = WindowsLocalInterface>> {
+    Ok(windows_local_interfaces()?.into_iter().filter(|i| {
+        i.kind == PathKind::Lan && (1..=32).contains(&i.prefix_len()) && !i.address.is_link_local()
+    }))
+}
+
+fn describe_lan(i: &WindowsLocalInterface) -> String {
+    format!("{} {}/{}", plain(&i.name), i.address, i.prefix_len())
+}
+
+fn describe_adapter(a: &WindowsPhysicalAdapter) -> String {
+    format!("{} {}", plain(&a.name), guid_string(a.guid))
 }
 
 pub fn devices() -> Result<()> {
     for interface in lan_interfaces()? {
-        println!(
-            "LAN {} {}/{}",
-            plain(&interface.name),
-            interface.address,
-            interface.prefix_len()
-        );
+        println!("LAN {}", describe_lan(&interface));
     }
-    for adapter in windows_physical_adapters().map_err(Failure::interface)? {
-        println!(
-            "{} {} {}",
-            if adapter.is_wifi { "Wi-Fi" } else { "Adapter" },
-            plain(&adapter.name),
-            guid_string(adapter.guid)
-        );
+    for adapter in windows_physical_adapters()? {
+        let kind = if adapter.is_wifi { "Wi-Fi" } else { "Adapter" };
+        println!("{kind} {}", describe_adapter(&adapter));
     }
     Ok(())
 }
@@ -157,15 +171,13 @@ impl WirelessPolicy for Policy {
     }
 }
 
-pub fn driver(
+fn driver(
     platform: &WindowsPlatform,
     adapter: [u8; 16],
     role: WifiRole,
     consent: bool,
 ) -> Result<WindowsWireless> {
-    let driver = platform
-        .wireless(adapter, [role], Arc::new(Policy { role, consent }))
-        .map_err(Failure::interface)?;
+    let driver = platform.wireless(adapter, [role], Arc::new(Policy { role, consent }))?;
     Ok(if role == WifiRole::LegacySta {
         driver.with_legacy_sta_handoff(consent)
     } else {
@@ -179,28 +191,31 @@ pub fn recover(
     adapter: [u8; 16],
     deadline: Instant,
 ) -> Result<&'static str> {
-    let radio = driver(platform, adapter, WifiRole::LegacySta, false)?;
+    let station = Station::new(platform, adapter, false)?;
     let attempt = WirelessAttempt::new(1, 1, deadline);
-    let confirmed = radio
+    let confirmed = station
+        .driver
         .recover_legacy_sta_with_cancel(&attempt, console::cancelled)
         .is_ok();
-    finish_recovery(
-        platform,
-        state,
-        adapter,
-        radio.legacy_sta_status(),
-        confirmed,
-        false,
-    )
+    station.finish(platform, state, false, confirmed)
 }
 
 pub struct Station {
-    pub driver: Arc<WindowsWireless>,
-    pub consent: bool,
-    pub adapter: [u8; 16],
+    driver: Arc<WindowsWireless>,
+    consent: bool,
+    adapter: [u8; 16],
 }
 
 impl Station {
+    fn new(platform: &WindowsPlatform, adapter: [u8; 16], consent: bool) -> Result<Self> {
+        let driver = driver(platform, adapter, WifiRole::LegacySta, consent)?;
+        Ok(Self {
+            driver: Arc::new(driver),
+            consent,
+            adapter,
+        })
+    }
+
     pub fn prepare(
         platform: &WindowsPlatform,
         console: &mut Console,
@@ -208,7 +223,7 @@ impl Station {
         permission: Option<bool>,
         deadline: Instant,
     ) -> Result<Self> {
-        let interfaces = windows_ready_wlan_interfaces().map_err(Failure::interface)?;
+        let interfaces = windows_ready_wlan_interfaces()?;
         let state = interfaces
             .get(&adapter.guid)
             .ok_or_else(|| Failure::new(3, "Selected Wi-Fi adapter is busy or unavailable."))?;
@@ -219,44 +234,17 @@ impl Station {
                 "The selected adapter is connected and uplink changes are disabled.",
             ));
         }
-        let consent = if associated || permission == Some(true) {
-            console.status(&format!("{} may temporarily disconnect Wi-Fi. The original profile will be restored when possible. Continue? [y/N]", plain(&adapter.name)));
-            let answer = console
-                .ask("confirm> ", false, deadline, &console::cancelled)
-                .map_err(Failure::input)?;
-            if !answer.trim().eq_ignore_ascii_case("y") {
-                return Err(Failure::cancelled());
-            }
-            associated
-        } else {
-            false
-        };
-        let driver = Arc::new(driver(
-            platform,
-            adapter.guid,
-            WifiRole::LegacySta,
-            consent,
-        )?);
-        let attempt = WirelessAttempt::new(1, 1, deadline);
-        let status = driver
-            .legacy_sta_preflight_with_cancel(&attempt, console::cancelled)
-            .map_err(Failure::input)?;
-        let expected = if associated {
-            LegacyStaAssociation::AssociatedRecoverable
-        } else {
-            LegacyStaAssociation::Idle
-        };
-        if status.association != Some(expected) {
-            return Err(Failure::new(
-                3,
-                "Wi-Fi association changed before handoff. Start discovery again.",
-            ));
+        if associated || permission == Some(true) {
+            console.status(&format!("{} may temporarily disconnect Wi-Fi. Restore the original profile when possible. Continue? [y/N]", plain(&adapter.name)));
+            require_yes(console, deadline)?;
         }
-        Ok(Self {
-            driver,
-            consent,
-            adapter: adapter.guid,
-        })
+        // The SDK rechecks the actual association before joining. An idle
+        // adapter never receives permission to interrupt a future uplink.
+        Self::new(platform, adapter.guid, associated)
+    }
+
+    pub fn disrupted(&self) -> bool {
+        self.driver.legacy_sta_status().uplink_changed == Some(true)
     }
 
     pub fn finish(
@@ -266,37 +254,21 @@ impl Station {
         established: bool,
         cleanup_ok: bool,
     ) -> Result<&'static str> {
-        finish_recovery(
-            platform,
-            state,
-            self.adapter,
-            self.driver.legacy_sta_status(),
-            cleanup_ok,
-            established,
-        )
+        let adapter = self.adapter;
+        let status = self.driver.legacy_sta_status();
+        let result = match status.cleanup_outcome(cleanup_ok, established) {
+            LegacyStaOutcome::Restored => Ok("restored"),
+            LegacyStaOutcome::PreviouslyDisconnected => Ok("previously_disconnected"),
+            LegacyStaOutcome::JournalAbsent => Ok("journal_absent"),
+            LegacyStaOutcome::UserOverride => Err(Failure::new(
+                8,
+                "WLAN user_override. Windows kept your newer network connection.",
+            )),
+            LegacyStaOutcome::Unconfirmed => return Err(Failure::recovery(adapter)),
+        };
+        state
+            .pending_clear(platform, adapter)
+            .map_err(|_| Failure::recovery(adapter))?;
+        result
     }
-}
-
-fn finish_recovery(
-    platform: &WindowsPlatform,
-    state: &State,
-    adapter: [u8; 16],
-    status: LegacyStaStatus,
-    confirmed: bool,
-    established: bool,
-) -> Result<&'static str> {
-    let result = match status.cleanup_outcome(confirmed, established) {
-        LegacyStaOutcome::Restored => Ok("restored"),
-        LegacyStaOutcome::PreviouslyDisconnected => Ok("previously_disconnected"),
-        LegacyStaOutcome::JournalAbsent => Ok("journal_absent"),
-        LegacyStaOutcome::UserOverride => Err(Failure::new(
-            8,
-            "WLAN user_override. Windows kept your newer network connection.",
-        )),
-        LegacyStaOutcome::Unconfirmed => return Err(Failure::recovery(adapter)),
-    };
-    state
-        .pending_clear(platform, adapter)
-        .map_err(|_| Failure::recovery(adapter))?;
-    result
 }
