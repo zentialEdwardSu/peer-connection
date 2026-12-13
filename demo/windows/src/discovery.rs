@@ -6,8 +6,8 @@ use crate::{
     state::Book,
 };
 use peer_platform::{
-    BleDiscovery, BleDriver, BleEvent, BleGeneration, BleLinkId, BleStartState,
-    CandidateId, D1Authentication as Authentication, D1CandidateMatches, D1Hint, LocalInterfaceLease,
+    BleDiscovery, BleDriver, BleEvent, BleGeneration, BleLinkId, BleStartState, CandidateId,
+    D1Authentication as Authentication, D1CandidateMatches, D1Hint, LocalInterfaceLease,
     SelectedBle,
 };
 use peer_runtime::{PeerId, PeerRuntime};
@@ -402,8 +402,7 @@ impl Discovery<'_> {
         let existing = rows.iter().find_map(|(n, row)| {
             (row.generation == generation && row.candidate == candidate).then_some(*n)
         });
-        let Some(hint) = observed.filter(|hint| eligible(*hint, local, self.network))
-        else {
+        let Some(hint) = observed.filter(|hint| eligible(*hint, local, self.network)) else {
             if let Some(number) = existing {
                 rows.remove(&number);
             }
@@ -415,11 +414,13 @@ impl Discovery<'_> {
             .discovery_matches(hint)
             .map_err(Failure::authentication_io)?;
         let previous = existing.and_then(|number| rows.get(&number));
-        let history = previous.filter(|row| row.matches.same_round(hint)).or_else(|| {
-            previous_scan.values().find(|row| {
-                row.seen.elapsed() < ROW_TTL && row.matches.same_round(hint)
-            })
-        });
+        let history = previous
+            .filter(|row| row.matches.same_round(hint))
+            .or_else(|| {
+                previous_scan
+                    .values()
+                    .find(|row| row.seen.elapsed() < ROW_TTL && row.matches.same_round(hint))
+            });
         let matches =
             D1CandidateMatches::observe(history.map(|row| row.matches), hint, &current, now);
         let row = Row {
@@ -494,7 +495,9 @@ fn eligible(hint: D1Hint, local: D1Hint, network: Network) -> bool {
     hint.is_android()
         && hint.is_p2p() == (network == Network::P2p)
         && (network == Network::Lan || hint.can_accept())
-        && hint.directed_target().is_none_or(|target| target == local.short_nonce())
+        && hint
+            .directed_target()
+            .is_none_or(|target| target == local.short_nonce())
 }
 
 #[cfg(test)]
@@ -515,16 +518,8 @@ mod tests {
     #[test]
     fn routes_android_via_the_fixed_direction_and_checks_directed_nonce() {
         let local = hint(PAIR | PERIPHERAL, [0, 0]);
-        assert!(eligible(
-            hint(1 | PAIR, [0, 0]),
-            local,
-            Network::Lan,
-        ));
-        assert!(!eligible(
-            hint(1 | 2 | PAIR, [0, 0]),
-            local,
-            Network::P2p,
-        ));
+        assert!(eligible(hint(1 | PAIR, [0, 0]), local, Network::Lan,));
+        assert!(!eligible(hint(1 | 2 | PAIR, [0, 0]), local, Network::P2p,));
         assert!(eligible(
             hint(1 | 2 | PAIR | PERIPHERAL, [0, 0]),
             local,
