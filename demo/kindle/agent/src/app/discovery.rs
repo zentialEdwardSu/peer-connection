@@ -8,9 +8,10 @@ use peer_platform::{
     BleCandidate, BleDiscovery, BleDriver, BleEvent, BleGeneration, CandidateId, D1Authentication,
     D1CandidateMatches, D1Hint,
 };
+use peer_platform_kindle::KindleWlanAddress;
 use peer_runtime::{PeerId, PeerRuntime};
 
-use crate::{ipc::Network, uplink::Address};
+use crate::ipc::Network;
 
 const STALE: Duration = Duration::from_secs(8);
 const EXPIRE: Duration = Duration::from_secs(15);
@@ -20,7 +21,7 @@ pub(super) struct Scan {
     pub radio: BleDiscovery,
     pub generation: BleGeneration,
     pub network: Network,
-    pub address: Address,
+    pub address: KindleWlanAddress,
     pub rows: Vec<Row>,
     previous_scan: Vec<Row>,
     began: Instant,
@@ -54,7 +55,7 @@ impl Scan {
         Ok(Self {
             generation,
             network,
-            address: Address::current()?,
+            address: KindleWlanAddress::current()?,
             rows: Vec::new(),
             previous_scan,
             radio: BleDiscovery::start(driver, generation, None)?,

@@ -12,8 +12,7 @@ use std::{
 
 use demo_core::{Config, Session};
 use peer_platform::LocalInterfaceLease;
-use peer_platform_kindle::KindlePowerManager;
-use peer_platform_linux::BoundInterface;
+use peer_platform_kindle::{KindlePowerManager, SupervisedKindleGroupDriver};
 use peer_runtime::{
     Error, PeerRuntime,
     bootstrap::{
@@ -24,10 +23,7 @@ use peer_runtime::{
 use tokio::{runtime::Runtime, sync::mpsc as channel};
 
 use super::discovery::{Auth, Row, Scan};
-use crate::{
-    ipc::{Network, Pin},
-    uplink::GroupDriver,
-};
+use crate::ipc::{Network, Pin};
 
 const CONNECT_BUDGET: Duration = Duration::from_secs(120);
 
@@ -40,7 +36,7 @@ pub(super) enum ConnectEvent {
 pub(super) struct Link {
     pub live: HandoffSession,
     pub session: Session,
-    pub lan: Option<Arc<BoundInterface>>,
+    pub lan: Option<Arc<dyn LocalInterfaceLease>>,
     pub network: Network,
 }
 
@@ -171,10 +167,10 @@ fn connect(
             prefix: address.prefix,
         }
     } else {
-        ConnectionRoute::WifiDirect(WifiDirectOptions::new(Arc::new(GroupDriver::new(
-            address,
-            cancelled.clone(),
-        )?)))
+        let cancelled = cancelled.clone();
+        let driver =
+            SupervisedKindleGroupDriver::new(address, move || cancelled.load(Ordering::Acquire))?;
+        ConnectionRoute::WifiDirect(WifiDirectOptions::new(Arc::new(driver)))
     };
     let ble = scan
         .radio

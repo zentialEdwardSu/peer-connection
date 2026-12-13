@@ -523,11 +523,9 @@ name = "peer-demo-kindle"
 version = "0.2.0"
 dependencies = [
  "demo-core",
- "getrandom 0.3.4",
  "libc",
  "peer-platform",
  "peer-platform-kindle",
- "peer-platform-linux",
  "peer-runtime",
  "rustix",
  "serde",

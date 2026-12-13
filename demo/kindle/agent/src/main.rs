@@ -4,8 +4,6 @@ mod app;
 mod documents;
 #[cfg(target_os = "linux")]
 mod ipc;
-#[cfg(target_os = "linux")]
-mod uplink;
 
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
