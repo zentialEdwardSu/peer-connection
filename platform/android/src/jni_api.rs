@@ -418,7 +418,10 @@ fn entry<T: Copy>(
     default
 }
 
-fn throw_error(env: &mut JNIEnv<'_>, error: &(dyn std::error::Error + 'static)) -> jni::errors::Result<()> {
+fn throw_error(
+    env: &mut JNIEnv<'_>,
+    error: &(dyn std::error::Error + 'static),
+) -> jni::errors::Result<()> {
     use peer_runtime::Error;
     let mut error_kind = error.downcast_ref::<Error>();
     while let Some(Error::SharedDial(cause)) = error_kind {
@@ -434,8 +437,12 @@ fn throw_error(env: &mut JNIEnv<'_>, error: &(dyn std::error::Error + 'static)) 
         return env.throw(jni::objects::JThrowable::from(exception));
     }
     let class = match error_kind {
-        Some(Error::InvitationUnavailable) => "com/betterhv/peer/android/AndroidPeerException$InvitationUnavailable",
-        Some(Error::UntrustedPeer) => "com/betterhv/peer/android/AndroidPeerException$UntrustedPeer",
+        Some(Error::InvitationUnavailable) => {
+            "com/betterhv/peer/android/AndroidPeerException$InvitationUnavailable"
+        }
+        Some(Error::UntrustedPeer) => {
+            "com/betterhv/peer/android/AndroidPeerException$UntrustedPeer"
+        }
         Some(Error::Disconnected) => "com/betterhv/peer/android/AndroidPeerException$Disconnected",
         Some(Error::Timeout) => "java/net/SocketTimeoutException",
         _ if error.is::<tokio::time::error::Elapsed>() => "java/net/SocketTimeoutException",
@@ -862,7 +869,9 @@ jni!(
         };
         let client = scope.runtime.client();
         let peer = executor()?.block_on(run_operation(handle, operation, async {
-            Ok(client.connect_with_policy(endpoint, expected, policy).await?)
+            Ok(client
+                .connect_with_policy(endpoint, expected, policy)
+                .await?)
         }))?;
         Ok(store(owner, Resource::Peer(peer))?)
     }
@@ -888,9 +897,7 @@ jni!(
 jni!(
     Java_com_betterhv_peer_android_NativeBridge_beginOperation(handle: jlong) -> jlong,
     0,
-    |_env| {
-        Ok(store(handle, Resource::Operation(watch::channel(false).0))?)
-    }
+    |_env| { Ok(store(handle, Resource::Operation(watch::channel(false).0))?) }
 );
 
 jni!(
@@ -1126,12 +1133,18 @@ jni!(
     0,
     |env| {
         let range = byte_range(env, &output, offset, length)?;
-        read_pipe(handle, timeout, operation, usize::try_from(length)?, |data| {
-            if !data.is_empty() {
-                write_byte_range(env, &output, range.start, data)?;
-            }
-            Ok(jint::try_from(data.len())?)
-        })
+        read_pipe(
+            handle,
+            timeout,
+            operation,
+            usize::try_from(length)?,
+            |data| {
+                if !data.is_empty() {
+                    write_byte_range(env, &output, range.start, data)?;
+                }
+                Ok(jint::try_from(data.len())?)
+            },
+        )
     }
 );
 
