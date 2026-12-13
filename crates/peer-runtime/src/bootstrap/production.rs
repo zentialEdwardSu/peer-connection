@@ -38,6 +38,30 @@ pub use peer_security::bootstrap::SpakeInvitation;
 #[cfg(test)]
 mod tests;
 
+// Old blocking callers may supply a current-thread runtime, which must drive
+// its own reactor. Async callers already drive it and need only a Handle.
+#[derive(Clone, Copy)]
+enum Executor<'a> {
+    OwnedByCaller(&'a tokio::runtime::Runtime),
+    Running(&'a tokio::runtime::Handle),
+}
+
+impl Executor<'_> {
+    fn block_on<F: Future>(self, future: F) -> F::Output {
+        match self {
+            Self::OwnedByCaller(rt) => rt.block_on(future),
+            Self::Running(handle) => handle.block_on(future),
+        }
+    }
+
+    fn handle(&self) -> &tokio::runtime::Handle {
+        match self {
+            Self::OwnedByCaller(rt) => rt.handle(),
+            Self::Running(handle) => handle,
+        }
+    }
+}
+
 mod p2p;
 pub use p2p::{P2p, P2pClientMode, prepare_group_owner, verify_p2p_pair, verify_p2p_resume};
 
@@ -236,7 +260,7 @@ impl Listener {
         }
     }
 
-    fn close(executor: &tokio::runtime::Runtime, listener: Option<Self>) -> io::Result<()> {
+    fn close(executor: Executor<'_>, listener: Option<Self>) -> io::Result<()> {
         if let Some(Self::Pinned(host)) = listener {
             executor.block_on(host.shutdown())?;
         }
@@ -695,7 +719,11 @@ pub fn verify(
             let _warm_cleanup = session.clone().map(VerificationSession);
             let accepted = resume.initiate(lan)?;
             report("stage=ble_stopped mode=resume route=lan")?;
-            cancellable(executor, resume.cancelled, accepted.dial(session, bytes))
+            cancellable(
+                Executor::OwnedByCaller(executor),
+                resume.cancelled,
+                accepted.dial(session, bytes),
+            )
         }
         Verification::Peripheral {
             port,
@@ -752,7 +780,7 @@ pub fn verify(
             let accepted = resume.respond(lan, &host, report)?;
             report("stage=ble_stopped mode=resume route=lan")?;
             cancellable(
-                executor,
+                Executor::OwnedByCaller(executor),
                 resume.cancelled,
                 accepted.accept(&mut host, session, bytes),
             )
@@ -761,7 +789,7 @@ pub fn verify(
 }
 
 fn cancellable<T>(
-    executor: &tokio::runtime::Runtime,
+    executor: Executor<'_>,
     cancelled: &dyn Fn() -> bool,
     future: impl Future<Output = Result<T, Error>>,
 ) -> Result<T, Error> {
@@ -846,7 +874,7 @@ pub fn verify_pair(
     )?;
     report("stage=ble_stopped mode=pair route=lan")?;
     let mut listener = listener.map(Listener::First);
-    let result = cancellable(executor, &*pair.cancelled, async {
+    let result = cancellable(Executor::OwnedByCaller(executor), &*pair.cancelled, async {
         associate_transport(
             lan.runtime(),
             Promotion::Pair(first),

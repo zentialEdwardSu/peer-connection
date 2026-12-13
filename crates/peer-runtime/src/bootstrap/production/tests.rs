@@ -1569,3 +1569,121 @@ fn p2p_lease_loss_before_promotion_aborts_and_releases_owner() {
     assert!(client.is_err() && owner.is_err());
     P2pFixture::assert_closed(&p2p.owner);
 }
+
+#[test]
+fn nearby_connect_and_accept_pair_then_resume_with_the_same_api() {
+    let fixture = P2pFixture::new(Some(5745));
+    let central = fixture.devices.central.runtime();
+    let peripheral = fixture.devices.peripheral.runtime();
+    for pair in [true, false] {
+        let radio = Arc::new(Duplex::new(247, Fault::None));
+        let sdk = |side: usize| {
+            let (runtime, driver) = if side == 0 {
+                (central, fixture.client.clone())
+            } else {
+                (peripheral, fixture.owner.clone())
+            };
+            let mut wifi = WifiDirectOptions::new(driver);
+            wifi.client_mode = Some(P2pClientMode::LegacySta {
+                allow_uplink_change: false,
+            });
+            wifi.preferred_frequency_mhz = (side == 1).then_some(5220);
+            crate::PeerSdk::new(
+                runtime.clone(),
+                Arc::new(Driver {
+                    duplex: radio.clone(),
+                    side,
+                }),
+                ConnectionRoute::WifiDirect(wifi),
+            )
+            .with_timeout(Duration::from_secs(6))
+            .with_pairing(move |_, _, _| {
+                assert!(pair, "resumption must not prompt");
+                Ok(SpakeInvitation::new("502948", Duration::from_secs(6)).unwrap())
+            })
+        };
+        let (mut caller, mut host) = (sdk(0), sdk(1));
+        fixture.devices.executor.block_on(async {
+            tokio::time::timeout(Duration::from_secs(12), async {
+                // Cancelling a UI wait must not discard the active radio or
+                // start a second scan when the caller next polls discovery.
+                let mut picker = caller.discover().await.unwrap();
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(20), picker.next())
+                        .await
+                        .is_err()
+                );
+                let connect = async {
+                    let device = caller.discover().await.unwrap().next().await.unwrap();
+                    assert_eq!(
+                        device.possible_peer(),
+                        (!pair).then(|| peripheral.peer_id())
+                    );
+                    caller.connect(device).await.unwrap()
+                };
+                let (a, b) = tokio::join!(connect, host.accept());
+                let b = b.unwrap();
+                assert_eq!(a.info().peer_id, peripheral.peer_id());
+                assert_eq!(b.info().peer_id, central.peer_id());
+                a.notify(vec![42]).await.unwrap();
+                assert!(
+                    matches!(b.next_event().await,Some(crate::Event::Notification(n)) if n==[42])
+                );
+                let (a, b) = tokio::join!(a.close(), b.close());
+                a.unwrap();
+                b.unwrap();
+            })
+            .await
+            .unwrap();
+        });
+        assert!(radio.stopped(0) && radio.stopped(1));
+        P2pFixture::assert_closed(&fixture.client);
+        P2pFixture::assert_closed(&fixture.owner);
+    }
+}
+
+#[test]
+fn cancelled_nearby_attempt_releases_radio_before_wireless_setup() {
+    let fixture = P2pFixture::new(Some(5745));
+    let radio = Arc::new(Duplex::new(247, Fault::None));
+    let make = |side, runtime: &PeerRuntime, driver: Arc<GroupDriver>| {
+        crate::PeerSdk::new(
+            runtime.clone(),
+            Arc::new(Driver {
+                duplex: radio.clone(),
+                side,
+            }),
+            ConnectionRoute::WifiDirect(WifiDirectOptions::new(driver)),
+        )
+        .with_pairing(|_, _, _| panic!("no Hello from the remote endpoint"))
+    };
+    let mut caller = make(0, fixture.devices.central.runtime(), fixture.client.clone());
+    let mut host = make(
+        1,
+        fixture.devices.peripheral.runtime(),
+        fixture.owner.clone(),
+    );
+    fixture.devices.executor.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            host.discover().await.unwrap();
+            let device = caller.discover().await.unwrap().next().await.unwrap();
+            {
+                let pending = caller.connect(device);
+                tokio::pin!(pending);
+                let mut picker = host.discover().await.unwrap();
+                tokio::select! {
+                    _ = &mut pending=>panic!("no remote handshake"),
+                    request = picker.next()=>assert!(request.unwrap().incoming()),
+                }
+            }
+            while !radio.stopped(0) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            host.stop_discovery().await.unwrap();
+            assert!(radio.stopped(1));
+            assert_eq!(fixture.client.preparations.load(Ordering::Acquire), 0);
+        })
+        .await
+        .unwrap();
+    });
+}

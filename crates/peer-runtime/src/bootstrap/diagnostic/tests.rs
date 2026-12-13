@@ -40,6 +40,7 @@ struct Radio {
     generations: [Option<BleGeneration>; 2],
     peripheral_scan: Option<BleGeneration>,
     advertised_hint: Option<[u8; 10]>,
+    advertised_generation: Option<BleGeneration>,
     events: [VecDeque<BleEvent>; 2],
     starts: [usize; 2],
     stops: [usize; 2],
@@ -166,7 +167,11 @@ impl<D: Deref<Target = Duplex> + Send + Sync> BleDriver for Driver<D> {
         hint: [u8; 10],
     ) -> io::Result<()> {
         assert_eq!(self.side, 1);
-        self.duplex.radio.lock().unwrap().advertised_hint = Some(hint);
+        {
+            let mut radio = self.duplex.radio.lock().unwrap();
+            radio.advertised_hint = Some(hint);
+            radio.advertised_generation = Some(generation);
+        }
         self.start_advertising(generation, None)
     }
 
@@ -209,7 +214,10 @@ impl<D: Deref<Target = Duplex> + Send + Sync> BleDriver for Driver<D> {
         assert_eq!(candidate, CANDIDATE);
         let mut radio = self.duplex.radio.lock().unwrap();
         assert_eq!(radio.generations[0], Some(generation));
-        assert_eq!(radio.generations[1], Some(PERIPHERAL));
+        assert_eq!(
+            radio.generations[1],
+            Some(radio.advertised_generation.unwrap_or(PERIPHERAL))
+        );
         assert!(radio.link.is_none());
         radio.last_link += 1;
         let link = BleLinkId(radio.last_link);

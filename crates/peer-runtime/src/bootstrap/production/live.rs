@@ -164,6 +164,7 @@ pub struct HandoffRequest<'a> {
 }
 
 /// The local network authorized for this connection.
+#[derive(Clone)]
 pub enum ConnectionRoute {
     /// Use an existing LAN interface and restrict handoff to its subnet.
     Lan {
@@ -177,6 +178,7 @@ pub enum ConnectionRoute {
 }
 
 /// Platform configuration for a Wi-Fi Direct connection.
+#[derive(Clone)]
 pub struct WifiDirectOptions {
     /// Driver for the selected adapter and authorized operation.
     pub driver: Arc<dyn WirelessDriver>,
@@ -255,6 +257,24 @@ impl PeerRuntime {
     pub fn connect_selected(
         &self,
         executor: &tokio::runtime::Runtime,
+        selected: SelectedBle,
+        options: ConnectOptions<'_>,
+    ) -> Result<HandoffSession, Error> {
+        self.selected_on(super::Executor::OwnedByCaller(executor), selected, options)
+    }
+
+    pub(crate) fn selected_async_worker(
+        &self,
+        handle: &tokio::runtime::Handle,
+        selected: SelectedBle,
+        options: ConnectOptions<'_>,
+    ) -> Result<HandoffSession, Error> {
+        self.selected_on(super::Executor::Running(handle), selected, options)
+    }
+
+    fn selected_on(
+        &self,
+        executor: super::Executor<'_>,
         selected: SelectedBle,
         options: ConnectOptions<'_>,
     ) -> Result<HandoffSession, Error> {
@@ -375,7 +395,7 @@ pub struct HandoffSession {
 
 impl HandoffSession {
     fn new(
-        executor: &tokio::runtime::Runtime,
+        executor: super::Executor<'_>,
         runtime: PeerRuntime,
         role: BleRole,
         transport: AssociatedTransport,
@@ -390,7 +410,7 @@ impl HandoffSession {
             frequency_mhz: handoff.frequency_mhz(),
         };
         let peer = peer.clone();
-        let cleanup = executor.spawn(async move {
+        let cleanup = executor.handle().spawn(async move {
             peer.wait_closed().await;
             let listener = if let Some(host) = host {
                 host.shutdown().await
@@ -411,7 +431,7 @@ impl HandoffSession {
 
     fn publish(
         self,
-        executor: &tokio::runtime::Runtime,
+        executor: super::Executor<'_>,
         deadline: Instant,
         cancelled: &dyn Fn() -> bool,
         on_stage: &mut dyn FnMut(HandoffStage) -> io::Result<()>,
@@ -532,11 +552,17 @@ fn establish_request(
         cancelled,
         trust_epoch: runtime.trust_epoch(),
     };
-    establish(executor, &ble, attempt, route, on_stage)
+    establish(
+        super::Executor::OwnedByCaller(executor),
+        &ble,
+        attempt,
+        route,
+        on_stage,
+    )
 }
 
 fn establish(
-    executor: &tokio::runtime::Runtime,
+    executor: super::Executor<'_>,
     ble: &HandoffBle<'_>,
     attempt: LiveAttempt<'_>,
     route: Route<'_>,
@@ -794,7 +820,7 @@ impl HandshakeContext<'_> {
 }
 
 fn lan_handoff(
-    executor: &tokio::runtime::Runtime,
+    executor: super::Executor<'_>,
     lan: &LanScope,
     port: Option<u16>,
     attempt: &BleAttempt<'_>,

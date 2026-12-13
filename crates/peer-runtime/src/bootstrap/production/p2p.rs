@@ -122,7 +122,7 @@ enum Network {
 }
 
 struct Handoff<'a> {
-    executor: &'a tokio::runtime::Runtime,
+    executor: super::Executor<'a>,
     runtime: &'a PeerRuntime,
     attempt: &'a BleAttempt<'a>,
     p2p: &'a P2p,
@@ -138,7 +138,7 @@ struct NetworkPromotion {
 }
 
 pub(super) fn establish(
-    executor: &tokio::runtime::Runtime,
+    executor: super::Executor<'_>,
     runtime: &PeerRuntime,
     p2p: &P2p,
     attempt: &BleAttempt<'_>,
@@ -275,7 +275,7 @@ pub fn verify_p2p_pair(
         cancelled: &cancelled,
     };
     Handoff {
-        executor,
+        executor: super::Executor::OwnedByCaller(executor),
         runtime,
         attempt: &attempt,
         p2p,
@@ -321,7 +321,7 @@ pub fn verify_p2p_resume(
         cancelled: &cancelled,
     };
     Handoff {
-        executor,
+        executor: super::Executor::OwnedByCaller(executor),
         runtime,
         attempt: &attempt,
         p2p,

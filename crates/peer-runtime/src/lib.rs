@@ -2,6 +2,7 @@
 
 pub mod bootstrap;
 mod discovery;
+mod nearby;
 mod session;
 mod transfer;
 mod transport;
@@ -13,6 +14,7 @@ use std::{
 };
 
 pub use discovery::Candidate;
+pub use nearby::{Connection, Device, Discovery, PeerSdk};
 pub use peer_core::{Carrier, StreamCheckpoint, TransferId};
 pub use peer_platform::{LocalInterfaceLease, PathKind};
 #[cfg(feature = "quic")]
