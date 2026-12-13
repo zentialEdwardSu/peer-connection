@@ -17,7 +17,7 @@ pub use ble::{
     BleCandidate, BleDriver, BleEvent, BleFailure, BleGeneration, BleLinkId, BleStartState,
     CandidateId,
 };
-pub use discovery::{BleDiscovery, D1Hint, SelectedBle};
+pub use discovery::{BleDiscovery, D1Authentication, D1CandidateMatches, D1Hint, SelectedBle};
 
 /// Local network path used by a peer connection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

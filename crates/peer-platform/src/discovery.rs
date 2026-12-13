@@ -10,12 +10,26 @@ use crate::{BleDriver, BleEvent, BleGeneration, BleLinkId, BleRole, BleStartStat
 
 const PREFIX: [u8; 6] = [0xd3, 0x6f, 0x7a, 0x91, 0x94, 0x52];
 const TTL: Duration = Duration::from_secs(15);
+const MAX_RESUME_PAGES: u64 = 16;
 
 /// Unauthenticated discovery metadata in canonical (network) byte order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct D1Hint([u8; 10]);
 
 impl D1Hint {
+    /// Time an advertiser keeps one resume page visible.
+    pub const PAGE_INTERVAL: Duration = Duration::from_secs(3);
+
+    /// A full rotation at the maximum of 32 resume pins, with two pins on each page.
+    pub const RESUME_SWEEP: Duration =
+        Duration::from_secs(Self::PAGE_INTERVAL.as_secs() * MAX_RESUME_PAGES);
+
+    /// Number of advertising pages for the current set of resumable pins.
+    #[must_use]
+    pub const fn resume_page_count(pins: usize) -> usize {
+        if pins == 0 { 1 } else { pins.div_ceil(2) }
+    }
+
     /// Validate version, capability bits, reserved bit and nonzero nonce.
     ///
     /// # Errors
@@ -62,6 +76,145 @@ impl D1Hint {
     pub const fn is_p2p(self) -> bool {
         self.0[1] & 2 != 0
     }
+
+    /// True when the advertiser declares itself as Android.
+    #[must_use]
+    pub const fn is_android(self) -> bool {
+        self.0[1] & 1 != 0
+    }
+
+    /// True when the advertiser offers first pairing.
+    #[must_use]
+    pub const fn can_pair(self) -> bool {
+        self.0[1] & 0x04 != 0
+    }
+
+    /// True when the advertiser can accept an outgoing GATT connection.
+    #[must_use]
+    pub const fn can_accept(self) -> bool {
+        self.0[1] & 0x10 != 0
+    }
+
+    /// True when the advertiser rotates through multiple resume pages.
+    #[must_use]
+    pub const fn is_paged(self) -> bool {
+        self.0[1] & 0x40 != 0
+    }
+
+    /// Public nonce shared by advertisements in one discovery round.
+    #[must_use]
+    pub const fn nonce(self) -> [u8; 4] {
+        [self.0[2], self.0[3], self.0[4], self.0[5]]
+    }
+
+    /// Public two-byte suffix used as an invitation marker.
+    #[must_use]
+    pub const fn short_nonce(self) -> u16 {
+        u16::from_be_bytes([self.0[4], self.0[5]])
+    }
+
+    /// The intended short nonce of a directed invitation, when present.
+    #[must_use]
+    pub const fn directed_target(self) -> Option<u16> {
+        if self.0[1] & 0x20 == 0 {
+            None
+        } else {
+            Some(u16::from_be_bytes([self.0[6], self.0[7]]))
+        }
+    }
+
+    /// Capability flags for an advertiser that offers pairing, resume, and incoming GATT.
+    #[must_use]
+    pub const fn connectable_flags(android: bool, p2p: bool) -> u8 {
+        0x1c | (android as u8) | ((p2p as u8) << 1)
+    }
+}
+
+/// Authentication choices inferred from discovery hints, pending real authentication.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum D1Authentication {
+    /// Attempt first pairing.
+    Pair,
+    /// Attempt resumption with this possible pinned peer.
+    Resume([u8; 32]),
+    /// Wait for a suitable current page or the end of the observation period.
+    Wait,
+    /// No safe choice is available.
+    Unavailable,
+}
+
+/// Matches from the pages observed for one candidate.
+///
+/// Keep this state across page changes in the same discovery round. It is scoped to
+/// the advertised nonce and must never be used as proof of the remote identity.
+#[derive(Clone, Copy, Debug)]
+pub struct D1CandidateMatches {
+    hint: D1Hint,
+    first_seen: Instant,
+    paged: bool,
+    possible: Option<[u8; 32]>,
+    ambiguous: bool,
+    matched_current_page: bool,
+}
+
+impl D1CandidateMatches {
+    /// Whether this hint belongs to the same advertised discovery round and route.
+    #[must_use]
+    pub fn same_round(self, hint: D1Hint) -> bool {
+        self.hint.nonce() == hint.nonce()
+            && self.hint.is_android() == hint.is_android()
+            && self.hint.is_p2p() == hint.is_p2p()
+    }
+
+    /// Update one candidate with the possible pins from its current advertisement.
+    /// A new nonce or advertiser kind starts a new observation.
+    #[must_use]
+    pub fn observe(
+        previous: Option<Self>,
+        hint: D1Hint,
+        matches: &[[u8; 32]],
+        now: Instant,
+    ) -> Self {
+        let mut candidate = previous.filter(|old| old.same_round(hint)).unwrap_or(Self {
+            hint,
+            first_seen: now,
+            paged: false,
+            possible: None,
+            ambiguous: false,
+            matched_current_page: false,
+        });
+        candidate.hint = hint;
+        candidate.paged |= hint.is_paged();
+        candidate.matched_current_page = !matches.is_empty();
+        for &peer in matches {
+            candidate.ambiguous |= *candidate.possible.get_or_insert(peer) != peer;
+        }
+        candidate
+    }
+
+    /// Choose an authentication attempt for the current page. A known possible pin
+    /// never falls back to pairing under the same nonce. The wire carries no page
+    /// count, so an unmatched paged advertiser is observed for a full maximum sweep.
+    #[must_use]
+    pub fn authentication(self, now: Instant) -> D1Authentication {
+        if self.ambiguous {
+            return D1Authentication::Unavailable;
+        }
+        if let Some(peer) = self.possible {
+            return if self.matched_current_page {
+                D1Authentication::Resume(peer)
+            } else {
+                D1Authentication::Wait
+            };
+        }
+        if self.paged && now.saturating_duration_since(self.first_seen) < D1Hint::RESUME_SWEEP {
+            D1Authentication::Wait
+        } else if self.hint.can_pair() {
+            D1Authentication::Pair
+        } else {
+            D1Authentication::Unavailable
+        }
+    }
 }
 
 fn stale() -> io::Error {
@@ -84,6 +237,22 @@ pub struct BleDiscovery {
 }
 
 impl BleDiscovery {
+    /// Return the validated hint for a fresh candidate in the current scan.
+    #[must_use]
+    pub fn candidate_hint(
+        &self,
+        generation: BleGeneration,
+        candidate: CandidateId,
+    ) -> Option<D1Hint> {
+        if self.scan != Some(generation) {
+            return None;
+        }
+        self.candidates
+            .get(&candidate)
+            .filter(|(_, seen)| seen.elapsed() < TTL)
+            .map(|(hint, _)| *hint)
+    }
+
     /// Start the scan, optionally paired with an independent advertising generation.
     ///
     /// # Errors
@@ -242,14 +411,11 @@ impl BleDiscovery {
         if self.scan != Some(generation)
             || self.failed.is_some()
             || self.incoming.is_some()
-            || !self
-                .candidates
-                .get(&candidate)
-                .is_some_and(|(h, t)| *h == expected && t.elapsed() < TTL)
+            || self.candidate_hint(generation, candidate) != Some(expected)
             || self
                 .adv
                 .is_some_and(|(_, h)| h.is_p2p() != expected.is_p2p())
-            || expected.bytes()[1] & 0x10 == 0
+            || !expected.can_accept()
         {
             return Err(stale());
         }
@@ -271,11 +437,7 @@ impl BleDiscovery {
     ) -> io::Result<SelectedBle> {
         let (active, hint) = self.adv.ok_or_else(stale)?;
         let (id, mtu) = self.incoming.ok_or_else(stale)?;
-        if active != generation
-            || id != link
-            || self.failed.is_some()
-            || hint.bytes()[1] & 0x10 == 0
-        {
+        if active != generation || id != link || self.failed.is_some() || !hint.can_accept() {
             return Err(stale());
         }
         self.stop_scan()?;
@@ -455,5 +617,90 @@ impl BleDriver for SelectedBle {
 impl Drop for SelectedBle {
     fn drop(&mut self) {
         let _ = self.stop(self.generation);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hint(flags: u8, nonce: u32, slots: [u8; 4]) -> D1Hint {
+        let mut bytes = [0xd1, flags, 0, 0, 0, 0, 0, 0, 0, 0];
+        bytes[2..6].copy_from_slice(&nonce.to_be_bytes());
+        bytes[6..].copy_from_slice(&slots);
+        D1Hint::decode(bytes).unwrap()
+    }
+
+    #[test]
+    fn typed_fields_preserve_wire_values() {
+        let directed = hint(0x3f, 0xabcd_1234, [0x12, 0x35, 0x42, 0x01]);
+        assert_eq!(D1Hint::from_uuid(directed.uuid()).unwrap(), directed);
+        assert!(directed.is_android());
+        assert!(directed.is_p2p());
+        assert!(directed.can_pair());
+        assert!(directed.can_accept());
+        assert!(!directed.is_paged());
+        assert_eq!(directed.nonce(), [0xab, 0xcd, 0x12, 0x34]);
+        assert_eq!(directed.short_nonce(), 0x1234);
+        assert_eq!(directed.directed_target(), Some(0x1235));
+        assert_eq!(D1Hint::connectable_flags(false, false), 0x1c);
+        assert_eq!(D1Hint::connectable_flags(true, true), 0x1f);
+        assert_eq!(D1Hint::resume_page_count(0), 1);
+        assert_eq!(D1Hint::resume_page_count(3), 2);
+        assert_eq!(D1Hint::resume_page_count(32), 16);
+    }
+
+    #[test]
+    fn unmatched_paged_candidate_waits_for_a_sweep_after_the_first_observation() {
+        let began = Instant::now();
+        let first = hint(0x5c, 1, [0; 4]);
+        let first = D1CandidateMatches::observe(None, first, &[], began);
+        // A scanner can transfer this evidence across a local generation change.
+        let second = hint(0x5c, 1, [1; 4]);
+        let second =
+            D1CandidateMatches::observe(Some(first), second, &[], began + Duration::from_secs(30));
+        let sweep = began + D1Hint::RESUME_SWEEP;
+        assert_eq!(
+            second.authentication(sweep - Duration::from_millis(1)),
+            D1Authentication::Wait,
+        );
+        assert_eq!(second.authentication(sweep), D1Authentication::Pair);
+
+        // A new remote nonce starts a new sweep even if the OS handle was reused.
+        let renewed = hint(0x5c, 2, [1; 4]);
+        let renewed = D1CandidateMatches::observe(Some(second), renewed, &[], sweep);
+        assert_eq!(renewed.authentication(sweep), D1Authentication::Wait);
+    }
+
+    #[test]
+    fn current_page_is_required_and_a_collision_stays_unavailable() {
+        let began = Instant::now();
+        let page = hint(0x5c, 1, [0; 4]);
+        let first = [1; 32];
+        let second = [2; 32];
+        let observed = D1CandidateMatches::observe(None, page, &[first], began);
+        assert_eq!(
+            observed.authentication(began),
+            D1Authentication::Resume(first)
+        );
+        let page = hint(0x5c, 1, [1; 4]);
+        let after_sweep = began + D1Hint::RESUME_SWEEP;
+        let missing = D1CandidateMatches::observe(Some(observed), page, &[], after_sweep);
+        assert_eq!(missing.authentication(after_sweep), D1Authentication::Wait);
+        let resumed = D1CandidateMatches::observe(Some(missing), page, &[first], after_sweep);
+        assert_eq!(
+            resumed.authentication(after_sweep),
+            D1Authentication::Resume(first)
+        );
+        let collision = D1CandidateMatches::observe(Some(resumed), page, &[second], after_sweep);
+        let clear_page = D1CandidateMatches::observe(Some(collision), page, &[], after_sweep);
+        assert_eq!(
+            collision.authentication(after_sweep),
+            D1Authentication::Unavailable
+        );
+        assert_eq!(
+            clear_page.authentication(after_sweep),
+            D1Authentication::Unavailable
+        );
     }
 }
