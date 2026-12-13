@@ -443,3 +443,17 @@ fn disconnected_calls_notifications_and_pipe_data_are_never_replayed() {
     assert_eq!(before.poll_outbound(), None);
     assert_eq!(Core::new(before.route()).poll_outbound(), None);
 }
+
+#[test]
+fn cancelled_queued_calls_release_slots_but_never_reuse_ids() {
+    let mut core = server();
+    for _ in 0..MAX_PENDING_CALLS * 2 {
+        let id = core.submit(Command::Call(vec![1])).unwrap().unwrap();
+        assert!(core.cancel_queued_call(id));
+        assert!(core.poll_outbound().is_none());
+    }
+    let id = core.submit(Command::Call(Vec::new())).unwrap().unwrap();
+    assert_eq!(core.poll_outbound().unwrap().request_id(), id);
+    assert!(!core.cancel_queued_call(id));
+    assert!(id > MAX_PENDING_CALLS as u64 * 2);
+}

@@ -485,6 +485,21 @@ impl Core {
         Ok(id)
     }
 
+    /// Cancels only calls still queued here. Once handed to the transport a
+    /// call must keep its ID and quota until its reply or terminal error.
+    pub fn cancel_queued_call(&mut self, id: u64) -> bool {
+        if let Some(index) = self
+            .controls
+            .iter()
+            .position(|frame| frame.request_id() == id && frame.message_type() == MessageType::Call)
+        {
+            self.controls.remove(index);
+            self.outgoing_calls.remove(&id);
+            return true;
+        }
+        false
+    }
+
     /// Handles a transport event.
     ///
     /// # Errors
