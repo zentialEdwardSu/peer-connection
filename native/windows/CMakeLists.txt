@@ -30,6 +30,7 @@ if(BUILD_TESTING)
     target_compile_features(wfd_runtime_test PRIVATE cxx_std_20)
     target_compile_definitions(wfd_runtime_test PRIVATE
         WIN32_LEAN_AND_MEAN NOMINMAX NOTELINK_WINDOWS_EXPORTS PT_WFD_FAKE_PLATFORM)
+    target_link_libraries(wfd_runtime_test PRIVATE windowsapp ole32)
     add_test(NAME wfd_runtime COMMAND wfd_runtime_test)
     add_test(NAME wfd_strict_sta COMMAND wfd_runtime_test --strict-sta)
     add_library(wfd_fake_native SHARED pt_wfd.cpp
@@ -38,6 +39,7 @@ if(BUILD_TESTING)
     target_compile_features(wfd_fake_native PRIVATE cxx_std_20)
     target_compile_definitions(wfd_fake_native PRIVATE
         WIN32_LEAN_AND_MEAN NOMINMAX NOTELINK_WINDOWS_EXPORTS PT_WFD_FAKE_PLATFORM)
+    target_link_libraries(wfd_fake_native PRIVATE windowsapp ole32)
     add_executable(wfd_export_consumer tests/wfd_export_consumer.c)
     target_include_directories(wfd_export_consumer PRIVATE .)
     add_test(NAME wfd_exports COMMAND wfd_export_consumer $<TARGET_FILE:notelink_windows>)

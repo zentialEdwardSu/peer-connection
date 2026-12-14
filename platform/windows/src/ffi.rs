@@ -1,10 +1,11 @@
 use crate::{
     Error,
     ble::{BlePoll, MAX_VALUE, RadioApi},
-    session::WfdApi,
-    wfd,
+    driver::Operation,
+    legacy_sta::StaStatus,
+    wfd::{self, Adapter, Buffer, Fields, WfdApi},
 };
-use peer_platform::{BleLinkId, BleStartState};
+use peer_platform::{BleLinkId, BleStartState, WifiRole};
 use std::{
     ffi::c_char,
     os::windows::ffi::OsStrExt,
@@ -139,12 +140,33 @@ exports! {
 exports! {
     WfdVersion { pt_wfd_abi_version: unsafe extern "C" fn() -> u32 }
 }
+type Handle = *mut std::ffi::c_void;
+type Control = unsafe extern "C" fn(Handle, *mut Fields) -> i32;
+type Connect = unsafe extern "C" fn(Handle, *const Fields, *const Callbacks, *mut Fields) -> i32;
+
+#[repr(C)]
+struct Callbacks {
+    user: Handle,
+    check: unsafe extern "C" fn(Handle) -> i32,
+    found: unsafe extern "C" fn(Handle, *const Fields) -> i32,
+    pair: unsafe extern "C" fn(Handle, *const Fields, *mut Buffer<8>) -> i32,
+}
+
 exports! {
     WfdExports {
-        pt_wfd_open: unsafe extern "C" fn(u32, *const u8, *mut u64) -> i32,
-        pt_wfd_submit_v2: unsafe extern "C" fn(u64, *const wfd::Frame) -> i32,
-        pt_wfd_poll_v2: unsafe extern "C" fn(u64, u32, *mut wfd::Frame) -> i32,
-        pt_wfd_close: unsafe extern "C" fn(u64) -> i32,
+        pt_wfd_open_v3: unsafe extern "C" fn(u32, *const u8, *mut Handle) -> i32,
+        pt_wfd_close_v3: unsafe extern "C" fn(Handle) -> i32,
+        pt_wfd_capabilities: Control,
+        pt_wfd_recover: Control,
+        pt_wfd_recover_sta: Control,
+        pt_wfd_refresh: Control,
+        pt_wfd_release: Control,
+        pt_wfd_abort_sta: Control,
+        pt_wfd_sta_check: unsafe extern "C" fn(Handle, u32, *mut Fields) -> i32,
+        pt_wfd_scan: Connect,
+        pt_wfd_join_sta: Connect,
+        pt_wfd_start_ap: Connect,
+        pt_wfd_join_gc: Connect,
     }
 }
 
@@ -156,7 +178,7 @@ pub(crate) struct WfdDll {
 impl WfdDll {
     fn load(library: Arc<Library>) -> Result<Self, Error> {
         let abi = WfdVersion::load(&library)?;
-        // SAFETY: This stable export has no arguments. Check it before loading any v2 symbols.
+        // SAFETY: This stable export has no arguments. Check it before loading any v3 symbols.
         let version = unsafe { (abi.pt_wfd_abi_version)() };
         if version != wfd::ABI {
             return Err(Error::Native {
@@ -561,55 +583,178 @@ impl RadioApi for Dll {
     }
 }
 
+struct NativeAdapter<'a> {
+    api: &'a WfdExports,
+    handle: Handle,
+    sta: &'a StaStatus,
+}
+
 impl WfdApi for WfdDll {
-    fn open(&self, guid: &[u8; 16]) -> Result<u64, Error> {
-        let mut context = 0;
-        // SAFETY: guid contains exactly 16 bytes, and context points to writable u64 storage.
-        let result =
-            unsafe { (self.exports.pt_wfd_open)(wfd::ABI, guid.as_ptr(), &raw mut context) };
-        status("open WFD context", result)?;
-        if !(1..=wfd::MAX_ID).contains(&context) {
-            return Err(malformed_output("open WFD context"));
+    fn open<'a>(
+        &'a self,
+        guid: &[u8; 16],
+        sta: &'a StaStatus,
+    ) -> Result<Box<dyn Adapter + 'a>, Error> {
+        let mut handle = std::ptr::null_mut();
+        // SAFETY: the adapter GUID has 16 bytes. The DLL returns a thread-affine owned handle.
+        let code =
+            unsafe { (self.exports.pt_wfd_open_v3)(wfd::ABI, guid.as_ptr(), &raw mut handle) };
+        if code != 0 {
+            return Err(Error::status(
+                "open Windows adapter",
+                code.try_into().unwrap_or(13),
+            ));
         }
-        Ok(context)
-    }
-
-    fn submit(&self, context: u64, request: wfd::Frame) -> Result<(), Error> {
-        // SAFETY: the v2 DLL copies the request before returning. No borrowed data escapes.
-        status("submit WFD request", unsafe {
-            (self.exports.pt_wfd_submit_v2)(context, &raw const request)
-        })
-    }
-
-    fn poll(&self, context: u64, timeout: u32) -> Result<Option<wfd::Frame>, Error> {
-        let mut event = wfd::Frame::default();
-        // SAFETY: event is caller-owned repr(C) storage with no invalid bit patterns.
-        let result = unsafe { (self.exports.pt_wfd_poll_v2)(context, timeout, &raw mut event) };
-        if result == 6 {
-            return Ok(None);
+        if handle.is_null() {
+            return Err(malformed_output("open Windows adapter"));
         }
-        status("poll WFD event", result)?;
-        Ok(Some(event))
+        Ok(Box::new(NativeAdapter {
+            api: &self.exports,
+            handle,
+            sta,
+        }))
     }
+}
 
-    fn close(&self, context: u64) -> Result<(), Error> {
-        // SAFETY: context is a numeric handle, and native close synchronizes with poll.
-        let result = unsafe { (self.exports.pt_wfd_close)(context) };
-        if result == 11 {
-            Ok(())
-        } else {
-            status("close WFD context", result)
+impl Drop for NativeAdapter<'_> {
+    fn drop(&mut self) {
+        // SAFETY: this non-Send owner consumes the handle on the opening thread.
+        unsafe {
+            (self.api.pt_wfd_close_v3)(self.handle);
         }
     }
 }
 
-fn status(operation: &'static str, result: i32) -> Result<(), Error> {
-    if result == 0 {
+// No unwind may cross a native callback, including a panic in the host policy.
+fn callback(run: impl FnOnce() -> Result<(), Error>) -> i32 {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+        Ok(Ok(())) => 0,
+        Ok(Err(Error::Io {
+            kind: std::io::ErrorKind::TimedOut,
+            ..
+        })) => 6,
+        Ok(Err(Error::Io {
+            kind: std::io::ErrorKind::Interrupted,
+            ..
+        })) => 11,
+        Ok(Err(Error::Status { code, .. })) => i32::try_from(code).unwrap_or(13),
+        _ => 13,
+    }
+}
+
+unsafe extern "C" fn check(user: Handle) -> i32 {
+    // SAFETY: the synchronous call borrows a live operation on this thread.
+    callback(|| unsafe { (&*user.cast::<Operation<'_>>()).check() })
+}
+
+unsafe extern "C" fn found(user: Handle, fields: *const Fields) -> i32 {
+    // SAFETY: discovery callbacks run serially with borrowed native fields.
+    callback(|| unsafe { (&mut *user.cast::<Operation<'_>>()).found(&*fields) })
+}
+
+unsafe extern "C" fn pair(user: Handle, fields: *const Fields, pin: *mut Buffer<8>) -> i32 {
+    // SAFETY: the DLL supplies a read-only prompt and separate writable PIN storage.
+    callback(|| unsafe {
+        pin.write((&*user.cast::<Operation<'_>>()).pair(&*fields)?);
         Ok(())
-    } else if let Ok(code) = u32::try_from(result) {
-        Err(Error::status(operation, code))
-    } else {
-        Err(malformed_output(operation))
+    })
+}
+
+impl NativeAdapter<'_> {
+    fn call(
+        &self,
+        operation: &'static str,
+        run: impl FnOnce(*mut Fields) -> i32,
+    ) -> Result<Fields, Error> {
+        let mut out = Fields::default();
+        let code = run(&raw mut out);
+        // Restoration evidence may accompany a failed join or release.
+        self.sta.observe(&out);
+        if code != 0 {
+            return Err(Error::Status {
+                operation,
+                code: code.try_into().unwrap_or(13),
+                native: (out.error_domain != 0)
+                    .then_some((out.error_domain.into(), out.error_value.into())),
+            });
+        }
+        Ok(out)
+    }
+
+    fn control(&self, label: &'static str, call: Control) -> Result<Fields, Error> {
+        // SAFETY: live handle on its owning thread and writable caller-owned output.
+        self.call(label, |out| unsafe { call(self.handle, out) })
+    }
+
+    fn connect(
+        &self,
+        label: &'static str,
+        call: Connect,
+        input: &Fields,
+        op: &mut Operation<'_>,
+    ) -> Result<Fields, Error> {
+        let callbacks = Callbacks {
+            user: std::ptr::from_mut(op).cast(),
+            check,
+            found,
+            pair,
+        };
+        // SAFETY: inputs, operation and callbacks are borrowed only until the direct call returns.
+        self.call(label, |out| unsafe {
+            call(self.handle, input, &raw const callbacks, out)
+        })
+    }
+}
+
+impl Adapter for NativeAdapter<'_> {
+    fn capabilities(&mut self) -> Result<u32, Error> {
+        Ok(self
+            .control("query Windows adapter", self.api.pt_wfd_capabilities)?
+            .modes)
+    }
+    fn recover(&mut self) -> Result<(), Error> {
+        self.control("recover WLAN", self.api.pt_wfd_recover)
+            .map(drop)
+    }
+    fn recover_sta(&mut self) -> Result<(), Error> {
+        self.control("restore WLAN", self.api.pt_wfd_recover_sta)
+            .map(drop)
+    }
+    fn sta_check(&mut self, allow: bool) -> Result<(), Error> {
+        // SAFETY: the DLL only borrows caller-owned output on the opening thread.
+        self.call("check WLAN", |out| unsafe {
+            (self.api.pt_wfd_sta_check)(self.handle, u32::from(allow), out)
+        })
+        .map(drop)
+    }
+    fn scan(&mut self, input: &Fields, op: &mut Operation<'_>) -> Result<(), Error> {
+        self.connect("discover Wi-Fi Direct", self.api.pt_wfd_scan, input, op)
+            .map(drop)
+    }
+    fn start(
+        &mut self,
+        role: WifiRole,
+        input: &Fields,
+        op: &mut Operation<'_>,
+    ) -> Result<Fields, Error> {
+        let call = match role {
+            WifiRole::LegacySta => self.api.pt_wfd_join_sta,
+            WifiRole::P2pGo | WifiRole::SoftAp => self.api.pt_wfd_start_ap,
+            WifiRole::P2pClient => self.api.pt_wfd_join_gc,
+        };
+        self.connect("connect Windows WLAN", call, input, op)
+    }
+    fn refresh(&mut self) -> Result<(), Error> {
+        self.control("check group", self.api.pt_wfd_refresh)
+            .map(drop)
+    }
+    fn release(&mut self) -> Result<(), Error> {
+        self.control("release WLAN", self.api.pt_wfd_release)
+            .map(drop)
+    }
+    fn abort_sta(&mut self) -> Result<(), Error> {
+        self.control("abort station join", self.api.pt_wfd_abort_sta)
+            .map(drop)
     }
 }
 
@@ -644,7 +789,7 @@ mod tests {
             .expect("old DLL must fail to load");
         assert!(
             matches!(error, Error::Native { operation: "check WFD DLL ABI", detail }
-            if detail.starts_with("expected 0x20000, got 0x1"))
+            if detail.starts_with("expected 0x30000, got 0x"))
         );
     }
 
@@ -658,8 +803,11 @@ mod tests {
         assert!(dll.central_exports().is_ok());
         dll.initialize().unwrap();
         assert_eq!(
-            dll.wfd().open(&[0; 16]).unwrap_err(),
-            Error::status("open WFD context", 26)
+            dll.wfd()
+                .open(&[0; 16], &StaStatus::default())
+                .err()
+                .unwrap(),
+            Error::status("open Windows adapter", 26)
         );
     }
 
@@ -705,75 +853,95 @@ mod tests {
     #[test]
     fn exercise_c_abi_against_native_wfd_test_backend() {
         use crate::{
-            legacy_sta::{LegacyStaAssociation, LegacyStaRecovery, StaStatus},
-            session::Session,
-            wfd::{Buffer, Fields, Kind},
+            driver::{PairingPrompt, PairingResponse, WirelessPolicy},
+            legacy_sta::{LegacyStaAssociation, LegacyStaRecovery},
         };
+        use peer_platform::{WirelessAttempt, WirelessPlan};
+        use std::time::{Duration, Instant};
+        struct Policy;
+        impl WirelessPolicy for Policy {
+            fn allow_uplink_change(&self, _: &WirelessPlan) -> bool {
+                true
+            }
+            fn pair(&self, _: PairingPrompt<'_>) -> PairingResponse {
+                PairingResponse::ProvidePin("1234".into())
+            }
+        }
         let Some(path) = std::env::var_os("PEER_WINDOWS_WFD_FAKE_TEST") else {
             return;
         };
-        let library = Arc::new(Library::open(Path::new(&path)).unwrap());
-        let api = Arc::new(WfdDll::load(library).unwrap());
-        let guid = [
-            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54,
-            0x32, 0xba,
-        ];
-        let status = Arc::new(StaStatus::default());
-        let session = Session::open_tracked(api, &guid, status.clone()).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let check = || {
-            if std::time::Instant::now() < deadline {
-                Ok(())
-            } else {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "WFD test deadline",
-                ))
-            }
-        };
-        let caps = session.control(Kind::QUERY, 3, &check).unwrap();
-        assert_eq!(caps.event.fields.modes, 11);
-        session.recover(3, &check).unwrap();
-        let fields = Fields {
+        let api = WfdDll::load(Arc::new(Library::open(Path::new(&path)).unwrap())).unwrap();
+        let guid = 0x01234567_89ab_cdef_fedc_ba98765432ba_u128.to_be_bytes();
+        let status = StaStatus::default();
+        let mut adapter = api.open(&guid, &status).unwrap();
+        let attempt = WirelessAttempt::new(1, 1, Instant::now() + Duration::from_secs(5));
+        let mut op = Operation::new(&attempt, &Policy, Some("id".into()));
+        assert_eq!(adapter.capabilities().unwrap(), 11);
+        adapter.recover().unwrap();
+        let mut input = Fields {
             consent: 1,
             remaining_ms: 1500,
             ..Fields::default()
         };
-        let up = session
-            .request(Kind::START_AP, 3, fields, &check, |_, _| unreachable!())
-            .unwrap();
-        assert_eq!(up.event.fields.ssid.bytes().unwrap(), b"s");
-        let token = up.lease.unwrap();
-        token.close().unwrap();
-        assert!(token.loss.is_lost());
-        session.recover(4, &check).unwrap();
-
-        // Cross the actual C ABI for the new control operations and lease retirement.
-        // An idle station needs no disruption authorization, even at the native boundary.
-        session.control(Kind::RECOVER_STA, 5, &check).unwrap();
-        session.control(Kind::STA_CHECK, 6, &check).unwrap();
+        let up = adapter.start(WifiRole::P2pGo, &input, &mut op).unwrap();
+        assert_eq!(up.ssid.bytes().unwrap(), b"s");
+        adapter.release().unwrap();
+        // The fake endpoint asks Rust for a PIN synchronously during join.
+        let mut gc = Fields {
+            remaining_ms: 1500,
+            ..Fields::default()
+        };
+        adapter.scan(&gc, &mut op).unwrap();
+        gc.consent = 1;
+        gc.aep = Buffer::new(b"id").unwrap();
+        let joined = adapter.start(WifiRole::P2pClient, &gc, &mut op).unwrap();
+        assert_eq!(joined.remote.bytes().unwrap(), &[127, 0, 0, 2]);
+        adapter.release().unwrap();
+        adapter.recover_sta().unwrap();
+        adapter.sta_check(false).unwrap();
         assert_eq!(status.get().association, Some(LegacyStaAssociation::Idle));
-        let fields = Fields {
-            consent: 1,
-            remaining_ms: 1500,
-            ssid: Buffer::new(b"DIRECT-fixture").unwrap(),
-            pass: Buffer::new(b"fixture-password").unwrap(),
-            remote: Buffer::new(&[192, 168, 49, 1]).unwrap(),
-            frequency_mhz: 5745,
-            ..Fields::default()
-        };
-        let sta = session
-            .request(Kind::JOIN_STA, 7, fields, &check, |_, _| unreachable!())
-            .unwrap();
-        assert_eq!(sta.event.fields.local.bytes().unwrap(), &[192, 168, 49, 2]);
-        assert_eq!(sta.event.fields.remote.bytes().unwrap(), &[192, 168, 49, 1]);
-        assert_eq!(sta.event.fields.frequency_mhz, 5745);
+        input.ssid = Buffer::new(b"DIRECT-fixture").unwrap();
+        input.pass = Buffer::new(b"fixture-password").unwrap();
+        input.remote = Buffer::new(&[192, 168, 49, 1]).unwrap();
+        input.frequency_mhz = 5745;
+        let sta = adapter.start(WifiRole::LegacySta, &input, &mut op).unwrap();
+        assert_eq!(sta.local.bytes().unwrap(), &[192, 168, 49, 2]);
+        assert_eq!(sta.remote.bytes().unwrap(), &[192, 168, 49, 1]);
+        assert_eq!(sta.frequency_mhz, 5745);
         assert_eq!(status.get().uplink_changed, Some(false));
-        assert_eq!(status.get().recovery, Some(LegacyStaRecovery::Pending));
-        sta.lease.unwrap().close().unwrap();
+        adapter.release().unwrap();
         assert_eq!(
             status.get().recovery,
             Some(LegacyStaRecovery::PreviouslyDisconnected)
         );
+        input.ssid = Buffer::new(b"DIRECT-fail").unwrap();
+        let failed = adapter
+            .start(WifiRole::LegacySta, &input, &mut op)
+            .err()
+            .unwrap();
+        assert!(matches!(
+            failed,
+            Error::Status {
+                code: 9,
+                native: Some((3, 12345)),
+                ..
+            }
+        ));
+        adapter.abort_sta().unwrap();
+
+        // Interrupt an operation already inside C++, without an Answer or Cancel message.
+        gc.aep = Buffer::new(b"wait").unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(25));
+                attempt.cancel();
+            });
+            let error = adapter
+                .start(WifiRole::P2pClient, &gc, &mut op)
+                .err()
+                .unwrap();
+            assert!(matches!(error, Error::Status { code: 11, .. }));
+        });
+        adapter.release().unwrap();
     }
 }

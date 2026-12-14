@@ -190,9 +190,12 @@ Build the Windows x64 DLL and run its CTest suite in PowerShell with MSVC and CM
 ```
 
 Build the Windows clients and `notelink_windows.dll` from the same revision.
-The internal Wi-Fi Direct ABI v2 passes caller-owned [C structures](native/windows/pt_wfd.h)
-directly to `pt_wfd_submit_v2` and `pt_wfd_poll_v2`. The loader rejects older
-DLLs before calling either function. This change leaves the peer protocol unchanged.
+The internal [Wi-Fi Direct ABI v3](native/windows/pt_wfd.h) exposes direct calls
+for discovery, joining a group, starting an access point and restoring Wi-Fi.
+Windows requires the same thread to acquire and release the adapter mutex.
+Rust keeps the adapter on that thread through cleanup. Discovery, pairing and
+cancellation callbacks run synchronously on it. The loader rejects older DLLs.
+The peer protocol is unchanged.
 
 To compile and run a standalone C consumer, build the shared library and point CMake at its profile directory. Run these commands from the repository root:
 

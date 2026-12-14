@@ -9,22 +9,16 @@
 #include <ranges>
 #include <span>
 #include <string_view>
-#include <tuple>
 #include <vector>
 
 namespace pt {
 using Bytes = std::vector<uint8_t>;
 using Fields = pt_wfd_fields;
-using Frame = pt_wfd_frame;
 using Adapter = std::array<uint8_t, 16>;
 using Clock = std::chrono::steady_clock;
 constexpr uint32_t abi = PT_WFD_ABI_VERSION;
-static_assert(sizeof(Fields) == 2296 && sizeof(Frame) == 2328 && offsetof(Frame, fields) == 32);
+static_assert(sizeof(Fields) == 2288 && alignof(Fields) == 8 && offsetof(Fields, aep) == 180);
 
-enum Kind : uint32_t {
-    Query = 1, JoinSta, StartAp, FindGc, JoinGc, Answer, Cancel, Release, Recover, StaCheck, RecoverSta,
-    Caps = 0x8001, Up, Found, ScanEnd, Ceremony, Done, Failed, Lost,
-};
 enum Status : uint32_t {
     Ok = 0, Version = 1, Unsupported = 2, Endpoint = 3, InvalidSsid = 5, Timeout = 6,
     Denied = 7, Unreachable = 8, Auth = 9, Cancelled = 11, Busy = 12, Internal = 13,
@@ -60,27 +54,6 @@ template<class Buffer> Buffer buffer(std::initializer_list<uint8_t> value) {
     return buffer<Buffer>(std::span(value));
 }
 
-inline Frame frame(Kind kind, uint64_t id, uint64_t generation, uint64_t lease = 0,
-                   Status status = Ok, const Fields& fields = {}) {
-    return {kind, status, id, generation, lease, fields};
-}
-
-inline bool sameFrame(const Frame& a, const Frame& b) {
-    const auto key = [](const Frame& f) {
-        const auto& v = f.fields;
-        return std::tie(f.kind, f.status, f.id, f.generation, f.lease, v.target, v.luid, v.if_index,
-            v.frequency_mhz, v.remaining_ms, v.modes, v.error_domain, v.error_value, v.pair_kind,
-            v.consent, v.system_pairing, v.sta_allow_disruption, v.sta_recovery_outcome,
-            v.sta_uplink_changed, v.sta_association);
-    };
-    const auto equal = [](const auto& x, const auto& y) { return std::ranges::equal(bytes(x), bytes(y)); };
-    const auto& x = a.fields;
-    const auto& y = b.fields;
-    return key(a) == key(b) && std::ranges::equal(x.guid, y.guid) && equal(x.ssid, y.ssid) &&
-        equal(x.pass, y.pass) && equal(x.aep, y.aep) && equal(x.name, y.name) && equal(x.pin, y.pin) &&
-        equal(x.local, y.local) && equal(x.remote, y.remote);
-}
-
 // The legacy WPA2 GO can operate on the 2.4 or 5 GHz band.
 inline uint32_t legacyGroupFrequency(uint32_t channel) {
     if (channel >= 1 && channel <= 13) return 2407 + 5 * channel;
@@ -99,16 +72,4 @@ inline bool directIpv4(std::span<const uint8_t> address) {
         (address[0] != 169 || address[1] != 254);
 }
 
-inline bool strictSta(const Frame& request) {
-    return request.kind == JoinSta && request.fields.remote.len != 0;
-}
-
-inline Frame event(const Frame& request, Kind kind, const Fields& fields = {}, uint64_t lease = 0) {
-    return frame(kind, request.id, request.generation, lease, Ok, fields);
-}
-
-inline Frame errorEvent(const Frame& request, Kind kind, Error error) {
-    return frame(kind, request.id, request.generation, request.lease, error.status,
-        {.error_domain = error.domain, .error_value = error.domain ? error.native : 0});
-}
 }

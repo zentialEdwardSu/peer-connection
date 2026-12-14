@@ -6,27 +6,23 @@
 #include "pt_wfd_recovery.hpp"
 #include "pt_wfd_wlan_notification.hpp"
 
-#include <atomic>
 #include <cstdlib>
-#include <cstdio>
-#include <future>
 #include <iostream>
 #include <optional>
 #include <thread>
 #include <tuple>
 
-extern "C" int wfd_c_submit_query(uint64_t, const pt_wfd_frame*);
-extern "C" void wfd_c_write_caps(pt_wfd_frame*);
+extern "C" int wfd_c_read_capabilities(void*);
 
 namespace {
 using namespace pt;
 using namespace std::chrono_literals;
-std::atomic<unsigned> starts[3];
-std::atomic<unsigned> releases[3];
-std::atomic<bool> stall = false;
-std::atomic<bool> drop = false;
-std::atomic<bool> associated = false;
-std::atomic<unsigned> recoveries = 0;
+constexpr Adapter adapterBytes{0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+                               0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0xba};
+unsigned releases = 0;
+unsigned recoveries = 0;
+bool drop = false;
+bool associated = false;
 
 void require(bool result, const char* label) {
     if (!result) {
@@ -138,94 +134,101 @@ public:
     uint32_t capabilities() override { return 11; }
     void recover() override { ++recoveries; }
     void recoverSta() override { strict_ = false; }
-    Fields staCheck(const Frame& request) override {
-        strict_ = false;
+    Fields staCheck(bool allowDisruption) override {
         const auto admission = staAdmission(associated ? StaConnection::Original : StaConnection::Disconnected,
-            request.fields.sta_allow_disruption != 0, true);
+            allowDisruption, true);
         return {.sta_association = static_cast<uint32_t>(admission)};
     }
-    Fields staStatus() const override {
+    Fields staStatus() const noexcept override {
         if (!strict_) return {};
-        return {.sta_recovery_outcome = cleaned_ ? (changed_ ? 1u : 2u) : 0u,
-                .sta_uplink_changed = changed_ ? 2u : 1u};
+        const auto outcome = cleaned_ ? (changed_ ? 1u : 2u) : lost_ ? 4u : 0u;
+        return {.sta_recovery_outcome = outcome, .sta_uplink_changed = changed_ ? 2u : 1u};
     }
-    void start(const Frame& request, Operation& operation, Fields& fields) override {
-        const auto slot = request.kind == JoinSta ? 0 : request.kind == StartAp ? 1 : 2;
-        strict_ = strictSta(request);
+    void joinSta(const Fields& request, Operation& operation, Fields& result) override {
+        begin(operation, result);
+        strict_ = request.remote.len != 0;
         changed_ = strict_ && associated;
-        cleaned_ = false;
-        active_ = slot;
-        ++starts[slot];
-        while (stall) {
-            operation.checkpoint();
-            std::this_thread::sleep_for(2ms);
+        const auto ssid = text(request.ssid);
+        if (ssid == "DIRECT-wait") {
+            for (;;) {
+                operation.checkpoint();
+                std::this_thread::sleep_for(1ms);
+            }
         }
-        fields.luid = 801;
-        fields.if_index = 15;
-        std::ranges::fill(fields.guid, 42);
-        fields.local = buffer<pt_wfd_address>({127, 0, 0, 1});
         if (strict_) {
-            if (text(request.fields.ssid) == "DIRECT-fail") throw Error{Auth, 3, finalWlanReason};
-            fields.local = buffer<pt_wfd_address>({192, 168, 49, 2});
-            fields.remote = buffer<pt_wfd_address>({192, 168, 49, 1});
-            fields.frequency_mhz = 5745;
+            if (ssid == "DIRECT-fail") throw Error{Auth, 3, finalWlanReason};
+            result.local = buffer<pt_wfd_address>({192, 168, 49, 2});
+            result.remote = buffer<pt_wfd_address>({192, 168, 49, 1});
+            result.frequency_mhz = 5745;
+        } else if (ssid != "s") {
+            result = fixtureSta(operation, ssid == "f", result);
         }
-        if (slot == 1) {
-            fields.ssid = buffer<pt_wfd_ssid>({'s'});
-            fields.pass = buffer<pt_wfd_pass>(Bytes(32, 't'));
-            fields.frequency_mhz = legacyGroupFrequency(149);
-        }
-        if (slot == 0 && !strict_ && text(request.fields.ssid) != "s")
-            fields = fixtureSta(operation, text(request.fields.ssid) == "f", fields);
-        if (slot == 2) {
-            const auto aep = text(request.fields.aep);
-            if (request.fields.system_pairing) {
-                require(text(request.fields.ssid) == "DIRECT-AB" && request.fields.frequency_mhz == 5745 &&
-                        request.fields.remaining_ms == 5000 && request.fields.consent == 1 &&
-                        std::ranges::equal(bytes(request.fields.remote), std::array<uint8_t, 4>{192, 168, 49, 1}) &&
-                        (request.id == 1 ? aep.empty() : aep == "id"),
-                        "typed system pairing preserves endpoint and consent");
-                fields.remote = request.fields.remote;
-                return;
-            }
-            if (aep != "id") {
-                fields = fixtureGc(std::string(aep));
-                return;
-            }
+    }
+    void startAp(Operation& operation, Fields& result) override {
+        begin(operation, result);
+        result.ssid = buffer<pt_wfd_ssid>({'s'});
+        result.pass = buffer<pt_wfd_pass>(Bytes(32, 't'));
+        result.frequency_mhz = legacyGroupFrequency(149);
+    }
+    void joinGc(const Fields& request, Operation& operation, Fields& result) override {
+        begin(operation, result);
+        const auto aep = text(request.aep);
+        if (request.system_pairing && request.ssid.len) {
+            require(text(request.ssid) == "DIRECT-AB" && request.frequency_mhz == 5745 &&
+                    request.consent == 1 && aep == "id" &&
+                    std::ranges::equal(bytes(request.remote), std::array<uint8_t, 4>{192, 168, 49, 1}),
+                    "typed system pairing preserves endpoint and consent");
+            result.remote = request.remote;
+        } else if (aep == "id") {
             pt_wfd_pin pin{};
-            if (!operation.pair({.pair_kind = 3, .aep = request.fields.aep}, pin)) throw Error{Denied};
-            require(text(pin) == "1234", "pairing receives the PIN through the typed output");
-            fields.remote = buffer<pt_wfd_address>({127, 0, 0, 2});
+            if (!operation.pair({.pair_kind = 3, .aep = request.aep}, pin)) throw Error{Denied};
+            require(text(pin) == "1234", "pairing receives the caller PIN");
+            result.remote = buffer<pt_wfd_address>({127, 0, 0, 2});
+        } else if (aep == "wait") {
+            for (;;) {
+                operation.checkpoint();
+                std::this_thread::sleep_for(1ms);
+            }
+        } else {
+            result = fixtureGc(std::string(aep));
         }
     }
-    void scan(const Frame&, Operation& operation) override { operation.found({.aep = buffer<pt_wfd_aep>({'i', 'd'})}); }
-    void refresh() override { if (drop) throw Error{GroupLost}; }
-    void release() override {
-        if (active_ >= 0) ++releases[active_];
-        if (strict_) cleaned_ = true;
-        active_ = -1;
+    void scan(const Fields&, Operation& operation) override {
+        operation.checkpoint();
+        operation.found({.aep = buffer<pt_wfd_aep>({'i', 'd'})});
     }
+    void refresh() override {
+        if (drop) {
+            lost_ = true;
+            throw Error{GroupLost};
+        }
+    }
+    void release() override {
+        if (active_) ++releases;
+        if (strict_) cleaned_ = true;
+        active_ = false;
+    }
+    void close() override { release(); }
 private:
-    int active_ = -1;
+    void begin(Operation& operation, Fields& result) {
+        operation.checkpoint();
+        active_ = true;
+        strict_ = changed_ = cleaned_ = lost_ = false;
+        result.luid = 801;
+        result.if_index = 15;
+        std::ranges::fill(result.guid, 42);
+        result.local = buffer<pt_wfd_address>({127, 0, 0, 1});
+    }
+
+    bool active_ = false;
     bool strict_ = false;
     bool changed_ = false;
     bool cleaned_ = false;
+    bool lost_ = false;
 };
 
-void submit(uint64_t session, const Frame& frame, Status status = Ok) {
-    require(pt_wfd_submit_v2(session, &frame) == status, "submit status");
-}
-
-Frame poll(uint64_t session, Kind kind, Status terminal, uint64_t id, uint64_t lease = 0) {
-    Frame out{};
-    require(pt_wfd_poll_v2(session, 1000, &out) == Ok, "consume event");
-    require(out.kind == kind && out.status == terminal, "event kind or status");
-    require(out.id == id && out.lease == lease, "event correlation");
-    return out;
-}
-
-Fields sta() {
-    return {.remaining_ms = 3000, .consent = 1, .ssid = buffer<pt_wfd_ssid>({'s'}),
+Fields sta(std::string_view ssid) {
+    return {.remaining_ms = 3000, .consent = 1, .ssid = buffer<pt_wfd_ssid>(ssid),
             .pass = buffer<pt_wfd_pass>(Bytes(8, 'p'))};
 }
 
@@ -499,308 +502,239 @@ void verifyPairDeferrals() {
 
 namespace pt {
 std::unique_ptr<Platform> openPlatform(const Adapter& adapter) {
-    require(adapter.front() == 0x01 && adapter[1] == 0x23 && adapter[15] == 0xba, "RFC adapter byte order");
+    require(adapter == adapterBytes, "RFC adapter byte order");
     return std::make_unique<FakePlatform>();
 }
 }
 
-static void verifyStrictStaAbi(const Adapter& adapter) {
-    uint64_t session = 0;
-    require(pt_wfd_open(abi, adapter.data(), &session) == Ok, "open strict station fixture");
-    submit(session, frame(RecoverSta, 1, 1));
-    require(sameFrame(poll(session, Done, Ok, 1), frame(Done, 1, 1)), "no pending journal has no recovery outcome");
-    submit(session, frame(StaCheck, 2, 1));
-    require(sameFrame(poll(session, Done, Ok, 2), frame(Done, 2, 1, 0, Ok, {.sta_association = 1})),
-            "idle station preflight");
+namespace {
+void* openFixture() {
+    void* handle = nullptr;
+    require(pt_wfd_open_v3(abi, adapterBytes.data(), &handle) == Ok && handle, "open fake physical adapter");
+    return handle;
+}
+
+struct Callbacks {
+    unsigned checks = 0, found = 0, paired = 0, cancelAfter = 0;
+    Status foundStatus = Ok, pairStatus = Ok;
+    pt_wfd_pin pin = buffer<pt_wfd_pin>({'1', '2', '3', '4'});
+    const std::thread::id owner = std::this_thread::get_id();
+
+    pt_wfd_callbacks bind() {
+        return {this, [](void* user) -> int32_t {
+            auto& state = *static_cast<Callbacks*>(user);
+            require(std::this_thread::get_id() == state.owner, "check is synchronous");
+            return ++state.checks == state.cancelAfter ? Cancelled : Ok;
+        }, [](void* user, const Fields* result) -> int32_t {
+            auto& state = *static_cast<Callbacks*>(user);
+            require(std::this_thread::get_id() == state.owner && text(result->aep) == "id",
+                    "discovery reports the expected AEP on the calling thread");
+            ++state.found;
+            return state.foundStatus;
+        }, [](void* user, const Fields* ceremony, pt_wfd_pin* pin) -> int32_t {
+            auto& state = *static_cast<Callbacks*>(user);
+            require(std::this_thread::get_id() == state.owner && ceremony->pair_kind == 3 &&
+                    text(ceremony->aep) == "id", "pair invokes the expected ceremony on the calling thread");
+            ++state.paired;
+            if (state.pairStatus == Ok) *pin = state.pin;
+            return state.pairStatus;
+        }};
+    }
+};
+
+void verifyStrictStaAbi() {
+    auto* handle = openFixture();
+    Fields out{};
+    require(pt_wfd_recover_sta(handle, &out) == Ok && !out.sta_recovery_outcome, "no pending journal");
+    require(pt_wfd_sta_check(handle, 0, &out) == Ok && out.sta_association == 1, "idle preflight");
     associated = true;
-    submit(session, frame(StaCheck, 3, 1));
-    poll(session, Failed, Approval, 3);
-    submit(session, frame(StaCheck, 4, 1, 0, Ok, {.sta_allow_disruption = 1}));
-    require(sameFrame(poll(session, Done, Ok, 4), frame(Done, 4, 1, 0, Ok, {.sta_association = 2})),
-            "authorized associated station preflight");
+    require(pt_wfd_sta_check(handle, 0, &out) == Approval && out.error_domain == 7 &&
+            out.error_value == StaDisruptionDenied, "associated station requires disruption consent");
+    require(pt_wfd_sta_check(handle, 1, &out) == Ok && out.sta_association == 2, "authorized associated preflight");
     associated = false;
-    auto strict = sta();
-    strict.ssid = buffer<pt_wfd_ssid>(std::string_view("DIRECT-fixture"));
+
+    Callbacks callbacks;
+    const auto cb = callbacks.bind();
+    auto strict = sta("DIRECT-fixture");
     strict.remote = buffer<pt_wfd_address>({192, 168, 49, 1});
-    submit(session, frame(JoinSta, 5, 1, 0, Ok, strict), Format);
+    require(pt_wfd_join_sta(handle, &strict, &cb, &out) == Format, "strict STA requires an operating frequency");
     strict.frequency_mhz = 5745;
-    auto ordinaryWithDisruption = sta();
-    ordinaryWithDisruption.sta_allow_disruption = 1;
-    submit(session, frame(JoinSta, 5, 1, 0, Ok, ordinaryWithDisruption), Format);
-    submit(session, frame(JoinSta, 5, 1, 0, Ok, strict));
-    Fields evidence{.luid = 801, .if_index = 15, .frequency_mhz = 5745, .sta_uplink_changed = 1,
-        .local = buffer<pt_wfd_address>({192, 168, 49, 2}), .remote = buffer<pt_wfd_address>({192, 168, 49, 1})};
-    std::ranges::fill(evidence.guid, 42);
-    require(sameFrame(poll(session, Up, Ok, 5, 5), frame(Up, 5, 1, 5, Ok, evidence)),
-            "strict STA readiness includes evidence");
-    const Fields idleRestored{.sta_recovery_outcome = 2, .sta_uplink_changed = 1};
-    submit(session, frame(Release, 6, 1, 5));
-    require(sameFrame(poll(session, Done, Ok, 6, 5), frame(Done, 6, 1, 5, Ok, idleRestored)),
-            "idle station cleanup result");
-    strict.ssid = buffer<pt_wfd_ssid>(std::string_view("DIRECT-fail"));
-    submit(session, frame(JoinSta, 7, 1, 0, Ok, strict));
-    auto rejectedStrict = idleRestored;
-    rejectedStrict.error_domain = 3;
-    rejectedStrict.error_value = finalWlanReason;
-    require(sameFrame(poll(session, Failed, Auth, 7), frame(Failed, 7, 1, 0, Auth, rejectedStrict)),
-            "failed join reports exact cleanup and WLAN reason");
-    strict.ssid = buffer<pt_wfd_ssid>(std::string_view("DIRECT-fixture"));
-    submit(session, frame(JoinSta, 8, 1, 0, Ok, strict));
-    poll(session, Up, Ok, 8, 8);
+    auto ordinary = sta("s");
+    ordinary.sta_allow_disruption = 1;
+    require(pt_wfd_join_sta(handle, &ordinary, &cb, &out) == Format, "ordinary STA cannot authorize strict disruption");
+    require(pt_wfd_join_sta(handle, &strict, &cb, &out) == Ok && out.sta_uplink_changed == 1 &&
+            out.frequency_mhz == 5745 && out.luid == 801 && out.if_index == 15 &&
+            std::ranges::all_of(out.guid, [](uint8_t value) { return value == 42; }) &&
+            std::ranges::equal(bytes(out.local), std::array<uint8_t, 4>{192, 168, 49, 2}) &&
+            std::ranges::equal(bytes(out.remote), bytes(strict.remote)), "strict STA returns interface and uplink evidence");
     drop = true;
-    require(sameFrame(poll(session, Lost, GroupLost, 8, 8), frame(Lost, 8, 1, 8, GroupLost,
-        {.sta_recovery_outcome = 4, .sta_uplink_changed = 1})), "strict lease loss reports recovery in progress");
+    require(pt_wfd_refresh(handle, &out) == GroupLost && out.sta_uplink_changed == 1,
+            "strict STA lease loss returns directly with station evidence");
     drop = false;
-    submit(session, frame(Release, 9, 1, 8));
-    require(sameFrame(poll(session, Failed, GroupLost, 9, 8), frame(Failed, 9, 1, 8, GroupLost, idleRestored)),
-            "release after loss retains both the failure and cleanup status");
-    const auto beforeCancel = starts[0].load();
-    stall = true;
-    submit(session, frame(JoinSta, 10, 2, 0, Ok, strict));
-    const auto awaitStart = Clock::now() + 1s;
-    while (starts[0] == beforeCancel && Clock::now() < awaitStart) std::this_thread::sleep_for(2ms);
-    require(starts[0] > beforeCancel, "strict association is active before cancellation");
-    submit(session, frame(Cancel, 11, 2, 0, Ok, {.target = 10}));
-    poll(session, Done, Ok, 11);
-    require(sameFrame(poll(session, Failed, Cancelled, 10), frame(Failed, 10, 2, 0, Cancelled, idleRestored)),
-            "cancelled strict join carries final cleanup fields");
-    stall = false;
-    associated = true;
+    const auto beforeRelease = releases;
+    require(pt_wfd_release(handle, &out) == Ok && out.sta_uplink_changed == 1 &&
+            out.sta_recovery_outcome == 2 && releases == beforeRelease + 1, "explicit release restores idle STA once");
+
+    strict.ssid = buffer<pt_wfd_ssid>(std::string_view("DIRECT-fail"));
+    const auto beforeFailure = releases;
+    require(pt_wfd_join_sta(handle, &strict, &cb, &out) == Auth && out.error_domain == 3 &&
+            out.error_value == finalWlanReason && out.sta_uplink_changed == 1 && !out.local.len &&
+            releases == beforeFailure, "failed join preserves WLAN error and leaves cleanup to caller");
+    require(pt_wfd_abort_sta(handle, &out) == Ok && out.sta_recovery_outcome == 2 &&
+            releases == beforeFailure + 1, "explicit abort cleans up failed STA");
+
+    strict.ssid = buffer<pt_wfd_ssid>(std::string_view("DIRECT-wait"));
+    callbacks.cancelAfter = callbacks.checks + 4;
+    require(pt_wfd_join_sta(handle, &strict, &cb, &out) == Cancelled &&
+            callbacks.checks == callbacks.cancelAfter && !out.local.len, "cancellation interrupts pending STA");
+    require(pt_wfd_abort_sta(handle, &out) == Ok, "abort cancelled STA");
+    strict.ssid = buffer<pt_wfd_ssid>(std::string_view("DIRECT-fixture"));
     strict.sta_allow_disruption = 1;
-    submit(session, frame(JoinSta, 12, 3, 0, Ok, strict));
-    auto changedEvidence = evidence;
-    changedEvidence.sta_uplink_changed = 2;
-    require(sameFrame(poll(session, Up, Ok, 12, 12), frame(Up, 12, 3, 12, Ok, changedEvidence)),
-            "associated station reports actual uplink disruption");
-    submit(session, frame(Release, 13, 3, 12));
-    require(sameFrame(poll(session, Done, Ok, 13, 12), frame(Done, 13, 3, 12, Ok,
-        {.sta_recovery_outcome = 1, .sta_uplink_changed = 2})), "associated station reports restored uplink");
+    associated = true;
+    require(pt_wfd_join_sta(handle, &strict, &cb, &out) == Ok && out.sta_uplink_changed == 2,
+            "associated STA reports actual uplink disruption");
+    require(pt_wfd_release(handle, &out) == Ok && out.sta_recovery_outcome == 1 &&
+            out.sta_uplink_changed == 2, "associated STA reports restored uplink");
     associated = false;
-    require(pt_wfd_close(session) == Ok, "close strict station fixture");
+    require(pt_wfd_close_v3(handle) == Ok, "close strict STA fixture");
 }
 
-static void verifyMalformedInput(uint64_t session) {
-    require(pt_wfd_submit_v2(session, nullptr) == Format, "null request");
-    require(pt_wfd_poll_v2(session, 0, nullptr) == Format, "null event output");
-    const auto verifyCapacity = [&](auto member) {
-        auto malformed = frame(Query, 2, 1);
-        auto& field = malformed.fields.*member;
+void verifyInput(void* handle, const pt_wfd_callbacks& cb) {
+    auto request = sta("s");
+    Fields out{.modes = 99, .pass = buffer<pt_wfd_pass>(Bytes(8, 'x'))};
+    require(pt_wfd_join_sta(handle, nullptr, &cb, &out) == Format && !out.modes && !out.pass.len &&
+            out.pass.data[0] == 0, "null input clears previous output");
+    require(pt_wfd_join_sta(handle, &request, &cb, nullptr) == Format, "null output is rejected");
+    require(pt_wfd_join_sta(handle, &request, nullptr, &out) == Format, "operation needs a check callback");
+    auto incomplete = cb;
+    incomplete.check = nullptr;
+    require(pt_wfd_join_sta(handle, &request, &incomplete, &out) == Format, "null check callback is rejected");
+    const auto capacity = [&](auto member) {
+        auto malformed = request;
+        auto& field = malformed.*member;
         field.len = static_cast<uint32_t>(std::size(field.data) + 1);
-        submit(session, malformed, Format);
+        require(pt_wfd_join_sta(handle, &malformed, &cb, &out) == Format, "malformed fixed buffer length");
     };
-    verifyCapacity(&Fields::ssid);
-    verifyCapacity(&Fields::pass);
-    verifyCapacity(&Fields::aep);
-    verifyCapacity(&Fields::name);
-    verifyCapacity(&Fields::pin);
-    verifyCapacity(&Fields::local);
-    verifyCapacity(&Fields::remote);
-    auto malformed = frame(Query, 2, 1);
-    malformed.kind = 63;
-    submit(session, malformed, Format);
-    submit(session, frame(Query, 2, 1, 0, Ok, {.modes = 1}), Format);
-    submit(session, frame(JoinGc, 2, 1, 0, Ok, {.remaining_ms = 2000, .consent = 1,
-        .aep = buffer<pt_wfd_aep>({0xed, 0xa0, 0x80})}), Format);
+    capacity(&Fields::ssid);
+    capacity(&Fields::pass);
+    capacity(&Fields::aep);
+    capacity(&Fields::name);
+    capacity(&Fields::pin);
+    capacity(&Fields::local);
+    capacity(&Fields::remote);
+    request.pass.len = 7;
+    require(pt_wfd_join_sta(handle, &request, &cb, &out) == Format, "short passphrase rejected");
+    const Fields gc{.remaining_ms = 1000, .consent = 1, .aep = buffer<pt_wfd_aep>({0xed, 0xa0, 0x80})};
+    require(pt_wfd_join_gc(handle, &gc, &cb, &out) == Format, "invalid UTF-8 AEP");
 }
 
-static void verifyPairingRequests(const Adapter& adapter) {
-    uint64_t session = 0;
-    require(pt_wfd_open(abi, adapter.data(), &session) == Ok, "open system-pairing fixture");
-    Fields fields{.frequency_mhz = 5745, .remaining_ms = 5000, .consent = 1, .system_pairing = 1,
-        .ssid = buffer<pt_wfd_ssid>(std::string_view("DIRECT-AB")),
-        .remote = buffer<pt_wfd_address>({192, 168, 49, 1})};
-    submit(session, frame(JoinGc, 1, 1, 0, Ok, fields));
-    poll(session, Up, Ok, 1, 1);
-    submit(session, frame(Release, 2, 1, 1));
-    poll(session, Done, Ok, 2, 1);
-    fields.aep = buffer<pt_wfd_aep>({'i', 'd'});
-    submit(session, frame(JoinGc, 3, 1, 0, Ok, fields));
-    poll(session, Up, Ok, 3, 3);
-    submit(session, frame(Release, 4, 1, 3));
-    poll(session, Done, Ok, 4, 3);
-    fields.pass = buffer<pt_wfd_pass>(Bytes(8, 'x'));
-    submit(session, frame(JoinGc, 5, 1, 0, Ok, fields), Format);
+void verifyPairing(void* handle, Callbacks& callbacks, const pt_wfd_callbacks& cb) {
+    Fields out{};
+    Fields system{.frequency_mhz = 5745, .remaining_ms = 5000, .consent = 1, .system_pairing = 1,
+        .ssid = buffer<pt_wfd_ssid>(std::string_view("DIRECT-AB")), .remote = buffer<pt_wfd_address>({192, 168, 49, 1})};
+    require(pt_wfd_join_gc(handle, &system, &cb, &out) == Format, "direct join requires the selected AEP");
+    system.aep = buffer<pt_wfd_aep>({'i', 'd'});
+    require(pt_wfd_join_gc(handle, &system, &cb, &out) == Ok &&
+            std::ranges::equal(bytes(out.remote), bytes(system.remote)), "system pairing retains the selected endpoint");
+    require(pt_wfd_release(handle, &out) == Ok, "release system-paired client");
+    system.pass = buffer<pt_wfd_pass>(Bytes(8, 'x'));
+    require(pt_wfd_join_gc(handle, &system, &cb, &out) == Format, "stray credentials rejected");
 
-    submit(session, frame(JoinGc, 5, 1, 0, Ok, {.remaining_ms = 3000, .consent = 1,
-        .aep = buffer<pt_wfd_aep>({'i', 'd'})}));
-    require(sameFrame(poll(session, Ceremony, Ok, 5), frame(Ceremony, 5, 1, 0, Ok,
-        {.pair_kind = 3, .aep = buffer<pt_wfd_aep>({'i', 'd'})})), "ceremony reports the typed pairing kind and AEP");
-    submit(session, frame(Answer, 6, 1, 0, Ok, {.target = 5, .pin = buffer<pt_wfd_pin>({'1', '2', '3', '4'})}), Format);
-    submit(session, frame(Answer, 6, 1, 0, Ok, {.target = 5}));
-    poll(session, Done, Ok, 6);
-    poll(session, Failed, Denied, 5);
-    require(pt_wfd_close(session) == Ok, "close pairing fixture after refusal");
+    const Fields request{.remaining_ms = 3000, .consent = 1, .aep = buffer<pt_wfd_aep>({'i', 'd'})};
+    for (auto response : {Ok, Denied, Timeout, Cancelled}) {
+        callbacks.pairStatus = response;
+        require(pt_wfd_join_gc(handle, &request, &cb, &out) == response &&
+                (out.remote.len != 0) == (response == Ok), "return pairing callback outcome directly");
+        require(pt_wfd_release(handle, &out) == Ok, "explicit GC cleanup");
+    }
+    callbacks.pairStatus = Ok;
+    callbacks.pin.len = 2;
+    require(pt_wfd_join_gc(handle, &request, &cb, &out) == Format, "short reply PIN rejected");
+    require(pt_wfd_release(handle, &out) == Ok, "cleanup after malformed PIN");
+    auto noPair = cb;
+    noPair.pair = nullptr;
+    require(pt_wfd_join_gc(handle, &request, &noPair, &out) == Denied &&
+            callbacks.paired == 5, "only registered pair handler receives a ceremony");
+    require(pt_wfd_release(handle, &out) == Ok, "cleanup after missing pair handler");
+}
+
+void verifyDirectOperations() {
+    auto* handle = openFixture();
+    Callbacks callbacks;
+    const auto cb = callbacks.bind();
+    Fields out{.modes = 99};
+    require(wfd_c_read_capabilities(handle), "C consumer reads direct capabilities");
+    int32_t foreign = Ok;
+    std::thread([&] { foreign = pt_wfd_capabilities(handle, &out); }).join();
+    require(foreign == Format && !out.modes, "foreign thread cannot use the caller-owned handle");
+    verifyInput(handle, cb);
+
+    const auto previousRecoveries = recoveries;
+    Fields group{.remaining_ms = 3000};
+    require(pt_wfd_start_ap(handle, &group, &cb, &out) == Approval, "group owner needs consent");
+    group.consent = 1;
+    require(pt_wfd_start_ap(handle, &group, &cb, &out) == Ok && out.frequency_mhz == 5745 &&
+            text(out.ssid) == "s" && text(out.pass) == std::string(32, 't') &&
+            legacyGroupFrequency(44) == 5220 && legacyGroupFrequency(0) == 0, "group owner returns credentials and channel");
+    drop = true;
+    require(pt_wfd_refresh(handle, &out) == GroupLost && !out.pass.len, "refresh reports loss without leaking credentials");
+    drop = false;
+    require(pt_wfd_release(handle, &out) == Ok && recoveries == previousRecoveries, "GO does not restore WLAN");
+    require(pt_wfd_recover(handle, &out) == Ok && recoveries == previousRecoveries + 1, "explicit recovery");
+
+    for (auto ssid : {"a", "f"}) {
+        const auto request = sta(ssid);
+        const bool rejected = std::string_view(ssid) == "f";
+        require(pt_wfd_join_sta(handle, &request, &cb, &out) == (rejected ? Unreachable : Ok) &&
+                (rejected ? out.error_domain == 3 && out.error_value == finalWlanReason : out.local.len == 4),
+                "ordinary STA preserves final WLAN notification and reason");
+        require(pt_wfd_release(handle, &out) == Ok, "explicit ordinary STA release");
+    }
+
+    const Fields scan{.remaining_ms = 1000};
+    auto noDiscovery = cb;
+    noDiscovery.found = nullptr;
+    require(pt_wfd_scan(handle, &scan, &noDiscovery, &out) == Format, "scan needs a discovery callback");
+    require(pt_wfd_scan(handle, &scan, &cb, &out) == Ok && callbacks.found == 1, "scan delivers discovery synchronously");
+    callbacks.foundStatus = Cancelled;
+    require(pt_wfd_scan(handle, &scan, &cb, &out) == Cancelled && callbacks.found == 2, "callback cancels discovery");
+    verifyPairing(handle, callbacks, cb);
+    const Fields wait{.remaining_ms = 1, .consent = 1, .aep = buffer<pt_wfd_aep>(std::string_view("wait"))};
+    require(pt_wfd_join_gc(handle, &wait, &cb, &out) == Timeout, "deadline interrupts waiting GC");
+    require(pt_wfd_release(handle, &out) == Ok, "cleanup timed-out GC");
+
+    for (const std::string_view aep : {"scope0", "scope1", "bare0", "bare1", "conflict0", "conflict1",
+                                       "pair0", "lookup1", "mismatch1", "missing1"}) {
+        const bool scoped = aep.starts_with("scope");
+        const bool missing = aep.starts_with("lookup") || aep.starts_with("missing");
+        const Fields request{.remaining_ms = 3000, .consent = 1, .aep = buffer<pt_wfd_aep>(aep)};
+        require(pt_wfd_join_gc(handle, &request, &cb, &out) == (scoped ? Ok : missing ? Interface : Endpoint),
+                "GC distinguishes lookup failure from scope conflict");
+        require(scoped ? out.if_index == 9 && out.luid == 22 && out.guid[0] == 42 &&
+                          out.local.len == 16 && out.local.data[15] == 1 &&
+                          out.remote.len == 16 && out.remote.data[15] == 2 : !out.local.len,
+                "only an unambiguous scoped endpoint is returned");
+        require(pt_wfd_release(handle, &out) == Ok, "release GC fixture");
+    }
+    const auto beforeClose = releases;
+    require(pt_wfd_close_v3(handle) == Ok && releases == beforeClose, "close after explicit release does not repeat cleanup");
+    auto* live = openFixture();
+    require(pt_wfd_start_ap(live, &group, &cb, &out) == Ok && pt_wfd_close_v3(live) == Ok &&
+            releases == beforeClose + 1, "close consumes a live handle and cleans up its owned group once");
+}
 }
 
 int main(int argc, char** argv) {
-    Adapter adapter{0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0x98, 0x76, 0x54, 0x32, 0x10, 0xba};
     if (argc == 2 && std::string_view(argv[1]) == "--strict-sta") {
         verifyStrictStaPolicy();
-        verifyStrictStaAbi(adapter);
+        verifyStrictStaAbi();
         return 0;
     }
     verifyGcDualStack();
     verifyRecovery();
     verifyApReferences();
-    std::fprintf(stderr, "Validating frame and open\n");
     verifyStaTransitions();
     verifyPairDeferrals();
-    const auto query = frame(Query, 1, 1);
-    uint64_t session = 0;
-    require(pt_wfd_open(abi, adapter.data(), &session) == Ok && session > 0, "open fake physical adapter");
-    std::cout << "Validating queue, recovery and cancellation" << std::endl;
-    require(wfd_c_submit_query(session, &query), "C consumer submits typed query");
-    const auto caps = poll(session, Caps, Ok, 1);
-    Frame cCaps{};
-    wfd_c_write_caps(&cCaps);
-    require(sameFrame(caps, cCaps), "C consumer populates the expected capabilities");
-    submit(session, query, Stale);
-    verifyMalformedInput(session);
-    submit(session, frame(JoinSta, 2, 1, 0, Ok, sta()));
-    poll(session, Failed, Approval, 2);
-    require(starts[0] == 0, "recover before first mutation");
-    submit(session, frame(Recover, 3, 1));
-    poll(session, Done, Ok, 3);
-    stall = true;
-    submit(session, frame(JoinSta, 4, 1, 0, Ok, sta()));
-    submit(session, frame(JoinSta, 4, 1, 0, Ok, sta()));
-    auto changed = sta();
-    changed.ssid = buffer<pt_wfd_ssid>({'x'});
-    submit(session, frame(JoinSta, 4, 1, 0, Ok, changed), Format);
-    submit(session, frame(Cancel, 5, 1, 0, Ok, {.target = 4}));
-    poll(session, Done, Ok, 5);
-    poll(session, Failed, Cancelled, 4);
-    stall = false;
-    submit(session, frame(JoinSta, 6, 2, 0, Ok, sta()));
-    poll(session, Up, Ok, 6, 6);
-    submit(session, frame(Release, 7, 1, 6));
-    poll(session, Failed, Stale, 7, 6);
-    submit(session, frame(Release, 8, 2, 6));
-    poll(session, Done, Ok, 8, 6);
-    submit(session, frame(StartAp, 9, 3, 0, Ok, {.remaining_ms = 3000, .consent = 1}));
-    const auto group = poll(session, Up, Ok, 9, 9);
-    require(group.fields.frequency_mhz == 5745,
-        "GO lease reports the observed channel 149");
-    require(legacyGroupFrequency(44) == 5220 && legacyGroupFrequency(0) == 0,
-        "known and unavailable operating frequencies");
-    drop = true;
-    poll(session, Lost, GroupLost, 9, 9);
-    drop = false;
-    require(releases[1] == 1, "lost AP releases once");
-    std::cout << "Validating pairing responses and close" << std::endl;
-    submit(session, frame(Release, 10, 3, 9));
-    poll(session, Failed, GroupLost, 10, 9);
-    submit(session, frame(FindGc, 11, 4, 0, Ok, {.remaining_ms = 3000}));
-    require(sameFrame(poll(session, Found, Ok, 11), frame(Found, 11, 4, 0, Ok,
-        {.aep = buffer<pt_wfd_aep>({'i', 'd'})})), "discovery reports the typed AEP");
-    poll(session, ScanEnd, Ok, 11);
-    stall = true;
-    submit(session, frame(JoinGc, 12, 4, 0, Ok, {.remaining_ms = 3000, .consent = 1,
-        .aep = buffer<pt_wfd_aep>({'i', 'd'})}));
-    const Fields answer{.target = 12, .consent = 1, .pin = buffer<pt_wfd_pin>({'1', '2', '3', '4'})};
-    submit(session, frame(Answer, 13, 4, 0, Ok, answer), Stale);
-    stall = false;
-    poll(session, Ceremony, Ok, 12);
-    submit(session, frame(Answer, 13, 4, 0, Ok, {.target = 12, .consent = 1}), Format);
-    submit(session, frame(Answer, 13, 5, 0, Ok, answer), Stale);
-    submit(session, frame(Answer, 14, 4, 0, Ok, answer));
-    submit(session, frame(Answer, 15, 4, 0, Ok, answer), Stale);
-    poll(session, Done, Ok, 14);
-    poll(session, Up, Ok, 12, 12);
-    submit(session, frame(Answer, 15, 4, 0, Ok, answer), Stale);
-    submit(session, frame(Release, 15, 4, 12));
-    poll(session, Done, Ok, 15, 12);
-    stall = true;
-    const auto baselineStarts = starts[0].load();
-    submit(session, frame(JoinSta, 16, 5, 0, Ok, sta()));
-    const auto runningDeadline = Clock::now() + 1s;
-    while (starts[0] == baselineStarts && Clock::now() < runningDeadline) std::this_thread::sleep_for(1ms);
-    require(starts[0] == baselineStarts + 1, "STA mutation entered platform before filling queue");
-    for (uint64_t id = 17; id < 29; ++id) submit(session, frame(Query, id, 5));
-    submit(session, frame(JoinSta, 29, 5, 0, Ok, sta()));
-    submit(session, frame(Query, 30, 5), Quota);
-    submit(session, frame(Cancel, 30, 5, 0, Ok, {.target = 29}));
-    submit(session, frame(Cancel, 31, 5, 0, Ok, {.target = 16}));
-    poll(session, Done, Ok, 30);
-    poll(session, Failed, Cancelled, 29);
-    poll(session, Done, Ok, 31);
-    poll(session, Failed, Cancelled, 16);
-    for (uint64_t id = 17; id < 29; ++id) poll(session, Caps, Ok, id);
-    require(starts[0] == baselineStarts + 1, "cancelled queued STA never reached the platform");
-    stall = false;
-    auto out = caps;
-    require(pt_wfd_poll_v2(session, 0, &out) == Timeout && sameFrame(out, {}), "poll timeout clears output");
-    auto blocked = std::async(std::launch::async, [session] {
-        auto received = frame(Caps, 99, 99, 0, Ok, {.modes = 99});
-        const auto result = pt_wfd_poll_v2(session, 5000, &received);
-        require(sameFrame(received, {}), "cancelled poll clears output");
-        return result;
-    });
-    int32_t concurrent = Timeout;
-    const auto pollDeadline = Clock::now() + 1s;
-    while (concurrent == Timeout && Clock::now() < pollDeadline) {
-        out = caps;
-        concurrent = pt_wfd_poll_v2(session, 0, &out);
-        std::this_thread::sleep_for(1ms);
-    }
-    require(concurrent == Busy && sameFrame(out, {}), "concurrent poll sees the active waiter and clears output");
-    require(pt_wfd_close(session) == Ok && blocked.get() == Cancelled, "close wakes poll");
-    require(pt_wfd_close(session) == Cancelled && releases[2] == 1, "close releases GC once");
-    require(recoveries == 1 && releases[1] == 1, "operation accounting");
-    require(pt_wfd_open(abi, adapter.data(), &session) == Ok, "open notification and scope fixture");
-    submit(session, frame(Recover, 1, 1));
-    poll(session, Done, Ok, 1);
-    auto successful = sta();
-    successful.ssid = buffer<pt_wfd_ssid>({'a'});
-    submit(session, frame(JoinSta, 2, 1, 0, Ok, successful));
-    poll(session, Up, Ok, 2, 2);
-    submit(session, frame(Release, 3, 1, 2));
-    poll(session, Done, Ok, 3, 2);
-    auto rejected = sta();
-    rejected.ssid = buffer<pt_wfd_ssid>({'f'});
-    submit(session, frame(JoinSta, 4, 2, 0, Ok, rejected));
-    const auto failed = poll(session, Failed, Unreachable, 4);
-    const auto expectedReason = frame(Failed, 4, 2, 0, Unreachable,
-        {.error_domain = 3, .error_value = finalWlanReason});
-    require(sameFrame(failed, expectedReason), "FAILED carries WLAN domain 3 and the final raw reason");
-
-    uint64_t id = 5;
-    for (const auto* scenario : {"scope0", "scope1", "bare0", "bare1", "conflict0", "conflict1",
-                                 "pair0", "lookup1", "mismatch1", "missing1"}) {
-        const std::string name(scenario);
-        submit(session, frame(JoinGc, id, 3, 0, Ok,
-            {.remaining_ms = 3000, .consent = 1, .aep = buffer<pt_wfd_aep>(name)}));
-        if (name.starts_with("scope")) {
-            Fields fields{.luid = 22, .if_index = 9,
-                .local = buffer<pt_wfd_address>({0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}),
-                .remote = buffer<pt_wfd_address>({0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2})};
-            std::ranges::fill(fields.guid, 42);
-            require(sameFrame(poll(session, Up, Ok, id, id), frame(Up, id, 3, id, Ok, fields)),
-                    "UP exports the scoped interface index and LUID independent of iteration order");
-            const auto lease = id++;
-            submit(session, frame(Release, id, 3, lease));
-            poll(session, Done, Ok, id, lease);
-        } else {
-            const bool unavailable = name.starts_with("lookup") || name.starts_with("missing");
-            const auto failure = poll(session, Failed, unavailable ? Interface : Endpoint, id);
-            require(failure.status == (unavailable ? 26u : 3u),
-                    "ABI status distinguishes a failed GUID lookup from conflicting adapter evidence");
-            out = failure;
-            require(pt_wfd_poll_v2(session, 0, &out) == Timeout && sameFrame(out, {}),
-                    "failed endpoint never publishes UP");
-        }
-        ++id;
-    }
-    require(pt_wfd_close(session) == Ok, "close notification and scope fixture");
-    require(pt_wfd_open(abi, adapter.data(), &session) == Ok, "open fresh group-owner session");
-    const auto previousRecoveries = recoveries.load();
-    submit(session, frame(StartAp, 1, 1, 0, Ok, {.remaining_ms = 3000, .consent = 1}));
-    poll(session, Up, Ok, 1, 1);
-    submit(session, frame(Release, 2, 1, 1));
-    poll(session, Done, Ok, 2, 1);
-    require(pt_wfd_close(session) == Ok && recoveries == previousRecoveries,
-            "a concurrent GO starts and releases without restoring the original WLAN");
-
-    verifyPairingRequests(adapter);
-    std::cout << "C/C++ ABI and fake Windows operation lifecycle PASS\n";
+    verifyDirectOperations();
+    std::cout << "C/C++ direct Wi-Fi Direct ABI and fake native operations PASS\n";
 }

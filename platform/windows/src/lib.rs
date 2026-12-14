@@ -38,8 +38,6 @@ pub use local::{
 #[cfg(any(windows, test))]
 mod network;
 #[cfg(any(windows, test))]
-mod session;
-#[cfg(any(windows, test))]
 mod wfd;
 #[cfg(windows)]
 #[allow(unsafe_code)]

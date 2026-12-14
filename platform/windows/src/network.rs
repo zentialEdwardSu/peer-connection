@@ -1,4 +1,4 @@
-use crate::wfd::Frame;
+use crate::{driver::Connection, wfd::Fields};
 use peer_platform::{LeaseLoss, PathKind, Socket, WifiCredentials, WifiRole, WirelessLease};
 use std::{
     io,
@@ -15,8 +15,7 @@ pub(crate) struct Interface {
 }
 
 impl Interface {
-    pub(crate) fn parse(frame: &Frame) -> Result<Self, crate::Error> {
-        let fields = &frame.fields;
+    pub(crate) fn parse(fields: &Fields) -> Result<Self, crate::Error> {
         let address = address(fields.local.bytes()?)?;
         if !usable(address) || fields.if_index == 0 || fields.luid == 0 {
             return Err(crate::Error::status("validate WLAN endpoint", 26));
@@ -73,9 +72,7 @@ pub(crate) struct Lease {
     pub(crate) role: WifiRole,
     pub(crate) strict_sta: bool,
     pub(crate) credentials: Mutex<Option<WifiCredentials>>,
-    pub(crate) token: Arc<crate::session::LeaseToken>,
-    // Drop the token first so its retirement can reach the native session.
-    pub(crate) session: Mutex<Option<Arc<crate::session::Session>>>,
+    pub(crate) connection: Arc<Connection>,
 }
 
 impl Lease {
@@ -86,14 +83,14 @@ impl Lease {
     }
 
     pub(crate) fn check(&self) -> io::Result<()> {
-        if self.token.loss.is_lost() {
+        if self.connection.loss.is_lost() {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "Windows wireless lease lost",
             ));
         }
         self.verify_interface()
-            .inspect_err(|_| self.token.loss.mark_lost())
+            .inspect_err(|_| self.connection.loss.mark_lost())
     }
 
     fn verify_interface(&self) -> io::Result<()> {
@@ -138,7 +135,7 @@ impl WirelessLease for Lease {
     }
 
     fn operating_frequency_mhz(&self) -> Option<u32> {
-        (!self.token.loss.is_lost())
+        (!self.connection.loss.is_lost())
             .then_some(self.frequency_mhz)
             .flatten()
     }
@@ -152,11 +149,11 @@ impl WirelessLease for Lease {
     }
 
     fn lease_id(&self) -> Option<u64> {
-        Some(self.token.id())
+        Some(self.connection.id)
     }
 
     fn loss(&self) -> &LeaseLoss {
-        &self.token.loss
+        &self.connection.loss
     }
 
     fn tcp_socket(&self) -> io::Result<Socket> {
@@ -179,7 +176,7 @@ impl WirelessLease for Lease {
     }
 
     fn credentials(&self) -> Option<WifiCredentials> {
-        if self.token.loss.is_lost() {
+        if self.connection.loss.is_lost() {
             return None;
         }
         let credentials = self.credentials.lock().unwrap();
@@ -191,9 +188,6 @@ impl WirelessLease for Lease {
 
     fn close(&self) -> io::Result<()> {
         self.credentials.lock().unwrap().take();
-        let mut owner = self.session.lock().unwrap();
-        let result = self.token.close();
-        owner.take();
-        result
+        self.connection.close().map_err(Into::into)
     }
 }

@@ -15,8 +15,10 @@ int wmain(int argc, wchar_t** argv) {
         "nl_ble_poll_v2", "nl_ble_notify_v2", "nl_ble_disconnect_v2", "nl_ble_stop_v2",
         "nl_ble_stop_confirmed_v3", "nl_ble_central_supported_v4", "nl_ble_scan_start_v4",
         "nl_ble_connect_v4", "nl_ble_write_v4", "nl_ble_central_stop_confirmed_v4",
-        "nl_last_error", "nl_shutdown", "pt_wfd_abi_version", "pt_wfd_open", "pt_wfd_submit_v2",
-        "pt_wfd_poll_v2", "pt_wfd_close"
+        "nl_last_error", "nl_shutdown", "pt_wfd_abi_version", "pt_wfd_open_v3", "pt_wfd_close_v3",
+        "pt_wfd_capabilities", "pt_wfd_recover", "pt_wfd_recover_sta", "pt_wfd_refresh",
+        "pt_wfd_release", "pt_wfd_abort_sta", "pt_wfd_sta_check", "pt_wfd_scan", "pt_wfd_join_sta",
+        "pt_wfd_start_ap", "pt_wfd_join_gc"
     };
     for (size_t i = 0; i < sizeof(symbols) / sizeof(*symbols); ++i) {
         if (!GetProcAddress(module, symbols[i])) {
@@ -24,33 +26,36 @@ int wmain(int argc, wchar_t** argv) {
             return 3;
         }
     }
-    if (GetProcAddress(module, "pt_wfd_submit") || GetProcAddress(module, "pt_wfd_poll")) {
-        fputs("Unexpected legacy Wi-Fi Direct DLL export\n", stderr);
-        return 3;
+    const char* legacy[] = {"pt_wfd_open", "pt_wfd_close", "pt_wfd_submit", "pt_wfd_poll",
+                            "pt_wfd_submit_v2", "pt_wfd_poll_v2"};
+    for (size_t i = 0; i < sizeof(legacy) / sizeof(*legacy); ++i) {
+        if (GetProcAddress(module, legacy[i])) {
+            fprintf(stderr, "Unexpected legacy DLL export %s\n", legacy[i]);
+            return 3;
+        }
     }
     typedef uint32_t (__cdecl *version_t)(void);
-    typedef int32_t (__cdecl *open_t)(uint32_t, const uint8_t*, uint64_t*);
-    typedef int32_t (__cdecl *submit_t)(uint64_t, const pt_wfd_frame*);
-    typedef int32_t (__cdecl *poll_t)(uint64_t, uint32_t, pt_wfd_frame*);
+    typedef int32_t (__cdecl *open_t)(uint32_t, const uint8_t*, void**);
+    typedef int32_t (__cdecl *capabilities_t)(void*, pt_wfd_fields*);
     typedef int32_t (__cdecl *ble_stop_t)(void);
     version_t version = (version_t)GetProcAddress(module, "pt_wfd_abi_version");
-    open_t open = (open_t)GetProcAddress(module, "pt_wfd_open");
-    submit_t submit = (submit_t)GetProcAddress(module, "pt_wfd_submit_v2");
-    poll_t poll = (poll_t)GetProcAddress(module, "pt_wfd_poll_v2");
+    open_t open = (open_t)GetProcAddress(module, "pt_wfd_open_v3");
+    capabilities_t capabilities = (capabilities_t)GetProcAddress(module, "pt_wfd_capabilities");
     ble_stop_t ble_stop = (ble_stop_t)GetProcAddress(module, "nl_ble_stop_confirmed_v3");
     ble_stop_t central_stop = (ble_stop_t)GetProcAddress(module, "nl_ble_central_stop_confirmed_v4");
     uint8_t no_adapter[16] = {0};
-    uint64_t handle = 99;
-    if (version() != PT_WFD_ABI_VERSION || PT_WFD_ABI_VERSION != UINT32_C(0x00020000) ||
-        open(UINT32_C(0x00010001), no_adapter, &handle) != 1 || handle != 0 ||
-        open(UINT32_C(0x00010002), no_adapter, &handle) != 1 || handle != 0 ||
-        open(version(), no_adapter, &handle) != 26 || handle != 0) return 4;
-    pt_wfd_frame frame = {0};
-    frame.kind = 1;
-    frame.id = 1;
-    frame.fields.aep.len = 1;
-    if (submit(0, &frame) != 11 || poll(0, 0, &frame) != 11 || frame.kind != 0 || frame.id != 0 ||
-        frame.fields.aep.len != 0) return 5;
+    if (version() != PT_WFD_ABI_VERSION || PT_WFD_ABI_VERSION != UINT32_C(0x00030000)) return 4;
+    const uint32_t old_versions[] = {0x00010001, 0x00010002, 0x00020000};
+    for (size_t i = 0; i < sizeof(old_versions) / sizeof(*old_versions); ++i) {
+        void* handle = no_adapter;
+        if (open(old_versions[i], no_adapter, &handle) != 1 || handle != NULL) return 4;
+    }
+    void* handle = no_adapter;
+    if (open(version(), no_adapter, &handle) != 26 || handle != NULL) return 4;
+    pt_wfd_fields out = {0};
+    out.modes = 99;
+    out.aep.len = 1;
+    if (capabilities(NULL, &out) != 14 || out.modes != 0 || out.aep.len != 0) return 5;
     if (ble_stop() != 0 || ble_stop() != 0 || central_stop() != 0 || central_stop() != 0) return 6;
     FreeLibrary(module);
     puts("DLL C consumer and typed Wi-Fi Direct exports PASS");

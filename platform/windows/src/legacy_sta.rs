@@ -1,4 +1,4 @@
-use crate::wfd::Frame;
+use crate::wfd::Fields;
 use std::sync::Mutex;
 
 /// Selected WLAN adapter state measured immediately before a legacy station handoff.
@@ -104,17 +104,17 @@ impl StaStatus {
         status.recovery = None;
     }
 
-    pub(crate) fn observe(&self, event: &Frame) {
+    pub(crate) fn observe(&self, fields: &Fields) {
         let mut status = self.0.lock().unwrap();
-        match event.fields.sta_association {
+        match fields.sta_association {
             1 => status.association = Some(LegacyStaAssociation::Idle),
             2 => status.association = Some(LegacyStaAssociation::AssociatedRecoverable),
             _ => {}
         }
-        if let Some(changed) = event.fields.uplink_changed() {
+        if let Some(changed) = fields.uplink_changed() {
             status.uplink_changed = Some(changed);
         }
-        status.recovery = match event.fields.sta_recovery_outcome {
+        status.recovery = match fields.sta_recovery_outcome {
             1 => Some(LegacyStaRecovery::Restored),
             2 => Some(LegacyStaRecovery::PreviouslyDisconnected),
             3 => Some(LegacyStaRecovery::UserOverride),
