@@ -322,7 +322,20 @@ impl WindowsWireless {
             WifiRole::P2pClient => 4,
         };
         require_modes(adapter, required)?;
-        op.check()?;
+        let mut fields = remaining(attempt)?;
+        if offered || strict.is_some() {
+            let Some(std::net::IpAddr::V4(remote)) = plan.remote else {
+                return Err(Error::status("missing Wi-Fi Direct address", 5));
+            };
+            fields.remote = Buffer::new(&remote.octets())?;
+            fields.frequency_mhz = plan.frequency_mhz.unwrap_or_default();
+        }
+        if offered || role == WifiRole::LegacySta {
+            fields.ssid = Buffer::new(plan.ssid.as_deref().unwrap_or_default())?;
+        }
+        if role == WifiRole::P2pClient {
+            fields.aep = Buffer::new(plan.target.as_deref().unwrap_or_default().as_bytes())?;
+        }
         let system_pairing = role == WifiRole::P2pClient && self.policy.use_system_pairing();
         if offered {
             if !system_pairing {
@@ -331,11 +344,8 @@ impl WindowsWireless {
                     7,
                 ));
             }
-            adapter.scan(
-                &group_fields(attempt, plan, plan.target.as_deref())?,
-                &mut op,
-            )?;
-            op.check()?;
+            adapter.scan(&fields, &mut op)?;
+            fields.remaining_ms = remaining_ms(attempt)?;
             let [selected] = op.devices.as_slice() else {
                 return Err(Error::status(
                     "resolve a single Windows association endpoint",
@@ -349,22 +359,12 @@ impl WindowsWireless {
             {
                 return Err(Error::status("validate selected Windows AEP", 3));
             }
+            fields.aep = Buffer::new(selected.endpoint.as_bytes())?;
             op.target = Some(selected.endpoint.clone());
         }
-        let mut fields = if offered || strict.is_some() {
-            group_fields(attempt, plan, op.target.as_deref())?
-        } else {
-            remaining(attempt)?
-        };
+        fields.system_pairing = u32::from(system_pairing);
         if role == WifiRole::LegacySta {
-            if strict.is_none() {
-                fields.ssid = Buffer::new(plan.ssid.as_deref().expect("validated station SSID"))?;
-            }
-            fields.pass = Buffer::new(
-                plan.passphrase
-                    .as_deref()
-                    .expect("validated station passphrase"),
-            )?;
+            fields.pass = Buffer::new(plan.passphrase.as_deref().unwrap_or_default())?;
             // An idle preflight never authorizes disruption of a new association.
             if strict == Some(true)
                 && self.sta_status.get().association != Some(LegacyStaAssociation::Idle)
@@ -372,12 +372,6 @@ impl WindowsWireless {
             {
                 fields.sta_allow_disruption = 1;
             }
-        } else if role == WifiRole::P2pClient {
-            if !offered {
-                fields.aep =
-                    Buffer::new(op.target.as_deref().expect("validated endpoint").as_bytes())?;
-            }
-            fields.system_pairing = u32::from(system_pairing);
         }
         if strict.is_some() || matches!(role, WifiRole::P2pGo | WifiRole::P2pClient) {
             attempt.authorize_side_effect()?;
@@ -739,14 +733,7 @@ fn ready(plan: &WirelessPlan) -> bool {
         WifiRole::P2pClient => {
             let valid_target = |v: &str| (1..=1024).contains(&v.len()) && !v.contains('\0');
             if offered_gc(plan) {
-                plan.target.as_deref().is_none_or(valid_target)
-                    && plan.ssid.as_ref().is_some_and(|ssid| {
-                        (9..=32).contains(&ssid.len()) && ssid.starts_with(b"DIRECT-")
-                    })
-                    && plan.remote.is_some_and(|ip| ip.is_ipv4() && usable(ip))
-                    && plan
-                        .frequency_mhz
-                        .is_some_and(crate::wfd::valid_group_frequency)
+                plan.target.as_deref().is_none_or(valid_target) && valid_group(plan)
             } else {
                 plan.target.as_deref().is_some_and(valid_target)
             }
@@ -756,13 +743,13 @@ fn ready(plan: &WirelessPlan) -> bool {
 }
 
 fn ready_legacy_sta(plan: &WirelessPlan) -> bool {
-    plan.role == WifiRole::LegacySta
-        && ready(plan)
-        && plan.target.is_none()
-        && plan
-            .ssid
-            .as_deref()
-            .is_some_and(|ssid| ssid.len() >= 9 && ssid.starts_with(b"DIRECT-"))
+    plan.role == WifiRole::LegacySta && ready(plan) && plan.target.is_none() && valid_group(plan)
+}
+
+fn valid_group(plan: &WirelessPlan) -> bool {
+    plan.ssid
+        .as_deref()
+        .is_some_and(|ssid| (9..=32).contains(&ssid.len()) && ssid.starts_with(b"DIRECT-"))
         && matches!(plan.remote, Some(std::net::IpAddr::V4(ip)) if usable(ip.into()) && !ip.is_link_local())
         && plan
             .frequency_mhz
@@ -773,32 +760,19 @@ fn offered_gc(plan: &WirelessPlan) -> bool {
     plan.ssid.is_some() || plan.frequency_mhz.is_some()
 }
 
-fn group_fields(
-    attempt: &WirelessAttempt,
-    plan: &WirelessPlan,
-    target: Option<&str>,
-) -> Result<Fields, Error> {
-    let mut fields = remaining(attempt)?;
-    fields.ssid = Buffer::new(plan.ssid.as_deref().expect("validated GO SSID"))?;
-    fields.aep = Buffer::new(target.unwrap_or_default().as_bytes())?;
-    let Some(std::net::IpAddr::V4(remote)) = plan.remote else {
-        unreachable!("validated GO IPv4")
-    };
-    fields.remote = Buffer::new(&remote.octets())?;
-    fields.frequency_mhz = plan.frequency_mhz.expect("validated GO frequency");
-    Ok(fields)
+fn remaining(attempt: &WirelessAttempt) -> Result<Fields, Error> {
+    Ok(Fields {
+        remaining_ms: remaining_ms(attempt)?,
+        ..Fields::default()
+    })
 }
 
-fn remaining(attempt: &WirelessAttempt) -> Result<Fields, Error> {
+fn remaining_ms(attempt: &WirelessAttempt) -> Result<u32, Error> {
     attempt.check()?;
     let millis = attempt
         .deadline()
         .saturating_duration_since(std::time::Instant::now())
         .as_millis()
         .clamp(1, 60_000);
-    let millis = u32::try_from(millis).expect("bounded Windows WLAN deadline");
-    Ok(Fields {
-        remaining_ms: millis,
-        ..Fields::default()
-    })
+    Ok(u32::try_from(millis).expect("bounded Windows WLAN deadline"))
 }

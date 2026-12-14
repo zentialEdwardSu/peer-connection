@@ -103,30 +103,23 @@ void verifyGcDualStack() {
             "prefer same-adapter IPv4 once both endpoint pairs are ready");
 }
 
-Fields fixtureSta(Operation& operation, bool rejected, const Fields& fields) {
-    ConnectNotification notifications(fixtureAdapter, L"temp");
-    auto phase = Phase::Prepared;
-    unsigned pauses = 0;
-    unsigned probes = 0;
-    return joinStaIntent([&] { operation.checkpoint(); }, [&](Phase next) { phase = next; }, [&] {
-        require(phase == Phase::Submitted, "durable submission precedes native connection");
-        wlanEvent(notifications, wlan_notification_acm_connection_complete, 97, WLAN_NOTIFICATION_SOURCE_MSM);
-        wlanEvent(notifications, wlan_notification_acm_connection_complete, 98, WLAN_NOTIFICATION_SOURCE_ACM, GUID{2});
-        wlanEvent(notifications, wlan_notification_acm_connection_complete, 99, WLAN_NOTIFICATION_SOURCE_ACM,
-                  fixtureAdapter, L"wrong-profile");
-        wlanEvent(notifications, wlan_notification_acm_connection_attempt_fail, 100);
-        require(!notifications.read(), "intermediate, foreign and wrong-profile notifications leave STA pending");
-    }, [&] { return notifications.read(); }, [&]() -> std::optional<Fields> {
-        require(!rejected && pauses > 0, "address checked only after final success");
-        if (++probes == 1) return std::nullopt;
-        require(pauses == 2, "no UP until the second target/address observation succeeds");
-        return fields;
-    }, [&] {
-        if (++pauses == 1) {
-            wlanEvent(notifications, wlan_notification_acm_connection_attempt_fail, 101);
-            wlanEvent(notifications, wlan_notification_acm_connection_complete, rejected ? finalWlanReason : 0);
-        }
-    });
+void fixtureSta(const Fields& request, Operation& operation) {
+    const auto ssid = bytes(request.ssid);
+    const Bytes network(ssid.begin(), ssid.end());
+    ConnectNotification notifications(fixtureAdapter, L"temp", network, L"original", {'o'});
+    notifications.arm();
+    wlanEvent(notifications, wlan_notification_acm_connection_attempt_fail, 100,
+              WLAN_NOTIFICATION_SOURCE_ACM, fixtureAdapter, L"temp", network,
+              wlan_connection_mode_temporary_profile);
+    require(!notifications.read(), "intermediate attempt failure leaves the join pending");
+    operation.checkpoint();
+    wlanEvent(notifications, wlan_notification_acm_connection_complete,
+              text(request.ssid) == "f" ? finalWlanReason : 0,
+              WLAN_NOTIFICATION_SOURCE_ACM, fixtureAdapter, L"temp", network,
+              wlan_connection_mode_temporary_profile);
+    const auto reason = notifications.read();
+    require(reason.has_value(), "matching temporary profile reports the final WLAN outcome");
+    if (*reason) throw Error{Unreachable, 3, *reason};
 }
 
 class FakePlatform final : public Platform {
@@ -161,7 +154,7 @@ public:
             result.remote = buffer<pt_wfd_address>({192, 168, 49, 1});
             result.frequency_mhz = 5745;
         } else if (ssid != "s") {
-            result = fixtureSta(operation, ssid == "f", result);
+            fixtureSta(request, operation);
         }
     }
     void startAp(Operation& operation, Fields& result) override {
@@ -232,30 +225,6 @@ Fields sta(std::string_view ssid) {
             .pass = buffer<pt_wfd_pass>(Bytes(8, 'p'))};
 }
 
-void verifyRecovery() {
-    struct Store {
-        std::optional<Intent> durable;
-        std::optional<Intent> read() const { return durable; }
-        void clear() { durable.reset(); }
-    } store{Intent{IntentType::Gc, L"operation", {}, L"explicitly-owned-AEP", {}}};
-    int unpairs = 0;
-    auto restore = [](const Intent&) { require(false, "GC intent must not restore a WLAN profile"); };
-    try {
-        recoverPending(store, restore, [&](const Intent& value) {
-            require(value.target == L"explicitly-owned-AEP", "exact AEP on recovery");
-            ++unpairs;
-            throw Error{Auth};
-        });
-        require(false, "unpair failure must propagate");
-    } catch (const Error& error) {
-        require(error.status == Auth && store.durable.has_value() && unpairs == 1,
-                "failed unpair retains the durable record");
-    }
-    recoverPending(store, restore, [&](const Intent&) { ++unpairs; });
-    recoverPending(store, restore, [&](const Intent&) { ++unpairs; });
-    require(!store.durable && unpairs == 2, "restart retries unpair once and clears only after success");
-}
-
 void verifyApReferences() {
     struct Device { bool disconnected = false; };
     using Pointer = std::shared_ptr<Device>;
@@ -290,72 +259,36 @@ void verifyApReferences() {
             "late FromIdAsync completion cannot republish after close");
 }
 
-void verifyStaTransitions() {
-    struct Store {
-        std::optional<Intent> stored;
-        auto read() const { return stored; }
-        void clear() { stored.reset(); }
-    } store{Intent{IntentType::Sta, L"op", L"original", L"temp", L"ssid", Phase::Prepared}};
-    int restores = 0;
-    auto connection = StaConnection::Original;
-    int ticks = 0;
-    auto restore = [&](const Intent& value) {
-        restoreStaIntent(value, [&] { return connection; }, [](auto name) { return name == L"original"; },
-            [&](StaRecovery decision) {
-                require(decision == StaRecovery::Restore, "owned target restores only the original profile");
-                ++restores;
-                connection = StaConnection::Original;
-            }, [&] { return ++ticks < 3; });
+void verifyLegacyStaPolicy() {
+    Intent intent{IntentType::Sta, L"op", L"original", L"temp", L"ssid", Phase::Prepared};
+    const auto action = [&](StaConnection connection, bool previousMatches = true) {
+        return staAction(intent, connection, false, true, previousMatches);
     };
-    auto unpair = [](const Intent&) { require(false, "WLAN recovery does not unpair"); };
-    recoverPending(store, restore, unpair);
-    require(!store.stored && restores == 0 && ticks == 0, "crash before submission clears prepared intent");
-    store.stored = Intent{IntentType::Sta, L"op", L"original", L"temp", L"ssid", Phase::Submitted};
-    try {
-        recoverPending(store, restore, unpair);
-        require(false, "OS not yet showing target is not a cleanup acknowledgement");
-    } catch (const Error& e) {
-        require(e.status == Busy && store.stored && restores == 0 && ticks == 3, "unknown keeps journal on budget");
+    for (const auto phase : {Phase::Prepared, Phase::Rejected}) {
+        intent.phase = phase;
+        require(action(StaConnection::Owned) == StaAction::Complete &&
+                action(StaConnection::Disconnected) == StaAction::Complete,
+                "unsubmitted and rejected legacy associations clear without changing WLAN");
     }
-    connection = StaConnection::Owned;
-    recoverPending(store, restore, unpair);
-    recoverPending(store, restore, unpair);
-    require(!store.stored && restores == 1, "restart sees late target and restores once");
-    store.stored = Intent{IntentType::Sta, L"op2", L"original", L"temp2", L"ssid", Phase::Submitted};
-    connection = StaConnection::Other;
-    recoverPending(store, restore, unpair);
-    require(!store.stored && restores == 1, "user-switched profile wins");
-
-    ConnectNotification notifications(fixtureAdapter, L"temp");
-    bool cancel = false;
-    store.stored = Intent{IntentType::Sta, L"op3", L"original", L"temp", L"ssid", Phase::Prepared};
-    try {
-        joinStaIntent([&] { if (cancel) throw Error{Cancelled}; }, [&](Phase phase) { store.stored->phase = phase; },
-            [&] { wlanEvent(notifications, wlan_notification_acm_connection_attempt_fail, 100); },
-            [&] { return notifications.read(); }, [] {
-                require(false, "intermediate notification cannot probe for UP");
-                return std::optional<int>{};
-            }, [&] { cancel = true; });
-        require(false, "cancellation must terminate");
-    } catch (const Error& e) {
-        require(e.status == Cancelled && store.stored->phase == Phase::Submitted,
-                "attempt_fail before cancel retains pending association intent");
+    intent.phase = Phase::Submitted;
+    require(action(StaConnection::Original) == StaAction::Wait &&
+            action(StaConnection::Disconnected) == StaAction::Wait &&
+            action(StaConnection::Unknown) == StaAction::Wait,
+            "an uncertain legacy submission never overrides WLAN state");
+    require(action(StaConnection::Owned) == StaAction::Restore &&
+            action(StaConnection::Other) == StaAction::UserOverride,
+            "restart distinguishes late ownership from a user-selected connection");
+    for (const auto phase : {Phase::Owned, Phase::Restoring}) {
+        intent.phase = phase;
+        require(action(StaConnection::Disconnected) == StaAction::Restore &&
+                action(StaConnection::Disconnected, false) == StaAction::MissingProfile &&
+                action(StaConnection::Other) == StaAction::UserOverride,
+                "legacy cleanup restores a matching saved profile without overriding a user switch");
     }
-    connection = StaConnection::Original;
-    ticks = 0;
-    try {
-        recoverPending(store, restore, unpair);
-        require(false, "intermediate attempt never acknowledges cleanup");
-    } catch (const Error& e) {
-        require(e.status == Busy && store.stored && restores == 1, "cancel keeps journal on recovery budget");
-    }
-    for (auto phase : {Phase::Owned, Phase::Restoring}) {
-        store.stored = Intent{IntentType::Sta, L"op4", L"original", L"temp", L"ssid", phase};
-        connection = StaConnection::Disconnected;
-        recoverPending(store, restore, unpair);
-        require(!store.stored && connection == StaConnection::Original, "lost GO restores a saved profile");
-    }
-    require(restores == 3, "each lost owned connection restores once");
+    intent.previous.clear();
+    require(action(StaConnection::Owned) == StaAction::Disconnect &&
+            action(StaConnection::Disconnected) == StaAction::Complete,
+            "legacy cleanup with no saved profile disconnects only an owned association");
 }
 
 void verifyStrictStaPolicy() {
@@ -378,36 +311,38 @@ void verifyStrictStaPolicy() {
     Intent intent{IntentType::Sta, L"op", L"original", L"temp", L"ssid", Phase::Prepared,
         StrictStaIntent{801, L"6f", std::wstring(64, L'f'), false}};
     auto action = [&](StaConnection connection, bool foreign = false, bool settled = true, bool saved = true) {
-        return strictStaAction(intent, connection, foreign, settled, saved);
+        return staAction(intent, connection, foreign, settled, saved);
     };
-    require(action(StaConnection::Disconnected) == StrictStaAction::UserOverride,
+    require(action(StaConnection::Disconnected) == StaAction::UserOverride,
             "disconnection before submission is outside the join's ownership");
+    require(action(StaConnection::Original, false, true, false) == StaAction::UserOverride,
+            "a replaced profile is not our original uplink");
     intent.phase = Phase::Submitted;
-    require(action(StaConnection::Disconnected, false, false) == StrictStaAction::Wait &&
-            action(StaConnection::Original, false, false) == StrictStaAction::Wait &&
-            action(StaConnection::Disconnected) == StrictStaAction::Restore,
+    require(action(StaConnection::Disconnected, false, false) == StaAction::Wait &&
+            action(StaConnection::Original, false, false) == StaAction::Wait &&
+            action(StaConnection::Disconnected) == StaAction::Restore,
             "pending live submission retains its journal and a settled restart can recover");
     for (const auto phase : {Phase::Owned, Phase::Rejected, Phase::Restoring}) {
         intent.phase = phase;
-        require(action(StaConnection::Disconnected) == StrictStaAction::Restore &&
-                action(StaConnection::Disconnected, false, true, false) == StrictStaAction::MissingProfile,
+        require(action(StaConnection::Disconnected) == StaAction::Restore &&
+                action(StaConnection::Disconnected, false, true, false) == StaAction::MissingProfile,
                 "GO loss and rejected association restore only a matching saved profile");
-        require(action(StaConnection::Other) == StrictStaAction::UserOverride &&
-                action(StaConnection::Unknown) == StrictStaAction::Wait,
+        require(action(StaConnection::Other) == StaAction::UserOverride &&
+                action(StaConnection::Unknown) == StaAction::Wait,
                 "another connection wins while a transition remains pending");
     }
-    require(action(StaConnection::Owned, true) == StrictStaAction::Wait &&
-            action(StaConnection::Unknown, true) == StrictStaAction::Wait &&
-            action(StaConnection::Disconnected, true) == StrictStaAction::UserOverride,
+    require(action(StaConnection::Owned, true) == StaAction::Wait &&
+            action(StaConnection::Unknown, true) == StaAction::Wait &&
+            action(StaConnection::Disconnected, true) == StaAction::UserOverride,
             "a foreign attempt cannot clear the intent while association ownership is unresolved");
     intent.phase = Phase::Relinquishing;
-    require(action(StaConnection::Owned) == StrictStaAction::Wait &&
-            action(StaConnection::Other) == StrictStaAction::UserOverride,
+    require(action(StaConnection::Owned) == StaAction::Wait &&
+            action(StaConnection::Other) == StaAction::UserOverride,
             "restart retains a foreign attempt until relinquishment is verified");
     intent.phase = Phase::Owned;
     intent.previous.clear();
-    require(action(StaConnection::Owned) == StrictStaAction::Disconnect &&
-            action(StaConnection::Disconnected) == StrictStaAction::Complete,
+    require(action(StaConnection::Owned) == StaAction::Disconnect &&
+            action(StaConnection::Disconnected) == StaAction::Complete,
             "initial idle cleanup only disconnects its temporary connection");
 
     require(staSubnetContains({192, 168, 49, 2}, {192, 168, 49, 1}, 24) &&
@@ -427,6 +362,10 @@ void verifyStrictStaPolicy() {
     };
     emit(wlan_notification_acm_connection_complete, 0, network);
     observed.arm();
+    wlanEvent(observed, wlan_notification_acm_connection_complete, 0, WLAN_NOTIFICATION_SOURCE_MSM,
+              fixtureAdapter, L"temp", network, wlan_connection_mode_temporary_profile);
+    wlanEvent(observed, wlan_notification_acm_connection_complete, 0, WLAN_NOTIFICATION_SOURCE_ACM,
+              GUID{2}, L"temp", network, wlan_connection_mode_temporary_profile);
     emit(wlan_notification_acm_connection_complete, 0, {'x'});
     emit(wlan_notification_acm_connection_complete, 0, network, L"temp", wlan_connection_mode_profile);
     emit(wlan_notification_acm_connection_complete, 0, network, L"temp", wlan_connection_mode_temporary_profile, false);
@@ -470,33 +409,23 @@ void verifyPairDeferrals() {
         inbox.close();
         require(views == 1 && queued == 1 && late == 1 && cancels == 1, "all pairing deferrals complete once");
     }
-    struct Store {
-        std::optional<Intent> intent{Intent{IntentType::Gc, L"operation", {}, L"exact-GC-AEP", {}}};
-        auto read() { return intent; }
-        void clear() { intent.reset(); }
-    } store;
     bool running = true, settle = false;
-    unsigned cancelCount = 0, ticks = 0, unpairs = 0;
-    auto unpair = [&](const Intent& intent) {
+    unsigned cancelCount = 0, ticks = 0;
+    auto quiesce = [&] {
         quiescePairing([&] { return running; }, [&] { ++cancelCount; }, [&] {
             if (settle && ++ticks == 2) running = false;
             return settle;
         });
-        require(intent.target == L"exact-GC-AEP", "retry unpairs only the AEP recorded by this operation");
-        ++unpairs;
     };
-    auto restore = [](const Intent&) { require(false, "GC recovery must not restore a WLAN profile"); };
     try {
-        recoverPending(store, restore, unpair);
-        require(false, "release must keep durable DAS intent while pairing is running");
+        quiesce();
+        require(false, "cleanup must wait while pairing remains active");
     } catch (const Error& e) {
-        require(e.status == Timeout && running && store.intent && unpairs == 0, "no early unpair on timeout");
+        require(e.status == Timeout && running, "timeout leaves an unsettled pairing active");
     }
     settle = true;
-    recoverPending(store, restore, unpair);
-    recoverPending(store, restore, unpair);
-    require(!running && cancelCount == 2 && !store.intent && unpairs == 1,
-            "retry waits for quiescence, unpairs the target once and clears the record");
+    quiesce();
+    require(!running && cancelCount == 2, "cleanup retry confirms pairing cancellation");
 }
 }
 
@@ -726,14 +655,13 @@ void verifyDirectOperations() {
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--strict-sta") {
+        verifyLegacyStaPolicy();
         verifyStrictStaPolicy();
         verifyStrictStaAbi();
         return 0;
     }
     verifyGcDualStack();
-    verifyRecovery();
     verifyApReferences();
-    verifyStaTransitions();
     verifyPairDeferrals();
     verifyDirectOperations();
     std::cout << "C/C++ direct Wi-Fi Direct ABI and fake native operations PASS\n";

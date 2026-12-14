@@ -217,7 +217,7 @@ public:
         return value;
     }
 
-    void write(const Intent& value, void (*beforeReplace)() = nullptr) {
+    void write(const Intent& value) {
         const auto temporary = path_.wstring() + L"." + nonce() + L".tmp";
         std::wostringstream writer;
         writer << (value.strict ? 2 : 1) << L' ' << static_cast<int>(value.type) << L' '
@@ -243,7 +243,6 @@ public:
                 if (!WriteFile(output.value, bytes.data(), count, &written, nullptr) ||
                     written != count || !FlushFileBuffers(output.value)) throw osError(GetLastError());
             }
-            if (beforeReplace) beforeReplace();
             if (!MoveFileExW(temporary.c_str(), path_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
                 throw osError(GetLastError());
         } catch (...) {
@@ -251,10 +250,6 @@ public:
             throw;
         }
     }
-
-#ifdef PT_WFD_TEST_JOURNAL
-    const auto& file() const { return path_; }
-#endif
 
     void clear() {
         if (!DeleteFileW(path_.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND) throw osError(GetLastError());
@@ -280,14 +275,13 @@ struct AdapterLock {
 };
 
 template<class Async>
-auto await(Async operation, Operation* state, Clock::time_point cleanupDeadline = Clock::now() + cleanupBudget) {
+auto await(Async operation, Operation& state) {
     try {
         while (operation.Status() == AsyncStatus::Started) {
-            if (state) state->checkpoint();
-            else if (Clock::now() >= cleanupDeadline) throw Error{Timeout};
+            state.checkpoint();
             std::this_thread::sleep_for(20ms);
         }
-        if (state) state->checkpoint();
+        state.checkpoint();
         return operation.GetResults();
     } catch (const hresult_error& error) {
         const auto hr = static_cast<uint32_t>(error.code().value);
@@ -479,19 +473,10 @@ public:
         DWORD negotiated = 0;
         const auto wlanStatus = WlanOpenHandle(2, nullptr, &negotiated, &wlan_.value);
         if (wlanStatus != ERROR_SUCCESS) throw osError(wlanStatus);
-        PWLAN_INTERFACE_INFO_LIST list = nullptr;
-        const auto status = WlanEnumInterfaces(wlan_.value, nullptr, &list);
-        WlanData<WLAN_INTERFACE_INFO_LIST> freeList(list, WlanFreeMemory);
-        if (status != ERROR_SUCCESS) throw osError(status);
-        bool matched = false;
-        for (DWORD i = 0; i < list->dwNumberOfItems; ++i)
-            matched = matched || IsEqualGUID(list->InterfaceInfo[i].InterfaceGuid, guid_);
-        if (!matched || ConvertInterfaceGuidToLuid(&guid_, &luid_) != NO_ERROR ||
+        if (ConvertInterfaceGuidToLuid(&guid_, &luid_) != NO_ERROR ||
             ConvertInterfaceLuidToIndex(&luid_, &index_) != NO_ERROR) throw Error{Interface};
-        MIB_IF_ROW2 physical{};
-        physical.InterfaceLuid = luid_;
-        if (GetIfEntry2(&physical) != NO_ERROR || !physical.InterfaceAndOperStatusFlags.HardwareInterface)
-            throw Error{Interface};
+        verifyStaIdentity(luid_.Value);
+        staInterfaceState(); // Query the chosen WLAN interface directly.
         deviceId_ = networkDeviceId(guid_);
     }
 
@@ -506,35 +491,27 @@ public:
         return options;
     }
 
-    void recover() override {
-        if ((intent_ && intent_->strict) || (journal_.read().value_or(Intent{}).strict))
-            throw staError(Approval, StaPendingJournal);
-        release();
-        // Older versions journaled a GC pairing intent before Windows created the
-        // association. That record cannot prove ownership of any current pairing.
-        recoverPending(journal_, [this](auto record) { restoreSta(record); }, [](const Intent&) {});
-    }
+    void recover() override { recoverAdapter(false); }
 
     Fields staCheck(bool allowDisruption) override {
         staOutcome_.reset();
         staChanged_.reset();
-        auto [intent, admission] = strictStaAdmission(allowDisruption);
+        auto [intent, admission] = admitStation(allowDisruption);
         return {.sta_association = static_cast<uint32_t>(admission)};
     }
 
-    void recoverSta() override {
+    void recoverSta() override { recoverAdapter(true); }
+
+    void recoverAdapter(bool handoff) {
         staOutcome_.reset();
         staChanged_.reset();
         try {
-            if (intent_) {
-                if (!intent_->strict) throw staError(Approval, StaPendingJournal);
-                release();
-                return;
-            }
-            auto intent = journal_.read();
-            if (!intent) return;
-            if (!intent->strict) throw staError(Approval, StaPendingJournal);
-            intent_ = std::move(intent);
+            auto pending = intent_ ? intent_ : journal_.read();
+            if (pending && pending->strict.has_value() != handoff)
+                throw staError(Approval, StaPendingJournal);
+            // A legacy pairing record cannot prove ownership of a system pairing.
+            if (pending && pending->type == IntentType::Gc) journal_.clear();
+            else intent_ = std::move(pending);
             release();
         } catch (...) {
             if (!staOutcome_) staOutcome_ = StaOutcome::RecoveryPending;
@@ -548,18 +525,13 @@ public:
     }
 
     void abortSta() override {
-        if (strictStaStarted_) release();
+        if (intent_) release();
     }
 
     void joinSta(const Fields& request, Operation& operation, Fields& result) override {
-        if (request.remote.len) {
-            staOutcome_.reset();
-            staChanged_ = false;
-            strictStaStarted_ = false;
-            result = joinStrictSta(request, operation);
-        } else {
-            result = joinLegacySta(request, operation);
-        }
+        staOutcome_.reset();
+        staChanged_ = false;
+        result = connectStation(request, operation);
     }
 
     void scan(const Fields& request, Operation& operation) override {
@@ -801,10 +773,7 @@ private:
 public:
     void refresh() override {
         if (address_ && !intent_ && !publisher_ && !device_) throw Error{GroupLost};
-        if (intent_ && address_) {
-            if (!isTemporaryTarget(*intent_) || !addressPresent()) throw Error{GroupLost};
-            if (intent_->strict) verifyStrictSta();
-        }
+        if (intent_ && address_) verifyStation();
         if (publisher_) {
             if (publisher_.Status() != WiFiDirectAdvertisementPublisherStatus::Started ||
                 !addressPresent() ||
@@ -822,12 +791,12 @@ public:
 
     void close() override {
         if (intent_ || address_ || inbox_ || listener_ || publisher_ || clients_ || device_ ||
-            pendingPair_ || pendingDevice_ || strictGc_)
+            pendingPair_ || pendingDevice_ || gcSsid_.len)
             release();
     }
 
     void release() override {
-        const bool verify = (address_ && !intent_) || strictGc_;
+        const bool verify = (address_ && !intent_) || gcSsid_.len;
         if (inbox_) {
             std::lock_guard lock(inbox_->mutex);
             inbox_->closed = true;
@@ -835,7 +804,6 @@ public:
         if (listener_) listener_.ConnectionRequested(requestToken_);
         listener_ = nullptr;
         if (publisher_) {
-            publisher_.StatusChanged(publisherToken_);
             publisher_.Stop();
         }
         publisher_ = nullptr;
@@ -845,44 +813,38 @@ public:
             clients_.reset();
         }
         if (auto device = std::exchange(device_, WiFiDirectDevice{nullptr})) device.Close();
-        if (pendingPair_) {
+        const auto cancel = [](const auto& pending) {
             const auto deadline = Clock::now() + cleanupBudget;
-            quiescePairing([&] { return pendingPair_.Status() == AsyncStatus::Started; },
-                [&] { pendingPair_.Cancel(); }, [&] {
+            quiescePairing([&] { return pending.Status() == AsyncStatus::Started; },
+                [&] { pending.Cancel(); }, [&] {
                     std::this_thread::sleep_for(20ms);
                     return Clock::now() < deadline;
                 });
+        };
+        if (pendingPair_) {
+            cancel(pendingPair_);
             pendingPair_ = nullptr;
         }
         if (pendingDevice_) {
-            const auto deadline = Clock::now() + cleanupBudget;
-            quiescePairing([&] { return pendingDevice_.Status() == AsyncStatus::Started; },
-                [&] { pendingDevice_.Cancel(); }, [&] {
-                    std::this_thread::sleep_for(20ms);
-                    return Clock::now() < deadline;
-                });
+            cancel(pendingDevice_);
             if (pendingDevice_.Status() == AsyncStatus::Completed) {
                 if (const auto late = pendingDevice_.GetResults()) late.Close();
             }
             pendingDevice_ = nullptr;
         }
         if (intent_) {
-            if (intent_->strict) {
-                try {
-                    const auto outcome = restoreStrictSta(*intent_);
-                    journal_.clear();
-                    staOutcome_ = outcome;
-                } catch (...) {
-                    if (!staOutcome_) staOutcome_ = StaOutcome::RecoveryPending;
-                    throw;
-                }
-            } else {
-                restoreSta(*intent_);
+            try {
+                const auto outcome = restoreStation(*intent_);
+                stopNotification();
                 journal_.clear();
+                staOutcome_ = outcome;
+                intent_.reset();
+            } catch (...) {
+                if (!staOutcome_) staOutcome_ = StaOutcome::RecoveryPending;
+                throw;
             }
-            intent_.reset();
         }
-        if (strictGc_ && address_) {
+        if (gcSsid_.len && address_) {
             const auto deadline = Clock::now() + cleanupBudget;
             while (addressPresent()) {
                 if (Clock::now() >= deadline) throw Error{Timeout};
@@ -893,11 +855,9 @@ public:
         remote_.clear();
         gcSsid_ = {};
         groupFrequency_ = 0;
-        strictGc_ = false;
         staDefaults_.clear();
         staBssid_.reset();
         staRequestInFlight_ = false;
-        strictStaStarted_ = false;
         try {
             if (verify) verifyGcUplink();
         } catch (...) {
@@ -908,25 +868,20 @@ public:
     }
 
 private:
-    WlanData<WLAN_CONNECTION_ATTRIBUTES> currentSta(bool strict = false) {
+    template<class T>
+    WlanData<T> query(const GUID& guid, WLAN_INTF_OPCODE opcode, bool optional = false) {
         DWORD size = 0;
         PVOID data = nullptr;
-        const auto code = WlanQueryInterface(wlan_.value, &guid_, wlan_intf_opcode_current_connection,
-                                            nullptr, &size, &data, nullptr);
-        if (code == ERROR_INVALID_STATE || code == ERROR_NOT_FOUND)
-            return WlanData<WLAN_CONNECTION_ATTRIBUTES>{nullptr, WlanFreeMemory};
-        WlanData<WLAN_CONNECTION_ATTRIBUTES> current(static_cast<WLAN_CONNECTION_ATTRIBUTES*>(data), WlanFreeMemory);
-        if (strict && (code != ERROR_SUCCESS || !current || size < sizeof(WLAN_CONNECTION_ATTRIBUTES)))
-            throw osError(code == ERROR_SUCCESS ? ERROR_INVALID_DATA : code);
-        return current;
+        const auto status = WlanQueryInterface(wlan_.value, &guid, opcode, nullptr, &size, &data, nullptr);
+        WlanData<T> value(static_cast<T*>(data), WlanFreeMemory);
+        if (status == ERROR_SUCCESS && value && size >= sizeof(T)) return value;
+        if (optional || (opcode == wlan_intf_opcode_current_connection &&
+            (status == ERROR_INVALID_STATE || status == ERROR_NOT_FOUND))) return {nullptr, WlanFreeMemory};
+        throw osError(status == ERROR_SUCCESS ? ERROR_INVALID_DATA : status);
     }
 
-    bool savedProfile(const std::wstring& name) {
-        DWORD flags = 0, access = 0;
-        LPWSTR profile = nullptr;
-        const auto status = WlanGetProfile(wlan_.value, &guid_, name.c_str(), nullptr, &profile, &flags, &access);
-        WlanData<wchar_t> freeProfile(profile, WlanFreeMemory);
-        return status == ERROR_SUCCESS;
+    WlanData<WLAN_CONNECTION_ATTRIBUTES> currentSta() {
+        return query<WLAN_CONNECTION_ATTRIBUTES>(guid_, wlan_intf_opcode_current_connection);
     }
 
     std::optional<std::wstring> savedProfileFingerprint(const std::wstring& name) {
@@ -947,27 +902,15 @@ private:
     }
 
     void verifyStaIdentity(uint64_t expectedLuid) const {
-        NET_LUID current{};
-        NET_IFINDEX index = 0;
-        GUID mapped{};
-        MIB_IF_ROW2 physical{};
-        physical.InterfaceLuid = luid_;
-        if (expectedLuid != luid_.Value || ConvertInterfaceGuidToLuid(&guid_, &current) != NO_ERROR ||
-            current.Value != expectedLuid || ConvertInterfaceLuidToIndex(&current, &index) != NO_ERROR ||
-            index != index_ || ConvertInterfaceLuidToGuid(&current, &mapped) != NO_ERROR ||
-            !IsEqualGUID(mapped, guid_) || GetIfEntry2(&physical) != NO_ERROR || physical.InterfaceIndex != index_ ||
-            !physical.InterfaceAndOperStatusFlags.HardwareInterface) throw staError(Interface, StaAdapterChanged);
+        MIB_IF_ROW2 row{};
+        row.InterfaceLuid = luid_;
+        if (expectedLuid != luid_.Value || GetIfEntry2(&row) != NO_ERROR ||
+            row.InterfaceIndex != index_ || !IsEqualGUID(row.InterfaceGuid, guid_) ||
+            !row.InterfaceAndOperStatusFlags.HardwareInterface) throw staError(Interface, StaAdapterChanged);
     }
 
     WLAN_INTERFACE_STATE staInterfaceState() {
-        DWORD size = 0;
-        PVOID data = nullptr;
-        const auto status = WlanQueryInterface(wlan_.value, &guid_, wlan_intf_opcode_interface_state,
-                                               nullptr, &size, &data, nullptr);
-        WlanData<WLAN_INTERFACE_STATE> state(static_cast<WLAN_INTERFACE_STATE*>(data), WlanFreeMemory);
-        if (status != NO_ERROR || size != sizeof(WLAN_INTERFACE_STATE) || !state)
-            throw osError(status == NO_ERROR ? ERROR_INVALID_DATA : status);
-        return *state;
+        return *query<WLAN_INTERFACE_STATE>(guid_, wlan_intf_opcode_interface_state);
     }
 
     static std::wstring staSsid(const WLAN_CONNECTION_ATTRIBUTES& attributes) {
@@ -986,7 +929,7 @@ private:
         return mode == wlan_connection_mode_profile || mode == wlan_connection_mode_auto;
     }
 
-    std::pair<Intent, StaAdmission> strictStaAdmission(bool allowDisruption) {
+    std::pair<Intent, StaAdmission> admitStation(bool allowDisruption) {
         verifyStaIdentity(luid_.Value);
         try {
             if (journal_.read()) throw staError(Approval, StaPendingJournal);
@@ -996,7 +939,7 @@ private:
         }
         Intent intent{IntentType::Sta, {}, {}, {}, {}, Phase::Prepared, StrictStaIntent{luid_.Value, {}, {}, false}};
         const auto state = staInterfaceState();
-        const auto now = currentSta(true);
+        const auto now = currentSta();
         if (state == wlan_interface_state_disconnected && !now)
             return {std::move(intent), staAdmission(StaConnection::Disconnected, allowDisruption, false)};
         if (state != wlan_interface_state_connected || !now || now->isState != wlan_interface_state_connected)
@@ -1013,7 +956,7 @@ private:
         return {std::move(intent), admission};
     }
 
-    bool strictTarget(const Intent& intent, const WLAN_CONNECTION_ATTRIBUTES& now) {
+    bool stationTarget(const Intent& intent, const WLAN_CONNECTION_ATTRIBUTES& now) {
         const auto& security = now.wlanSecurityAttributes;
         return now.isState == wlan_interface_state_connected &&
             now.wlanConnectionMode == wlan_connection_mode_temporary_profile &&
@@ -1023,29 +966,33 @@ private:
             security.dot11CipherAlgorithm == DOT11_CIPHER_ALGO_CCMP;
     }
 
-    StaConnection strictStaConnection(const Intent& intent) {
-        verifyStaIdentity(intent.strict->luid);
+    StaConnection stationConnection(const Intent& intent) {
+        verifyStaIdentity(intent.strict ? intent.strict->luid : luid_.Value);
         const auto state = staInterfaceState();
-        const auto now = currentSta(true);
+        const auto now = currentSta();
         if (state == wlan_interface_state_disconnected && !now) return StaConnection::Disconnected;
         if (state != wlan_interface_state_connected || !now || now->isState != wlan_interface_state_connected)
             return StaConnection::Unknown;
         const auto name = staProfileName(*now);
-        if (name == intent.target) return strictTarget(intent, *now) ? StaConnection::Owned : StaConnection::Unknown;
+        if (name == intent.target) return stationTarget(intent, *now) ? StaConnection::Owned : StaConnection::Unknown;
         if (!intent.previous.empty() && name == intent.previous &&
-            persistentProfile(now->wlanConnectionMode) && staSsid(*now) == intent.strict->previousSsid)
+            persistentProfile(now->wlanConnectionMode) && (!intent.strict || staSsid(*now) == intent.strict->previousSsid))
             return StaConnection::Original;
         return StaConnection::Other;
     }
 
     bool originalProfileMatches(const Intent& intent) {
-        return !intent.previous.empty() && savedProfileFingerprint(intent.previous) == intent.strict->previousFingerprint;
+        if (intent.previous.empty()) return false;
+        const auto hash = savedProfileFingerprint(intent.previous);
+        return hash && (!intent.strict || *hash == intent.strict->previousFingerprint);
     }
 
-    void watchStrictSta(const Intent& intent) {
+    void watchStation(const Intent& intent) {
         if (notification_) return;
-        notification_ = std::make_unique<ConnectNotification>(guid_, intent.target, unhex(intent.identity),
-            intent.previous, unhex(intent.strict->previousSsid));
+        notification_ = intent.strict
+            ? std::make_unique<ConnectNotification>(guid_, intent.target, unhex(intent.identity),
+                intent.previous, unhex(intent.strict->previousSsid))
+            : std::make_unique<ConnectNotification>(guid_, intent.target);
         const auto status = WlanRegisterNotification(wlan_.value, WLAN_NOTIFICATION_SOURCE_ACM, FALSE,
             ConnectNotification::callback, notification_.get(), nullptr, nullptr);
         if (status != ERROR_SUCCESS) {
@@ -1058,112 +1005,76 @@ private:
     bool foreignStaSwitch() const { return notification_ && notification_->foreignSwitch(); }
 
     bool recordForeignStaSwitch(Intent& intent) {
-        if (foreignStaSwitch()) recordStrictPhase(intent, Phase::Relinquishing, intent.strict->uplinkChanged);
+        if (intent.strict && foreignStaSwitch()) recordPhase(intent, Phase::Relinquishing, staChanged_);
         return intent.phase == Phase::Relinquishing;
     }
 
-    void recordStrictPhase(Intent& intent, Phase phase, std::optional<bool> changed) {
-        if (intent.phase == phase && intent.strict->uplinkChanged == changed) return;
+    void recordPhase(Intent& intent, Phase phase, std::optional<bool> changed) {
+        if (intent.phase == phase && (!intent.strict || intent.strict->uplinkChanged == changed)) return;
         auto next = intent;
         next.phase = phase;
-        next.strict->uplinkChanged = changed;
+        if (next.strict) next.strict->uplinkChanged = changed;
         journal_.write(next);
         intent = std::move(next);
         staChanged_ = changed;
     }
 
-    StaOutcome finishStrictRestore(StaOutcome outcome) {
-        stopNotification();
-        return outcome;
-    }
-
-    StaOutcome restoreStrictSta(Intent& intent) {
+    StaOutcome restoreStation(Intent& intent) {
         staOutcome_.reset();
-        staChanged_ = intent.strict->uplinkChanged;
-        verifyStaIdentity(intent.strict->luid);
-        watchStrictSta(intent);
-        const auto deadline = Clock::now() + cleanupBudget;
+        staChanged_ = intent.strict ? intent.strict->uplinkChanged : std::nullopt;
+        watchStation(intent);
+        auto deadline = Clock::now() + cleanupBudget;
         auto last = StaConnection::Unknown;
         auto since = Clock::now();
+        bool issued = false;
         for (;;) {
-            const auto current = strictStaConnection(intent);
+            const auto current = stationConnection(intent);
             if (current != last) { last = current; since = Clock::now(); }
-            const auto reason = notification_->read();
-            if ((current == StaConnection::Owned || (reason && *reason == WLAN_REASON_CODE_SUCCESS)) &&
-                intent.phase == Phase::Submitted)
-                recordStrictPhase(intent, Phase::Owned, !intent.previous.empty());
-            if (intent.phase == Phase::Submitted && reason && *reason != WLAN_REASON_CODE_SUCCESS)
-                recordStrictPhase(intent, Phase::Rejected, intent.strict->uplinkChanged);
-            const auto settleTime = intent.phase == Phase::Submitted ? 3s : 450ms;
-            const auto settled = (intent.phase != Phase::Submitted || !staRequestInFlight_) &&
-                Clock::now() - since >= settleTime;
-            const auto existing = current == StaConnection::Owned || current == StaConnection::Original ||
-                (settled && current == StaConnection::Disconnected);
-            const auto original = existing && originalProfileMatches(intent);
-            const auto decision = strictStaAction(intent, current, recordForeignStaSwitch(intent), settled, original);
-            if (decision != StrictStaAction::Wait && strictStaConnection(intent) == current) {
-                const auto latest = strictStaAction(intent, current, recordForeignStaSwitch(intent), settled, original);
-                if (latest == StrictStaAction::UserOverride ||
-                    (current == StaConnection::Original && !original))
-                    return finishStrictRestore(StaOutcome::UserOverride);
-                if (latest == StrictStaAction::Complete)
-                    return finishStrictRestore(intent.previous.empty() ? StaOutcome::PreviouslyDisconnected :
-                        StaOutcome::Restored);
-                if (latest == StrictStaAction::MissingProfile) {
+            if (intent.phase == Phase::Submitted) {
+                const auto reason = notification_->read();
+                if (current == StaConnection::Owned || (reason && *reason == WLAN_REASON_CODE_SUCCESS))
+                    recordPhase(intent, Phase::Owned, !intent.previous.empty());
+                else if (reason) recordPhase(intent, Phase::Rejected, staChanged_);
+            }
+            const bool pending = intent.phase == Phase::Submitted;
+            const bool settled = (!pending || !staRequestInFlight_) && Clock::now() - since >= (pending ? 3s : 450ms);
+            const bool original = (current == StaConnection::Original || current == StaConnection::Owned ||
+                (settled && current == StaConnection::Disconnected)) && originalProfileMatches(intent);
+            const auto action = staAction(intent, current, recordForeignStaSwitch(intent), settled, original);
+            if (action == StaAction::UserOverride) return StaOutcome::UserOverride;
+            if (action == StaAction::Complete)
+                return intent.previous.empty() ? StaOutcome::PreviouslyDisconnected : StaOutcome::Restored;
+            if (!issued && action != StaAction::Wait) {
+                if (action == StaAction::MissingProfile) {
                     staOutcome_ = StaOutcome::RestoreFailed;
                     throw staError(Approval, StaOriginalUnsafe);
                 }
-                if (latest != StrictStaAction::Wait) return dispatchStrictRestore(intent, latest, current);
+                // An owned record already proves we may restore this adapter.
+                // Recheck after disk and profile reads in case the user switched networks.
+                if (intent.phase != Phase::Owned) recordPhase(intent, Phase::Restoring, !intent.previous.empty());
+                if ((action == StaAction::Restore && !originalProfileMatches(intent)) ||
+                    stationConnection(intent) != current || recordForeignStaSwitch(intent))
+                    throw staError(Busy, StaRestorationUnconfirmed);
+                WLAN_CONNECTION_PARAMETERS restore{};
+                restore.wlanConnectionMode = wlan_connection_mode_profile;
+                restore.strProfile = intent.previous.c_str();
+                restore.dot11BssType = dot11_BSS_type_infrastructure;
+                const auto status = action == StaAction::Disconnect
+                    ? WlanDisconnect(wlan_.value, &guid_, nullptr)
+                    : WlanConnect(wlan_.value, &guid_, &restore, nullptr);
+                if (status != ERROR_SUCCESS) {
+                    staOutcome_ = StaOutcome::RestoreFailed;
+                    throw osError(status);
+                }
+                issued = true;
+                deadline = Clock::now() + cleanupBudget;
             }
-            if (Clock::now() >= deadline) throw staError(Busy, StaRestorationUnconfirmed);
+            if (Clock::now() >= deadline) {
+                if (issued) staOutcome_ = StaOutcome::RestoreFailed;
+                throw staError(issued ? Timeout : Busy, StaRestorationUnconfirmed);
+            }
             std::this_thread::sleep_for(50ms);
         }
-    }
-
-    StaOutcome dispatchStrictRestore(Intent& intent, StrictStaAction decision, StaConnection expected) {
-        recordStrictPhase(intent, Phase::Restoring, !intent.previous.empty());
-        const auto current = strictStaConnection(intent);
-        if (const auto override = strictStaAction(intent, current, recordForeignStaSwitch(intent), true, true);
-            override == StrictStaAction::UserOverride) return finishStrictRestore(StaOutcome::UserOverride);
-        if (intent.phase == Phase::Relinquishing) throw staError(Busy, StaRestorationUnconfirmed);
-        if (current == StaConnection::Original && originalProfileMatches(intent))
-            return finishStrictRestore(StaOutcome::Restored);
-        if (current != expected) throw staError(Busy, StaRestorationUnconfirmed);
-        if (decision == StrictStaAction::Restore && !originalProfileMatches(intent)) {
-            staOutcome_ = StaOutcome::RestoreFailed;
-            throw staError(Approval, StaOriginalUnsafe);
-        }
-        if (strictStaConnection(intent) != current || recordForeignStaSwitch(intent))
-            throw staError(Busy, StaRestorationUnconfirmed);
-        DWORD status = ERROR_SUCCESS;
-        if (decision == StrictStaAction::Disconnect) {
-            status = WlanDisconnect(wlan_.value, &guid_, nullptr);
-        } else {
-            WLAN_CONNECTION_PARAMETERS restore{};
-            restore.wlanConnectionMode = wlan_connection_mode_profile;
-            restore.strProfile = intent.previous.c_str();
-            restore.dot11BssType = dot11_BSS_type_infrastructure;
-            status = WlanConnect(wlan_.value, &guid_, &restore, nullptr);
-        }
-        if (status != ERROR_SUCCESS) {
-            staOutcome_ = StaOutcome::RestoreFailed;
-            throw osError(status);
-        }
-        const auto deadline = Clock::now() + cleanupBudget;
-        while (Clock::now() < deadline) {
-            const auto observed = strictStaConnection(intent);
-            const auto action = strictStaAction(intent, observed, recordForeignStaSwitch(intent), true, true);
-            if (action == StrictStaAction::UserOverride)
-                return finishStrictRestore(StaOutcome::UserOverride);
-            if (intent.phase == Phase::Relinquishing) throw staError(Busy, StaRestorationUnconfirmed);
-            if (observed == StaConnection::Original && originalProfileMatches(intent))
-                return finishStrictRestore(StaOutcome::Restored);
-            if (observed == StaConnection::Disconnected && intent.previous.empty())
-                return finishStrictRestore(StaOutcome::PreviouslyDisconnected);
-            std::this_thread::sleep_for(50ms);
-        }
-        staOutcome_ = StaOutcome::RestoreFailed;
-        throw staError(Timeout, StaRestorationUnconfirmed);
     }
 
     using AddressCreations = std::map<Address, int64_t>;
@@ -1204,7 +1115,7 @@ private:
         return observed;
     }
 
-    std::optional<Fields> strictStaEvidence(const WLAN_CONNECTION_ATTRIBUTES& now, const AddressCreations& baseline,
+    std::optional<Fields> stationAddress(const WLAN_CONNECTION_ATTRIBUTES& now, const AddressCreations& baseline,
                                              std::span<const uint8_t> expectedPeer, ULONG frequency) {
         const auto creations = selectedAddressCreations();
         std::optional<InterfaceAddress> selected;
@@ -1214,18 +1125,23 @@ private:
             const auto old = baseline.find(local.ip), newer = creations.find(local.ip);
             if (newer == creations.end() || !staFreshAddress(old == baseline.end() ? std::nullopt :
                 std::optional{old->second}, newer->second)) continue;
-            if (!std::ranges::equal(local.dhcpServer, expectedPeer) || !strictDirectRoute(local, local.dhcpServer)) continue;
+            if (!expectedPeer.empty() && (!std::ranges::equal(local.dhcpServer, expectedPeer) ||
+                !strictDirectRoute(local, local.dhcpServer))) continue;
             if (selected) throw staError(Endpoint, StaRouteChanged);
             selected = local;
         }
         if (!selected) return {};
+        if (expectedPeer.empty()) {
+            address_ = *selected;
+            return endpoints(*selected);
+        }
         if (const auto currentFrequency = groupFrequency(*selected); currentFrequency && currentFrequency != frequency)
             throw staError(Endpoint, StaFrequencyMismatch);
-        const auto confirmed = currentSta(true);
-        if (!confirmed || !strictTarget(*intent_, *confirmed) || foreignStaSwitch() ||
+        const auto confirmed = currentSta();
+        if (!confirmed || !stationTarget(*intent_, *confirmed) || foreignStaSwitch() ||
             !std::ranges::equal(confirmed->wlanAssociationAttributes.dot11Bssid, now.wlanAssociationAttributes.dot11Bssid))
             throw staError(Endpoint, StaTargetChanged);
-        verifyStaIdentity(intent_->strict->luid);
+        verifyStaIdentity(luid_.Value);
         auto fields = endpoints(*selected);
         if (!std::ranges::equal(fields.guid, canonicalGuid(guid_))) throw staError(Interface, StaAdapterChanged);
         address_ = *selected;
@@ -1238,11 +1154,16 @@ private:
         return fields;
     }
 
-    void verifyStrictSta() {
-        verifyStaIdentity(intent_->strict->luid);
-        const auto now = currentSta(true);
-        if (!now || !strictTarget(*intent_, *now) || foreignStaSwitch() ||
-            !std::ranges::equal(now->wlanAssociationAttributes.dot11Bssid, *staBssid_))
+    void verifyStation() {
+        verifyStaIdentity(luid_.Value);
+        const auto now = currentSta();
+        if (!now || !stationTarget(*intent_, *now) || foreignStaSwitch())
+            throw staError(GroupLost, StaTargetChanged);
+        if (!intent_->strict) {
+            if (!addressPresent()) throw Error{GroupLost};
+            return;
+        }
+        if (!std::ranges::equal(now->wlanAssociationAttributes.dot11Bssid, *staBssid_))
             throw staError(GroupLost, StaTargetChanged);
         auto frequency = connectionBssFrequency(guid_, *now);
         if (!frequency) frequency = groupFrequency(*address_);
@@ -1257,69 +1178,65 @@ private:
             throw staError(GroupLost, StaRouteChanged);
     }
 
-    Fields joinStrictSta(const Fields& request, Operation& operation) {
-        auto [intent, admission] = strictStaAdmission(request.sta_allow_disruption != 0);
+    Fields connectStation(const Fields& request, Operation& operation) {
+        // A plain STA join has already been authorized by the host. A handoff
+        // carries an explicit disruption decision and a peer address to prove.
+        const bool handoff = request.remote.len != 0;
+        auto [intent, admission] = admitStation(!handoff || request.sta_allow_disruption != 0);
+        if (!handoff) intent.strict.reset();
         intent.operation = nonce();
         intent.target = L"BetterHv-" + intent.operation;
         intent.identity = hex(bytes(request.ssid));
         const bool wasAssociated = admission == StaAdmission::Associated;
         const auto originalAddresses = selectedAddressCreations();
-        staDefaults_ = strictDefaultRoutes(wasAssociated);
+        if (handoff) staDefaults_ = strictDefaultRoutes(wasAssociated);
         operation.checkpoint();
-        journal_.write(intent);
         intent_ = std::move(intent);
-        strictStaStarted_ = true;
-        watchStrictSta(*intent_);
+        watchStation(*intent_);
         auto profile = temporaryProfile(*intent_, text(request.pass));
         const auto wipe = [size = profile.size()](wchar_t* value) { SecureZeroMemory(value, size * sizeof(wchar_t)); };
-        const std::unique_ptr<wchar_t, decltype(wipe)> clearProfile(profile.data(), wipe);
-        auto verifyOriginal = [&] {
+        std::unique_ptr<wchar_t, decltype(wipe)> clearProfile(profile.data(), wipe);
+        operation.checkpoint();
+        recordPhase(*intent_, Phase::Submitted, wasAssociated ? std::nullopt : std::optional{false});
+        try {
             const auto expected = wasAssociated ? StaConnection::Original : StaConnection::Disconnected;
             if ((wasAssociated && !originalProfileMatches(*intent_)) || foreignStaSwitch() ||
-                strictStaConnection(*intent_) != expected || strictDefaultRoutes(wasAssociated) != staDefaults_)
+                stationConnection(*intent_) != expected || (handoff && strictDefaultRoutes(wasAssociated) != staDefaults_))
                 throw staError(Approval, StaTargetChanged);
-        };
-        verifyOriginal();
-        operation.checkpoint();
-        recordStrictPhase(*intent_, Phase::Submitted, wasAssociated ? std::nullopt : std::optional{false});
-        try {
-            verifyOriginal();
             operation.checkpoint();
+            WLAN_CONNECTION_PARAMETERS connection{};
+            connection.wlanConnectionMode = wlan_connection_mode_temporary_profile;
+            connection.strProfile = profile.c_str();
+            connection.dot11BssType = dot11_BSS_type_infrastructure;
+            const auto status = WlanConnect(wlan_.value, &guid_, &connection, nullptr);
+            if (status != ERROR_SUCCESS) throw osError(status);
         } catch (...) {
-            recordStrictPhase(*intent_, Phase::Prepared, false);
+            recordPhase(*intent_, Phase::Prepared, false);
             throw;
         }
-        WLAN_CONNECTION_PARAMETERS connection{};
-        connection.wlanConnectionMode = wlan_connection_mode_temporary_profile;
-        connection.strProfile = profile.c_str();
-        connection.dot11BssType = dot11_BSS_type_infrastructure;
-        const auto status = WlanConnect(wlan_.value, &guid_, &connection, nullptr);
-        SecureZeroMemory(profile.data(), profile.size() * sizeof(wchar_t));
-        if (status != ERROR_SUCCESS) {
-            recordStrictPhase(*intent_, Phase::Prepared, false);
-            throw osError(status);
-        }
+        clearProfile.reset();
         staRequestInFlight_ = true;
         const auto expectedFrequency = request.frequency_mhz;
         const auto expectedPeer = bytes(request.remote);
         auto lastScan = Clock::time_point{};
         for (;;) {
             operation.checkpoint();
-            verifyStaIdentity(intent_->strict->luid);
+            verifyStaIdentity(luid_.Value);
             if (foreignStaSwitch()) throw staError(Unreachable, StaTargetChanged);
-            if (strictDefaultRoutes(wasAssociated) != staDefaults_) throw staError(Endpoint, StaRouteChanged);
+            if (handoff && strictDefaultRoutes(wasAssociated) != staDefaults_) throw staError(Endpoint, StaRouteChanged);
             const auto reason = notification_->read();
             if (reason && *reason != WLAN_REASON_CODE_SUCCESS) {
-                recordStrictPhase(*intent_, Phase::Rejected, intent_->strict->uplinkChanged);
-                throw Error{Auth, 3, *reason};
+                recordPhase(*intent_, Phase::Rejected, staChanged_);
+                throw Error{handoff ? Auth : Unreachable, 3, *reason};
             }
-            const auto now = currentSta(true);
-            if (now && strictTarget(*intent_, *now)) {
-                recordStrictPhase(*intent_, Phase::Owned, wasAssociated);
+            const auto now = currentSta();
+            if (now && stationTarget(*intent_, *now)) {
+                recordPhase(*intent_, Phase::Owned, wasAssociated);
                 if (reason) {
-                    if (const auto frequency = connectionBssFrequency(guid_, *now)) {
+                    const auto frequency = handoff ? connectionBssFrequency(guid_, *now) : 0;
+                    if (!handoff || frequency) {
                         if (frequency != expectedFrequency) throw staError(Endpoint, StaFrequencyMismatch);
-                        if (auto fields = strictStaEvidence(*now, originalAddresses, expectedPeer, frequency))
+                        if (auto fields = stationAddress(*now, originalAddresses, expectedPeer, frequency))
                             return std::move(*fields);
                     } else if (Clock::now() - lastScan >= 2s) {
                         auto ssid = now->wlanAssociationAttributes.dot11Ssid;
@@ -1332,22 +1249,6 @@ private:
         }
     }
 
-    bool isTemporaryTarget(const Intent& intent) {
-        const auto now = currentSta(true);
-        if (!now || now->isState != wlan_interface_state_connected) return false;
-        const auto& ssid = now->wlanAssociationAttributes.dot11Ssid;
-        return now->wlanConnectionMode == wlan_connection_mode_temporary_profile &&
-            intent.target == now->strProfileName && hex(std::span(ssid.ucSSID, ssid.uSSIDLength)) == intent.identity;
-    }
-
-    void recordPhase(Intent& intent, Phase phase) {
-        if (intent.phase == phase) return;
-        auto updated = intent;
-        updated.phase = phase;
-        journal_.write(updated);
-        intent.phase = phase;
-    }
-
     void stopNotification() {
         if (!notification_) return;
         const auto status = WlanRegisterNotification(wlan_.value, WLAN_NOTIFICATION_SOURCE_NONE, TRUE,
@@ -1356,135 +1257,11 @@ private:
         notification_.reset();
     }
 
-    void restoreSta(Intent& intent) {
-        const auto selectionDeadline = Clock::now() + cleanupBudget;
-        restoreStaIntent(intent, [&] {
-            // A failed completion can arrive while recovery is waiting on the original uplink.
-            if (notification_ && intent.target == notification_->profile && intent.phase == Phase::Submitted) {
-                const auto reason = notification_->read();
-                if (reason && *reason != WLAN_REASON_CODE_SUCCESS)
-                    recordPhase(intent, Phase::Rejected);
-            }
-            return assessStaConnection(intent);
-        }, [this](const auto& profile) {
-            return savedProfile(profile);
-        }, [&](StaRecovery decision) {
-            dispatchRestore(intent, decision);
-        }, [&] {
-            std::this_thread::sleep_for(50ms);
-            return Clock::now() < selectionDeadline;
-        });
-        stopNotification();
-    }
-
-    void dispatchRestore(Intent& intent, StaRecovery decision) {
-        // Persist the observed ownership before attempting a switch. A restart that sees the original
-        // connection after this point does not resubmit the restore.
-        recordPhase(intent, Phase::Restoring);
-        const auto expected = assessStaConnection(intent);
-        const auto original = decision == StaRecovery::Restore && savedProfile(intent.previous);
-        const auto current = assessStaConnection(intent);
-        const auto fresh = staRecovery(intent.phase, current, intent.previous, original);
-        if (fresh == StaRecovery::NoChange) return;
-        if (expected != current || fresh == StaRecovery::Retry || fresh != decision) throw Error{Busy};
-        if (decision == StaRecovery::Disconnect) {
-            const auto status = WlanDisconnect(wlan_.value, &guid_, nullptr);
-            if (status != ERROR_SUCCESS) throw osError(status);
-        } else {
-            WLAN_CONNECTION_PARAMETERS restore{};
-            restore.wlanConnectionMode = wlan_connection_mode_profile;
-            restore.strProfile = intent.previous.c_str();
-            restore.dot11BssType = dot11_BSS_type_any;
-            const auto status = WlanConnect(wlan_.value, &guid_, &restore, nullptr);
-            if (status != ERROR_SUCCESS) throw osError(status);
-        }
-        const auto deadline = Clock::now() + cleanupBudget;
-        while (Clock::now() < deadline) {
-            const auto observed = assessStaConnection(intent);
-            if (observed == StaConnection::Original || observed == StaConnection::Other ||
-                (observed == StaConnection::Disconnected && intent.previous.empty())) return;
-            std::this_thread::sleep_for(50ms);
-        }
-        throw Error{Timeout};
-    }
-
-    StaConnection assessStaConnection(const Intent& intent) {
-        DWORD stateSize = 0;
-        PVOID stateData = nullptr;
-        const auto stateStatus = WlanQueryInterface(wlan_.value, &guid_, wlan_intf_opcode_interface_state,
-                                                  nullptr, &stateSize, &stateData, nullptr);
-        WlanData<WLAN_INTERFACE_STATE> state(static_cast<WLAN_INTERFACE_STATE*>(stateData), WlanFreeMemory);
-        if (stateStatus != NO_ERROR || stateSize < sizeof(WLAN_INTERFACE_STATE) || !state)
-            throw osError(stateStatus == NO_ERROR ? ERROR_INVALID_DATA : stateStatus);
-        if (*state == wlan_interface_state_disconnected) return StaConnection::Disconnected;
-        if (*state != wlan_interface_state_connected) return StaConnection::Unknown;
-        const auto now = currentSta(true);
-        if (!now || now->isState != wlan_interface_state_connected) return StaConnection::Unknown;
-        if (intent.target == now->strProfileName)
-            return isTemporaryTarget(intent) ? StaConnection::Owned : StaConnection::Unknown;
-        if (intent.previous == now->strProfileName) return StaConnection::Original;
-        return StaConnection::Other;
-    }
-
-    Fields joinLegacySta(const Fields& request, Operation& operation) {
-        const auto before = currentSta(true);
-        const auto originalAddresses = interfaceAddresses();
-        const std::wstring previous = before ? before->strProfileName : L"";
-        if (before && (before->isState != wlan_interface_state_connected ||
-            previous.empty() || !savedProfile(previous))) throw Error{Approval};
-        const auto unique = nonce();
-        Intent intent{IntentType::Sta, unique, previous, L"BetterHv-" + unique, hex(bytes(request.ssid)),
-                      Phase::Prepared};
-        operation.checkpoint();
-        journal_.write(intent);
-        intent_ = intent;
-        notification_ = std::make_unique<ConnectNotification>(guid_, intent.target);
-        const DWORD subscribed = WlanRegisterNotification(wlan_.value, WLAN_NOTIFICATION_SOURCE_ACM, FALSE,
-            ConnectNotification::callback, notification_.get(), nullptr, nullptr);
-        if (subscribed != ERROR_SUCCESS) throw osError(subscribed);
-        operation.checkpoint();
-        return joinStaIntent([&] { operation.checkpoint(); }, [&](Phase phase) { recordPhase(*intent_, phase); },
-            [&] {
-                auto profile = temporaryProfile(intent, text(request.pass));
-                WLAN_CONNECTION_PARAMETERS connection{};
-                connection.wlanConnectionMode = wlan_connection_mode_temporary_profile;
-                connection.strProfile = profile.c_str();
-                connection.dot11BssType = dot11_BSS_type_infrastructure;
-                const auto status = WlanConnect(wlan_.value, &guid_, &connection, nullptr);
-                SecureZeroMemory(profile.data(), profile.size() * sizeof(wchar_t));
-                if (status != ERROR_SUCCESS) {
-                    recordPhase(*intent_, Phase::Rejected);
-                    throw osError(status);
-                }
-            }, [&] { return notification_->read(); }, [&]() -> std::optional<Fields> {
-                if (!isTemporaryTarget(intent)) return {};
-                recordPhase(*intent_, Phase::Owned);
-                for (auto& address : interfaceAddresses()) {
-                    const auto unchanged = std::ranges::any_of(originalAddresses, [&](const auto& original) {
-                        return original.luid.Value == address.luid.Value && original.ip == address.ip &&
-                            address.leaseLifetime <= original.leaseLifetime;
-                    });
-                    if (address.luid.Value == luid_.Value && address.ip.size() == 4 &&
-                        address.fromDhcp && address.leaseLifetime && !unchanged) {
-                        address_ = address;
-                        return endpoints(address);
-                    }
-                }
-                return {};
-            }, [] { std::this_thread::sleep_for(60ms); });
-    }
-
     ULONG groupFrequency(const InterfaceAddress& address) {
         GUID groupGuid{};
         if (ConvertInterfaceLuidToGuid(&address.luid, &groupGuid) != NO_ERROR) return 0;
-        DWORD size = 0;
-        PVOID data = nullptr;
-        // Query the provisioned WFD port. The infrastructure port can be on a different channel.
-        const auto status = WlanQueryInterface(wlan_.value, &groupGuid, wlan_intf_opcode_channel_number,
-                                              nullptr, &size, &data, nullptr);
-        WlanData<ULONG> channel(static_cast<ULONG*>(data), WlanFreeMemory);
-        if (status != ERROR_SUCCESS || !channel || size != sizeof(ULONG)) return 0;
-        return legacyGroupFrequency(*channel);
+        const auto channel = query<ULONG>(groupGuid, wlan_intf_opcode_channel_number, true);
+        return channel ? legacyGroupFrequency(*channel) : 0;
     }
 
     ULONG gcFrequency(const InterfaceAddress& address) {
@@ -1494,13 +1271,8 @@ private:
         // same group port. The BSSID is only compared with another BSSID.
         GUID groupGuid{};
         if (!gcSsid_.len || ConvertInterfaceLuidToGuid(&address.luid, &groupGuid) != NO_ERROR) return 0;
-        DWORD size = 0;
-        PVOID data = nullptr;
-        const auto status = WlanQueryInterface(wlan_.value, &groupGuid, wlan_intf_opcode_current_connection,
-            nullptr, &size, &data, nullptr);
-        WlanData<WLAN_CONNECTION_ATTRIBUTES> current(static_cast<WLAN_CONNECTION_ATTRIBUTES*>(data), WlanFreeMemory);
-        if (status != ERROR_SUCCESS || size != sizeof(WLAN_CONNECTION_ATTRIBUTES) || !current ||
-            current->isState != wlan_interface_state_connected) return 0;
+        const auto current = query<WLAN_CONNECTION_ATTRIBUTES>(groupGuid, wlan_intf_opcode_current_connection, true);
+        if (!current || current->isState != wlan_interface_state_connected) return 0;
         const auto& ssid = current->wlanAssociationAttributes.dot11Ssid;
         if (ssid.uSSIDLength != gcSsid_.len ||
             !std::ranges::equal(std::span(ssid.ucSSID).first(gcSsid_.len), bytes(gcSsid_))) return 0;
@@ -1542,9 +1314,9 @@ private:
     void snapshotUplink() {
         clearUplink();
         originalDefaults_ = defaultRoutes();
-        if (const auto current = currentSta(true)) originalUplink_ = *current;
+        if (const auto current = currentSta()) originalUplink_ = *current;
         originalAddresses_ = uplinkAddresses();
-        if (!uplinkUnchanged() || defaultRoutes() != originalDefaults_) throw gcError(GroupLost, UplinkChanged);
+        verifyGcUplink();
     }
 
     void clearUplink() {
@@ -1570,8 +1342,7 @@ private:
     void startAp(Operation& operation, Fields& fields) override {
         snapshotUplink();
         const auto existing = interfaceAddresses();
-        auto id = nonce();
-        const auto ssid = L"DIRECT-BH-" + id.substr(0, 16);
+        const auto ssid = L"DIRECT-BH-" + nonce().substr(0, 16);
         auto pass = nonce();
         const auto clearPass = [size = pass.size()](wchar_t* secret) {
             SecureZeroMemory(secret, size * sizeof(wchar_t));
@@ -1586,7 +1357,6 @@ private:
             if (!inbox->closed && inbox->requests.size() < 16) inbox->requests.push_back(request);
         });
         publisher_ = WiFiDirectAdvertisementPublisher();
-        publisherToken_ = publisher_.StatusChanged([](auto const&, auto const&) {});
         const auto ad = publisher_.Advertisement();
         ad.IsAutonomousGroupOwnerEnabled(true);
         ad.LegacySettings().IsEnabled(true);
@@ -1659,7 +1429,6 @@ private:
                 !std::ranges::equal(bytes(fields.remote), bytes(discovery->remote)) ||
                 fields.frequency_mhz != discovery->frequency || text(fields.aep) != text(discovery->aep))
                 throw gcError(Endpoint, CorrelationMissing);
-            strictGc_ = true;
             gcSsid_ = fields.ssid;
         } else {
             snapshotUplink();
@@ -1675,13 +1444,13 @@ private:
         const auto alreadyPaired = selected.Pairing().IsPaired();
         if (!alreadyPaired) {
             if (!selected.Pairing().CanPair()) throw Error{Approval};
-            if (strictGc_) operation.checkpoint();
+            if (gcSsid_.len) operation.checkpoint();
             if (fields.system_pairing) {
                 pendingPair_ = selected.Pairing().PairAsync(DevicePairingProtectionLevel::Default, parameters);
-                const auto status = await(pendingPair_, &operation).Status();
+                const auto status = await(pendingPair_, operation).Status();
                 pendingPair_ = nullptr;
                 if (status == DevicePairingResultStatus::Failed) {
-                    if (strictGc_) operation.checkpoint();
+                    if (gcSsid_.len) operation.checkpoint();
                     parameters.PreferenceOrderedConfigurationMethods().Append(WiFiDirectConfigurationMethod::PushButton);
                     pairGc(selected, operation, aep, parameters, true);
                 } else {
@@ -1704,7 +1473,7 @@ private:
                 connectGc(target, parameters, operation);
         }
         if (!device_) throw Error{Unreachable};
-        if (strictGc_) operation.checkpoint();
+        if (gcSsid_.len) operation.checkpoint();
         const auto ipv6Ready = Clock::now() + 5s;
         const auto endpointDeadline = std::min(Clock::now() + 12s, operation.deadline() - 150ms);
         while (true) {
@@ -1724,16 +1493,16 @@ private:
                 }, adapterGuid, interfaceGuid);
             }
             const auto now = Clock::now();
-            if (auto endpoint = selector.result(now >= endpointDeadline, !strictGc_ && now >= ipv6Ready)) {
+            if (auto endpoint = selector.result(now >= endpointDeadline, !gcSsid_.len && now >= ipv6Ready)) {
                 const auto& local = endpoint->local;
                 if (local.luid.Value == luid_.Value || !local.index || local.index == index_ ||
                     originalAddresses_.contains(local.ip))
                     throw Error{Interface};
                 address_ = local;
                 remote_ = endpoint->remote;
-                if (strictGc_ && !std::ranges::equal(remote_, bytes(fields.remote)))
+                if (gcSsid_.len && !std::ranges::equal(remote_, bytes(fields.remote)))
                     throw gcError(Endpoint, RemoteMismatch);
-                if (strictGc_) {
+                if (gcSsid_.len) {
                     const auto until = std::min(operation.deadline() - 150ms, Clock::now() + 3s);
                     do {
                         operation.checkpoint();
@@ -1760,21 +1529,19 @@ private:
                    Operation& operation) {
         operation.checkpoint();
         pendingDevice_ = WiFiDirectDevice::FromIdAsync(target, parameters);
-        device_ = await(pendingDevice_, &operation);
+        device_ = await(pendingDevice_, operation);
         pendingDevice_ = nullptr;
     }
 
     bool uplinkUnchanged() {
-        const auto current = currentSta(true);
+        const auto current = currentSta();
         if (!originalUplink_ || !current) return !originalUplink_ && !current;
         const auto& expected = originalUplink_->wlanAssociationAttributes;
         const auto& actual = current->wlanAssociationAttributes;
         return originalUplink_->isState == current->isState &&
             originalUplink_->wlanConnectionMode == current->wlanConnectionMode &&
-            std::wstring_view(originalUplink_->strProfileName) == current->strProfileName &&
-            expected.dot11Ssid.uSSIDLength == actual.dot11Ssid.uSSIDLength &&
-            std::equal(expected.dot11Ssid.ucSSID,
-                       expected.dot11Ssid.ucSSID + expected.dot11Ssid.uSSIDLength, actual.dot11Ssid.ucSSID) &&
+            staProfileName(*originalUplink_) == staProfileName(*current) &&
+            staSsid(*originalUplink_) == staSsid(*current) &&
             std::ranges::equal(expected.dot11Bssid, actual.dot11Bssid);
     }
 
@@ -1890,7 +1657,6 @@ private:
     ULONG groupFrequency_ = 0;
     Address remote_;
     pt_wfd_ssid gcSsid_{};
-    bool strictGc_ = false;
     struct Discovery {
         pt_wfd_ssid ssid;
         pt_wfd_address remote;
@@ -1904,13 +1670,11 @@ private:
     std::optional<StaOutcome> staOutcome_;
     std::optional<bool> staChanged_;
     bool staRequestInFlight_ = false;
-    bool strictStaStarted_ = false;
     std::set<Address> originalAddresses_;
     std::optional<WLAN_CONNECTION_ATTRIBUTES> originalUplink_;
     std::shared_ptr<PlatformInbox> inbox_;
     WiFiDirectAdvertisementPublisher publisher_{nullptr};
     WiFiDirectConnectionListener listener_{nullptr};
-    event_token publisherToken_{};
     event_token requestToken_{};
     WiFiDirectDevice device_{nullptr};
     IAsyncOperation<DevicePairingResult> pendingPair_{nullptr};
@@ -1923,70 +1687,4 @@ private:
 std::unique_ptr<Platform> openPlatform(const Adapter& adapter) {
     return std::make_unique<WindowsPlatform>(adapter);
 }
-
-#ifdef PT_WFD_TEST_JOURNAL
-void verifyJournal() {
-    const auto sid = userSid();
-    const auto key = nonce();
-    Journal first(key, sid);
-    Intent intent{IntentType::Sta, nonce(), L"saved-profile", L"temporary-name", L"444952454354",
-                  Phase::Prepared};
-    first.write(intent);
-    auto latest = intent;
-    latest.phase = Phase::Submitted;
-    try {
-        first.write(latest, [] { throw Error{Cancelled}; });
-        throw Error{Internal};
-    } catch (const Error& error) {
-        if (error.status != Cancelled) throw;
-    }
-    Journal reopened(key, sid);
-    const auto before = reopened.read();
-    if (!before || before->phase != Phase::Prepared || before->operation != intent.operation) throw Error{Internal};
-    reopened.write(latest);
-    const auto after = Journal(key, sid).read();
-    if (!after || after->phase != Phase::Submitted || after->previous != L"saved-profile") throw Error{Internal};
-    Intent gc{IntentType::Gc, nonce(), {}, L"authorized-AEP", {}};
-    reopened.write(gc);
-    const auto loaded = Journal(key, sid).read();
-    if (!loaded || loaded->type != IntentType::Gc || loaded->target != gc.target) throw Error{Internal};
-    // Verify the actual bytes rather than searching an XML/password-free serialization in a fake store.
-    auto persisted = [](const Journal& journal) {
-        Handle input{CreateFileW(journal.file().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr)};
-        std::array<wchar_t, 4096> bytes{};
-        DWORD used = 0;
-        if (!ReadFile(input.value, bytes.data(), sizeof(bytes), &used, nullptr)) throw Error{Internal};
-        return std::wstring(bytes.data(), used / sizeof(wchar_t));
-    };
-    const auto gcBytes = persisted(reopened);
-    reopened.write(latest);
-    const auto staBytes = persisted(reopened);
-    const auto operation = nonce();
-    Intent strict{IntentType::Sta, operation, L"saved-profile", L"BetterHv-" + operation,
-        L"4449524543542d6162", Phase::Owned, StrictStaIntent{801, L"70656572", std::wstring(64, L'a'), true}};
-    const std::string testPassword = "test-wireless-passphrase";
-    const auto profile = temporaryProfile(strict, testPassword);
-    if (profile.find(L"test-wireless-passphrase") == std::wstring::npos) throw Error{Internal};
-    reopened.write(strict);
-    const auto loadedStrict = Journal(key, sid).read();
-    if (!loadedStrict || !loadedStrict->strict || loadedStrict->strict->luid != 801 ||
-        loadedStrict->strict->previousFingerprint != strict.strict->previousFingerprint ||
-        loadedStrict->strict->previousSsid != strict.strict->previousSsid ||
-        loadedStrict->strict->uplinkChanged != true || loadedStrict->phase != Phase::Owned)
-        throw Error{Internal};
-    const auto strictBytes = persisted(reopened);
-    strict.strict->uplinkChanged.reset();
-    strict.phase = Phase::Relinquishing;
-    reopened.write(strict);
-    const auto changedUnknown = Journal(key, sid).read();
-    if (!changedUnknown || !changedUnknown->strict || changedUnknown->strict->uplinkChanged ||
-        changedUnknown->phase != Phase::Relinquishing) throw Error{Internal};
-    for (const auto& bytes : {gcBytes, staBytes, strictBytes}) {
-        for (const auto* forbidden : {L"test-wireless-passphrase", L"872346", L"<WLANProfile", L"<keyMaterial>"})
-            if (bytes.find(forbidden) != std::wstring::npos) throw Error{Internal};
-    }
-    reopened.clear();
-    if (Journal(key, sid).read()) throw Error{Internal};
-}
-#endif
 }
