@@ -27,21 +27,11 @@ pub(crate) struct BlePoll {
 
 pub(crate) trait RadioApi: Send + Sync + 'static {
     fn supports_confirmed_stop(&self) -> bool;
-    fn central_supported(&self) -> bool {
-        false
-    }
-    fn scan(&self) -> Result<BleStartState, Error> {
-        Err(unsupported().into())
-    }
-    fn connect(&self, _: CandidateId) -> Result<(), Error> {
-        Err(unsupported().into())
-    }
-    fn write(&self, _: BleLinkId, _: &[u8]) -> Result<(), Error> {
-        Err(unsupported().into())
-    }
-    fn stop_central(&self) -> Result<(), Error> {
-        Err(unsupported().into())
-    }
+    fn central_supported(&self) -> bool;
+    fn scan(&self) -> Result<BleStartState, Error>;
+    fn connect(&self, candidate: CandidateId) -> Result<(), Error>;
+    fn write(&self, link: BleLinkId, bytes: &[u8]) -> Result<(), Error>;
+    fn stop_central(&self) -> Result<(), Error>;
     fn start(&self, hint: &[u8]) -> Result<BleStartState, Error>;
     fn stop(&self) -> Result<(), Error>;
     fn notify(&self, link: BleLinkId, bytes: &[u8]) -> Result<(), Error>;
@@ -52,42 +42,32 @@ pub(crate) trait RadioApi: Send + Sync + 'static {
         timeout_ms: i32,
     ) -> Result<Option<BlePoll>, Error>;
 
-    fn discovery_supported(&self) -> bool {
-        false
-    }
+    fn discovery_supported(&self) -> bool;
     fn discovery_available(&self) -> bool {
         self.discovery_supported()
     }
-    fn discovery_scan(&self, _: BleGeneration) -> Result<(), Error> {
-        Err(unsupported().into())
-    }
-    fn discovery_advertise(&self, _: BleGeneration, _: [u8; 10]) -> Result<(), Error> {
-        Err(unsupported().into())
-    }
+    fn discovery_scan(&self, generation: BleGeneration) -> Result<(), Error>;
+    fn discovery_advertise(&self, generation: BleGeneration, hint: [u8; 10]) -> Result<(), Error>;
     fn discovery_connect(
         &self,
-        _: BleGeneration,
-        _: CandidateId,
-        _: [u8; 10],
-    ) -> Result<(), Error> {
-        Err(unsupported().into())
-    }
-    fn discovery_send(&self, _: BleGeneration, _: BleLinkId, _: &[u8]) -> Result<(), Error> {
-        Err(unsupported().into())
-    }
-    fn discovery_disconnect(&self, _: BleGeneration, _: BleLinkId) -> Result<(), Error> {
-        Err(unsupported().into())
-    }
-    fn discovery_stop(&self, _: BleGeneration) -> Result<(), Error> {
-        Err(unsupported().into())
-    }
+        generation: BleGeneration,
+        candidate: CandidateId,
+        hint: [u8; 10],
+    ) -> Result<(), Error>;
+    fn discovery_send(
+        &self,
+        generation: BleGeneration,
+        link: BleLinkId,
+        bytes: &[u8],
+    ) -> Result<(), Error>;
+    fn discovery_disconnect(&self, generation: BleGeneration, link: BleLinkId)
+    -> Result<(), Error>;
+    fn discovery_stop(&self, generation: BleGeneration) -> Result<(), Error>;
     fn discovery_poll(
         &self,
-        _: &mut [u8; MAX_VALUE],
-        _: i32,
-    ) -> Result<Option<(BleGeneration, BlePoll)>, Error> {
-        Err(unsupported().into())
-    }
+        payload: &mut [u8; MAX_VALUE],
+        timeout_ms: i32,
+    ) -> Result<Option<(BleGeneration, BlePoll)>, Error>;
 }
 
 /// Windows BLE bridge with one dedicated native event reader.
@@ -110,30 +90,71 @@ struct Events {
 
 #[derive(Default)]
 struct Inbox {
-    queued: VecDeque<BleEvent>,
-    bytes: usize,
+    queue: EventQueue,
     active: Option<BleGeneration>,
     closing: bool,
-    link: Option<BleLinkId>,
     last_generation: u64,
     unconfirmed: Option<(BleGeneration, BleRole)>,
 }
 
-impl Inbox {
+#[derive(Default)]
+struct EventQueue {
+    events: VecDeque<BleEvent>,
+    bytes: usize,
+    link: Option<BleLinkId>,
+}
+
+impl EventQueue {
     fn push(&mut self, event: BleEvent) -> bool {
         let bytes = event_bytes(&event);
-        if self.queued.len() == MAX_EVENTS || self.bytes + bytes > MAX_QUEUED_BYTES {
+        if self.events.len() == MAX_EVENTS || self.bytes + bytes > MAX_QUEUED_BYTES {
             return false;
         }
-        self.queued.push_back(event);
+        self.events.push_back(event);
         self.bytes += bytes;
         true
     }
 
     fn pop(&mut self) -> Option<BleEvent> {
-        let event = self.queued.pop_front()?;
+        let event = self.events.pop_front()?;
         self.bytes -= event_bytes(&event);
         Some(event)
+    }
+
+    fn clear(&mut self) {
+        self.events.clear();
+        self.bytes = 0;
+    }
+
+    // On terminal failure, leave the failure queued and return the closed link for the owner
+    // to publish at the appropriate point in its native teardown.
+    fn receive(&mut self, mut event: BleEvent) -> Result<(), Option<BleLinkId>> {
+        let generation = event.generation();
+        let link = link_of(&event);
+        match event {
+            BleEvent::LinkReady { link, .. } if self.link.is_none() => self.link = Some(link),
+            BleEvent::LinkReady { link, .. } => {
+                event = failed(generation, Some(link), BleFailure::Platform);
+            }
+            BleEvent::LinkClosed { .. } if self.link == link => self.link = None,
+            BleEvent::LinkClosed { .. }
+            | BleEvent::RecordReceived { .. }
+            | BleEvent::MtuChanged { .. }
+                if self.link != link =>
+            {
+                return Ok(());
+            }
+            _ => {}
+        }
+        if !matches!(event, BleEvent::Failed { .. }) {
+            if self.push(event) {
+                return Ok(());
+            }
+            event = failed(generation, link, BleFailure::Overflow);
+        }
+        self.clear();
+        self.push(event);
+        Err(self.link.take())
     }
 }
 
@@ -174,8 +195,8 @@ impl WindowsBle {
         discovery_action: impl FnOnce() -> Result<T, Error>,
     ) -> io::Result<T> {
         let worker = self.worker.lock().unwrap();
-        if self.discovery.owns(generation) {
-            return self.discovery.with_link(generation, link, discovery_action);
+        if let Some(result) = self.discovery.with_link(generation, link, discovery_action) {
+            return result;
         }
         let reader = worker
             .as_ref()
@@ -183,7 +204,7 @@ impl WindowsBle {
             .ok_or_else(stale)?;
         {
             let inbox = self.events.inbox.lock().unwrap();
-            if inbox.active != Some(generation) || inbox.link != Some(link) {
+            if inbox.active != Some(generation) || inbox.queue.link != Some(link) {
                 return Err(stale());
             }
         }
@@ -215,54 +236,41 @@ impl WindowsBle {
             BleRole::Central => self.api.scan(),
             BleRole::Peripheral => self.api.start(hint),
         };
-        let state = match started {
-            Ok(state) => state,
+        let startup = started.map_err(io::Error::from).and_then(|state| {
+            let api = self.api.clone();
+            let events = self.events.clone();
+            let stop = Arc::new(AtomicBool::new(false));
+            let halt = stop.clone();
+            let thread = thread::Builder::new()
+                .name("peer-windows-ble".into())
+                .spawn(move || pump(&*api, &events, &halt, generation, role))?;
+            Ok((
+                state,
+                Reader {
+                    generation,
+                    role,
+                    stop,
+                    thread,
+                },
+            ))
+        });
+        let (state, reader) = match startup {
+            Ok(started) => started,
             Err(error) => {
                 if stop_role(&*self.api, role).is_err() {
                     inbox.unconfirmed = Some((generation, role));
                 }
-                inbox.push(BleEvent::Failed {
-                    generation,
-                    link: None,
-                    reason: BleFailure::Platform,
-                });
-                self.events.changed.notify_all();
-                return Err(error.into());
-            }
-        };
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread = thread::Builder::new()
-            .name("peer-windows-ble".into())
-            .spawn({
-                let api = self.api.clone();
-                let events = self.events.clone();
-                let stop = stop.clone();
-                move || pump(&*api, &events, &stop, generation, role)
-            });
-        let thread = match thread {
-            Ok(thread) => thread,
-            Err(error) => {
-                if stop_role(&*self.api, role).is_err() {
-                    inbox.unconfirmed = Some((generation, role));
-                }
-                inbox.push(BleEvent::Failed {
-                    generation,
-                    link: None,
-                    reason: BleFailure::Platform,
-                });
+                inbox
+                    .queue
+                    .push(failed(generation, None, BleFailure::Platform));
                 self.events.changed.notify_all();
                 return Err(error);
             }
         };
         inbox.active = Some(generation);
-        inbox.push(BleEvent::Started { generation, state });
+        inbox.queue.push(BleEvent::Started { generation, state });
         self.events.changed.notify_all();
-        *worker = Some(Reader {
-            generation,
-            role,
-            stop,
-            thread,
-        });
+        *worker = Some(reader);
         Ok(())
     }
 
@@ -398,8 +406,8 @@ impl BleDriver for WindowsBle {
 
     fn stop(&self, generation: BleGeneration) -> io::Result<()> {
         let mut worker = self.worker.lock().unwrap();
-        if self.discovery.owns(generation) {
-            return self.discovery.stop(&*self.api, generation);
+        if self.discovery.stop(&*self.api, generation)? {
+            return Ok(());
         }
         if !worker
             .as_ref()
@@ -411,7 +419,7 @@ impl BleDriver for WindowsBle {
             {
                 stop_role(&*self.api, role).map_err(io::Error::from)?;
                 inbox.unconfirmed = None;
-                inbox.push(BleEvent::Stopped { generation });
+                inbox.queue.push(BleEvent::Stopped { generation });
                 self.events.changed.notify_all();
             }
             return Ok(());
@@ -423,9 +431,8 @@ impl BleDriver for WindowsBle {
             inbox.closing = true;
             if inbox.active == Some(generation) {
                 inbox.active = None;
-                inbox.link = None;
-                inbox.queued.clear();
-                inbox.bytes = 0;
+                inbox.queue.link = None;
+                inbox.queue.clear();
                 self.events.changed.notify_all();
             }
         }
@@ -444,11 +451,12 @@ impl BleDriver for WindowsBle {
         inbox.closing = false;
         if result.is_ok()
             && !inbox
-                .queued
+                .queue
+                .events
                 .iter()
                 .any(|event| matches!(event, BleEvent::Stopped { .. }))
         {
-            inbox.push(BleEvent::Stopped { generation });
+            inbox.queue.push(BleEvent::Stopped { generation });
         }
         self.events.changed.notify_all();
         result
@@ -466,11 +474,11 @@ impl BleDriver for WindowsBle {
             .wait_timeout_while(inbox, timeout, |inbox| {
                 inbox.last_generation == generation
                     && (inbox.active.is_some() || inbox.closing)
-                    && inbox.queued.is_empty()
+                    && inbox.queue.events.is_empty()
             })
             .unwrap();
         if inbox.last_generation == generation {
-            Ok(inbox.pop())
+            Ok(inbox.queue.pop())
         } else {
             Ok(None)
         }
@@ -507,61 +515,55 @@ fn pump(
     generation: BleGeneration,
     role: BleRole,
 ) -> io::Result<()> {
+    read_events(
+        stop,
+        |payload, timeout| api.poll(payload, timeout),
+        |frame, payload| {
+            let event = match frame {
+                Ok(frame) => decode_event(generation, role, &frame, payload),
+                Err(_) => failed(generation, None, BleFailure::Platform),
+            };
+            let fallback = link_of(&event);
+            let mut inbox = events.inbox.lock().unwrap();
+            if inbox.active != Some(generation) {
+                return Ok(false);
+            }
+            let Err(closed) = inbox.queue.receive(event) else {
+                events.changed.notify_all();
+                return Ok(true);
+            };
+            inbox.active = None;
+            inbox.closing = true;
+            events.changed.notify_all();
+            drop(inbox);
+            let stopped = stop_role(api, role).map_err(io::Error::from);
+            let mut inbox = events.inbox.lock().unwrap();
+            if let Some(link) = closed.or(fallback) {
+                inbox.queue.push(BleEvent::LinkClosed { generation, link });
+            }
+            if stopped.is_ok() {
+                inbox.queue.push(BleEvent::Stopped { generation });
+            }
+            inbox.closing = false;
+            events.changed.notify_all();
+            stopped.map(|()| false)
+        },
+    )
+}
+
+fn read_events<T>(
+    stop: &AtomicBool,
+    mut poll: impl FnMut(&mut [u8; MAX_VALUE], i32) -> Result<Option<T>, Error>,
+    mut handle: impl FnMut(Result<T, Error>, &[u8; MAX_VALUE]) -> io::Result<bool>,
+) -> io::Result<()> {
     let mut payload = [0; MAX_VALUE];
     while !stop.load(Ordering::Acquire) {
-        let mut event = match api.poll(&mut payload, 100) {
-            Ok(None) => continue,
-            Ok(Some(frame)) => decode_event(generation, role, &frame, &payload),
-            Err(_) => failed(generation, None, BleFailure::Platform),
-        };
-        let link = link_of(&event);
-        let mut inbox = events.inbox.lock().unwrap();
-        if inbox.active != Some(generation) {
-            return Ok(());
-        }
-        match event {
-            BleEvent::LinkReady { link, .. } if inbox.link.is_none() => inbox.link = Some(link),
-            BleEvent::LinkReady { link, .. } => {
-                event = failed(generation, Some(link), BleFailure::Platform);
-            }
-            BleEvent::LinkClosed { link, .. } if inbox.link == Some(link) => inbox.link = None,
-            BleEvent::LinkClosed { .. }
-            | BleEvent::RecordReceived { .. }
-            | BleEvent::MtuChanged { .. }
-                if inbox.link != link =>
-            {
-                continue;
-            }
-            _ => {}
-        }
-        if matches!(event, BleEvent::Failed { .. }) {
-            inbox.queued.clear();
-            inbox.bytes = 0;
-            inbox.push(event);
-        } else if inbox.push(event) {
-            events.changed.notify_all();
+        let Some(result) = poll(&mut payload, 100).transpose() else {
             continue;
-        } else {
-            inbox.queued.clear();
-            inbox.bytes = 0;
-            inbox.push(failed(generation, link, BleFailure::Overflow));
+        };
+        if !handle(result, &payload)? {
+            break;
         }
-        inbox.active = None;
-        inbox.closing = true;
-        let closed = inbox.link.take().or(link);
-        events.changed.notify_all();
-        drop(inbox);
-        let stopped = stop_role(api, role).map_err(io::Error::from);
-        let mut inbox = events.inbox.lock().unwrap();
-        if let Some(link) = closed {
-            inbox.push(BleEvent::LinkClosed { generation, link });
-        }
-        if stopped.is_ok() {
-            inbox.push(BleEvent::Stopped { generation });
-        }
-        inbox.closing = false;
-        events.changed.notify_all();
-        return stopped;
     }
     Ok(())
 }

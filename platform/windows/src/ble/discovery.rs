@@ -1,7 +1,6 @@
 use super::{
     BleCandidate, BleEvent, BleFailure, BleGeneration, BleLinkId, BlePoll, BleRole, BleStartState,
-    CandidateId, Error, MAX_EVENTS, MAX_QUEUED_BYTES, MAX_VALUE, RadioApi, decode_event,
-    event_bytes, failed, link_of, stale,
+    CandidateId, Error, EventQueue, MAX_VALUE, RadioApi, decode_event, failed, read_events, stale,
 };
 use std::{
     collections::VecDeque,
@@ -26,7 +25,7 @@ pub(super) struct Discovery {
 
 struct Reader {
     stop: Arc<AtomicBool>,
-    thread: JoinHandle<()>,
+    thread: JoinHandle<io::Result<()>>,
 }
 
 #[derive(Default)]
@@ -47,36 +46,7 @@ struct State {
 struct Leg {
     owner: Option<BleGeneration>,
     live: bool,
-    link: Option<BleLinkId>,
-    records: VecDeque<BleEvent>,
-    bytes: usize,
-}
-
-impl Leg {
-    fn accepts(&self, generation: BleGeneration, link: BleLinkId) -> bool {
-        self.owner == Some(generation) && self.live && self.link == Some(link)
-    }
-
-    fn push(&mut self, event: BleEvent) -> bool {
-        let bytes = event_bytes(&event);
-        if self.records.len() == MAX_EVENTS || self.bytes + bytes > MAX_QUEUED_BYTES {
-            return false;
-        }
-        self.records.push_back(event);
-        self.bytes += bytes;
-        true
-    }
-
-    fn pop(&mut self) -> Option<BleEvent> {
-        let event = self.records.pop_front()?;
-        self.bytes -= event_bytes(&event);
-        Some(event)
-    }
-
-    fn clear(&mut self) {
-        self.records.clear();
-        self.bytes = 0;
-    }
+    queue: EventQueue,
 }
 
 impl State {
@@ -91,13 +61,14 @@ impl State {
     }
 
     fn has_events(&self) -> bool {
-        !self.candidates.is_empty() || self.legs.iter().any(|leg| !leg.records.is_empty())
+        !self.candidates.is_empty() || self.legs.iter().any(|leg| !leg.queue.events.is_empty())
     }
 
     fn pop(&mut self) -> Option<BleEvent> {
         self.legs[ADV]
+            .queue
             .pop()
-            .or_else(|| self.legs[SCAN].pop())
+            .or_else(|| self.legs[SCAN].queue.pop())
             .or_else(|| self.candidates.pop_front().map(|(_, event)| event))
     }
 
@@ -115,17 +86,17 @@ impl State {
         }
     }
 
-    fn fail(&mut self, index: usize, event: BleEvent) {
+    fn receive(&mut self, index: usize, event: BleEvent) {
         let generation = event.generation();
         let leg = &mut self.legs[index];
-        leg.live = false;
-        leg.clear();
-        leg.push(event);
-        if let Some(link) = leg.link.take() {
-            leg.push(BleEvent::LinkClosed { generation, link });
-        }
-        if index == SCAN {
-            self.candidates.clear();
+        if let Err(closed) = leg.queue.receive(event) {
+            leg.live = false;
+            if let Some(link) = closed {
+                leg.queue.push(BleEvent::LinkClosed { generation, link });
+            }
+            if index == SCAN {
+                self.candidates.clear();
+            }
         }
     }
 
@@ -133,8 +104,7 @@ impl State {
         let Some(index) = self.index(generation) else {
             return;
         };
-        let leg = &mut self.legs[index];
-        if !leg.live {
+        if !self.legs[index].live {
             return;
         }
         let role = if index == SCAN {
@@ -143,33 +113,10 @@ impl State {
             BleRole::Peripheral
         };
         let event = decode(generation, role, frame, payload);
-        let link = link_of(&event);
-        match &event {
-            BleEvent::CandidateFound { candidate, .. } => {
-                self.merge_candidate(candidate.id, event);
-                return;
-            }
-            BleEvent::LinkReady { link, .. } if leg.link.is_none() => leg.link = Some(*link),
-            BleEvent::LinkReady { .. } => {
-                self.fail(index, failed(generation, link, BleFailure::Platform));
-                return;
-            }
-            BleEvent::LinkClosed { .. } if leg.link == link => leg.link = None,
-            BleEvent::LinkClosed { .. }
-            | BleEvent::RecordReceived { .. }
-            | BleEvent::MtuChanged { .. }
-                if leg.link != link =>
-            {
-                return;
-            }
-            BleEvent::Failed { .. } => {
-                self.fail(index, event);
-                return;
-            }
-            _ => {}
-        }
-        if !leg.push(event) {
-            self.fail(index, failed(generation, link, BleFailure::Overflow));
+        if let BleEvent::CandidateFound { candidate, .. } = &event {
+            self.merge_candidate(candidate.id, event);
+        } else {
+            self.receive(index, event);
         }
     }
 }
@@ -177,15 +124,6 @@ impl State {
 impl Discovery {
     pub(super) fn engaged(&self) -> bool {
         self.events.state.lock().unwrap().engaged
-    }
-
-    pub(super) fn owns(&self, generation: BleGeneration) -> bool {
-        self.events
-            .state
-            .lock()
-            .unwrap()
-            .index(generation)
-            .is_some()
     }
 
     pub(super) fn leave(&self) -> io::Result<()> {
@@ -212,7 +150,7 @@ impl Discovery {
         let mut state = self.events.state.lock().unwrap();
         if state.legs[index].owner.is_some()
             || state.selected
-            || (index == SCAN && state.legs[ADV].link.is_some())
+            || (index == SCAN && state.legs[ADV].queue.link.is_some())
             || state
                 .legs
                 .iter()
@@ -244,12 +182,13 @@ impl Discovery {
             if api.discovery_stop(generation).is_ok() {
                 leg.owner = None;
             }
-            leg.push(failed(generation, None, BleFailure::Platform));
+            leg.queue
+                .push(failed(generation, None, BleFailure::Platform));
             self.events.changed.notify_all();
             return Err(error);
         }
         leg.live = true;
-        leg.push(BleEvent::Started {
+        leg.queue.push(BleEvent::Started {
             generation,
             state: BleStartState::Ready,
         });
@@ -284,31 +223,27 @@ impl Discovery {
         generation: BleGeneration,
         link: BleLinkId,
         action: impl FnOnce() -> Result<T, Error>,
-    ) -> io::Result<T> {
-        if !self
-            .events
-            .state
-            .lock()
-            .unwrap()
-            .legs
-            .iter()
-            .any(|leg| leg.accepts(generation, link))
+    ) -> Option<io::Result<T>> {
         {
-            return Err(stale());
+            let state = self.events.state.lock().unwrap();
+            let leg = &state.legs[state.index(generation)?];
+            if !leg.live || leg.queue.link != Some(link) {
+                return Some(Err(stale()));
+            }
         }
-        action().map_err(Into::into)
+        Some(action().map_err(Into::into))
     }
 
-    pub(super) fn stop(&self, api: &dyn RadioApi, generation: BleGeneration) -> io::Result<()> {
+    pub(super) fn stop(&self, api: &dyn RadioApi, generation: BleGeneration) -> io::Result<bool> {
         let mut state = self.events.state.lock().unwrap();
         let Some(index) = state.index(generation) else {
-            return Ok(());
+            return Ok(false);
         };
         let leg = &mut state.legs[index];
         if leg.live {
             leg.live = false;
-            leg.link = None;
-            leg.clear();
+            leg.queue.link = None;
+            leg.queue.clear();
         }
         if index == SCAN {
             state.candidates.clear();
@@ -318,7 +253,7 @@ impl Discovery {
         let mut state = self.events.state.lock().unwrap();
         let leg = &mut state.legs[index];
         leg.owner = None;
-        leg.push(BleEvent::Stopped { generation });
+        leg.queue.push(BleEvent::Stopped { generation });
         if index == SCAN {
             state.selected = false;
         }
@@ -328,7 +263,7 @@ impl Discovery {
         if !still_owned {
             self.halt_reader()?;
         }
-        Ok(())
+        Ok(true)
     }
 
     pub(super) fn next_event(&self, timeout: Duration) -> Option<BleEvent> {
@@ -364,7 +299,7 @@ impl Discovery {
             reader
                 .thread
                 .join()
-                .map_err(|_| io::Error::other("Windows BLE discovery reader panicked"))?;
+                .map_err(|_| io::Error::other("Windows BLE discovery reader panicked"))??;
         }
         Ok(())
     }
@@ -376,32 +311,29 @@ fn spawn_reader(api: Arc<dyn RadioApi>, events: Arc<Events>) -> io::Result<Reade
     let thread = thread::Builder::new()
         .name("peer-windows-discovery".into())
         .spawn(move || {
-            let mut payload = [0; MAX_VALUE];
-            while !reader_stop.load(Ordering::Acquire) {
-                match api.discovery_poll(&mut payload, 100) {
-                    Ok(Some((generation, frame))) => {
-                        events
-                            .state
-                            .lock()
-                            .unwrap()
-                            .handle(generation, &frame, &payload);
-                        events.changed.notify_all();
-                    }
-                    Ok(None) => {}
-                    Err(_) => {
-                        let mut state = events.state.lock().unwrap();
+            read_events(
+                &reader_stop,
+                |payload, timeout| api.discovery_poll(payload, timeout),
+                |frame, payload| {
+                    let mut state = events.state.lock().unwrap();
+                    let result = if let Ok((generation, frame)) = frame {
+                        state.handle(generation, &frame, payload);
+                        true
+                    } else {
                         for index in [SCAN, ADV] {
                             if let Some(generation) =
                                 state.legs[index].owner.filter(|_| state.legs[index].live)
                             {
-                                state.fail(index, failed(generation, None, BleFailure::Platform));
+                                state
+                                    .receive(index, failed(generation, None, BleFailure::Platform));
                             }
                         }
-                        events.changed.notify_all();
-                        break;
-                    }
-                }
-            }
+                        false
+                    };
+                    events.changed.notify_all();
+                    Ok(result)
+                },
+            )
         })?;
     Ok(Reader { stop, thread })
 }

@@ -441,21 +441,7 @@ impl RadioApi for Dll {
                 timeout,
             )
         };
-        match result {
-            0 => Ok(None),
-            1 => {
-                let len = usize::try_from(used)
-                    .ok()
-                    .filter(|len| *len <= payload.len())
-                    .ok_or_else(|| malformed_output("poll Windows BLE"))?;
-                Ok(Some(BlePoll {
-                    kind,
-                    link: BleLinkId(link),
-                    len,
-                }))
-            }
-            _ => Err(malformed_output("poll Windows BLE")),
-        }
+        decode_ble_poll(result, kind, link, used, "poll Windows BLE")
     }
 
     fn discovery_supported(&self) -> bool {
@@ -562,24 +548,36 @@ impl RadioApi for Dll {
                 timeout,
             )
         };
-        match result {
-            0 => Ok(None),
-            1 if generation != 0 => {
-                let len = usize::try_from(used)
-                    .ok()
-                    .filter(|len| *len <= payload.len())
-                    .ok_or_else(|| malformed_output("poll Windows BLE discovery"))?;
-                Ok(Some((
-                    peer_platform::BleGeneration(generation),
-                    BlePoll {
-                        kind,
-                        link: BleLinkId(link),
-                        len,
-                    },
-                )))
-            }
-            _ => Err(malformed_output("poll Windows BLE discovery")),
+        let operation = "poll Windows BLE discovery";
+        if result == 1 && generation == 0 {
+            return Err(malformed_output(operation));
         }
+        Ok(decode_ble_poll(result, kind, link, used, operation)?
+            .map(|frame| (peer_platform::BleGeneration(generation), frame)))
+    }
+}
+
+fn decode_ble_poll(
+    result: i32,
+    kind: i32,
+    link: u64,
+    used: i32,
+    operation: &'static str,
+) -> Result<Option<BlePoll>, Error> {
+    match result {
+        0 => Ok(None),
+        1 => {
+            let len = usize::try_from(used)
+                .ok()
+                .filter(|len| *len <= MAX_VALUE)
+                .ok_or_else(|| malformed_output(operation))?;
+            Ok(Some(BlePoll {
+                kind,
+                link: BleLinkId(link),
+                len,
+            }))
+        }
+        _ => Err(malformed_output(operation)),
     }
 }
 

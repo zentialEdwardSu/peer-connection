@@ -104,9 +104,7 @@ struct central::state : std::enable_shared_from_this<state> {
     bool clean = false;
     watcher_stop watcher_status;
     bool scanning = false;
-    bool connected = false;
-    bool disconnected = false;
-    bool peer_closed = false;
+    bool disconnect_pending = false;
     att_link att;
     candidate_table<address> candidates;
     discovery_candidates<address> dynamic_candidates;
@@ -268,7 +266,7 @@ struct central::state : std::enable_shared_from_this<state> {
                     std::lock_guard lock(self->mutex);
                     if (self->retired || !self->att.ready ||
                         sender.ConnectionStatus() != BluetoothConnectionStatus::Disconnected) return;
-                    self->peer_closed = true;
+                    self->disconnect_pending = true;
                     self->close_event();
                     self->changed.notify_all();
                 } catch (...) {}
@@ -306,7 +304,6 @@ struct central::state : std::enable_shared_from_this<state> {
         std::lock_guard lock(mutex);
         require(!retired && device.ConnectionStatus() == BluetoothConnectionStatus::Connected);
         require(att.subscribed(status == GattCommunicationStatus::Success, session.MaxPduSize()));
-        connected = true;
         emit({ready, link, encode_mtu(att.mtu)});
     }
 
@@ -358,9 +355,9 @@ struct central::state : std::enable_shared_from_this<state> {
         establish(selected);
         lock.lock();
         for (;;) {
-            changed.wait(lock, [&] { return retired || disconnected || peer_closed || writing; });
+            changed.wait(lock, [&] { return retired || disconnect_pending || writing; });
             if (retired) return;
-            if (disconnected || peer_closed) {
+            if (disconnect_pending) {
                 close_event();
                 lock.unlock();
                 release_link();
@@ -447,7 +444,7 @@ bool central::has_selection() {
 
 bool central::write(uint64_t link, const uint8_t* bytes, int length) {
     std::unique_lock lock(state_->mutex);
-    if (state_->retired || state_->finished || state_->disconnected || state_->writing ||
+    if (state_->retired || state_->finished || state_->disconnect_pending || state_->writing ||
         state_->link != link || !bytes || !state_->att.can_write(length)) return false;
     state_->pending_write.assign(bytes, bytes + length);
     state_->writing = true;
@@ -463,8 +460,8 @@ bool central::write(uint64_t link, const uint8_t* bytes, int length) {
 
 bool central::disconnect(uint64_t link) {
     std::lock_guard lock(state_->mutex);
-    if (state_->link != link || !state_->connected || state_->retired) return false;
-    state_->disconnected = true;
+    if (state_->link != link || (!state_->att.ready && !state_->att.closed) || state_->retired) return false;
+    state_->disconnect_pending = true;
     state_->changed.notify_all();
     return true;
 }

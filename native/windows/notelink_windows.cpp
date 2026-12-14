@@ -44,7 +44,7 @@ struct Subscriber {
     bool status_registered = false;
 };
 
-std::recursive_mutex g_ble_lifecycle;
+std::mutex g_ble_lifecycle;
 // An unresolved WinRT operation stays owned until stop can join it. The
 // module is pinned before starting a generation.
 nl_ble::central* g_central = nullptr;
@@ -132,9 +132,14 @@ bool enqueue(uint64_t generation, nl_ble::event event) {
     return queued;
 }
 
+// Called under g_mutex, including from callbacks dispatched after retirement.
+bool active_link(uint64_t generation, uint64_t link) {
+    return link && g_inbox.current(generation) && g_subscriber.link == link && !g_subscriber.retired;
+}
+
 void fail_ble(uint64_t generation, int kind, uint64_t link = 0) {
     std::lock_guard lock(g_mutex);
-    if (link != 0 && (g_subscriber.link != link || g_subscriber.retired)) return;
+    if (link && !active_link(generation, link)) return;
     g_inbox.fail(generation, kind, link);
     g_events_changed.notify_all();
 }
@@ -158,8 +163,7 @@ void receive_write(uint64_t generation, uint64_t link, GattWriteRequestedEventAr
         const auto device = session.DeviceId().Id();
         {
             std::lock_guard lock(g_mutex);
-            if (!g_inbox.current(generation) || g_subscriber.link != link || g_subscriber.retired) return;
-            if (g_subscriber.device_id != device) return;
+            if (!active_link(generation, link) || g_subscriber.device_id != device) return;
         }
         auto deferral = args.GetDeferral();
         // Keep the ticket until the deferral is completed, including the error path.
@@ -169,7 +173,7 @@ void receive_write(uint64_t generation, uint64_t link, GattWriteRequestedEventAr
             bool generation_current;
             {
                 std::lock_guard lock(g_mutex);
-                generation_current = g_inbox.current(generation) && g_subscriber.link == link && !g_subscriber.retired;
+                generation_current = active_link(generation, link);
             }
             if (!generation_current) {
                 order.unlock();
@@ -189,7 +193,7 @@ void receive_write(uint64_t generation, uint64_t link, GattWriteRequestedEventAr
             bool current;
             {
                 std::lock_guard lock(g_mutex);
-                current = g_inbox.current(generation) && g_subscriber.link == link && !g_subscriber.retired;
+                current = active_link(generation, link);
             }
             auto request = current ? await_ble(args.GetRequestAsync()) : nullptr;
             if (request) {
@@ -201,8 +205,7 @@ void receive_write(uint64_t generation, uint64_t link, GattWriteRequestedEventAr
                     auto bytes = bytes_from(value);
                     const auto still_active = session.SessionStatus() == GattSessionStatus::Active;
                     std::lock_guard lock(g_mutex);
-                    if (still_active && g_inbox.current(generation) && g_subscriber.link == link &&
-                            !g_subscriber.retired) {
+                    if (still_active && active_link(generation, link)) {
                         accepted = enqueue(generation, {nl_ble::record, link, std::move(bytes)});
                     }
                 } else {
@@ -361,26 +364,12 @@ int guarded(Function&& function, bool clear_error_on_success = true) noexcept {
     return -1;
 }
 
-GattLocalCharacteristic create_characteristic(
-    GattServiceProvider const& provider,
-    guid const& uuid,
-    GattCharacteristicProperties properties,
-    GattProtectionLevel read_level,
-    GattProtectionLevel write_level
-) {
+GattLocalCharacteristic create_control(GattServiceProvider const& provider) {
     GattLocalCharacteristicParameters parameters;
-    parameters.CharacteristicProperties(properties);
-    // Windows validates protection settings against the characteristic's
-    // operations. Setting a write level on a read-only characteristic (or
-    // read/write levels on a notify-only characteristic) returns E_INVALIDARG.
-    const auto raw_properties = static_cast<uint32_t>(properties);
-    const auto read_bit = static_cast<uint32_t>(GattCharacteristicProperties::Read);
-    const auto write_bits = static_cast<uint32_t>(
-        GattCharacteristicProperties::Write | GattCharacteristicProperties::WriteWithoutResponse
-    );
-    if ((raw_properties & read_bit) != 0) parameters.ReadProtectionLevel(read_level);
-    if ((raw_properties & write_bits) != 0) parameters.WriteProtectionLevel(write_level);
-    auto result = await_ble(provider.Service().CreateCharacteristicAsync(uuid, parameters));
+    parameters.CharacteristicProperties(GattCharacteristicProperties::Write |
+        GattCharacteristicProperties::WriteWithoutResponse | GattCharacteristicProperties::Notify);
+    parameters.WriteProtectionLevel(GattProtectionLevel::Plain);
+    auto result = await_ble(provider.Service().CreateCharacteristicAsync(kControlUuid, parameters));
     const auto error = result.Error();
     if (error != BluetoothError::Success) {
         throw std::runtime_error("Unable to create BLE characteristic, " + bluetooth_error(static_cast<int>(error)));
@@ -392,35 +381,20 @@ GattLocalCharacteristic create_characteristic(
 
 int32_t nl_initialize() { return guarded(ensure_apartment); }
 
-int32_t nl_ble_supported_v2() {
+static int32_t roles_supported(bool central, bool peripheral) {
     try {
         ensure_apartment();
-        auto adapter = await_ble(BluetoothAdapter::GetDefaultAsync());
-        return adapter && adapter.IsPeripheralRoleSupported() ? 1 : 0;
+        const auto adapter = await_ble(BluetoothAdapter::GetDefaultAsync());
+        return adapter && (!central || adapter.IsCentralRoleSupported()) &&
+            (!peripheral || adapter.IsPeripheralRoleSupported());
     } catch (...) {
         return 0;
     }
 }
 
-int32_t nl_ble_central_supported_v4() {
-    try {
-        ensure_apartment();
-        const auto adapter = await_ble(BluetoothAdapter::GetDefaultAsync());
-        return adapter && adapter.IsCentralRoleSupported() ? 1 : 0;
-    } catch (...) {
-        return 0;
-    }
-}
-
-int32_t nl_ble_discovery_supported_v5() {
-    try {
-        ensure_apartment();
-        const auto adapter = await_ble(BluetoothAdapter::GetDefaultAsync());
-        return adapter && adapter.IsCentralRoleSupported() && adapter.IsPeripheralRoleSupported() ? 1 : 0;
-    } catch (...) {
-        return 0;
-    }
-}
+int32_t nl_ble_supported_v2() { return roles_supported(false, true); }
+int32_t nl_ble_central_supported_v4() { return roles_supported(true, false); }
+int32_t nl_ble_discovery_supported_v5() { return roles_supported(true, true); }
 
 static void stop_central(bool discovery) {
     if (!g_central) return;
@@ -520,6 +494,7 @@ int32_t nl_ble_central_stop_confirmed_v4() {
     });
 }
 
+// Lifecycle helpers hold no lock themselves so startup and shutdown can call them directly.
 static void stop_ble(bool confirm, bool discovery = false);
 
 static void stop_discovery_advertising() {
@@ -554,7 +529,7 @@ static int32_t start_ble(const uint8_t* hint, int32_t length, uint64_t discovery
             if (!decoded) throw std::invalid_argument("Invalid BLE discovery hint");
             uuid = nl_ble::discovery_uuid(*decoded);
         } else {
-            nl_ble_stop_v2();
+            stop_ble(false);
         }
         set_error({});
         if (!drain_ble_writes(std::chrono::steady_clock::now() + kBleDrainTimeout)) {
@@ -573,12 +548,7 @@ static int32_t start_ble(const uint8_t* hint, int32_t length, uint64_t discovery
             throw std::runtime_error("Unable to create GATT service, " + bluetooth_error(static_cast<int>(error)));
         }
         auto provider = created.ServiceProvider();
-        auto control = create_characteristic(
-            provider, kControlUuid,
-            GattCharacteristicProperties::Write | GattCharacteristicProperties::WriteWithoutResponse |
-                GattCharacteristicProperties::Notify,
-            GattProtectionLevel::Plain, GattProtectionLevel::Plain
-        );
+        auto control = create_control(provider);
         uint64_t generation = 0;
         {
             std::lock_guard lock(g_mutex);
@@ -592,12 +562,10 @@ static int32_t start_ble(const uint8_t* hint, int32_t length, uint64_t discovery
         }
 
         const auto cleanup = [discovery] {
-            if (!discovery) {
-                nl_ble_stop_v2();
-                return;
-            }
-            try { stop_discovery_advertising(); }
-            catch (...) {}
+            try {
+                if (discovery) stop_discovery_advertising();
+                else stop_ble(false);
+            } catch (...) {}
         };
 
         try {
@@ -657,7 +625,7 @@ static int32_t start_ble(const uint8_t* hint, int32_t length, uint64_t discovery
                                 try {
                                     const auto mtu = session.MaxPduSize();
                                     std::lock_guard lock(g_mutex);
-                                    if (g_inbox.current(generation) && link == g_subscriber.link && !g_subscriber.retired) {
+                                    if (active_link(generation, link)) {
                                         enqueue(generation, {nl_ble::mtu, link, nl_ble::encode_mtu(mtu)});
                                     }
                                 } catch (...) { fail_ble(generation, nl_ble::failed, link); }
@@ -734,27 +702,43 @@ static int32_t start_ble(const uint8_t* hint, int32_t length, uint64_t discovery
 
 int32_t nl_ble_start_v2(const uint8_t* hint, int32_t length) { return start_ble(hint, length, 0); }
 
-static int32_t poll_from(nl_ble::inbox& inbox, int32_t* type, uint64_t* link, uint8_t* payload, int32_t* length) {
-    const auto event = inbox.front();
-    if (!event) return 0;
+static int32_t poll_ble(uint64_t* generation, int32_t* type, uint64_t* link, uint8_t* payload,
+        int32_t capacity, int32_t* length, int32_t timeout_ms) {
+    if (!type || !link || !payload || capacity < nl_ble::max_value || !length) return -1;
+    std::unique_lock lock(g_mutex);
+    const auto incompatible = [generation] {
+        return !generation && (g_discovery_scan_generation || g_discovery_adv_generation);
+    };
+    if (incompatible()) return 0;
+    const auto& main_generation = generation ? g_discovery_adv_generation : g_generation;
+    const auto main = main_generation;
+    const auto scan = generation ? g_discovery_scan_generation : 0;
+    const auto ready = [&]() -> nl_ble::inbox* {
+        if (incompatible()) return nullptr;
+        if (main == main_generation && (!generation || main) && g_inbox.front()) return &g_inbox;
+        if (scan && scan == g_discovery_scan_generation && g_discovery_scan_inbox.front())
+            return &g_discovery_scan_inbox;
+        return nullptr;
+    };
+    g_events_changed.wait_for(lock, std::chrono::milliseconds(std::clamp(timeout_ms, 0, 1000)), [&] {
+        return ready() || incompatible() || main != main_generation ||
+            (generation && scan != g_discovery_scan_generation);
+    });
+    const auto inbox = ready();
+    if (!inbox) return 0;
+    const auto event = inbox->front();
+    if (generation) *generation = inbox == &g_inbox ? main : scan;
     *type = event->kind;
     *link = event->link;
     *length = static_cast<int32_t>(event->payload.size());
     if (*length > 0) std::memcpy(payload, event->payload.data(), *length);
-    inbox.pop();
+    inbox->pop();
     return 1;
 }
 
 int32_t nl_ble_poll_v2(int32_t* type, uint64_t* link, uint8_t* payload, int32_t capacity,
         int32_t* length, int32_t timeout_ms) {
-    if (!type || !link || !payload || capacity < nl_ble::max_value || !length) return -1;
-    std::unique_lock lock(g_mutex);
-    if (g_discovery_scan_generation || g_discovery_adv_generation) return 0;
-    const auto generation = g_generation;
-    g_events_changed.wait_for(lock, std::chrono::milliseconds(std::clamp(timeout_ms, 0, 1000)),
-        [generation] { return g_inbox.front() || generation != g_generation; });
-    if (generation != g_generation || g_discovery_scan_generation || g_discovery_adv_generation) return 0;
-    return poll_from(g_inbox, type, link, payload, length);
+    return poll_ble(nullptr, type, link, payload, capacity, length, timeout_ms);
 }
 
 static void notify_ble(uint64_t link, const uint8_t* value, int32_t length) {
@@ -765,7 +749,7 @@ static void notify_ble(uint64_t link, const uint8_t* value, int32_t length) {
     GattSession session{nullptr};
     {
         std::lock_guard lock(g_mutex);
-        if (!g_inbox.current(g_generation) || link == 0 || g_subscriber.link != link || g_subscriber.retired) {
+        if (!active_link(g_generation, link)) {
             throw std::runtime_error("BLE link is closed");
         }
         control = g_control;
@@ -779,7 +763,7 @@ static void notify_ble(uint64_t link, const uint8_t* value, int32_t length) {
             std::to_string(static_cast<int32_t>(result.Status())));
     }
     std::lock_guard lock(g_mutex);
-    if (!g_inbox.current(g_generation) || g_subscriber.link != link || g_subscriber.retired) {
+    if (!active_link(g_generation, link)) {
         throw std::runtime_error("BLE link closed during notification");
     }
 }
@@ -797,7 +781,7 @@ static void disconnect_ble(uint64_t link) {
     GattSession session{nullptr};
     {
         std::lock_guard lock(g_mutex);
-        if (!g_inbox.current(g_generation) || link == 0 || g_subscriber.link != link || g_subscriber.retired) {
+        if (!active_link(g_generation, link)) {
             throw std::runtime_error("BLE link is closed");
         }
         g_subscriber.retired = true;
@@ -821,7 +805,6 @@ int32_t nl_ble_disconnect_v2(uint64_t link) {
 }
 
 static void stop_ble(bool confirm, bool discovery) {
-    std::lock_guard lifecycle(g_ble_lifecycle);
     if (!discovery && (g_central || g_discovery_adv_generation)) {
         if (confirm) throw std::runtime_error("Conflicting Windows BLE role is active");
         return;
@@ -889,10 +872,12 @@ static void stop_ble(bool confirm, bool discovery) {
 }
 
 void nl_ble_stop_v2() {
+    std::lock_guard lifecycle(g_ble_lifecycle);
     stop_ble(false);
 }
 
 int32_t nl_ble_stop_confirmed_v3() {
+    std::lock_guard lifecycle(g_ble_lifecycle);
     return guarded([] {
         ensure_apartment();
         stop_ble(true);
@@ -958,23 +943,7 @@ int32_t nl_ble_discovery_stop_confirmed_v5(uint64_t generation) {
 
 int32_t nl_ble_discovery_poll_v5(uint64_t* generation, int32_t* type, uint64_t* link, uint8_t* payload,
         int32_t capacity, int32_t* length, int32_t timeout_ms) {
-    if (!generation || !type || !link || !payload || capacity < nl_ble::max_value || !length) return -1;
-    std::unique_lock lock(g_mutex);
-    const auto scan = g_discovery_scan_generation;
-    const auto adv = g_discovery_adv_generation;
-    g_events_changed.wait_for(lock, std::chrono::milliseconds(std::clamp(timeout_ms, 0, 1000)), [scan, adv] {
-        return (scan && g_discovery_scan_inbox.front()) || (adv && g_inbox.front()) ||
-            scan != g_discovery_scan_generation || adv != g_discovery_adv_generation;
-    });
-    if (adv && adv == g_discovery_adv_generation && g_inbox.front()) {
-        *generation = adv;
-        return poll_from(g_inbox, type, link, payload, length);
-    }
-    if (scan && scan == g_discovery_scan_generation && g_discovery_scan_inbox.front()) {
-        *generation = scan;
-        return poll_from(g_discovery_scan_inbox, type, link, payload, length);
-    }
-    return 0;
+    return generation ? poll_ble(generation, type, link, payload, capacity, length, timeout_ms) : -1;
 }
 
 
@@ -987,8 +956,9 @@ int32_t nl_last_error(char* output, int32_t capacity) {
 
 void nl_shutdown() {
     std::lock_guard lifecycle(g_ble_lifecycle);
-    if (g_discovery_scan_generation) nl_ble_discovery_stop_confirmed_v5(g_discovery_scan_generation);
-    if (g_discovery_adv_generation) nl_ble_discovery_stop_confirmed_v5(g_discovery_adv_generation);
-    nl_ble_central_stop_confirmed_v4();
-    nl_ble_stop_v2();
+    guarded([] { stop_central(g_discovery_scan_generation != 0); });
+    guarded([] {
+        if (g_discovery_adv_generation) stop_discovery_advertising();
+        else stop_ble(false);
+    });
 }
