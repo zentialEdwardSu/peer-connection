@@ -10,24 +10,16 @@ use windows_sys::{
             Variant::{VARIANT, VT_DISPATCH, VT_UNKNOWN, VariantClear},
         },
     },
-    core::{BSTR, GUID, HRESULT},
+    core::{BSTR, GUID, HRESULT, IUnknown_Vtbl},
 };
 
 type Raw = *mut c_void;
-type QueryInterface = unsafe extern "system" fn(Raw, *const GUID, *mut Raw) -> HRESULT;
 type GetInterface = unsafe extern "system" fn(Raw, *mut Raw) -> HRESULT;
 type GetInterfaceForConnection = unsafe extern "system" fn(Raw, Raw, *mut Raw) -> HRESULT;
 
 #[repr(C)]
-struct Unknown {
-    query: QueryInterface,
-    add_ref: usize,
-    release: unsafe extern "system" fn(Raw) -> u32,
-}
-
-#[repr(C)]
 struct SharingManager {
-    unknown: Unknown,
+    unknown: IUnknown_Vtbl,
     dispatch: [usize; 4],
     sharing_installed: usize,
     public_connections: usize,
@@ -39,20 +31,20 @@ struct SharingManager {
 
 #[repr(C)]
 struct Collection {
-    unknown: Unknown,
+    unknown: IUnknown_Vtbl,
     dispatch: [usize; 4],
     enumerator: GetInterface,
 }
 
 #[repr(C)]
 struct EnumVariant {
-    unknown: Unknown,
+    unknown: IUnknown_Vtbl,
     next: unsafe extern "system" fn(Raw, u32, *mut VARIANT, *mut u32) -> HRESULT,
 }
 
 #[repr(C)]
 struct ConnectionProperties {
-    unknown: Unknown,
+    unknown: IUnknown_Vtbl,
     dispatch: [usize; 4],
     guid: unsafe extern "system" fn(Raw, *mut BSTR) -> HRESULT,
     name: usize,
@@ -82,16 +74,16 @@ impl Com {
 
     fn query(raw: Raw, iid: &GUID) -> io::Result<Self> {
         // SAFETY: raw is borrowed from a live COM interface of a VARIANT or another Com.
-        let table = unsafe { &**raw.cast::<*const Unknown>() };
+        let table = unsafe { &**raw.cast::<*const IUnknown_Vtbl>() };
         // SAFETY: a live IUnknown supports QueryInterface and the output is writable.
-        Self::receive(|out| unsafe { (table.query)(raw, iid, out) })
+        Self::receive(|out| unsafe { (table.QueryInterface)(raw, iid, out) })
     }
 }
 
 impl Drop for Com {
     fn drop(&mut self) {
         // SAFETY: every owned COM reference supports Release via IUnknown.
-        unsafe { (self.vtable::<Unknown>().release)(self.as_ptr()) };
+        unsafe { (self.vtable::<IUnknown_Vtbl>().Release)(self.as_ptr()) };
     }
 }
 

@@ -11,7 +11,6 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
-#include <cstdio>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -37,26 +36,6 @@ constexpr auto connect_timeout = 12s;
 std::atomic<uint64_t> next_candidate{0};
 std::atomic<uint64_t> next_link{0};
 
-struct watcher_failure {
-    WatcherStatus status;
-};
-
-void trace_failure(const char* stage) noexcept {
-    try {
-        throw;
-    } catch (const watcher_failure& error) {
-        std::fprintf(stderr, "[Peer Transport native] BLE Central stage=%s status=%d\n",
-            stage, static_cast<int>(error.status));
-    } catch (const hresult_error& error) {
-        std::fprintf(stderr, "[Peer Transport native] BLE Central stage=%s hresult=0x%08lX\n",
-            stage, static_cast<unsigned long>(error.code().value));
-    } catch (...) {
-        std::fprintf(stderr, "[Peer Transport native] BLE Central stage=%s hresult=0x%08lX\n",
-            stage, static_cast<unsigned long>(E_FAIL));
-    }
-    std::fflush(stderr);
-}
-
 template <typename Cancel>
 auto await_operation(const auto& operation, clock_type::time_point until, Cancel cancelled) {
     // Keep the operation and its parents on the worker until WinRT retires it.
@@ -72,10 +51,6 @@ auto await_operation(const auto& operation, clock_type::time_point until, Cancel
 
 void require(bool valid) {
     if (!valid) throw std::runtime_error("Windows BLE Central operation failed");
-}
-
-std::vector<uint8_t> encode_mtu(uint16_t value) {
-    return {static_cast<uint8_t>(value), static_cast<uint8_t>(value >> 8)};
 }
 
 std::optional<nl_ble::discovery_hint> advertised_hint(BluetoothLEAdvertisement const& advertisement) {
@@ -142,7 +117,6 @@ struct central::state : std::enable_shared_from_this<state> {
     bool written = false;
 
     // Only the worker accesses these objects. Callbacks operate on the state above.
-    const char* stage = "apartment";
     bool start_called = false;
     BluetoothLEAdvertisementWatcher watcher{nullptr};
     BluetoothLEDevice device{nullptr};
@@ -160,7 +134,6 @@ struct central::state : std::enable_shared_from_this<state> {
     }
 
     void start_watcher() {
-        stage = "watcher_start";
         watcher = BluetoothLEAdvertisementWatcher();
         watcher.ScanningMode(BluetoothLEScanningMode::Active);
         auto weak = weak_from_this();
@@ -213,8 +186,8 @@ struct central::state : std::enable_shared_from_this<state> {
         std::unique_lock lock(mutex);
         for (;;) {
             const auto status = watcher.Status();
-            if (retired || watcher_status.aborted || status == WatcherStatus::Aborted ||
-                status == WatcherStatus::Stopped) throw watcher_failure{status};
+            require(!retired && !watcher_status.aborted && status != WatcherStatus::Aborted &&
+                status != WatcherStatus::Stopped);
             // WinRT can deliver Received while Status still reads Created.
             // The handler keeps those candidates while we wait for Started.
             if (status == WatcherStatus::Started) {
@@ -223,14 +196,13 @@ struct central::state : std::enable_shared_from_this<state> {
                 return;
             }
             const auto now = clock_type::now();
-            if (now >= deadline) throw watcher_failure{status};
+            require(now < deadline);
             changed.wait_until(lock, std::min(deadline, now + watcher_poll));
         }
     }
 
     void stop_watcher() {
         if (!watcher) return;
-        stage = "watcher_stop";
         const auto deadline = clock_type::now() + stop_timeout;
         std::optional<WatcherStatus> stop_attempt;
         std::unique_lock lock(mutex);
@@ -242,7 +214,7 @@ struct central::state : std::enable_shared_from_this<state> {
                 break;
             }
             const auto now = clock_type::now();
-            if (now >= deadline) throw watcher_failure{status};
+            require(now < deadline);
             // Stop can have no effect while Start is still transitioning.
             // Ask again if we later observe Started.
             if (!stop_attempt || (*stop_attempt == WatcherStatus::Created && status == WatcherStatus::Started)) {
@@ -254,7 +226,6 @@ struct central::state : std::enable_shared_from_this<state> {
                 } catch (const hresult_error&) {
                     // The framework may have advanced to Stopping or Stopped
                     // between the status read and Stop. Require confirmation.
-                    trace_failure(stage);
                 }
                 lock.lock();
                 if (watcher_status.confirmed) break;
@@ -271,7 +242,6 @@ struct central::state : std::enable_shared_from_this<state> {
         const auto remote = selected.remote;
         stop_watcher();
         { std::lock_guard lock(mutex); require(!retired && !watcher_status.aborted); }
-        stage = "gatt_connect";
         const auto deadline = clock_type::now() + connect_timeout;
         const auto cancelled = [&] { return retired.load(); };
         auto open = remote.type == BluetoothAddressType::Unspecified
@@ -346,7 +316,6 @@ struct central::state : std::enable_shared_from_this<state> {
 
     void release_link() {
         if (!device) return;
-        stage = "gatt_release";
         {
             // Drain admitted callbacks before revoking handlers and releasing WinRT objects.
             std::lock_guard lock(mutex);
@@ -399,7 +368,6 @@ struct central::state : std::enable_shared_from_this<state> {
             }
             auto bytes = std::move(pending_write);
             lock.unlock();
-            stage = "gatt_write";
             bool success = false;
             try {
                 DataWriter writer;
@@ -407,7 +375,7 @@ struct central::state : std::enable_shared_from_this<state> {
                 auto result = await_operation(control.WriteValueWithResultAsync(writer.DetachBuffer(), GattWriteOption::WriteWithResponse),
                     clock_type::now() + write_timeout, [&] { return retired.load(); });
                 success = result.Status() == GattCommunicationStatus::Success;
-            } catch (...) { trace_failure(stage); }
+            } catch (...) {}
             lock.lock();
             written = success;
             writing = false;
@@ -422,7 +390,6 @@ struct central::state : std::enable_shared_from_this<state> {
         try {
             init_apartment();
             try { run_session(); } catch (...) {
-                trace_failure(stage);
                 std::lock_guard lock(mutex);
                 emit({failed, link, {}});
             }
@@ -431,9 +398,9 @@ struct central::state : std::enable_shared_from_this<state> {
                 release_link();
                 std::lock_guard lock(mutex);
                 cleaned = !discovery || !start_called || (watcher_status.confirmed && !watcher_status.aborted);
-            } catch (...) { trace_failure(stage); }
+            } catch (...) {}
             uninit_apartment();
-        } catch (...) { trace_failure(stage); }
+        } catch (...) {}
         std::lock_guard lock(mutex);
         clean = cleaned;
         finished = true;

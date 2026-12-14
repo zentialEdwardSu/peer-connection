@@ -6,7 +6,7 @@ use crate::{
 };
 use peer_platform::{BleLinkId, BleStartState};
 use std::{
-    ffi::{c_char, c_void},
+    ffi::c_char,
     os::windows::ffi::OsStrExt,
     path::Path,
     sync::{
@@ -15,12 +15,13 @@ use std::{
     },
 };
 
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn LoadLibraryExW(file: *const u16, reserved: *mut c_void, flags: u32) -> isize;
-    fn GetProcAddress(module: isize, name: *const u8) -> Option<unsafe extern "system" fn()>;
-    fn FreeLibrary(module: isize) -> i32;
-}
+use windows_sys::Win32::{
+    Foundation::FreeLibrary,
+    System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+        LoadLibraryExW,
+    },
+};
 
 struct Library(isize);
 
@@ -37,11 +38,17 @@ impl Library {
         wide.push(0);
         // SAFETY: wide is NUL-terminated, the reserved handle is null, and dependencies
         // are searched only in the DLL's directory and System32.
-        let module = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), 0x900) };
-        if module == 0 {
+        let module = unsafe {
+            LoadLibraryExW(
+                wide.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        if module.is_null() {
             Err(std::io::Error::last_os_error())
         } else {
-            Ok(Self(module))
+            Ok(Self(module as isize))
         }
     }
 }
@@ -49,7 +56,7 @@ impl Library {
 impl Drop for Library {
     fn drop(&mut self) {
         // SAFETY: this handle owns one successful LoadLibraryExW reference.
-        unsafe { FreeLibrary(self.0) };
+        unsafe { FreeLibrary(self.0 as _) };
     }
 }
 
@@ -68,10 +75,10 @@ impl MobileHotspot {
         let library = Library::open(path)?;
         // SAFETY: library is retained and the exported signature matches notelink_windows.h.
         let call = unsafe {
-            let func = GetProcAddress(library.0, c"nl_mobile_hotspot".as_ptr().cast())
+            let func = GetProcAddress(library.0 as _, c"nl_mobile_hotspot".as_ptr().cast())
                 .ok_or_else(std::io::Error::last_os_error)?;
             std::mem::transmute::<
-                unsafe extern "system" fn(),
+                unsafe extern "system" fn() -> isize,
                 unsafe extern "C" fn(u32, *mut u64, *mut u32, *mut u8, *mut c_char, u32) -> i32,
             >(func)
         };
@@ -146,12 +153,12 @@ macro_rules! exports {
                     // SAFETY: the module remains loaded and the static export name is
                     // NUL-terminated. Each signature matches the corresponding C header.
                     let $name = unsafe {
-                        let export = GetProcAddress(library.0, concat!(stringify!($name), "\0").as_ptr())
+                        let export = GetProcAddress(library.0 as _, concat!(stringify!($name), "\0").as_ptr())
                             .ok_or_else(|| Error::Native {
                                 operation: "resolve native DLL export",
                                 detail: format!("{}: {}", stringify!($name), std::io::Error::last_os_error()),
                             })?;
-                        std::mem::transmute::<unsafe extern "system" fn(), $signature>(export)
+                        std::mem::transmute::<unsafe extern "system" fn() -> isize, $signature>(export)
                     };
                 )+
                 Ok(Self { $($name,)+ })

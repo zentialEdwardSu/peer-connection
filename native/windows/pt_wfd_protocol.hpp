@@ -19,14 +19,13 @@ constexpr uint32_t frameLimit = 4096;
 
 enum Kind : uint16_t {
     Query = 1, JoinSta, StartAp, FindGc, JoinGc, Answer, Cancel, Release, Recover, StaCheck, RecoverSta,
-    Caps = 0x8001, Up, Found, ScanEnd, Ceremony, Done, Failed, Lost, Progress,
+    Caps = 0x8001, Up, Found, ScanEnd, Ceremony, Done, Failed, Lost,
 };
 enum Tag : uint8_t {
     Ssid = 1, Pass, Aep, PairKind, Pin, Consent, Guid, Luid, IfIndex, Local,
-    Remote, ErrorDomain, ErrorValue, Modes, Remaining, Target, Name, SystemPairing, FrequencyMhz, PhaseCode,
-    StaAllowDisruption, StaRecoveryOutcome, StaUplinkChanged, StaAssociation,
+    Remote, ErrorDomain, ErrorValue, Modes, Remaining, Target, Name, SystemPairing, FrequencyMhz,
+    StaAllowDisruption = 21, StaRecoveryOutcome, StaUplinkChanged, StaAssociation,
 };
-enum GcPhase : uint8_t { OsPairing = 1, OsPairingFallback, Connected };
 enum Status : uint32_t {
     Ok = 0, Version = 1, Unsupported = 2, Endpoint = 3, InvalidSsid = 5, Timeout = 6,
     Denied = 7, Unreachable = 8, Auth = 9, Cancelled = 11, Busy = 12, Internal = 13,

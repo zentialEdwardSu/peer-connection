@@ -23,7 +23,6 @@
 #include <winrt/Windows.Storage.Streams.h>
 #include <deque>
 #include <atomic>
-#include <cstdio>
 #include <filesystem>
 #include <functional>
 #include <iomanip>
@@ -53,7 +52,6 @@ struct PreserveOperation final : Operation {
     void checkpoint() override { inner.checkpoint(); verify(); }
     void found(Fields fields) override { inner.found(std::move(fields)); }
     Frame pair(Fields ceremony) override { checkpoint(); return inner.pair(std::move(ceremony)); }
-    void progress(GcPhase phase) override { checkpoint(); inner.progress(phase); }
 };
 
 struct Handle {
@@ -705,8 +703,7 @@ private:
         return {};
     }
 
-    std::set<DeviceAddress> bssAddresses(const Bytes& ssid, uint32_t mhz, uint64_t freshSince,
-                                         size_t& peakSsidHits) {
+    std::set<DeviceAddress> bssAddresses(const Bytes& ssid, uint32_t mhz, uint64_t freshSince) {
         PWLAN_BSS_LIST data = nullptr;
         const auto status = WlanGetNetworkBssList(wlan_.value, &guid_, nullptr, dot11_BSS_type_any, FALSE, nullptr, &data);
         WlanData<WLAN_BSS_LIST> list(data, WlanFreeMemory);
@@ -717,13 +714,11 @@ private:
             list->dwNumberOfItems > (list->dwTotalSize - entriesOffset) / sizeof(WLAN_BSS_ENTRY)) return matches;
         const auto tableEnd = entriesOffset + size_t(list->dwNumberOfItems) * sizeof(WLAN_BSS_ENTRY);
         const auto* bytes = reinterpret_cast<const uint8_t*>(list.get());
-        size_t ssidHits = 0;
         for (DWORD i = 0; i < list->dwNumberOfItems; ++i) {
             const auto& item = list->wlanBssEntries[i];
             if (item.ulChCenterFrequency != mhz * 1000 ||
                 item.dot11Ssid.uSSIDLength != ssid.size() ||
                 !std::ranges::equal(ssid, std::span(item.dot11Ssid.ucSSID).first(ssid.size()))) continue;
-            peakSsidHits = std::max(peakSsidHits, ++ssidHits);
             if (item.ullHostTimestamp < freshSince) continue;
             const auto position = entriesOffset + sizeof(WLAN_BSS_ENTRY) * size_t(i);
             if (item.ulIeOffset > list->dwTotalSize - position) throw gcError(Endpoint, CorrelationMissing);
@@ -755,79 +750,62 @@ private:
         const auto timestamp = (uint64_t(now.dwHighDateTime) << 32) | now.dwLowDateTime;
         const auto freshSince = timestamp - 20'000'000; // Two seconds in FILETIME units.
         const auto discoveryEnd = operation.deadline() - 150ms;
-        std::map<std::wstring, DeviceAddress> endpoints;
-        std::set<DeviceAddress> observed;
-        const auto isMissing = [](const Error& error) {
-            return error.status == Endpoint && error.domain == 6 && error.native == CorrelationMissing;
-        };
-        unsigned attempts = 0;
-        size_t peakSsidHits = 0;
-        try {
-            while (attempts < 2 && Clock::now() < discoveryEnd) {
+        for (unsigned attempt = 1; attempt <= 2 && Clock::now() < discoveryEnd; ++attempt) {
+            operation.checkpoint();
+            std::map<std::wstring, DeviceAddress> endpoints;
+            std::set<DeviceAddress> observed;
+            const auto found = scanGc(operation, {}, discoveryEnd);
+            for (const auto& [id, device] : found) {
+                const auto props = device.Properties();
+                const auto property = [&](const hstring& key) -> IInspectable {
+                    return props.HasKey(key) ? props.Lookup(key) : nullptr;
+                };
+                const auto wfd = deviceAddress(propertyBytes(property(L"System.Devices.WiFiDirect.DeviceAddress")));
+                std::optional<DeviceAddress> aep;
+                if (const auto address = property(L"System.Devices.Aep.DeviceAddress").try_as<IPropertyValue>();
+                    address && address.Type() == PropertyType::String) aep = deviceAddress(std::wstring_view(address.GetString()));
+                if (wfd && aep && wfd != aep) continue;
+                const auto mac = wfd ? wfd : aep;
+                if (!mac) continue;
+                const auto ies = parseDiscovery(propertyBytes(property(L"System.Devices.WiFiDirect.InformationElements")));
+                if (!ies || (ies->address && ies->address != mac)) continue;
+                endpoints.emplace(id, *mac);
+                if (ies->address == mac && ies->groupSsid == ssid && ies->frequency == mhz) observed.insert(*mac);
+            }
+            auto retryAfter = Clock::now();
+            if (!endpoints.empty() && observed.empty() && retryAfter < discoveryEnd) {
                 operation.checkpoint();
-                ++attempts;
-                endpoints.clear();
-                observed.clear();
-                const auto found = scanGc(operation, {}, discoveryEnd);
-                for (const auto& [id, device] : found) {
-                    const auto props = device.Properties();
-                    const auto property = [&](const hstring& key) -> IInspectable {
-                        return props.HasKey(key) ? props.Lookup(key) : nullptr;
-                    };
-                    const auto wfd = deviceAddress(propertyBytes(property(L"System.Devices.WiFiDirect.DeviceAddress")));
-                    std::optional<DeviceAddress> aep;
-                    if (const auto address = property(L"System.Devices.Aep.DeviceAddress").try_as<IPropertyValue>();
-                        address && address.Type() == PropertyType::String) aep = deviceAddress(std::wstring_view(address.GetString()));
-                    if (wfd && aep && wfd != aep) continue;
-                    const auto mac = wfd ? wfd : aep;
-                    if (!mac) continue;
-                    const auto ies = parseDiscovery(propertyBytes(property(L"System.Devices.WiFiDirect.InformationElements")));
-                    if (!ies || (ies->address && ies->address != mac)) continue;
-                    endpoints.emplace(id, *mac);
-                    if (ies->address == mac && ies->groupSsid == ssid && ies->frequency == mhz) observed.insert(*mac);
-                }
-                auto retryAfter = Clock::now();
-                if (!endpoints.empty() && observed.empty() && retryAfter < discoveryEnd) {
+                const auto scanSsid = attempt == 1 ? &dot11Ssid : nullptr;
+                const bool scanRequested = WlanScan(wlan_.value, &guid_, scanSsid, nullptr, nullptr) == ERROR_SUCCESS;
+                const auto requestedAt = Clock::now();
+                const auto pollEnd = std::min(discoveryEnd, requestedAt + (scanRequested ? 5500ms : 0ms));
+                // Let an accepted WLAN scan use its window before restarting WFD discovery.
+                if (scanRequested) retryAfter = pollEnd;
+                for (;;) {
                     operation.checkpoint();
-                    const auto scanSsid = attempts == 1 ? &dot11Ssid : nullptr;
-                    const bool scanRequested = WlanScan(wlan_.value, &guid_, scanSsid, nullptr, nullptr) == ERROR_SUCCESS;
-                    const auto requestedAt = Clock::now();
-                    const auto pollEnd = std::min(discoveryEnd, requestedAt + (scanRequested ? 5500ms : 0ms));
-                    // Let an accepted WLAN scan use its window before restarting WFD discovery.
-                    if (scanRequested) retryAfter = pollEnd;
-                    for (;;) {
-                        operation.checkpoint();
-                        if (Clock::now() >= discoveryEnd) break;
-                        observed = bssAddresses(ssid, mhz, freshSince, peakSsidHits);
-                        const auto current = Clock::now();
-                        if (!observed.empty() || current >= pollEnd) break;
-                        std::this_thread::sleep_until(std::min(pollEnd, current + 250ms));
-                    }
-                }
-                operation.checkpoint();
-                try {
-                    const auto selected = uniqueAep(endpoints, observed);
-                    if (Clock::now() >= discoveryEnd) throw Error{Timeout};
-                    return found.at(selected);
-                } catch (const Error& error) {
-                    if (!isMissing(error) || attempts == 2) throw;
-                }
-                while (Clock::now() < retryAfter) {
-                    operation.checkpoint();
-                    std::this_thread::sleep_until(std::min(retryAfter, Clock::now() + 250ms));
+                    if (Clock::now() >= discoveryEnd) break;
+                    observed = bssAddresses(ssid, mhz, freshSince);
+                    const auto current = Clock::now();
+                    if (!observed.empty() || current >= pollEnd) break;
+                    std::this_thread::sleep_until(std::min(pollEnd, current + 250ms));
                 }
             }
             operation.checkpoint();
-            throw gcError(Endpoint, CorrelationMissing);
-        } catch (const Error& error) {
-            if (isMissing(error)) {
-                std::fprintf(stderr,
-                    "[Peer Transport native] gc_correlation_missing endpoints=%zu observed=%zu attempts=%u ssid_hits=%zu\n",
-                    endpoints.size(), observed.size(), attempts, peakSsidHits);
-                std::fflush(stderr);
+            try {
+                const auto selected = uniqueAep(endpoints, observed);
+                if (Clock::now() >= discoveryEnd) throw Error{Timeout};
+                return found.at(selected);
+            } catch (const Error& error) {
+                if (attempt == 2 || error.status != Endpoint || error.domain != 6 || error.native != CorrelationMissing)
+                    throw;
             }
-            throw;
+            while (Clock::now() < retryAfter) {
+                operation.checkpoint();
+                std::this_thread::sleep_until(std::min(retryAfter, Clock::now() + 250ms));
+            }
         }
+        operation.checkpoint();
+        throw gcError(Endpoint, CorrelationMissing);
     }
 
 public:
@@ -1703,13 +1681,13 @@ private:
         const auto alreadyPaired = selected.Pairing().IsPaired();
         if (!alreadyPaired) {
             if (!selected.Pairing().CanPair()) throw Error{Approval};
-            if (strictGc_) operation.progress(OsPairing);
+            if (strictGc_) operation.checkpoint();
             if (request.fields.contains(SystemPairing)) {
                 pendingPair_ = selected.Pairing().PairAsync(DevicePairingProtectionLevel::Default, parameters);
                 const auto status = await(pendingPair_, &operation).Status();
                 pendingPair_ = nullptr;
                 if (status == DevicePairingResultStatus::Failed) {
-                    if (strictGc_) operation.progress(OsPairingFallback);
+                    if (strictGc_) operation.checkpoint();
                     parameters.PreferenceOrderedConfigurationMethods().Append(WiFiDirectConfigurationMethod::PushButton);
                     pairGc(selected, operation, aep, parameters, true);
                 } else {
@@ -1732,7 +1710,7 @@ private:
                 connectGc(target, parameters, operation);
         }
         if (!device_) throw Error{Unreachable};
-        if (strictGc_) operation.progress(Connected);
+        if (strictGc_) operation.checkpoint();
         const auto ipv6Ready = Clock::now() + 5s;
         const auto endpointDeadline = std::min(Clock::now() + 12s, operation.deadline() - 150ms);
         while (true) {

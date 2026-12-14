@@ -10,7 +10,6 @@ struct Operation {
     virtual void checkpoint() = 0;
     virtual void found(Fields fields) = 0;
     virtual Frame pair(Fields ceremony) = 0;
-    virtual void progress(GcPhase) {}
 };
 
 struct Platform {

@@ -210,7 +210,7 @@ impl Session {
                         Kind::Failed => {
                             return Err(event_error("Windows WLAN request", &reply.event));
                         }
-                        Kind::Found | Kind::Ceremony | Kind::Progress => {
+                        Kind::Found | Kind::Ceremony => {
                             on_event(&reply.event, id)?;
                         }
                         _ => return Ok(reply),
@@ -485,6 +485,12 @@ impl Shared {
     }
 
     fn route(&self, event: Frame) -> Result<(), Error> {
+        let retire = |sta_join| Retirement {
+            id: event.lease,
+            generation: event.generation,
+            sta_join,
+            completion: None,
+        };
         let mut state = self.state.lock().unwrap();
         if event.kind == Kind::Lost {
             if let Some(lease) = state.leases.get(&event.lease).and_then(Weak::upgrade)
@@ -499,20 +505,15 @@ impl Shared {
             }
             return Ok(());
         }
-        let pending = state
+        let Some(pending) = state
             .pending
             .get(&event.id)
-            .filter(|p| p.generation == event.generation);
-        let Some(pending) = pending else {
+            .filter(|p| p.generation == event.generation)
+        else {
             if event.kind == Kind::Up && !state.leases.contains_key(&event.lease) {
                 self.start_release(
                     &mut state,
-                    Retirement {
-                        id: event.lease,
-                        generation: event.generation,
-                        sta_join: event.fields.contains_key(&Tag::StaUplinkChanged),
-                        completion: None,
-                    },
+                    retire(event.fields.contains_key(&Tag::StaUplinkChanged)),
                 );
             }
             return Ok(());
@@ -520,8 +521,11 @@ impl Shared {
         if !pending.kind.accepts(event.kind) {
             return Err(protocol("WFD event does not match its request"));
         }
+        // Older bridge DLLs can emit unsolicited handoff progress on a matching join.
         if matches!(event.kind, Kind::Found | Kind::Ceremony | Kind::Progress) {
-            if let Route::Waiter(sender) = &pending.route {
+            if event.kind != Kind::Progress
+                && let Route::Waiter(sender) = &pending.route
+            {
                 let _ = sender.send(Reply { event, lease: None });
             }
             return Ok(());
@@ -556,15 +560,7 @@ impl Shared {
                 let _ = sender.send(Reply { event, lease });
             }
             Route::Abandoned { .. } if event.kind == Kind::Up => {
-                self.start_release(
-                    &mut state,
-                    Retirement {
-                        id: event.lease,
-                        generation: event.generation,
-                        sta_join: pending.sta_join,
-                        completion: None,
-                    },
-                );
+                self.start_release(&mut state, retire(pending.sta_join));
             }
             Route::Release(id) => {
                 if event.lease != id {

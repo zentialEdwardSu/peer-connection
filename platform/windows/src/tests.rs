@@ -278,6 +278,11 @@ impl WfdApi for MockWfd {
                 assert_eq!(frame.number(Tag::SystemPairing)?, 1);
                 assert_eq!(frame.number(Tag::FrequencyMhz)?, 5745);
                 assert!(!frame.fields.contains_key(&Tag::Pass));
+                self.push(&reply(
+                    &frame,
+                    Kind::Progress,
+                    Fields::from([(Tag::PhaseCode, vec![1])]),
+                ));
                 let mut event = up(&frame);
                 if let Some(frequency) = self.frequency_mhz {
                     event
@@ -1155,8 +1160,8 @@ fn offered_gc_resolves_before_authorizing_and_validates_the_observed_lease() {
             [WifiRole::P2pClient],
             Arc::new(SystemConsent),
         )
-        .unwrap()
-        .with_handoff_diagnostics(explicit.then(|| "authorized AEP".into()), |_| {});
+        .unwrap();
+        plan.target = explicit.then(|| "authorized AEP".into());
         let attempt = attempt(20);
         assert!(provider.capabilities().can_keep_uplink);
         let result = provider.prepare(&attempt, &plan);

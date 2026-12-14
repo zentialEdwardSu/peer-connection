@@ -79,8 +79,6 @@ pub struct WindowsWireless {
     verified_modes: Vec<WifiRole>,
     policy: Arc<dyn WirelessPolicy>,
     session: Mutex<Option<Arc<Session>>>,
-    handoff_aep: Option<String>,
-    progress: Option<fn(&str)>,
     legacy_sta_consent: Option<bool>,
     sta_status: Arc<StaStatus>,
 }
@@ -237,21 +235,6 @@ impl WindowsWireless {
         }
     }
 
-    /// Supplies an operator-selected exact AEP for this handoff and a redacted progress callback.
-    /// Without an override, discovery must uniquely correlate the authenticated group.
-    #[must_use]
-    pub fn with_handoff_diagnostics(mut self, aep: Option<String>, progress: fn(&str)) -> Self {
-        self.handoff_aep = aep;
-        self.progress = Some(progress);
-        self
-    }
-
-    fn progress(&self, line: &str) {
-        if let Some(progress) = self.progress {
-            progress(line);
-        }
-    }
-
     /// Returns the numeric status from a Windows Wi-Fi Direct request error.
     #[must_use]
     pub fn failure_status(error: &io::Error) -> Option<WfdFailureStatus> {
@@ -316,8 +299,6 @@ impl WindowsWireless {
             verified_modes: roles,
             policy,
             session: Mutex::default(),
-            handoff_aep: None,
-            progress: None,
             legacy_sta_consent: None,
             sta_status: Arc::default(),
         })
@@ -410,16 +391,14 @@ impl WindowsWireless {
         if !self.policy.allow_uplink_change(plan) {
             return Err(Error::status("authorize Windows uplink change", 7));
         }
-        let offered = selected.kind == Kind::JoinGc && offered_gc(plan);
-        let resolved = if offered {
+        let resolved = if selected.kind == Kind::JoinGc && offered_gc(plan) {
             if !self.policy.use_system_pairing() {
                 return Err(Error::status(
                     "require Windows system pairing for offered group",
                     7,
                 ));
             }
-            self.progress("stage=gc_discovery");
-            let target = self.handoff_aep.as_deref().or(plan.target.as_deref());
+            let target = plan.target.as_deref();
             let mut fields = remaining(attempt)?;
             add_offer_fields(&mut fields, plan, target);
             let mut endpoint = None;
@@ -432,11 +411,6 @@ impl WindowsWireless {
                 Ok(())
             })?;
             let endpoint = endpoint.ok_or_else(|| Error::status("resolve Windows AEP", 3))?;
-            self.progress(if target.is_some() {
-                "stage=gc_target_selected aep_selection=explicit"
-            } else {
-                "stage=gc_target_selected aep_selection=automatic"
-            });
             attempt.authorize_side_effect()?;
             Some(endpoint)
         } else {
@@ -448,25 +422,9 @@ impl WindowsWireless {
             fields.insert(Tag::SystemPairing, vec![1]);
         }
         let reply = session.request(selected.kind, generation, fields, &check, |event, id| {
-            if event.kind == Kind::Progress {
-                self.progress(match event.number(Tag::PhaseCode)? {
-                    1 => "stage=gc_os_pairing ceremony=system",
-                    2 => "stage=gc_os_pairing ceremony=push_button",
-                    _ => "stage=gc_connected",
-                });
-                return Ok(());
-            }
             self.pair(session, attempt, target, event, id)
         })?;
-        let lease = self.lease(plan, reply, session.clone(), false)?;
-        if offered {
-            self.progress(&format!(
-                "stage=gc_endpoint_verified source={} destination={}",
-                lease.interface.address,
-                lease.remote.expect("validated GC remote"),
-            ));
-        }
-        Ok(lease)
+        self.lease(plan, reply, session.clone(), false)
     }
 
     fn pair(

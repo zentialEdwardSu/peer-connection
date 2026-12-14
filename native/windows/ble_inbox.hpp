@@ -22,6 +22,10 @@ struct event {
     std::vector<uint8_t> payload;
 };
 
+inline std::vector<uint8_t> encode_mtu(uint16_t mtu) {
+    return {static_cast<uint8_t>(mtu), static_cast<uint8_t>(mtu >> 8)};
+}
+
 // Access from under the BLE state mutex. The terminal slot does not compete for
 // space with records and stops producers before the consumer performs cleanup.
 class inbox {

@@ -17,7 +17,6 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
-#include <cstdio>
 #include <cstring>
 #include <exception>
 #include <mutex>
@@ -94,17 +93,6 @@ bool drain_ble_writes(std::chrono::steady_clock::time_point deadline) {
     return g_write_changed.wait_until(order, deadline, [] { return g_write_next == g_write_serving; });
 }
 
-std::vector<uint8_t> mtu_payload(uint16_t mtu) {
-    return {static_cast<uint8_t>(mtu & 0xff), static_cast<uint8_t>(mtu >> 8)};
-}
-
-void trace(std::string const& message) noexcept {
-    auto line = std::string("[Peer Transport native] ") + message + "\n";
-    std::fwrite(line.data(), 1, line.size(), stderr);
-    std::fflush(stderr);
-    OutputDebugStringA(line.c_str());
-}
-
 struct ApartmentLifetime {
     bool owns_initialization = false;
 
@@ -114,7 +102,6 @@ struct ApartmentLifetime {
             // GUI and scripting hosts may have initialized this thread as STA.
             // WinRT is already available; changing the apartment is neither
             // necessary nor legal.
-            trace("using existing COM apartment");
             return;
         }
         check_hresult(result);
@@ -129,18 +116,6 @@ struct ApartmentLifetime {
 void ensure_apartment() {
     thread_local ApartmentLifetime apartment;
     static_cast<void>(apartment);
-}
-
-std::string narrow(hstring const& value) {
-    if (value.empty()) return {};
-    int length = WideCharToMultiByte(CP_UTF8, 0, value.c_str(), -1, nullptr, 0, nullptr, nullptr);
-    if (length <= 0) throw std::runtime_error("Invalid UTF-16 input");
-    std::string result(static_cast<size_t>(length), '\0');
-    if (WideCharToMultiByte(CP_UTF8, 0, value.c_str(), -1, result.data(), length, nullptr, nullptr) <= 0) {
-        throw std::runtime_error("Unable to convert UTF-16 input");
-    }
-    result.pop_back();
-    return result;
 }
 
 IBuffer buffer_from(std::vector<uint8_t> const& value) {
@@ -277,7 +252,6 @@ void advertisement_status_changed(uint64_t generation, GattServiceProvider const
         was_ready = g_advertising.observe_abort(generation, error);
     }
     const auto message = "Windows GATT advertising reported Aborted, " + bluetooth_error(error);
-    trace(message);
     // A startup notification can be dispatched after readiness. Re-read the
     // provider outside the mutex before treating that report as terminal.
     if (was_ready) {
@@ -285,9 +259,7 @@ void advertisement_status_changed(uint64_t generation, GattServiceProvider const
             const auto live_aborted = provider.AdvertisementStatus() == GattServiceProviderAdvertisementStatus::Aborted;
             fail_advertising(generation, live_aborted, message);
         } catch (...) {
-            const auto failure = message + ", unable to verify live status";
-            trace(failure);
-            fail_advertising(generation, true, failure);
+            fail_advertising(generation, true, message + ", unable to verify live status");
         }
     }
 }
@@ -305,9 +277,7 @@ int start_advertising(uint64_t generation, GattServiceProvider const& provider, 
         try {
             parameters.ServiceData(buffer_from({hint, hint + length}));
             configured_hint = true;
-        } catch (...) {
-            trace("GATT service data unavailable");
-        }
+        } catch (...) {}
     }
     const auto deadline = state::clock::now() + state::timeout;
     provider.StartAdvertising(parameters);
@@ -387,7 +357,7 @@ int guarded(Function&& function, bool clear_error_on_success = true) noexcept {
         if (clear_error_on_success) set_error({});
         return 0;
     } catch (hresult_error const& error) {
-        set_error(narrow(error.message()));
+        set_error(to_string(error.message()));
     } catch (std::exception const& error) {
         set_error(error.what());
     } catch (...) {
@@ -432,12 +402,7 @@ int copy_blob(DATA_BLOB const& blob, uint8_t* output, int capacity) {
 }
 }
 
-int32_t nl_initialize() {
-    return guarded([] {
-        ensure_apartment();
-        trace("initialized");
-    });
-}
+int32_t nl_initialize() { return guarded(ensure_apartment); }
 
 int32_t nl_capabilities() {
     int result = NL_CAP_DPAPI;
@@ -656,7 +621,7 @@ static int32_t start_ble(const uint8_t* hint, int32_t length, uint64_t discovery
                 return;
             }
             try { stop_discovery_advertising(); }
-            catch (...) { trace("Windows BLE discovery advertising startup cleanup was not confirmed"); }
+            catch (...) {}
         };
 
         try {
@@ -717,7 +682,7 @@ static int32_t start_ble(const uint8_t* hint, int32_t length, uint64_t discovery
                                     const auto mtu = session.MaxPduSize();
                                     std::lock_guard lock(g_mutex);
                                     if (g_inbox.current(generation) && link == g_subscriber.link && !g_subscriber.retired) {
-                                        enqueue(generation, {nl_ble::mtu, link, mtu_payload(mtu)});
+                                        enqueue(generation, {nl_ble::mtu, link, nl_ble::encode_mtu(mtu)});
                                     }
                                 } catch (...) { fail_ble(generation, nl_ble::failed, link); }
                             });
@@ -749,7 +714,7 @@ static int32_t start_ble(const uint8_t* hint, int32_t length, uint64_t discovery
                             std::lock_guard lock(g_mutex);
                             if (g_inbox.current(generation) && fresh.session.SessionStatus() == GattSessionStatus::Active) {
                                 const auto mtu = fresh.session.MaxPduSize();
-                                if (enqueue(generation, {nl_ble::ready, link, mtu_payload(mtu)})) {
+                                if (enqueue(generation, {nl_ble::ready, link, nl_ble::encode_mtu(mtu)})) {
                                     g_subscriber = std::exchange(fresh, {});
                                 }
                             }
@@ -764,9 +729,7 @@ static int32_t start_ble(const uint8_t* hint, int32_t length, uint64_t discovery
                 [generation](GattServiceProvider const& sender, GattServiceProviderAdvertisementStatusChangedEventArgs const& args) {
                     try { advertisement_status_changed(generation, sender, args); }
                     catch (...) {
-                        const auto message = "Unable to read Windows GATT advertisement status, BluetoothError=unavailable";
-                        trace(message);
-                        fail_advertising(generation, true, message);
+                        fail_advertising(generation, true, "Unable to read Windows GATT advertisement status, BluetoothError=unavailable");
                     }
                 });
             // The discovery UUID is the complete D1 advertisement. Service Data remains legacy-only.
@@ -784,7 +747,7 @@ static int32_t start_ble(const uint8_t* hint, int32_t length, uint64_t discovery
                 return bluetooth_error(g_advertising.abort_error);
             }();
             cleanup();
-            throw std::runtime_error("Windows GATT advertising startup failed: " + narrow(error.message()) + ", " + context);
+            throw std::runtime_error("Windows GATT advertising startup failed: " + to_string(error.message()) + ", " + context);
         } catch (...) {
             cleanup();
             throw;

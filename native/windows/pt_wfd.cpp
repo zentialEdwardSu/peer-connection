@@ -164,13 +164,6 @@ private:
                 context_.emit(event(pending_.frame, Found, std::move(fields)));
         }
 
-        void progress(GcPhase phase) override {
-            std::lock_guard lock(context_.mutex_);
-            check();
-            if (context_.events_.size() + context_.pending_.size() + 3 < eventLimit)
-                context_.emit(event(pending_.frame, Progress, {{PhaseCode, scalar(phase, 1)}}));
-        }
-
         Frame pair(Fields ceremony) override {
             const auto needsPin = number(ceremony.at(PairKind)) == 3;
             {
