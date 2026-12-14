@@ -1,7 +1,7 @@
 use crate::{
     Error,
     legacy_sta::StaStatus,
-    wire::{self, Fields, Frame, Kind, Tag},
+    wfd::{self, Fields, Frame, Kind},
 };
 use peer_platform::LeaseLoss;
 use std::{
@@ -207,10 +207,10 @@ impl Session {
                 Ok(reply) => {
                     check()?;
                     match reply.event.kind {
-                        Kind::Failed => {
+                        Kind::FAILED => {
                             return Err(event_error("Windows WLAN request", &reply.event));
                         }
-                        Kind::Found | Kind::Ceremony => {
+                        Kind::FOUND | Kind::CEREMONY => {
                             on_event(&reply.event, id)?;
                         }
                         _ => return Ok(reply),
@@ -228,7 +228,7 @@ impl Session {
         generation: u64,
         check: &dyn Fn() -> io::Result<()>,
     ) -> Result<Reply, Error> {
-        self.request(kind, generation, Fields::new(), check, |_, _| {
+        self.request(kind, generation, Fields::default(), check, |_, _| {
             Err(protocol("unexpected WFD progress event"))
         })
     }
@@ -252,7 +252,7 @@ impl Session {
         self.quiesce(check)?;
         // The native worker restores the durable WLAN journal here, including a
         // release that failed after dropping the lease. Recover refuses a live lease.
-        self.control(Kind::Recover, generation, check)?;
+        self.control(Kind::RECOVER, generation, check)?;
         Ok(())
     }
     pub(crate) fn quiesce(&self, check: &dyn Fn() -> io::Result<()>) -> Result<(), Error> {
@@ -342,19 +342,19 @@ impl Shared {
         fields: Fields,
         route: Route,
     ) -> Result<u64, Error> {
-        if state.next >= wire::MAX_ID {
+        if state.next >= wfd::MAX_ID {
             return Err(Error::status("allocate WFD request ID", 21));
         }
         state.next += 1;
         let id = state.next;
-        let sta_join = kind == Kind::JoinSta && fields.contains_key(&Tag::Remote);
+        let sta_join = kind == Kind::JOIN_STA && !fields.remote.is_empty();
         self.api.submit(
             self.context,
             Frame::request(kind, id, generation, lease, fields),
         )?;
-        if kind == Kind::StaCheck {
+        if kind == Kind::STA_CHECK {
             self.sta_status.begin_check();
-        } else if kind == Kind::RecoverSta || sta_join {
+        } else if kind == Kind::RECOVER_STA || sta_join {
             self.sta_status.begin_mutation();
         }
         state.pending.insert(
@@ -388,7 +388,7 @@ impl Shared {
         if state
             .pending
             .values()
-            .any(|pending| pending.sta_join || pending.kind == Kind::RecoverSta)
+            .any(|pending| pending.sta_join || pending.kind == Kind::RECOVER_STA)
             || state
                 .retiring
                 .values()
@@ -433,11 +433,14 @@ impl Shared {
             })
             .collect();
         for (target, generation) in to_cancel {
-            let fields = Fields::from([(Tag::Target, target.to_le_bytes().to_vec())]);
+            let fields = Fields {
+                target,
+                ..Fields::default()
+            };
             if self
                 .submit_locked(
                     &mut state,
-                    Kind::Cancel,
+                    Kind::CANCEL,
                     generation,
                     0,
                     fields,
@@ -461,16 +464,16 @@ impl Shared {
         // retry on the next poll so a late UP never leaves an untracked group.
         match self.submit_locked(
             state,
-            Kind::Release,
+            Kind::RELEASE,
             retire.generation,
             id,
-            Fields::new(),
+            Fields::default(),
             Route::Release(id),
         ) {
             Ok(_) => {
                 state.retiring.insert(id, retire);
             }
-            Err(Error::Status { code: 12 | 21, .. }) if state.next < wire::MAX_ID => {
+            Err(Error::Status { code: 12 | 21, .. }) if state.next < wfd::MAX_ID => {
                 state.deferred.insert(id, retire);
             }
             Err(error) => {
@@ -483,6 +486,7 @@ impl Shared {
     }
 
     fn route(&self, event: Frame) -> Result<(), Error> {
+        event.check_event()?;
         let retire = |sta_join| Retirement {
             id: event.lease,
             generation: event.generation,
@@ -490,7 +494,7 @@ impl Shared {
             completion: None,
         };
         let mut state = self.state.lock().unwrap();
-        if event.kind == Kind::Lost {
+        if event.kind == Kind::LOST {
             if let Some(lease) = state.leases.get(&event.lease).and_then(Weak::upgrade)
                 && lease.request == event.id
                 && lease.generation == event.generation
@@ -508,39 +512,33 @@ impl Shared {
             .get(&event.id)
             .filter(|p| p.generation == event.generation)
         else {
-            if event.kind == Kind::Up && !state.leases.contains_key(&event.lease) {
-                self.start_release(
-                    &mut state,
-                    retire(event.fields.contains_key(&Tag::StaUplinkChanged)),
-                );
+            if event.kind == Kind::UP && !state.leases.contains_key(&event.lease) {
+                self.start_release(&mut state, retire(event.fields.uplink_changed().is_some()));
             }
             return Ok(());
         };
         if !pending.kind.accepts(event.kind) {
             return Err(protocol("WFD event does not match its request"));
         }
-        // Older bridge DLLs can emit unsolicited handoff progress on a matching join.
-        if matches!(event.kind, Kind::Found | Kind::Ceremony | Kind::Progress) {
-            if event.kind != Kind::Progress
-                && let Route::Waiter(sender) = &pending.route
-            {
+        if matches!(event.kind, Kind::FOUND | Kind::CEREMONY) {
+            if let Route::Waiter(sender) = &pending.route {
                 let _ = sender.send(Reply { event, lease: None });
             }
             return Ok(());
         }
         let pending = state.pending.remove(&event.id).expect("correlated request");
-        if pending.sta_join || matches!(pending.kind, Kind::StaCheck | Kind::RecoverSta) {
+        if pending.sta_join || matches!(pending.kind, Kind::STA_CHECK | Kind::RECOVER_STA) {
             self.sta_status.observe(&event);
             // An accepted temporary association owns a durable recovery record.
             // Keep it pending until the DLL confirms cleanup, even if the release
             // waiter times out or a late UP reaches an abandoned request.
-            if pending.sta_join && event.kind == Kind::Up {
+            if pending.sta_join && event.kind == Kind::UP {
                 self.sta_status.uncertain();
             }
         }
         match pending.route {
             Route::Waiter(sender) => {
-                let lease = if event.kind == Kind::Up {
+                let lease = if event.kind == Kind::UP {
                     let token = Arc::new(LeaseToken {
                         loss: LeaseLoss::default(),
                         id: event.lease,
@@ -557,7 +555,7 @@ impl Shared {
                 };
                 let _ = sender.send(Reply { event, lease });
             }
-            Route::Abandoned { .. } if event.kind == Kind::Up => {
+            Route::Abandoned { .. } if event.kind == Kind::UP => {
                 self.start_release(&mut state, retire(pending.sta_join));
             }
             Route::Release(id) => {
@@ -570,7 +568,7 @@ impl Shared {
                         self.sta_status.observe(&event);
                         self.sta_status.uncertain();
                     }
-                    let result = if event.kind == Kind::Failed {
+                    let result = if event.kind == Kind::FAILED {
                         Err(event_error("release WLAN lease", &event))
                     } else {
                         Ok(())
@@ -605,10 +603,10 @@ fn complete(retire: Retirement, result: Result<(), Error>) {
 }
 
 fn event_error(operation: &'static str, event: &Frame) -> Error {
-    let native = event
-        .number(Tag::ErrorDomain)
-        .ok()
-        .zip(event.number(Tag::ErrorValue).ok());
+    let native = (event.fields.error_domain != 0).then_some((
+        u64::from(event.fields.error_domain),
+        u64::from(event.fields.error_value),
+    ));
     Error::Status {
         operation,
         code: event.status,

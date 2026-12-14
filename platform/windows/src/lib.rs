@@ -40,7 +40,7 @@ mod network;
 #[cfg(any(windows, test))]
 mod session;
 #[cfg(any(windows, test))]
-mod wire;
+mod wfd;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod wlan;

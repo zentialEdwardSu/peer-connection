@@ -189,6 +189,11 @@ Build the Windows x64 DLL and run its CTest suite in PowerShell with MSVC and CM
 ./native/windows/build-native.ps1 -RunTests
 ```
 
+Build the Windows clients and `notelink_windows.dll` from the same revision.
+The internal Wi-Fi Direct ABI v2 passes caller-owned [C structures](native/windows/pt_wfd.h)
+directly to `pt_wfd_submit_v2` and `pt_wfd_poll_v2`. The loader rejects older
+DLLs before calling either function. This change leaves the peer protocol unchanged.
+
 To compile and run a standalone C consumer, build the shared library and point CMake at its profile directory. Run these commands from the repository root:
 
 ```sh

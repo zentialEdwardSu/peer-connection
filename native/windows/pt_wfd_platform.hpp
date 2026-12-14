@@ -1,6 +1,6 @@
 #pragma once
 
-#include "pt_wfd_protocol.hpp"
+#include "pt_wfd_types.hpp"
 #include <memory>
 
 namespace pt {
@@ -8,8 +8,8 @@ struct Operation {
     virtual ~Operation() = default;
     virtual Clock::time_point deadline() const = 0;
     virtual void checkpoint() = 0;
-    virtual void found(Fields fields) = 0;
-    virtual Frame pair(Fields ceremony) = 0;
+    virtual void found(const Fields& fields) = 0;
+    virtual bool pair(const Fields& ceremony, pt_wfd_pin& pin) = 0;
 };
 
 struct Platform {
@@ -20,7 +20,7 @@ struct Platform {
     virtual void recoverSta() { throw Error{Unsupported}; }
     virtual Fields staStatus() const { return {}; }
     virtual void abortSta() { release(); }
-    virtual Fields start(const Frame& request, Operation& operation) = 0;
+    virtual void start(const Frame& request, Operation& operation, Fields& result) = 0;
     virtual void scan(const Frame& request, Operation& operation) = 0;
     virtual void refresh() = 0;
     virtual void release() = 0;

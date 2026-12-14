@@ -1,6 +1,7 @@
 #pragma once
 
-#include "pt_wfd_protocol.hpp"
+#include "pt_wfd_types.hpp"
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
@@ -72,10 +73,10 @@ inline std::optional<P2pDiscovery> parseDiscovery(std::span<const uint8_t> ies) 
     for (std::span<const uint8_t> attrs(attributes); !attrs.empty();) {
         if (attrs.size() < 3) return {};
         const auto type = attrs[0];
-        const auto size = number(attrs.subspan(1, 2));
+        const auto size = size_t(attrs[1]) | (size_t(attrs[2]) << 8);
         if (size > attrs.size() - 3) return {};
-        const auto value = attrs.subspan(3, static_cast<size_t>(size));
-        attrs = attrs.subspan(3 + static_cast<size_t>(size));
+        const auto value = attrs.subspan(3, size);
+        attrs = attrs.subspan(3 + size);
         if (type != 3 && type != 13 && type != 15) continue;
         const auto slot = type == 3 ? 0 : type == 13 ? 1 : 2;
         if (std::exchange(seen[slot], true) || size < 6) return {};

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "pt_wfd_protocol.hpp"
+#include "pt_wfd_types.hpp"
 #include <optional>
 #include <utility>
 
@@ -95,12 +95,12 @@ private:
 
 template<class Interface, class LookupGuid>
 Fields endpointFields(const Interface& address, LookupGuid lookupGuid) {
-    auto guid = lookupGuid(address.luid);
-    if (!guid) throw Error{pt::Interface};
-    return {
-        {Guid, std::move(*guid)}, {Luid, scalar(address.luid.Value, 8)}, {IfIndex, scalar(address.index)},
-        {Local, address.ip},
-    };
+    const auto guid = lookupGuid(address.luid);
+    Fields fields{.luid = address.luid.Value, .if_index = address.index};
+    if (!guid || guid->size() != std::size(fields.guid)) throw Error{pt::Interface};
+    std::ranges::copy(*guid, fields.guid);
+    fields.local = buffer<pt_wfd_address>(address.ip);
+    return fields;
 }
 }
 

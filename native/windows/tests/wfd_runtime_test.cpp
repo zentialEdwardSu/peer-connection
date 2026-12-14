@@ -15,8 +15,8 @@
 #include <thread>
 #include <tuple>
 
-extern "C" int wfd_c_read_query(const uint8_t*, uint32_t);
-extern "C" void wfd_c_write_caps(uint8_t*);
+extern "C" int wfd_c_submit_query(uint64_t, const pt_wfd_frame*);
+extern "C" void wfd_c_write_caps(pt_wfd_frame*);
 
 namespace {
 using namespace pt;
@@ -82,7 +82,7 @@ Fields fixtureGc(const std::string& scenario) {
     }
     const auto selected = selector.result(true);
     auto fields = endpointFields(selected->local, lookupGuid);
-    fields.emplace(Remote, selected->remote);
+    fields.remote = buffer<pt_wfd_address>(selected->remote);
     return fields;
 }
 
@@ -141,16 +141,15 @@ public:
     Fields staCheck(const Frame& request) override {
         strict_ = false;
         const auto admission = staAdmission(associated ? StaConnection::Original : StaConnection::Disconnected,
-            request.fields.contains(StaAllowDisruption), true);
-        return {{StaAssociation, scalar(static_cast<uint8_t>(admission), 1)}};
+            request.fields.sta_allow_disruption != 0, true);
+        return {.sta_association = static_cast<uint32_t>(admission)};
     }
     Fields staStatus() const override {
         if (!strict_) return {};
-        Fields report{{StaUplinkChanged, scalar(changed_, 1)}};
-        if (cleaned_) report.emplace(StaRecoveryOutcome, scalar(changed_ ? 1 : 2, 1));
-        return report;
+        return {.sta_recovery_outcome = cleaned_ ? (changed_ ? 1u : 2u) : 0u,
+                .sta_uplink_changed = changed_ ? 2u : 1u};
     }
-    Fields start(const Frame& request, Operation& operation) override {
+    void start(const Frame& request, Operation& operation, Fields& fields) override {
         const auto slot = request.kind == JoinSta ? 0 : request.kind == StartAp ? 1 : 2;
         strict_ = strictSta(request);
         changed_ = strict_ && associated;
@@ -161,33 +160,45 @@ public:
             operation.checkpoint();
             std::this_thread::sleep_for(2ms);
         }
-        Fields fields{{Guid, Bytes(16, 42)}, {Luid, scalar(801, 8)}, {IfIndex, scalar(15)},
-                      {Local, {127, 0, 0, 1}}};
+        fields.luid = 801;
+        fields.if_index = 15;
+        std::ranges::fill(fields.guid, 42);
+        fields.local = buffer<pt_wfd_address>({127, 0, 0, 1});
         if (strict_) {
-            const auto ssid = request.fields.at(Ssid);
-            if (ssid == Bytes{'D','I','R','E','C','T','-','f','a','i','l'}) throw Error{Auth, 3, finalWlanReason};
-            fields[Local] = {192, 168, 49, 2};
-            fields.emplace(Remote, Bytes{192, 168, 49, 1});
-            fields.emplace(FrequencyMhz, scalar(5745));
-            return fields;
+            if (text(request.fields.ssid) == "DIRECT-fail") throw Error{Auth, 3, finalWlanReason};
+            fields.local = buffer<pt_wfd_address>({192, 168, 49, 2});
+            fields.remote = buffer<pt_wfd_address>({192, 168, 49, 1});
+            fields.frequency_mhz = 5745;
         }
         if (slot == 1) {
-            fields.emplace(Ssid, Bytes{'s'});
-            fields.emplace(Pass, Bytes(32, 't'));
-            fields.emplace(FrequencyMhz, scalar(legacyGroupFrequency(149)));
+            fields.ssid = buffer<pt_wfd_ssid>({'s'});
+            fields.pass = buffer<pt_wfd_pass>(Bytes(32, 't'));
+            fields.frequency_mhz = legacyGroupFrequency(149);
         }
-        if (slot == 0 && request.fields.at(Ssid) != Bytes{'s'})
-            return fixtureSta(operation, request.fields.at(Ssid) == Bytes{'f'}, fields);
+        if (slot == 0 && !strict_ && text(request.fields.ssid) != "s")
+            fields = fixtureSta(operation, text(request.fields.ssid) == "f", fields);
         if (slot == 2) {
-            const auto& aep = request.fields.at(Aep);
-            if (aep != Bytes{'i', 'd'}) return fixtureGc(std::string(aep.begin(), aep.end()));
-            auto answer = operation.pair({{Aep, request.fields.at(Aep)}, {PairKind, scalar(3, 1)}});
-            if (number(answer.fields.at(Consent)) == 0) throw Error{Denied};
-            fields.emplace(Remote, Bytes{127, 0, 0, 2});
+            const auto aep = text(request.fields.aep);
+            if (request.fields.system_pairing) {
+                require(text(request.fields.ssid) == "DIRECT-AB" && request.fields.frequency_mhz == 5745 &&
+                        request.fields.remaining_ms == 5000 && request.fields.consent == 1 &&
+                        std::ranges::equal(bytes(request.fields.remote), std::array<uint8_t, 4>{192, 168, 49, 1}) &&
+                        (request.id == 1 ? aep.empty() : aep == "id"),
+                        "typed system pairing preserves endpoint and consent");
+                fields.remote = request.fields.remote;
+                return;
+            }
+            if (aep != "id") {
+                fields = fixtureGc(std::string(aep));
+                return;
+            }
+            pt_wfd_pin pin{};
+            if (!operation.pair({.pair_kind = 3, .aep = request.fields.aep}, pin)) throw Error{Denied};
+            require(text(pin) == "1234", "pairing receives the PIN through the typed output");
+            fields.remote = buffer<pt_wfd_address>({127, 0, 0, 2});
         }
-        return fields;
     }
-    void scan(const Frame&, Operation& operation) override { operation.found({{Aep, {'i', 'd'}}}); }
+    void scan(const Frame&, Operation& operation) override { operation.found({.aep = buffer<pt_wfd_aep>({'i', 'd'})}); }
     void refresh() override { if (drop) throw Error{GroupLost}; }
     void release() override {
         if (active_ >= 0) ++releases[active_];
@@ -202,24 +213,20 @@ private:
 };
 
 void submit(uint64_t session, const Frame& frame, Status status = Ok) {
-    const auto bytes = encode(frame);
-    require(pt_wfd_submit(session, bytes.data(), static_cast<uint32_t>(bytes.size())) == status, "submit status");
+    require(pt_wfd_submit_v2(session, &frame) == status, "submit status");
 }
 
-Bytes poll(uint64_t session, Kind kind, Status terminal, uint64_t id, uint64_t lease = 0) {
-    uint32_t needed = 0;
-    require(pt_wfd_poll(session, 1000, nullptr, 0, &needed) == TooLarge, "query event size");
-    Bytes data(needed);
-    uint32_t used = 0;
-    require(pt_wfd_poll(session, 0, data.data(), needed, &used) == Ok && used == needed, "consume same event");
-    auto view = std::span(data);
-    require(number(view.subspan(8, 2)) == kind && number(view.subspan(12, 4)) == terminal, "event kind or status");
-    require(number(view.subspan(16, 8)) == id && number(view.subspan(32, 8)) == lease, "event correlation");
-    return data;
+Frame poll(uint64_t session, Kind kind, Status terminal, uint64_t id, uint64_t lease = 0) {
+    Frame out{};
+    require(pt_wfd_poll_v2(session, 1000, &out) == Ok, "consume event");
+    require(out.kind == kind && out.status == terminal, "event kind or status");
+    require(out.id == id && out.lease == lease, "event correlation");
+    return out;
 }
 
 Fields sta() {
-    return {{Ssid, {'s'}}, {Pass, Bytes(8, 'p')}, {Consent, {1}}, {Remaining, scalar(3000)}};
+    return {.remaining_ms = 3000, .consent = 1, .ssid = buffer<pt_wfd_ssid>({'s'}),
+            .pass = buffer<pt_wfd_pass>(Bytes(8, 'p'))};
 }
 
 void verifyRecovery() {
@@ -438,8 +445,8 @@ void verifyPairDeferrals() {
     struct ClockedOperation : Operation {
         Clock::time_point deadline() const override { return Clock::time_point::max(); }
         void checkpoint() override {}
-        void found(Fields) override {}
-        Frame pair(Fields) override { throw Error{Internal}; }
+        void found(const Fields&) override {}
+        bool pair(const Fields&, pt_wfd_pin&) override { throw Error{Internal}; }
     } operation;
     for (auto reason : {Denied, Timeout, Cancelled}) {
         unsigned views = 0, queued = 0, late = 0, cancels = 0;
@@ -497,80 +504,139 @@ std::unique_ptr<Platform> openPlatform(const Adapter& adapter) {
 }
 }
 
-static void verifyStrictStaWire(const Adapter& adapter) {
+static void verifyStrictStaAbi(const Adapter& adapter) {
     uint64_t session = 0;
     require(pt_wfd_open(abi, adapter.data(), &session) == Ok, "open strict station fixture");
-    submit(session, {RecoverSta, 1, 1});
-    require(poll(session, Done, Ok, 1) == encode({Done, 1, 1}), "no pending journal has no recovery outcome");
-    submit(session, {StaCheck, 2, 1});
-    require(poll(session, Done, Ok, 2) == encode({Done, 2, 1, 0, Ok, {{StaAssociation, {1}}}}), "idle station preflight");
+    submit(session, frame(RecoverSta, 1, 1));
+    require(sameFrame(poll(session, Done, Ok, 1), frame(Done, 1, 1)), "no pending journal has no recovery outcome");
+    submit(session, frame(StaCheck, 2, 1));
+    require(sameFrame(poll(session, Done, Ok, 2), frame(Done, 2, 1, 0, Ok, {.sta_association = 1})),
+            "idle station preflight");
     associated = true;
-    submit(session, {StaCheck, 3, 1});
+    submit(session, frame(StaCheck, 3, 1));
     poll(session, Failed, Approval, 3);
-    submit(session, {StaCheck, 4, 1, 0, Ok, {{StaAllowDisruption, {1}}}});
-    require(poll(session, Done, Ok, 4) == encode({Done, 4, 1, 0, Ok, {{StaAssociation, {2}}}}),
+    submit(session, frame(StaCheck, 4, 1, 0, Ok, {.sta_allow_disruption = 1}));
+    require(sameFrame(poll(session, Done, Ok, 4), frame(Done, 4, 1, 0, Ok, {.sta_association = 2})),
             "authorized associated station preflight");
     associated = false;
     auto strict = sta();
-    strict[Ssid] = {'D','I','R','E','C','T','-','f','i','x','t','u','r','e'};
-    strict.emplace(Remote, Bytes{192,168,49,1});
-    submit(session, {JoinSta, 5, 1, 0, Ok, strict}, Format);
-    strict.emplace(FrequencyMhz, scalar(5745));
+    strict.ssid = buffer<pt_wfd_ssid>(std::string_view("DIRECT-fixture"));
+    strict.remote = buffer<pt_wfd_address>({192, 168, 49, 1});
+    submit(session, frame(JoinSta, 5, 1, 0, Ok, strict), Format);
+    strict.frequency_mhz = 5745;
     auto ordinaryWithDisruption = sta();
-    ordinaryWithDisruption[StaAllowDisruption] = {1};
-    submit(session, {JoinSta, 5, 1, 0, Ok, ordinaryWithDisruption}, Format);
-    submit(session, {JoinSta, 5, 1, 0, Ok, strict});
-    const Fields evidence{{Guid, Bytes(16, 42)}, {Luid, scalar(801, 8)}, {IfIndex, scalar(15)}, {Local, {192,168,49,2}},
-        {Remote, {192,168,49,1}}, {FrequencyMhz, scalar(5745)}, {StaUplinkChanged, {0}}};
-    require(poll(session, Up, Ok, 5, 5) == encode({Up, 5, 1, 5, Ok, evidence}), "strict STA readiness includes evidence");
-    const Fields idleRestored{{StaRecoveryOutcome, {2}}, {StaUplinkChanged, {0}}};
-    submit(session, {Release, 6, 1, 5});
-    require(poll(session, Done, Ok, 6, 5) == encode({Done, 6, 1, 5, Ok, idleRestored}), "idle station cleanup result");
-    strict[Ssid] = {'D','I','R','E','C','T','-','f','a','i','l'};
-    submit(session, {JoinSta, 7, 1, 0, Ok, strict});
-    auto rejectedStrict = errorEvent({JoinSta, 7, 1}, Failed, {Auth, 3, finalWlanReason});
-    rejectedStrict.fields.insert(idleRestored.begin(), idleRestored.end());
-    require(poll(session, Failed, Auth, 7) == encode(rejectedStrict), "failed join reports exact cleanup and WLAN reason");
-    strict[Ssid] = {'D','I','R','E','C','T','-','f','i','x','t','u','r','e'};
-    submit(session, {JoinSta, 8, 1, 0, Ok, strict});
+    ordinaryWithDisruption.sta_allow_disruption = 1;
+    submit(session, frame(JoinSta, 5, 1, 0, Ok, ordinaryWithDisruption), Format);
+    submit(session, frame(JoinSta, 5, 1, 0, Ok, strict));
+    Fields evidence{.luid = 801, .if_index = 15, .frequency_mhz = 5745, .sta_uplink_changed = 1,
+        .local = buffer<pt_wfd_address>({192, 168, 49, 2}), .remote = buffer<pt_wfd_address>({192, 168, 49, 1})};
+    std::ranges::fill(evidence.guid, 42);
+    require(sameFrame(poll(session, Up, Ok, 5, 5), frame(Up, 5, 1, 5, Ok, evidence)),
+            "strict STA readiness includes evidence");
+    const Fields idleRestored{.sta_recovery_outcome = 2, .sta_uplink_changed = 1};
+    submit(session, frame(Release, 6, 1, 5));
+    require(sameFrame(poll(session, Done, Ok, 6, 5), frame(Done, 6, 1, 5, Ok, idleRestored)),
+            "idle station cleanup result");
+    strict.ssid = buffer<pt_wfd_ssid>(std::string_view("DIRECT-fail"));
+    submit(session, frame(JoinSta, 7, 1, 0, Ok, strict));
+    auto rejectedStrict = idleRestored;
+    rejectedStrict.error_domain = 3;
+    rejectedStrict.error_value = finalWlanReason;
+    require(sameFrame(poll(session, Failed, Auth, 7), frame(Failed, 7, 1, 0, Auth, rejectedStrict)),
+            "failed join reports exact cleanup and WLAN reason");
+    strict.ssid = buffer<pt_wfd_ssid>(std::string_view("DIRECT-fixture"));
+    submit(session, frame(JoinSta, 8, 1, 0, Ok, strict));
     poll(session, Up, Ok, 8, 8);
     drop = true;
-    require(poll(session, Lost, GroupLost, 8, 8) == encode({Lost, 8, 1, 8, GroupLost,
-        {{StaRecoveryOutcome, {4}}, {StaUplinkChanged, {0}}}}), "strict lease loss reports recovery in progress");
+    require(sameFrame(poll(session, Lost, GroupLost, 8, 8), frame(Lost, 8, 1, 8, GroupLost,
+        {.sta_recovery_outcome = 4, .sta_uplink_changed = 1})), "strict lease loss reports recovery in progress");
     drop = false;
-    submit(session, {Release, 9, 1, 8});
-    require(poll(session, Failed, GroupLost, 9, 8) == encode({Failed, 9, 1, 8, GroupLost, idleRestored}),
+    submit(session, frame(Release, 9, 1, 8));
+    require(sameFrame(poll(session, Failed, GroupLost, 9, 8), frame(Failed, 9, 1, 8, GroupLost, idleRestored)),
             "release after loss retains both the failure and cleanup status");
     const auto beforeCancel = starts[0].load();
     stall = true;
-    submit(session, {JoinSta, 10, 2, 0, Ok, strict});
+    submit(session, frame(JoinSta, 10, 2, 0, Ok, strict));
     const auto awaitStart = Clock::now() + 1s;
     while (starts[0] == beforeCancel && Clock::now() < awaitStart) std::this_thread::sleep_for(2ms);
     require(starts[0] > beforeCancel, "strict association is active before cancellation");
-    submit(session, {Cancel, 11, 2, 0, Ok, {{Target, scalar(10, 8)}}});
+    submit(session, frame(Cancel, 11, 2, 0, Ok, {.target = 10}));
     poll(session, Done, Ok, 11);
-    require(poll(session, Failed, Cancelled, 10) == encode({Failed, 10, 2, 0, Cancelled, idleRestored}),
+    require(sameFrame(poll(session, Failed, Cancelled, 10), frame(Failed, 10, 2, 0, Cancelled, idleRestored)),
             "cancelled strict join carries final cleanup fields");
     stall = false;
     associated = true;
-    strict[StaAllowDisruption] = {1};
-    submit(session, {JoinSta, 12, 3, 0, Ok, strict});
+    strict.sta_allow_disruption = 1;
+    submit(session, frame(JoinSta, 12, 3, 0, Ok, strict));
     auto changedEvidence = evidence;
-    changedEvidence[StaUplinkChanged] = {1};
-    require(poll(session, Up, Ok, 12, 12) == encode({Up, 12, 3, 12, Ok, changedEvidence}),
+    changedEvidence.sta_uplink_changed = 2;
+    require(sameFrame(poll(session, Up, Ok, 12, 12), frame(Up, 12, 3, 12, Ok, changedEvidence)),
             "associated station reports actual uplink disruption");
-    submit(session, {Release, 13, 3, 12});
-    require(poll(session, Done, Ok, 13, 12) == encode({Done, 13, 3, 12, Ok,
-        {{StaRecoveryOutcome, {1}}, {StaUplinkChanged, {1}}}}), "associated station reports restored uplink");
+    submit(session, frame(Release, 13, 3, 12));
+    require(sameFrame(poll(session, Done, Ok, 13, 12), frame(Done, 13, 3, 12, Ok,
+        {.sta_recovery_outcome = 1, .sta_uplink_changed = 2})), "associated station reports restored uplink");
     associated = false;
     require(pt_wfd_close(session) == Ok, "close strict station fixture");
+}
+
+static void verifyMalformedInput(uint64_t session) {
+    require(pt_wfd_submit_v2(session, nullptr) == Format, "null request");
+    require(pt_wfd_poll_v2(session, 0, nullptr) == Format, "null event output");
+    const auto verifyCapacity = [&](auto member) {
+        auto malformed = frame(Query, 2, 1);
+        auto& field = malformed.fields.*member;
+        field.len = static_cast<uint32_t>(std::size(field.data) + 1);
+        submit(session, malformed, Format);
+    };
+    verifyCapacity(&Fields::ssid);
+    verifyCapacity(&Fields::pass);
+    verifyCapacity(&Fields::aep);
+    verifyCapacity(&Fields::name);
+    verifyCapacity(&Fields::pin);
+    verifyCapacity(&Fields::local);
+    verifyCapacity(&Fields::remote);
+    auto malformed = frame(Query, 2, 1);
+    malformed.kind = 63;
+    submit(session, malformed, Format);
+    submit(session, frame(Query, 2, 1, 0, Ok, {.modes = 1}), Format);
+    submit(session, frame(JoinGc, 2, 1, 0, Ok, {.remaining_ms = 2000, .consent = 1,
+        .aep = buffer<pt_wfd_aep>({0xed, 0xa0, 0x80})}), Format);
+}
+
+static void verifyPairingRequests(const Adapter& adapter) {
+    uint64_t session = 0;
+    require(pt_wfd_open(abi, adapter.data(), &session) == Ok, "open system-pairing fixture");
+    Fields fields{.frequency_mhz = 5745, .remaining_ms = 5000, .consent = 1, .system_pairing = 1,
+        .ssid = buffer<pt_wfd_ssid>(std::string_view("DIRECT-AB")),
+        .remote = buffer<pt_wfd_address>({192, 168, 49, 1})};
+    submit(session, frame(JoinGc, 1, 1, 0, Ok, fields));
+    poll(session, Up, Ok, 1, 1);
+    submit(session, frame(Release, 2, 1, 1));
+    poll(session, Done, Ok, 2, 1);
+    fields.aep = buffer<pt_wfd_aep>({'i', 'd'});
+    submit(session, frame(JoinGc, 3, 1, 0, Ok, fields));
+    poll(session, Up, Ok, 3, 3);
+    submit(session, frame(Release, 4, 1, 3));
+    poll(session, Done, Ok, 4, 3);
+    fields.pass = buffer<pt_wfd_pass>(Bytes(8, 'x'));
+    submit(session, frame(JoinGc, 5, 1, 0, Ok, fields), Format);
+
+    submit(session, frame(JoinGc, 5, 1, 0, Ok, {.remaining_ms = 3000, .consent = 1,
+        .aep = buffer<pt_wfd_aep>({'i', 'd'})}));
+    require(sameFrame(poll(session, Ceremony, Ok, 5), frame(Ceremony, 5, 1, 0, Ok,
+        {.pair_kind = 3, .aep = buffer<pt_wfd_aep>({'i', 'd'})})), "ceremony reports the typed pairing kind and AEP");
+    submit(session, frame(Answer, 6, 1, 0, Ok, {.target = 5, .pin = buffer<pt_wfd_pin>({'1', '2', '3', '4'})}), Format);
+    submit(session, frame(Answer, 6, 1, 0, Ok, {.target = 5}));
+    poll(session, Done, Ok, 6);
+    poll(session, Failed, Denied, 5);
+    require(pt_wfd_close(session) == Ok, "close pairing fixture after refusal");
 }
 
 int main(int argc, char** argv) {
     Adapter adapter{0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0x98, 0x76, 0x54, 0x32, 0x10, 0xba};
     if (argc == 2 && std::string_view(argv[1]) == "--strict-sta") {
         verifyStrictStaPolicy();
-        verifyStrictStaWire(adapter);
+        verifyStrictStaAbi(adapter);
         return 0;
     }
     verifyGcDualStack();
@@ -579,54 +645,41 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "Validating frame and open\n");
     verifyStaTransitions();
     verifyPairDeferrals();
-    const auto query = encode({Query, 1, 1});
-    require(wfd_c_read_query(query.data(), static_cast<uint32_t>(query.size())), "C golden QUERY");
+    const auto query = frame(Query, 1, 1);
     uint64_t session = 0;
     require(pt_wfd_open(abi, adapter.data(), &session) == Ok && session > 0, "open fake physical adapter");
     std::cout << "Validating queue, recovery and cancellation" << std::endl;
-    submit(session, {Query, 1, 1});
+    require(wfd_c_submit_query(session, &query), "C consumer submits typed query");
     const auto caps = poll(session, Caps, Ok, 1);
-    std::array<uint8_t, 47> cCaps{};
-    wfd_c_write_caps(cCaps.data());
-    require(std::ranges::equal(caps, cCaps), "C golden CAPS");
-    submit(session, {Query, 1, 1}, Stale);
-    auto malformed = query;
-    malformed[0]--;
-    require(pt_wfd_submit(session, malformed.data(), static_cast<uint32_t>(malformed.size())) == Format, "bad length");
-    malformed = query;
-    malformed[6] = 0;
-    require(pt_wfd_submit(session, malformed.data(), static_cast<uint32_t>(malformed.size())) == Version,
-            "older minor header is rejected");
-    malformed = query;
-    malformed[8] = 63;
-    require(pt_wfd_submit(session, malformed.data(), static_cast<uint32_t>(malformed.size())) == Format, "closed enum");
-    malformed = encode({JoinGc, 2, 1, 0, Ok, {{Aep, {0xed, 0xa0, 0x80}}, {Consent, {1}}, {Remaining, scalar(2000)}}});
-    require(pt_wfd_submit(session, malformed.data(), static_cast<uint32_t>(malformed.size())) == Format, "invalid UTF-8");
-    submit(session, {JoinSta, 2, 1, 0, Ok, sta()});
+    Frame cCaps{};
+    wfd_c_write_caps(&cCaps);
+    require(sameFrame(caps, cCaps), "C consumer populates the expected capabilities");
+    submit(session, query, Stale);
+    verifyMalformedInput(session);
+    submit(session, frame(JoinSta, 2, 1, 0, Ok, sta()));
     poll(session, Failed, Approval, 2);
     require(starts[0] == 0, "recover before first mutation");
-    submit(session, {Recover, 3, 1});
+    submit(session, frame(Recover, 3, 1));
     poll(session, Done, Ok, 3);
     stall = true;
-    submit(session, {JoinSta, 4, 1, 0, Ok, sta()});
-    submit(session, {JoinSta, 4, 1, 0, Ok, sta()});
+    submit(session, frame(JoinSta, 4, 1, 0, Ok, sta()));
+    submit(session, frame(JoinSta, 4, 1, 0, Ok, sta()));
     auto changed = sta();
-    changed[Ssid] = {'x'};
-    submit(session, {JoinSta, 4, 1, 0, Ok, changed}, Format);
-    submit(session, {Cancel, 5, 1, 0, Ok, {{Target, scalar(4, 8)}}});
+    changed.ssid = buffer<pt_wfd_ssid>({'x'});
+    submit(session, frame(JoinSta, 4, 1, 0, Ok, changed), Format);
+    submit(session, frame(Cancel, 5, 1, 0, Ok, {.target = 4}));
     poll(session, Done, Ok, 5);
     poll(session, Failed, Cancelled, 4);
     stall = false;
-    submit(session, {JoinSta, 6, 2, 0, Ok, sta()});
+    submit(session, frame(JoinSta, 6, 2, 0, Ok, sta()));
     poll(session, Up, Ok, 6, 6);
-    submit(session, {Release, 7, 1, 6});
+    submit(session, frame(Release, 7, 1, 6));
     poll(session, Failed, Stale, 7, 6);
-    submit(session, {Release, 8, 2, 6});
+    submit(session, frame(Release, 8, 2, 6));
     poll(session, Done, Ok, 8, 6);
-    submit(session, {StartAp, 9, 3, 0, Ok, {{Consent, {1}}, {Remaining, scalar(3000)}}});
+    submit(session, frame(StartAp, 9, 3, 0, Ok, {.remaining_ms = 3000, .consent = 1}));
     const auto group = poll(session, Up, Ok, 9, 9);
-    const auto reported = std::span(group).last(7);
-    require(reported[0] == FrequencyMhz && number(reported.last(4)) == 5745,
+    require(group.fields.frequency_mhz == 5745,
         "GO lease reports the observed channel 149");
     require(legacyGroupFrequency(44) == 5220 && legacyGroupFrequency(0) == 0,
         "known and unavailable operating frequencies");
@@ -635,37 +688,39 @@ int main(int argc, char** argv) {
     drop = false;
     require(releases[1] == 1, "lost AP releases once");
     std::cout << "Validating pairing responses and close" << std::endl;
-    submit(session, {Release, 10, 3, 9});
+    submit(session, frame(Release, 10, 3, 9));
     poll(session, Failed, GroupLost, 10, 9);
-    submit(session, {FindGc, 11, 4, 0, Ok, {{Remaining, scalar(3000)}}});
-    poll(session, Found, Ok, 11);
+    submit(session, frame(FindGc, 11, 4, 0, Ok, {.remaining_ms = 3000}));
+    require(sameFrame(poll(session, Found, Ok, 11), frame(Found, 11, 4, 0, Ok,
+        {.aep = buffer<pt_wfd_aep>({'i', 'd'})})), "discovery reports the typed AEP");
     poll(session, ScanEnd, Ok, 11);
     stall = true;
-    submit(session, {JoinGc, 12, 4, 0, Ok, {{Aep, {'i', 'd'}}, {Consent, {1}}, {Remaining, scalar(3000)}}});
-    const Fields answer{{Consent, {1}}, {Target, scalar(12, 8)}, {Pin, {'1', '2', '3', '4'}}};
-    submit(session, {Answer, 13, 4, 0, Ok, answer}, Stale);
+    submit(session, frame(JoinGc, 12, 4, 0, Ok, {.remaining_ms = 3000, .consent = 1,
+        .aep = buffer<pt_wfd_aep>({'i', 'd'})}));
+    const Fields answer{.target = 12, .consent = 1, .pin = buffer<pt_wfd_pin>({'1', '2', '3', '4'})};
+    submit(session, frame(Answer, 13, 4, 0, Ok, answer), Stale);
     stall = false;
     poll(session, Ceremony, Ok, 12);
-    submit(session, {Answer, 13, 4, 0, Ok, {{Consent, {1}}, {Target, scalar(12, 8)}}}, Format);
-    submit(session, {Answer, 13, 5, 0, Ok, answer}, Stale);
-    submit(session, {Answer, 14, 4, 0, Ok, answer});
-    submit(session, {Answer, 15, 4, 0, Ok, answer}, Stale);
+    submit(session, frame(Answer, 13, 4, 0, Ok, {.target = 12, .consent = 1}), Format);
+    submit(session, frame(Answer, 13, 5, 0, Ok, answer), Stale);
+    submit(session, frame(Answer, 14, 4, 0, Ok, answer));
+    submit(session, frame(Answer, 15, 4, 0, Ok, answer), Stale);
     poll(session, Done, Ok, 14);
     poll(session, Up, Ok, 12, 12);
-    submit(session, {Answer, 15, 4, 0, Ok, answer}, Stale);
-    submit(session, {Release, 15, 4, 12});
+    submit(session, frame(Answer, 15, 4, 0, Ok, answer), Stale);
+    submit(session, frame(Release, 15, 4, 12));
     poll(session, Done, Ok, 15, 12);
     stall = true;
     const auto baselineStarts = starts[0].load();
-    submit(session, {JoinSta, 16, 5, 0, Ok, sta()});
+    submit(session, frame(JoinSta, 16, 5, 0, Ok, sta()));
     const auto runningDeadline = Clock::now() + 1s;
     while (starts[0] == baselineStarts && Clock::now() < runningDeadline) std::this_thread::sleep_for(1ms);
     require(starts[0] == baselineStarts + 1, "STA mutation entered platform before filling queue");
-    for (uint64_t id = 17; id < 29; ++id) submit(session, {Query, id, 5});
-    submit(session, {JoinSta, 29, 5, 0, Ok, sta()});
-    submit(session, {Query, 30, 5}, Quota);
-    submit(session, {Cancel, 30, 5, 0, Ok, {{Target, scalar(29, 8)}}});
-    submit(session, {Cancel, 31, 5, 0, Ok, {{Target, scalar(16, 8)}}});
+    for (uint64_t id = 17; id < 29; ++id) submit(session, frame(Query, id, 5));
+    submit(session, frame(JoinSta, 29, 5, 0, Ok, sta()));
+    submit(session, frame(Query, 30, 5), Quota);
+    submit(session, frame(Cancel, 30, 5, 0, Ok, {.target = 29}));
+    submit(session, frame(Cancel, 31, 5, 0, Ok, {.target = 16}));
     poll(session, Done, Ok, 30);
     poll(session, Failed, Cancelled, 29);
     poll(session, Done, Ok, 31);
@@ -673,53 +728,65 @@ int main(int argc, char** argv) {
     for (uint64_t id = 17; id < 29; ++id) poll(session, Caps, Ok, id);
     require(starts[0] == baselineStarts + 1, "cancelled queued STA never reached the platform");
     stall = false;
-    uint32_t size = 99;
-    require(pt_wfd_poll(session, 0, nullptr, 0, &size) == Timeout && size == 0, "poll timeout");
+    auto out = caps;
+    require(pt_wfd_poll_v2(session, 0, &out) == Timeout && sameFrame(out, {}), "poll timeout clears output");
     auto blocked = std::async(std::launch::async, [session] {
-        uint32_t received = 99;
-        return pt_wfd_poll(session, 5000, nullptr, 0, &received);
+        auto received = frame(Caps, 99, 99, 0, Ok, {.modes = 99});
+        const auto result = pt_wfd_poll_v2(session, 5000, &received);
+        require(sameFrame(received, {}), "cancelled poll clears output");
+        return result;
     });
+    int32_t concurrent = Timeout;
+    const auto pollDeadline = Clock::now() + 1s;
+    while (concurrent == Timeout && Clock::now() < pollDeadline) {
+        out = caps;
+        concurrent = pt_wfd_poll_v2(session, 0, &out);
+        std::this_thread::sleep_for(1ms);
+    }
+    require(concurrent == Busy && sameFrame(out, {}), "concurrent poll sees the active waiter and clears output");
     require(pt_wfd_close(session) == Ok && blocked.get() == Cancelled, "close wakes poll");
     require(pt_wfd_close(session) == Cancelled && releases[2] == 1, "close releases GC once");
     require(recoveries == 1 && releases[1] == 1, "operation accounting");
     require(pt_wfd_open(abi, adapter.data(), &session) == Ok, "open notification and scope fixture");
-    submit(session, {Recover, 1, 1});
+    submit(session, frame(Recover, 1, 1));
     poll(session, Done, Ok, 1);
     auto successful = sta();
-    successful[Ssid] = {'a'};
-    submit(session, {JoinSta, 2, 1, 0, Ok, successful});
+    successful.ssid = buffer<pt_wfd_ssid>({'a'});
+    submit(session, frame(JoinSta, 2, 1, 0, Ok, successful));
     poll(session, Up, Ok, 2, 2);
-    submit(session, {Release, 3, 1, 2});
+    submit(session, frame(Release, 3, 1, 2));
     poll(session, Done, Ok, 3, 2);
     auto rejected = sta();
-    rejected[Ssid] = {'f'};
-    submit(session, {JoinSta, 4, 2, 0, Ok, rejected});
+    rejected.ssid = buffer<pt_wfd_ssid>({'f'});
+    submit(session, frame(JoinSta, 4, 2, 0, Ok, rejected));
     const auto failed = poll(session, Failed, Unreachable, 4);
-    const auto expectedReason = encode({Failed, 4, 2, 0, Unreachable,
-                                      {{ErrorDomain, {3}}, {ErrorValue, scalar(finalWlanReason)}}});
-    require(failed == expectedReason, "FAILED carries WLAN domain 3 and the final raw reason");
+    const auto expectedReason = frame(Failed, 4, 2, 0, Unreachable,
+        {.error_domain = 3, .error_value = finalWlanReason});
+    require(sameFrame(failed, expectedReason), "FAILED carries WLAN domain 3 and the final raw reason");
 
     uint64_t id = 5;
     for (const auto* scenario : {"scope0", "scope1", "bare0", "bare1", "conflict0", "conflict1",
                                  "pair0", "lookup1", "mismatch1", "missing1"}) {
         const std::string name(scenario);
-        submit(session, {JoinGc, id, 3, 0, Ok,
-                         {{Aep, Bytes(name.begin(), name.end())}, {Consent, {1}}, {Remaining, scalar(3000)}}});
+        submit(session, frame(JoinGc, id, 3, 0, Ok,
+            {.remaining_ms = 3000, .consent = 1, .aep = buffer<pt_wfd_aep>(name)}));
         if (name.starts_with("scope")) {
-            const Fields fields{{Guid, Bytes(16, 42)}, {Luid, scalar(22, 8)}, {IfIndex, scalar(9)},
-                                {Local, {0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}},
-                                {Remote, {0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2}}};
-            require(poll(session, Up, Ok, id, id) == encode({Up, id, 3, id, Ok, fields}),
+            Fields fields{.luid = 22, .if_index = 9,
+                .local = buffer<pt_wfd_address>({0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}),
+                .remote = buffer<pt_wfd_address>({0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2})};
+            std::ranges::fill(fields.guid, 42);
+            require(sameFrame(poll(session, Up, Ok, id, id), frame(Up, id, 3, id, Ok, fields)),
                     "UP exports the scoped interface index and LUID independent of iteration order");
             const auto lease = id++;
-            submit(session, {Release, id, 3, lease});
+            submit(session, frame(Release, id, 3, lease));
             poll(session, Done, Ok, id, lease);
         } else {
             const bool unavailable = name.starts_with("lookup") || name.starts_with("missing");
             const auto failure = poll(session, Failed, unavailable ? Interface : Endpoint, id);
-            require(number(std::span(failure).subspan(12, 4)) == (unavailable ? 26 : 3),
-                    "wire status distinguishes a failed GUID lookup from conflicting adapter evidence");
-            require(pt_wfd_poll(session, 0, nullptr, 0, &size) == Timeout && size == 0,
+            require(failure.status == (unavailable ? 26u : 3u),
+                    "ABI status distinguishes a failed GUID lookup from conflicting adapter evidence");
+            out = failure;
+            require(pt_wfd_poll_v2(session, 0, &out) == Timeout && sameFrame(out, {}),
                     "failed endpoint never publishes UP");
         }
         ++id;
@@ -727,12 +794,13 @@ int main(int argc, char** argv) {
     require(pt_wfd_close(session) == Ok, "close notification and scope fixture");
     require(pt_wfd_open(abi, adapter.data(), &session) == Ok, "open fresh group-owner session");
     const auto previousRecoveries = recoveries.load();
-    submit(session, {StartAp, 1, 1, 0, Ok, {{Consent, {1}}, {Remaining, scalar(3000)}}});
+    submit(session, frame(StartAp, 1, 1, 0, Ok, {.remaining_ms = 3000, .consent = 1}));
     poll(session, Up, Ok, 1, 1);
-    submit(session, {Release, 2, 1, 1});
+    submit(session, frame(Release, 2, 1, 1));
     poll(session, Done, Ok, 2, 1);
     require(pt_wfd_close(session) == Ok && recoveries == previousRecoveries,
             "a concurrent GO starts and releases without restoring the original WLAN");
 
+    verifyPairingRequests(adapter);
     std::cout << "C/C++ ABI and fake Windows operation lifecycle PASS\n";
 }

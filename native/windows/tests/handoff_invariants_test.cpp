@@ -80,15 +80,6 @@ void discovery() {
         try { uniqueAep(endpoints, observed); check(false); }
         catch (const Error& error) { check(error.status == Endpoint && error.domain == 6 && error.native == code); }
     }
-    Frame request{JoinGc, 1, 1, 0, Ok, {{Consent, {1}}, {Remaining, scalar(5000)}, {SystemPairing, {1}},
-        {Ssid, {'D','I','R','E','C','T','-','A','B'}}, {Remote, {192, 168, 49, 1}},
-        {FrequencyMhz, scalar(5745)}}};
-    check(decodeRequest(encode(request)).fields == request.fields);
-    request.fields.emplace(Aep, Bytes{'i', 'd'});
-    check(decodeRequest(encode(request)).fields == request.fields);
-    request.fields.emplace(Pass, Bytes(8, 'x'));
-    try { decodeRequest(encode(request)); check(false); }
-    catch (const Error& error) { check(error.status == Format); }
 }
 }
 

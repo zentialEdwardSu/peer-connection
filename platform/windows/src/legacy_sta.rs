@@ -1,4 +1,4 @@
-use crate::wire::{Frame, Tag};
+use crate::wfd::Frame;
 use std::sync::Mutex;
 
 /// Selected WLAN adapter state measured immediately before a legacy station handoff.
@@ -106,20 +106,20 @@ impl StaStatus {
 
     pub(crate) fn observe(&self, event: &Frame) {
         let mut status = self.0.lock().unwrap();
-        match event.number(Tag::StaAssociation) {
-            Ok(1) => status.association = Some(LegacyStaAssociation::Idle),
-            Ok(2) => status.association = Some(LegacyStaAssociation::AssociatedRecoverable),
+        match event.fields.sta_association {
+            1 => status.association = Some(LegacyStaAssociation::Idle),
+            2 => status.association = Some(LegacyStaAssociation::AssociatedRecoverable),
             _ => {}
         }
-        if let Ok(changed) = event.number(Tag::StaUplinkChanged) {
-            status.uplink_changed = Some(changed == 1);
+        if let Some(changed) = event.fields.uplink_changed() {
+            status.uplink_changed = Some(changed);
         }
-        status.recovery = match event.number(Tag::StaRecoveryOutcome) {
-            Ok(1) => Some(LegacyStaRecovery::Restored),
-            Ok(2) => Some(LegacyStaRecovery::PreviouslyDisconnected),
-            Ok(3) => Some(LegacyStaRecovery::UserOverride),
-            Ok(4) => Some(LegacyStaRecovery::Pending),
-            Ok(5) => Some(LegacyStaRecovery::RestoreFailed),
+        status.recovery = match event.fields.sta_recovery_outcome {
+            1 => Some(LegacyStaRecovery::Restored),
+            2 => Some(LegacyStaRecovery::PreviouslyDisconnected),
+            3 => Some(LegacyStaRecovery::UserOverride),
+            4 => Some(LegacyStaRecovery::Pending),
+            5 => Some(LegacyStaRecovery::RestoreFailed),
             _ => status.recovery,
         };
     }

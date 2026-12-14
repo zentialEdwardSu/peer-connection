@@ -8,9 +8,11 @@
 #include <condition_variable>
 #include <deque>
 #include <future>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <set>
+#include <string>
 #include <thread>
 
 namespace pt {
@@ -19,19 +21,74 @@ using namespace std::chrono_literals;
 constexpr size_t pendingLimit = 16;
 constexpr size_t eventLimit = 64;
 
-struct Pending {
-    Frame frame;
-    Clock::time_point deadline{};
-
-    explicit Pending(Frame request) : frame(std::move(request)) {}
-    Pending(const Pending&) = default;
-    Pending(Pending&&) = default;
-    ~Pending() {
-        for (const auto tag : {Pass, Pin}) {
-            if (const auto field = frame.fields.find(tag); field != frame.fields.end())
-                SecureZeroMemory(field->second.data(), field->second.size());
-        }
+bool validRequest(const Frame& request) {
+    const auto& f = request.fields;
+    if (request.status || !request.id || request.id > INT64_MAX || !request.generation ||
+        request.generation > INT64_MAX || request.lease > INT64_MAX ||
+        (request.kind == Release) != (request.lease != 0) || f.target > INT64_MAX ||
+        f.luid || f.if_index || f.modes || f.error_domain || f.error_value || f.pair_kind ||
+        f.sta_recovery_outcome || f.sta_uplink_changed || f.sta_association || f.local.len || f.name.len ||
+        std::ranges::any_of(f.guid, [](uint8_t b) { return b != 0; })) return false;
+    if (f.ssid.len > std::size(f.ssid.data) || f.pass.len > std::size(f.pass.data) ||
+        f.aep.len > std::size(f.aep.data) || f.pin.len > std::size(f.pin.data) ||
+        f.remaining_ms > 60000 || f.consent > 1 || f.system_pairing > 1 || f.sta_allow_disruption > 1)
+        return false;
+    if (f.pass.len && (f.pass.len < 8 || !std::ranges::all_of(bytes(f.pass),
+        [](uint8_t b) { return b >= 32 && b <= 126; }))) return false;
+    if (f.pin.len && (f.pin.len < 4 || !std::ranges::all_of(bytes(f.pin),
+        [](uint8_t b) { return b >= '0' && b <= '9'; }))) return false;
+    if (f.aep.len && (text(f.aep).find('\0') != std::string_view::npos ||
+        !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text(f.aep).data(),
+            static_cast<int>(f.aep.len), nullptr, 0))) return false;
+    const bool noGroup = !f.ssid.len && !f.remote.len && !f.frequency_mhz;
+    const bool noPeer = !f.remote.len && !f.frequency_mhz;
+    const bool directGroup = f.ssid.len >= 9 && text(f.ssid).starts_with("DIRECT-") &&
+        validGroupFrequency(f.frequency_mhz) && f.remote.len == 4 && directIpv4(bytes(f.remote));
+    const bool noEndpoint = noGroup && !f.pass.len && !f.aep.len;
+    const bool idle = noEndpoint && !f.remaining_ms && !f.system_pairing;
+    const bool ordinary = !f.target && !f.pin.len;
+    switch (request.kind) {
+        case Query: case Release: case Recover: case RecoverSta:
+            return ordinary && idle && !f.consent && !f.sta_allow_disruption;
+        case StaCheck:
+            return ordinary && idle && !f.consent;
+        case JoinSta:
+            return ordinary && f.ssid.len && f.pass.len && f.remaining_ms && !f.aep.len &&
+                !f.system_pairing && (directGroup || (noPeer && !f.sta_allow_disruption));
+        case StartAp:
+            return ordinary && noEndpoint && f.remaining_ms && !f.system_pairing && !f.sta_allow_disruption;
+        case FindGc:
+            return ordinary && f.remaining_ms && !f.pass.len && !f.consent && !f.system_pairing &&
+                !f.sta_allow_disruption && (directGroup || (noGroup && !f.aep.len));
+        case JoinGc:
+            return ordinary && f.remaining_ms && !f.pass.len && !f.sta_allow_disruption &&
+                ((noGroup && f.aep.len) || (directGroup && f.system_pairing));
+        case Answer:
+            return idle && f.target && !f.sta_allow_disruption && (!f.pin.len || f.consent);
+        case Cancel:
+            return idle && f.target && !f.sta_allow_disruption && !f.consent && !f.pin.len;
+        default:
+            return false;
     }
+}
+
+void wipeCredentials(Fields& fields) noexcept {
+    SecureZeroMemory(&fields.pass, sizeof(fields.pass));
+    SecureZeroMemory(&fields.pin, sizeof(fields.pin));
+}
+
+struct StoredFrame {
+    Frame frame;
+
+    explicit StoredFrame(const Frame& source) : frame(source) {}
+    StoredFrame(const StoredFrame&) = delete;
+    StoredFrame& operator=(const StoredFrame&) = delete;
+    ~StoredFrame() { wipeCredentials(frame.fields); }
+};
+
+struct Pending : StoredFrame {
+    using StoredFrame::StoredFrame;
+    Clock::time_point deadline{};
 };
 
 class Context {
@@ -40,24 +97,20 @@ public:
     ~Context() { close(); }
     Status opened() { return opened_.get_future().get(); }
 
-    Status submit(const uint8_t* data, uint32_t size) {
-        if (!data) return Format;
-        Pending request(decodeRequest(std::span(data, size)));
-        const auto& frame = request.frame;
+    Status submit(const Frame& frame) {
+        if (!validRequest(frame)) return Format;
         std::lock_guard lock(mutex_);
         if (closing_) return Cancelled;
         const auto existing = pending_.find(frame.id);
         if (existing != pending_.end()) {
-            // Request decoding requires canonical headers and field order.
-            return existing->second.frame == frame ? Ok : Format;
+            return sameFrame(existing->second.frame, frame) ? Ok : Format;
         }
         if (frame.id <= lastId_) return Stale;
-        if (frame.kind == Cancel) return cancel(std::move(request));
+        if (frame.kind == Cancel) return cancel(frame);
         if (frame.kind == Answer) {
-            if (!ceremony_ || ceremony_->operation != number(frame.fields.at(Target)) ||
+            if (!ceremony_ || ceremony_->operation != frame.fields.target ||
                 ceremony_->generation != frame.generation) return Stale;
-            const bool consent = number(frame.fields.at(Consent)) != 0;
-            if (frame.fields.contains(Pin) != (consent && ceremony_->needsPin)) return Format;
+            if ((frame.fields.pin.len != 0) != (frame.fields.consent && ceremony_->needsPin)) return Format;
         }
         // Ordinary work leaves room for control and its terminal, plus one LOST.
         const size_t reserved = frame.kind == Answer ? 2 : 3;
@@ -65,19 +118,16 @@ public:
             events_.size() + pending_.size() + 1 + reserved > eventLimit)
             return Quota;
         if (frame.kind == Answer) ceremony_.reset();
-        const auto remaining = frame.fields.contains(Remaining) ? number(frame.fields.at(Remaining)) : 60000;
+        const auto remaining = frame.fields.remaining_ms ? frame.fields.remaining_ms : 60000;
         const auto id = frame.id;
-        request.deadline = Clock::now() + std::chrono::milliseconds(remaining);
-        pending_.emplace(id, std::move(request));
+        pending_.try_emplace(id, frame).first->second.deadline = Clock::now() + std::chrono::milliseconds(remaining);
         queue_.push_back(id);
         lastId_ = id;
         changed_.notify_all();
         return Ok;
     }
 
-    Status poll(uint32_t limit, uint8_t* out, uint32_t capacity, uint32_t* used) {
-        if (!used || (!out && capacity)) return Format;
-        *used = 0;
+    Status poll(uint32_t limit, Frame& out) {
         std::unique_lock lock(mutex_);
         if (polling_) return Busy;
         polling_ = true;
@@ -85,10 +135,7 @@ public:
         changed_.wait_for(lock, std::chrono::milliseconds(limit), [&] { return closing_ || !events_.empty(); });
         if (closing_) return Cancelled;
         if (events_.empty()) return Timeout;
-        const auto& next = events_.front();
-        *used = static_cast<uint32_t>(next.size());
-        if (capacity < next.size()) return TooLarge;
-        std::ranges::copy(next, out);
+        out = events_.front().frame;
         events_.pop_front();
         return Ok;
     }
@@ -110,9 +157,8 @@ private:
         bool needsPin;
     };
 
-    Status cancel(Pending&& request) {
-        const auto& frame = request.frame;
-        const auto target = number(frame.fields.at(Target));
+    Status cancel(const Frame& frame) {
+        const auto target = frame.fields.target;
         const auto operation = pending_.find(target);
         if (operation == pending_.end() || operation->second.frame.generation != frame.generation ||
             operation->second.frame.kind == Answer || operation->second.frame.kind == Cancel) return Stale;
@@ -124,7 +170,7 @@ private:
             lastId_ = frame.id;
             finish(frame, event(frame, Done));
             auto terminal = errorEvent(original, Failed, {Cancelled});
-            if (strictSta(original)) terminal.fields.emplace(StaUplinkChanged, scalar(0, 1));
+            if (strictSta(original)) terminal.fields.sta_uplink_changed = 1;
             finish(original, terminal);
             return Ok;
         }
@@ -135,8 +181,7 @@ private:
         ceremony_.reset();
         queue_.push_front(frame.id);
         const auto id = frame.id;
-        request.deadline = operation->second.deadline;
-        pending_.emplace(id, std::move(request));
+        pending_.try_emplace(id, frame).first->second.deadline = operation->second.deadline;
         changed_.notify_all();
         return Ok;
     }
@@ -169,29 +214,31 @@ private:
         }
 
     public:
-        void found(Fields fields) override {
-            if (!found_.insert(fields.at(Aep)).second) return;
+        void found(const Fields& fields) override {
+            if (!found_.emplace(text(fields.aep)).second) return;
             if (found_.size() > eventLimit) throw Error{Quota};
             std::lock_guard lock(context_.mutex_);
             if (context_.events_.size() + context_.pending_.size() + 3 < eventLimit)
-                context_.emit(event(pending_.frame, Found, std::move(fields)));
+                context_.emit(event(pending_.frame, Found), &fields);
         }
 
-        Frame pair(Fields ceremony) override {
-            const auto needsPin = number(ceremony.at(PairKind)) == 3;
+        bool pair(const Fields& ceremony, pt_wfd_pin& pin) override {
+            const auto needsPin = ceremony.pair_kind == 3;
             {
                 std::lock_guard lock(context_.mutex_);
                 if (context_.events_.size() + context_.pending_.size() + 4 > eventLimit) throw Error{Quota};
                 check();
                 context_.ceremony_ = CeremonyGate{pending_.frame.id, pending_.frame.generation, needsPin};
-                context_.emit(event(pending_.frame, Ceremony, std::move(ceremony)));
+                context_.emit(event(pending_.frame, Ceremony), &ceremony);
             }
             for (;;) {
                 std::unique_lock lock(context_.mutex_);
                 check();
                 if (auto answer = context_.takeControl(Answer, pending_.frame)) {
+                    const bool consent = answer->fields.consent != 0;
+                    pin = answer->fields.pin;
                     context_.finish(*answer, event(*answer, Done));
-                    return std::move(*answer);
+                    return consent;
                 }
                 context_.changed_.wait_for(lock, 20ms);
             }
@@ -200,24 +247,25 @@ private:
     private:
         Context& context_;
         const Pending& pending_;
-        std::set<Bytes> found_;
+        std::set<std::string> found_;
     };
 
     // Caller holds the context mutex. Controls are matched by operation and generation.
-    std::optional<Frame> takeControl(Kind kind, const Frame& operation) {
+    const Frame* takeControl(Kind kind, const Frame& operation) {
         for (auto i = queue_.begin(); i != queue_.end(); ++i) {
             const auto& frame = pending_.at(*i).frame;
             if (frame.kind == kind && frame.generation == operation.generation &&
-                number(frame.fields.at(Target)) == operation.id) {
+                frame.fields.target == operation.id) {
                 queue_.erase(i);
-                return frame;
+                return &frame;
             }
         }
-        return {};
+        return nullptr;
     }
 
-    void emit(const Frame& frame) {
-        events_.push_back(encode(frame));
+    void emit(const Frame& frame, const Fields* fields = nullptr) {
+        auto& event = events_.emplace_back(frame).frame;
+        if (fields) event.fields = *fields;
         changed_.notify_all();
     }
 
@@ -271,13 +319,15 @@ private:
         bool strictStaLease = false;
         bool strictCleanupPending = false;
         for (;;) {
-            std::optional<Pending> pending;
+            const Pending* pending = nullptr;
             {
                 std::unique_lock lock(mutex_);
                 changed_.wait_for(lock, 100ms, [&] { return closing_ || !queue_.empty(); });
                 if (closing_) break;
                 if (!queue_.empty()) {
-                    pending.emplace(pending_.at(queue_.front()));
+                    // Queued cancellation can only remove requests that remain in queue_.
+                    // This active entry stays in the map until the worker finishes it.
+                    pending = &pending_.at(queue_.front());
                     queue_.pop_front();
                     const auto kind = pending->frame.kind;
                     if (kind == FindGc || kind == JoinSta || kind == StartAp || kind == JoinGc)
@@ -299,8 +349,8 @@ private:
                         if (closing_) return;
                         auto lost = errorEvent(*lease, Lost, {GroupLost});
                         if (strictStaLease) {
-                            lost.fields.merge(platform.staStatus());
-                            lost.fields[StaRecoveryOutcome] = scalar(static_cast<uint8_t>(StaOutcome::RecoveryPending), 1);
+                            lost.fields.sta_uplink_changed = platform.staStatus().sta_uplink_changed;
+                            lost.fields.sta_recovery_outcome = static_cast<uint32_t>(StaOutcome::RecoveryPending);
                         }
                         emit(lost);
                     };
@@ -314,12 +364,14 @@ private:
             }
             if (!pending) continue;
             const auto& request = pending->frame;
-            auto terminal = event(request, Done);
+            StoredFrame reply(event(request, Done));
+            auto& terminal = reply.frame;
             bool reportSta = false;
             try {
                 switch (request.kind) {
                     case Query:
-                        terminal = event(request, Caps, {{Modes, scalar(platform.capabilities())}});
+                        terminal.kind = Caps;
+                        terminal.fields.modes = platform.capabilities();
                         break;
                     case Recover:
                         if (lease && !leaseLost) throw Error{Busy};
@@ -366,6 +418,7 @@ private:
                     }
                     case JoinSta: case StartAp: case JoinGc: {
                         if (lease || strictCleanupPending) throw Error{Busy};
+                        if (!request.fields.consent) throw Error{Approval};
                         // Only a station join changes the saved infrastructure profile.
                         // An independent GO/GC must leave any STA recovery journal alone.
                         if (request.kind == JoinSta && !strictSta(request) && !recovered) throw Error{Approval};
@@ -374,13 +427,14 @@ private:
                         try {
                             reportSta = strictSta(request);
                             if (reportSta) recovered = false;
-                            auto fields = platform.start(request, operation);
+                            platform.start(request, operation, terminal.fields);
                             operation.seal();
-                            terminal = event(request, Up, std::move(fields), request.id);
-                            lease = Frame{request.kind, request.id, request.generation, request.id};
+                            terminal.kind = Up;
+                            terminal.lease = request.id;
+                            lease = frame(Up, request.id, request.generation, request.id);
                             strictStaLease = reportSta;
                             requireHealthyRelease = strictStaLease || request.kind == StartAp ||
-                                (request.kind == JoinGc && request.fields.contains(Ssid));
+                                (request.kind == JoinGc && request.fields.ssid.len);
                             preservationFailure.reset();
                             leaseLost = false;
                         } catch (...) {
@@ -398,24 +452,30 @@ private:
                     default: throw Error{Stale};
                 }
             } catch (const Error& e) {
+                wipeCredentials(terminal.fields);
                 terminal = errorEvent(request, Failed, e);
             } catch (...) {
+                wipeCredentials(terminal.fields);
                 terminal = errorEvent(request, Failed, {Internal});
             }
-            if (reportSta) terminal.fields.merge(platform.staStatus());
+            if (reportSta) {
+                const auto status = platform.staStatus();
+                if (status.sta_recovery_outcome) terminal.fields.sta_recovery_outcome = status.sta_recovery_outcome;
+                if (status.sta_uplink_changed) terminal.fields.sta_uplink_changed = status.sta_uplink_changed;
+            }
             if (terminal.kind == Failed && strictSta(request) && !reportSta)
-                terminal.fields.emplace(StaUplinkChanged, scalar(0, 1));
+                terminal.fields.sta_uplink_changed = 1;
             std::lock_guard lock(mutex_);
             if (cancellable_ == request.id) {
                 cancellable_ = 0;
                 ceremony_.reset();
                 if (auto cancel = takeControl(Cancel, request)) {
                     finish(*cancel, event(*cancel, Done));
-                    auto cancelled = errorEvent(request, Failed, {Cancelled});
-                    cancelled.fields.merge(std::move(terminal.fields));
-                    cancelled.fields.erase(ErrorDomain);
-                    cancelled.fields.erase(ErrorValue);
-                    terminal = std::move(cancelled);
+                    terminal.kind = Failed;
+                    terminal.status = Cancelled;
+                    terminal.lease = request.lease;
+                    terminal.fields.error_domain = 0;
+                    terminal.fields.error_value = 0;
                 }
             }
             cancelPending_ = false;
@@ -429,7 +489,7 @@ private:
     std::condition_variable changed_;
     std::map<uint64_t, Pending> pending_;
     std::deque<uint64_t> queue_;
-    std::deque<Bytes> events_;
+    std::deque<StoredFrame> events_;
     uint64_t lastId_ = 0;
     uint64_t cancellable_ = 0;
     std::optional<CeremonyGate> ceremony_;
@@ -480,13 +540,15 @@ int32_t __cdecl pt_wfd_open(uint32_t abi, const uint8_t adapter_guid[16], uint64
     });
 }
 
-int32_t __cdecl pt_wfd_submit(uint64_t ctx, const uint8_t* request, uint32_t bytes) {
-    return pt::boundary([&] { return pt::findContext(ctx)->submit(request, bytes); });
+int32_t __cdecl pt_wfd_submit_v2(uint64_t ctx, const pt_wfd_frame* request) {
+    if (!request) return pt::Format;
+    return pt::boundary([&] { return pt::findContext(ctx)->submit(*request); });
 }
 
-int32_t __cdecl pt_wfd_poll(uint64_t ctx, uint32_t timeout_ms, uint8_t* out, uint32_t capacity, uint32_t* used) {
-    if (used) *used = 0;
-    return pt::boundary([&] { return pt::findContext(ctx)->poll(timeout_ms, out, capacity, used); });
+int32_t __cdecl pt_wfd_poll_v2(uint64_t ctx, uint32_t timeout_ms, pt_wfd_frame* out) {
+    if (!out) return pt::Format;
+    *out = {};
+    return pt::boundary([&] { return pt::findContext(ctx)->poll(timeout_ms, *out); });
 }
 
 int32_t __cdecl pt_wfd_close(uint64_t ctx) {

@@ -4,7 +4,7 @@ Send text and books between two nearby devices. Start both clients, choose **LAN
 
 ## First transfer
 
-1. On Windows 11 keep `peer-demo.exe` and `notelink_windows.dll` together. In PowerShell run `.\peer-demo.exe connect --network lan` from the staged Windows directory.
+1. On Windows 11 keep `peer-demo.exe` and `notelink_windows.dll` from the same build together. Update both files when moving to Wi-Fi Direct ABI v2. In PowerShell run `.\peer-demo.exe connect --network lan` from the staged Windows directory.
 2. On Android install the signed debug APK, open **近传** and allow the requested nearby device permissions. Select LAN and pick the computer. In the Windows console accept the incoming number. Check the devices in front of you and enter the six digits shown by the host, including leading zeros. Previously paired devices can reconnect without a code.
 3. In the console send `text Hello`, then `file "C:\Books\Example.pdf"` with a real file path. Accept on Android within 60 seconds. Wait for a saved confirmation and check **Downloads → PeerDemo**. Use the Android document picker to send a book back. Check the Windows Downloads known folder under `PeerDemo\`.
 4. Try `cancel` during another transfer, then send text to check the session remains usable. End with `quit`. Wait for the network cleanup result before closing the console.

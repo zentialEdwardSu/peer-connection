@@ -3,7 +3,7 @@ use crate::{
     legacy_sta::{LegacyStaAssociation, LegacyStaStatus, StaStatus},
     network::{Interface, Lease, Network, address, usable},
     session::{Reply, Session, WfdApi},
-    wire::{Fields, Frame, Kind, Tag},
+    wfd::{Buffer, Fields, Frame, Kind},
 };
 use peer_platform::{
     WifiCapabilities, WifiCredentials, WifiRole, WirelessAttempt, WirelessDriver, WirelessImpact,
@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const STRICT_STA_CAPS: u64 = 0x9;
+const STRICT_STA_CAPS: u32 = 0x9;
 const STA_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(3);
 const STA_CLEANUP_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -138,7 +138,7 @@ impl WindowsWireless {
         attempt: &WirelessAttempt,
         cancelled: impl Fn() -> bool,
     ) -> io::Result<LegacyStaStatus> {
-        self.legacy_sta_control(attempt, Kind::StaCheck, &cancelled)
+        self.legacy_sta_control(attempt, Kind::STA_CHECK, &cancelled)
     }
 
     /// Recovers any interrupted strict handoff on this explicitly selected adapter.
@@ -158,7 +158,7 @@ impl WindowsWireless {
         attempt: &WirelessAttempt,
         cancelled: impl Fn() -> bool,
     ) -> io::Result<LegacyStaStatus> {
-        self.legacy_sta_control(attempt, Kind::RecoverSta, &cancelled)
+        self.legacy_sta_control(attempt, Kind::RECOVER_STA, &cancelled)
     }
 
     fn legacy_sta_control(
@@ -187,11 +187,11 @@ impl WindowsWireless {
         let session = self.session(&mut slot)?;
         session.quiesce(&check)?;
         Self::strict_sta_caps(session, attempt.generation(), &check)?;
-        let mut fields = Fields::new();
-        if kind == Kind::StaCheck && allow_uplink_change {
-            fields.insert(Tag::StaAllowDisruption, vec![1]);
+        let mut fields = Fields::default();
+        if kind == Kind::STA_CHECK && allow_uplink_change {
+            fields.sta_allow_disruption = 1;
         }
-        if kind == Kind::RecoverSta {
+        if kind == Kind::RECOVER_STA {
             check()?;
             attempt.authorize_side_effect()?;
         }
@@ -202,14 +202,14 @@ impl WindowsWireless {
             ))
         });
         if let Err(error) = result {
-            if kind == Kind::RecoverSta && quiesce_for(session, STA_CLEANUP_TIMEOUT).is_err() {
+            if kind == Kind::RECOVER_STA && quiesce_for(session, STA_CLEANUP_TIMEOUT).is_err() {
                 let retiring = slot.take().expect("session opened");
                 let _ = retiring.shutdown();
             }
             return Err(error.into());
         }
         let status = self.sta_status.get();
-        if kind == Kind::StaCheck {
+        if kind == Kind::STA_CHECK {
             match status.association {
                 Some(LegacyStaAssociation::Idle) => {}
                 Some(LegacyStaAssociation::AssociatedRecoverable) if allow_uplink_change => {}
@@ -227,8 +227,8 @@ impl WindowsWireless {
         generation: u64,
         check: &dyn Fn() -> io::Result<()>,
     ) -> Result<(), Error> {
-        let caps = session.control(Kind::Query, generation, check)?;
-        if caps.event.number(Tag::Modes)? & STRICT_STA_CAPS == STRICT_STA_CAPS {
+        let caps = session.control(Kind::QUERY, generation, check)?;
+        if caps.event.fields.modes & STRICT_STA_CAPS == STRICT_STA_CAPS {
             Ok(())
         } else {
             Err(Error::status("select supported Windows station handoff", 2))
@@ -266,8 +266,8 @@ impl WindowsWireless {
         }
         let session = self.session(&mut slot)?;
         session.quiesce(&|| attempt.check())?;
-        let caps = session.control(Kind::Query, attempt.generation(), &|| attempt.check())?;
-        if caps.event.number(Tag::Modes)? & mode(WifiRole::P2pClient).mask == 0 {
+        let caps = session.control(Kind::QUERY, attempt.generation(), &|| attempt.check())?;
+        if caps.event.fields.modes & mode(WifiRole::P2pClient).mask == 0 {
             return Err(Error::status("select supported Windows Wi-Fi Direct", 2).into());
         }
         Ok(discover(session, attempt)?)
@@ -330,19 +330,24 @@ impl WindowsWireless {
         allow_uplink_change: bool,
     ) -> Result<Lease, Error> {
         Self::strict_sta_caps(session, attempt.generation(), &|| attempt.check())?;
-        let mut fields = join_fields(attempt, plan, Kind::JoinSta, None)?;
-        add_offer_fields(&mut fields, plan, None);
+        let mut fields = group_fields(attempt, plan, None)?;
+        fields.consent = 1;
+        fields.pass = Buffer::new(
+            plan.passphrase
+                .as_deref()
+                .expect("validated station passphrase"),
+        )?;
         // Never widen an idle preflight into permission to break a newly
         // established association. The host may further restrict CLI consent.
         if allow_uplink_change
             && self.sta_status.get().association != Some(LegacyStaAssociation::Idle)
             && self.policy.allow_uplink_change(plan)
         {
-            fields.insert(Tag::StaAllowDisruption, vec![1]);
+            fields.sta_allow_disruption = 1;
         }
         attempt.authorize_side_effect()?;
         let reply = session.request(
-            Kind::JoinSta,
+            Kind::JOIN_STA,
             attempt.generation(),
             fields,
             &|| attempt.check(),
@@ -353,7 +358,7 @@ impl WindowsWireless {
                 ))
             },
         )?;
-        if !allow_uplink_change && reply.event.number(Tag::StaUplinkChanged) == Ok(1) {
+        if !allow_uplink_change && reply.event.fields.uplink_changed() == Some(true) {
             return Err(Error::status("verify Windows uplink preservation", 7));
         }
         self.lease(plan, reply, session.clone(), true)
@@ -384,14 +389,14 @@ impl WindowsWireless {
     ) -> Result<Lease, Error> {
         let generation = attempt.generation();
         let check = || attempt.check();
-        let caps = session.control(Kind::Query, generation, &check)?;
-        if caps.event.number(Tag::Modes)? & selected.mask == 0 {
+        let caps = session.control(Kind::QUERY, generation, &check)?;
+        if caps.event.fields.modes & selected.mask == 0 {
             return Err(Error::status("select supported Windows WLAN mode", 2));
         }
         if !self.policy.allow_uplink_change(plan) {
             return Err(Error::status("authorize Windows uplink change", 7));
         }
-        let resolved = if selected.kind == Kind::JoinGc && offered_gc(plan) {
+        let resolved = if selected.kind == Kind::JOIN_GC && offered_gc(plan) {
             if !self.policy.use_system_pairing() {
                 return Err(Error::status(
                     "require Windows system pairing for offered group",
@@ -399,11 +404,10 @@ impl WindowsWireless {
                 ));
             }
             let target = plan.target.as_deref();
-            let mut fields = remaining(attempt)?;
-            add_offer_fields(&mut fields, plan, target);
+            let fields = group_fields(attempt, plan, target)?;
             let mut endpoint = None;
-            session.request(Kind::FindGc, generation, fields, &check, |event, _| {
-                let value = str::from_utf8(event.get(Tag::Aep)?).expect("validated AEP");
+            session.request(Kind::FIND_GC, generation, fields, &check, |event, _| {
+                let value = event.fields.aep.text()?;
                 if endpoint.is_some() || target.is_some_and(|target| target != value) {
                     return Err(Error::status("validate selected Windows AEP", 3));
                 }
@@ -418,8 +422,8 @@ impl WindowsWireless {
         };
         let target = resolved.as_deref().or(plan.target.as_deref());
         let mut fields = join_fields(attempt, plan, selected.kind, target)?;
-        if selected.kind == Kind::JoinGc && self.policy.use_system_pairing() {
-            fields.insert(Tag::SystemPairing, vec![1]);
+        if selected.kind == Kind::JOIN_GC && self.policy.use_system_pairing() {
+            fields.system_pairing = 1;
         }
         let reply = session.request(selected.kind, generation, fields, &check, |event, id| {
             self.pair(session, attempt, target, event, id)
@@ -436,22 +440,21 @@ impl WindowsWireless {
         id: u64,
     ) -> Result<(), Error> {
         let denied = || Error::status("validate Windows pairing endpoint", 9);
-        let endpoint = str::from_utf8(frame.get(Tag::Aep)?).map_err(|_| denied())?;
+        let endpoint = frame.fields.aep.text()?;
         if target != Some(endpoint) {
             return Err(denied());
         }
-        let kind = match frame.number(Tag::PairKind)? {
+        let kind = match frame.fields.pair_kind {
             1 => PairingKind::Confirm,
             2 => PairingKind::DisplayPin,
             3 => PairingKind::ProvidePin,
             _ => return Err(denied()),
         };
-        let displayed_pin = frame
-            .fields
-            .get(&Tag::Pin)
-            .map(|bytes| str::from_utf8(bytes))
-            .transpose()
-            .map_err(|_| denied())?;
+        let displayed_pin = if kind == PairingKind::DisplayPin {
+            Some(frame.fields.pin.text()?)
+        } else {
+            None
+        };
         let answer = self.policy.pair(PairingPrompt {
             endpoint,
             kind,
@@ -460,30 +463,28 @@ impl WindowsWireless {
                 .deadline()
                 .saturating_duration_since(std::time::Instant::now()),
         });
-        let mut fields = Fields::from([
-            (Tag::Consent, vec![0]),
-            (Tag::Target, id.to_le_bytes().to_vec()),
-        ]);
+        let mut fields = Fields {
+            target: id,
+            ..Fields::default()
+        };
         match answer {
             PairingResponse::Accept if kind != PairingKind::ProvidePin => {
-                fields.insert(Tag::Consent, vec![1]);
+                fields.consent = 1;
             }
             PairingResponse::ProvidePin(pin) => {
-                let mut pin = pin.into_bytes();
+                let pin = zeroize::Zeroizing::new(pin.into_bytes());
                 if kind == PairingKind::ProvidePin
                     && (4..=8).contains(&pin.len())
                     && pin.iter().all(u8::is_ascii_digit)
                 {
-                    fields.insert(Tag::Consent, vec![1]);
-                    fields.insert(Tag::Pin, pin);
-                } else {
-                    crate::wipe(&mut pin);
+                    fields.consent = 1;
+                    fields.pin = Buffer::new(&pin)?;
                 }
             }
             _ => {}
         }
         session.request(
-            Kind::Answer,
+            Kind::ANSWER,
             attempt.generation(),
             fields,
             &|| attempt.check(),
@@ -505,12 +506,12 @@ impl WindowsWireless {
         if strict_sta
             && (interface.guid != self.adapter
                 || !interface.address.is_ipv4()
-                || reply.event.number(Tag::StaUplinkChanged).is_err())
+                || reply.event.fields.uplink_changed().is_none())
         {
             return Err(invalid());
         }
         let remote = if plan.role == WifiRole::P2pClient || strict_sta {
-            let remote = address(reply.event.get(Tag::Remote)?)?;
+            let remote = address(reply.event.fields.remote.bytes()?)?;
             if !usable(remote)
                 || remote == interface.address
                 || plan.remote.is_some_and(|expected| expected != remote)
@@ -526,18 +527,20 @@ impl WindowsWireless {
             None
         };
         let credentials = if matches!(plan.role, WifiRole::SoftAp | WifiRole::P2pGo) {
+            let ssid = reply.event.fields.ssid.bytes()?;
+            let pass = reply.event.fields.pass.bytes()?;
+            if ssid.is_empty() || pass.len() < 8 || !pass.iter().all(|b| (32..=126).contains(b)) {
+                return Err(invalid());
+            }
             Some(WifiCredentials {
-                ssid: reply.event.get(Tag::Ssid)?.to_vec(),
-                passphrase: reply.event.get(Tag::Pass)?.to_vec(),
+                ssid: ssid.to_vec(),
+                passphrase: pass.to_vec(),
             })
         } else {
             None
         };
-        let frequency_mhz = reply
-            .event
-            .number(Tag::FrequencyMhz)
-            .ok()
-            .and_then(|v| u32::try_from(v).ok());
+        let frequency_mhz =
+            (reply.event.fields.frequency_mhz != 0).then_some(reply.event.fields.frequency_mhz);
         if (strict_sta || (plan.role == WifiRole::P2pClient && offered_gc(plan)))
             && (frequency_mhz.is_none() || plan.frequency_mhz != frequency_mhz)
         {
@@ -693,14 +696,14 @@ fn quiesce_for(session: &Session, timeout: Duration) -> Result<(), Error> {
 #[derive(Clone, Copy)]
 struct Mode {
     kind: Kind,
-    mask: u64,
+    mask: u32,
 }
 
 fn mode(role: WifiRole) -> Mode {
     let (kind, mask) = match role {
-        WifiRole::LegacySta => (Kind::JoinSta, 1),
-        WifiRole::SoftAp | WifiRole::P2pGo => (Kind::StartAp, 2),
-        WifiRole::P2pClient => (Kind::JoinGc, 4),
+        WifiRole::LegacySta => (Kind::JOIN_STA, 1),
+        WifiRole::SoftAp | WifiRole::P2pGo => (Kind::START_AP, 2),
+        WifiRole::P2pClient => (Kind::JOIN_GC, 4),
     };
     Mode { kind, mask }
 }
@@ -725,7 +728,7 @@ fn ready(plan: &WirelessPlan) -> bool {
                     && plan.remote.is_some_and(|ip| ip.is_ipv4() && usable(ip))
                     && plan
                         .frequency_mhz
-                        .is_some_and(|mhz| crate::wire::valid_group_frequency(mhz.into()))
+                        .is_some_and(crate::wfd::valid_group_frequency)
             } else {
                 plan.target.as_deref().is_some_and(valid_target)
             }
@@ -745,29 +748,27 @@ fn ready_legacy_sta(plan: &WirelessPlan) -> bool {
         && matches!(plan.remote, Some(std::net::IpAddr::V4(ip)) if usable(ip.into()) && !ip.is_link_local())
         && plan
             .frequency_mhz
-            .is_some_and(|mhz| crate::wire::valid_group_frequency(mhz.into()))
+            .is_some_and(crate::wfd::valid_group_frequency)
 }
 
 fn offered_gc(plan: &WirelessPlan) -> bool {
     plan.ssid.is_some() || plan.frequency_mhz.is_some()
 }
 
-fn add_offer_fields(fields: &mut Fields, plan: &WirelessPlan, target: Option<&str>) {
-    fields.insert(Tag::Ssid, plan.ssid.clone().expect("validated GO SSID"));
+fn group_fields(
+    attempt: &WirelessAttempt,
+    plan: &WirelessPlan,
+    target: Option<&str>,
+) -> Result<Fields, Error> {
+    let mut fields = remaining(attempt)?;
+    fields.ssid = Buffer::new(plan.ssid.as_deref().expect("validated GO SSID"))?;
+    fields.aep = Buffer::new(target.unwrap_or_default().as_bytes())?;
     let Some(std::net::IpAddr::V4(remote)) = plan.remote else {
         unreachable!("validated GO IPv4")
     };
-    fields.insert(Tag::Remote, remote.octets().to_vec());
-    fields.insert(
-        Tag::FrequencyMhz,
-        plan.frequency_mhz
-            .expect("validated GO frequency")
-            .to_le_bytes()
-            .to_vec(),
-    );
-    if let Some(target) = target {
-        fields.insert(Tag::Aep, target.as_bytes().to_vec());
-    }
+    fields.remote = Buffer::new(&remote.octets())?;
+    fields.frequency_mhz = plan.frequency_mhz.expect("validated GO frequency");
+    Ok(fields)
 }
 
 fn discover(
@@ -776,15 +777,13 @@ fn discover(
 ) -> Result<Vec<DiscoveredP2pDevice>, Error> {
     let mut devices: Vec<DiscoveredP2pDevice> = Vec::new();
     session.request(
-        Kind::FindGc,
+        Kind::FIND_GC,
         attempt.generation(),
         remaining(attempt)?,
         &|| attempt.check(),
         |event, _| {
-            let endpoint = str::from_utf8(event.get(Tag::Aep)?).expect("validated AEP");
-            let name = event.fields.get(&Tag::Name).map_or("", |bytes| {
-                str::from_utf8(bytes).expect("validated device name")
-            });
+            let endpoint = event.fields.aep.text()?;
+            let name = event.fields.name.text()?;
             if let Some(existing) = devices
                 .iter_mut()
                 .find(|device| device.endpoint == endpoint)
@@ -810,10 +809,10 @@ fn remaining(attempt: &WirelessAttempt) -> Result<Fields, Error> {
         .as_millis()
         .clamp(1, 60_000);
     let millis = u32::try_from(millis).expect("bounded Windows WLAN deadline");
-    Ok(Fields::from([(
-        Tag::Remaining,
-        millis.to_le_bytes().to_vec(),
-    )]))
+    Ok(Fields {
+        remaining_ms: millis,
+        ..Fields::default()
+    })
 }
 
 fn join_fields(
@@ -822,35 +821,23 @@ fn join_fields(
     kind: Kind,
     target: Option<&str>,
 ) -> Result<Fields, Error> {
-    let mut fields = remaining(attempt)?;
-    fields.insert(Tag::Consent, vec![1]);
-    match kind {
-        Kind::JoinSta => {
-            fields.insert(
-                Tag::Ssid,
-                plan.ssid.clone().expect("validated station SSID"),
-            );
-            fields.insert(
-                Tag::Pass,
+    let mut fields = match kind {
+        Kind::JOIN_GC if offered_gc(plan) => group_fields(attempt, plan, target)?,
+        Kind::JOIN_GC => Fields {
+            aep: Buffer::new(target.expect("selected Wi-Fi Direct endpoint").as_bytes())?,
+            ..remaining(attempt)?
+        },
+        Kind::JOIN_STA => Fields {
+            ssid: Buffer::new(plan.ssid.as_deref().expect("validated station SSID"))?,
+            pass: Buffer::new(
                 plan.passphrase
-                    .clone()
+                    .as_deref()
                     .expect("validated station passphrase"),
-            );
-        }
-        Kind::JoinGc => {
-            if offered_gc(plan) {
-                add_offer_fields(&mut fields, plan, target);
-            } else {
-                fields.insert(
-                    Tag::Aep,
-                    target
-                        .expect("validated Windows Wi-Fi Direct endpoint")
-                        .as_bytes()
-                        .to_vec(),
-                );
-            }
-        }
-        _ => {}
-    }
+            )?,
+            ..remaining(attempt)?
+        },
+        _ => remaining(attempt)?,
+    };
+    fields.consent = 1;
     Ok(fields)
 }

@@ -26,6 +26,7 @@
 #include <filesystem>
 #include <functional>
 #include <iomanip>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -50,8 +51,8 @@ struct PreserveOperation final : Operation {
         : inner(operation), verify(std::move(check)) {}
     Clock::time_point deadline() const override { return inner.deadline(); }
     void checkpoint() override { inner.checkpoint(); verify(); }
-    void found(Fields fields) override { inner.found(std::move(fields)); }
-    Frame pair(Fields ceremony) override { checkpoint(); return inner.pair(std::move(ceremony)); }
+    void found(const Fields& fields) override { inner.found(fields); }
+    bool pair(const Fields& ceremony, pt_wfd_pin& pin) override { checkpoint(); return inner.pair(ceremony, pin); }
 };
 
 struct Handle {
@@ -82,7 +83,7 @@ GUID nativeGuid(const Adapter& bytes) {
     return value;
 }
 
-Bytes wireGuid(const GUID& guid) {
+Bytes canonicalGuid(const GUID& guid) {
     Bytes result;
     for (int shift : {24, 16, 8, 0}) result.push_back(static_cast<uint8_t>(guid.Data1 >> shift));
     for (int shift : {8, 0}) result.push_back(static_cast<uint8_t>(guid.Data2 >> shift));
@@ -419,7 +420,7 @@ bool followsAdapter(NET_IFINDEX higher, NET_IFINDEX physical) {
 std::optional<Bytes> interfaceGuid(const NET_LUID& luid) {
     GUID guid{};
     if (ConvertInterfaceLuidToGuid(&luid, &guid) != NO_ERROR) return {};
-    return wireGuid(guid);
+    return canonicalGuid(guid);
 }
 
 std::wstring networkDeviceId(const GUID& guid) {
@@ -438,8 +439,7 @@ Fields endpoints(const InterfaceAddress& address) {
     return endpointFields(address, interfaceGuid);
 }
 
-std::wstring xml(std::string_view ascii) {
-    std::wstring result;
+void appendEscapedXml(std::wstring& result, std::string_view ascii) {
     for (auto c : ascii) {
         switch (c) {
             case '&': result += L"&amp;"; break;
@@ -450,18 +450,20 @@ std::wstring xml(std::string_view ascii) {
             default: result.push_back(static_cast<wchar_t>(c)); break;
         }
     }
-    return result;
 }
 
-std::wstring temporaryProfile(const Intent& intent, const Bytes& password) {
-    return L"<WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\"><name>" + intent.target +
+std::wstring temporaryProfile(const Intent& intent, std::string_view password) {
+    std::wstring profile = L"<WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\"><name>" + intent.target +
         L"</name><SSIDConfig><SSID><hex>" + intent.identity +
         L"</hex></SSID></SSIDConfig><connectionType>ESS</connectionType><connectionMode>manual</connectionMode>"
         L"<MSM><security><authEncryption><authentication>WPA2PSK</authentication><encryption>AES</encryption>"
         L"<useOneX>false</useOneX></authEncryption><sharedKey><keyType>passPhrase</keyType>"
-        L"<protected>false</protected><keyMaterial>" +
-        xml(std::string_view(reinterpret_cast<const char*>(password.data()), password.size())) +
-        L"</keyMaterial></sharedKey></security></MSM></WLANProfile>";
+        L"<protected>false</protected><keyMaterial>";
+    constexpr std::wstring_view suffix = L"</keyMaterial></sharedKey></security></MSM></WLANProfile>";
+    profile.reserve(profile.size() + 6 * password.size() + suffix.size());
+    appendEscapedXml(profile, password);
+    profile += suffix;
+    return profile;
 }
 
 struct PlatformInbox {
@@ -516,8 +518,8 @@ public:
     Fields staCheck(const Frame& request) override {
         staOutcome_.reset();
         staChanged_.reset();
-        auto [intent, admission] = strictStaAdmission(request.fields.contains(StaAllowDisruption));
-        return {{StaAssociation, scalar(static_cast<uint8_t>(admission), 1)}};
+        auto [intent, admission] = strictStaAdmission(request.fields.sta_allow_disruption != 0);
+        return {.sta_association = static_cast<uint32_t>(admission)};
     }
 
     void recoverSta() override {
@@ -541,29 +543,25 @@ public:
     }
 
     Fields staStatus() const override {
-        Fields result;
-        if (staOutcome_) result.emplace(StaRecoveryOutcome, scalar(static_cast<uint8_t>(*staOutcome_), 1));
-        if (staChanged_) result.emplace(StaUplinkChanged, scalar(*staChanged_, 1));
-        return result;
+        return {.sta_recovery_outcome = staOutcome_ ? static_cast<uint32_t>(*staOutcome_) : 0,
+                .sta_uplink_changed = staChanged_ ? (*staChanged_ ? 2u : 1u) : 0};
     }
 
     void abortSta() override {
         if (strictStaStarted_) release();
     }
 
-    Fields start(const Frame& request, Operation& operation) override {
+    void start(const Frame& request, Operation& operation, Fields& result) override {
         if (strictSta(request)) {
             staOutcome_.reset();
             staChanged_ = false;
             strictStaStarted_ = false;
         }
-        if (number(request.fields.at(Consent)) != 1) throw Error{Approval};
         try {
-            auto fields = request.kind == JoinSta ? (strictSta(request) ? joinStrictSta(request, operation) :
-                joinSta(request, operation)) :
-                request.kind == StartAp ? startAp(operation) : joinGc(request, operation);
-            activeKind_ = request.kind;
-            return fields;
+            if (request.kind == StartAp) startAp(operation, result);
+            else if (request.kind == JoinGc) result = joinGc(request, operation);
+            else result = strictSta(request) ? joinStrictSta(request, operation) : joinSta(request, operation);
+            activeKind_ = static_cast<Kind>(request.kind);
         } catch (const hresult_error& error) {
             const auto hr = static_cast<uint32_t>(error.code().value);
             throw Error{hr == E_ACCESSDENIED ? Denied : Internal, 2, hr};
@@ -572,16 +570,15 @@ public:
 
     void scan(const Frame& request, Operation& operation) override {
         clearUplink();
-        if (request.fields.contains(Ssid)) {
+        if (request.fields.ssid.len) {
             snapshotUplink();
             PreserveOperation checked(operation, [&] { verifyGcUplink(); });
             try {
                 const auto selected = selectGc(request, checked);
-                const auto encoded = to_string(selected.Id());
-                const Bytes aep(encoded.begin(), encoded.end());
-                discovery_ = Discovery{request.generation, request.fields.at(Ssid), request.fields.at(Remote),
-                    request.fields.at(FrequencyMhz), aep};
-                operation.found({{Aep, aep}});
+                const auto aep = buffer<pt_wfd_aep>(to_string(selected.Id()));
+                discovery_ = Discovery{request.generation, request.fields.ssid, request.fields.remote,
+                    request.fields.frequency_mhz, aep};
+                operation.found({.aep = aep});
             } catch (...) {
                 clearUplink();
                 throw;
@@ -590,14 +587,13 @@ public:
         }
         for (const auto& [id, device] : scanGc(operation)) {
             const auto encoded = to_string(hstring(id));
-            Bytes endpoint(encoded.begin(), encoded.end());
-            if (!validRequestField(Aep, endpoint)) continue;
-            const auto displayName = to_string(device.Name());
-            Bytes name(displayName.begin(), displayName.end());
-            Fields fields{{Aep, std::move(endpoint)}};
-            if (!name.empty() && name.size() <= 1024 && validUtf8(name))
-                fields.emplace(Name, std::move(name));
-            operation.found(std::move(fields));
+            if (encoded.empty() || encoded.size() > sizeof(pt_wfd_aep::data) ||
+                encoded.find('\0') != std::string::npos) continue;
+            const auto name = to_string(device.Name());
+            Fields fields{.aep = buffer<pt_wfd_aep>(encoded)};
+            if (name.size() <= sizeof(pt_wfd_name::data) && name.find('\0') == std::string::npos)
+                fields.name = buffer<pt_wfd_name>(name);
+            operation.found(fields);
         }
     }
 
@@ -703,7 +699,7 @@ private:
         return {};
     }
 
-    std::set<DeviceAddress> bssAddresses(const Bytes& ssid, uint32_t mhz, uint64_t freshSince) {
+    std::set<DeviceAddress> bssAddresses(std::span<const uint8_t> ssid, uint32_t mhz, uint64_t freshSince) {
         PWLAN_BSS_LIST data = nullptr;
         const auto status = WlanGetNetworkBssList(wlan_.value, &guid_, nullptr, dot11_BSS_type_any, FALSE, nullptr, &data);
         WlanData<WLAN_BSS_LIST> list(data, WlanFreeMemory);
@@ -727,21 +723,21 @@ private:
                 throw gcError(Endpoint, CorrelationMissing);
             const auto ies = parseDiscovery(std::span(bytes + offset, item.ulIeSize));
             if (!ies) throw gcError(Endpoint, CorrelationMissing);
-            if (ies->address && (!ies->groupSsid || *ies->groupSsid == ssid) &&
+            if (ies->address && (!ies->groupSsid || std::ranges::equal(*ies->groupSsid, ssid)) &&
                 (!ies->frequency || ies->frequency == mhz)) matches.insert(*ies->address);
         }
         return matches;
     }
 
     DeviceInformation selectGc(const Frame& request, Operation& operation) {
-        if (const auto aep = request.fields.find(Aep); aep != request.fields.end()) {
-            const auto target = to_hstring(std::string_view(reinterpret_cast<const char*>(aep->second.data()), aep->second.size()));
+        if (request.fields.aep.len) {
+            const auto target = to_hstring(text(request.fields.aep));
             auto found = scanGc(operation, std::wstring(target));
             if (found.size() != 1) throw gcError(Endpoint, CorrelationMissing);
             return found.at(std::wstring(target));
         }
-        const auto& ssid = request.fields.at(Ssid);
-        const auto mhz = static_cast<uint32_t>(number(request.fields.at(FrequencyMhz)));
+        const auto ssid = bytes(request.fields.ssid);
+        const auto mhz = request.fields.frequency_mhz;
         DOT11_SSID dot11Ssid{};
         dot11Ssid.uSSIDLength = static_cast<ULONG>(ssid.size());
         std::ranges::copy(ssid, dot11Ssid.ucSSID);
@@ -770,7 +766,8 @@ private:
                 const auto ies = parseDiscovery(propertyBytes(property(L"System.Devices.WiFiDirect.InformationElements")));
                 if (!ies || (ies->address && ies->address != mac)) continue;
                 endpoints.emplace(id, *mac);
-                if (ies->address == mac && ies->groupSsid == ssid && ies->frequency == mhz) observed.insert(*mac);
+                if (ies->address == mac && ies->groupSsid && std::ranges::equal(*ies->groupSsid, ssid) &&
+                    ies->frequency == mhz) observed.insert(*mac);
             }
             auto retryAfter = Clock::now();
             if (!endpoints.empty() && observed.empty() && retryAfter < discoveryEnd) {
@@ -893,7 +890,7 @@ public:
         activeKind_.reset();
         address_.reset();
         remote_.clear();
-        gcSsid_.clear();
+        gcSsid_ = {};
         groupFrequency_ = 0;
         strictGc_ = false;
         staDefaults_.clear();
@@ -1207,7 +1204,7 @@ private:
     }
 
     std::optional<Fields> strictStaEvidence(const WLAN_CONNECTION_ATTRIBUTES& now, const AddressCreations& baseline,
-                                             const Address& expectedPeer, ULONG frequency) {
+                                             std::span<const uint8_t> expectedPeer, ULONG frequency) {
         const auto creations = selectedAddressCreations();
         std::optional<InterfaceAddress> selected;
         for (const auto& local : interfaceAddresses()) {
@@ -1216,7 +1213,7 @@ private:
             const auto old = baseline.find(local.ip), newer = creations.find(local.ip);
             if (newer == creations.end() || !staFreshAddress(old == baseline.end() ? std::nullopt :
                 std::optional{old->second}, newer->second)) continue;
-            if (local.dhcpServer != expectedPeer || !strictDirectRoute(local, local.dhcpServer)) continue;
+            if (!std::ranges::equal(local.dhcpServer, expectedPeer) || !strictDirectRoute(local, local.dhcpServer)) continue;
             if (selected) throw staError(Endpoint, StaRouteChanged);
             selected = local;
         }
@@ -1229,14 +1226,14 @@ private:
             throw staError(Endpoint, StaTargetChanged);
         verifyStaIdentity(intent_->strict->luid);
         auto fields = endpoints(*selected);
-        if (fields.at(Guid) != wireGuid(guid_)) throw staError(Interface, StaAdapterChanged);
+        if (!std::ranges::equal(fields.guid, canonicalGuid(guid_))) throw staError(Interface, StaAdapterChanged);
         address_ = *selected;
         remote_ = selected->dhcpServer;
         groupFrequency_ = frequency;
         staBssid_.emplace();
         std::ranges::copy(now.wlanAssociationAttributes.dot11Bssid, staBssid_->begin());
-        fields.emplace(Remote, remote_);
-        fields.emplace(FrequencyMhz, scalar(frequency));
+        fields.remote = buffer<pt_wfd_address>(remote_);
+        fields.frequency_mhz = frequency;
         return fields;
     }
 
@@ -1260,10 +1257,10 @@ private:
     }
 
     Fields joinStrictSta(const Frame& request, Operation& operation) {
-        auto [intent, admission] = strictStaAdmission(request.fields.contains(StaAllowDisruption));
+        auto [intent, admission] = strictStaAdmission(request.fields.sta_allow_disruption != 0);
         intent.operation = nonce();
         intent.target = L"BetterHv-" + intent.operation;
-        intent.identity = hex(request.fields.at(Ssid));
+        intent.identity = hex(bytes(request.fields.ssid));
         const bool wasAssociated = admission == StaAdmission::Associated;
         const auto originalAddresses = selectedAddressCreations();
         staDefaults_ = strictDefaultRoutes(wasAssociated);
@@ -1272,7 +1269,7 @@ private:
         intent_ = std::move(intent);
         strictStaStarted_ = true;
         watchStrictSta(*intent_);
-        auto profile = temporaryProfile(*intent_, request.fields.at(Pass));
+        auto profile = temporaryProfile(*intent_, text(request.fields.pass));
         const auto wipe = [size = profile.size()](wchar_t* value) { SecureZeroMemory(value, size * sizeof(wchar_t)); };
         const std::unique_ptr<wchar_t, decltype(wipe)> clearProfile(profile.data(), wipe);
         auto verifyOriginal = [&] {
@@ -1302,8 +1299,8 @@ private:
             throw osError(status);
         }
         staRequestInFlight_ = true;
-        const auto expectedFrequency = number(request.fields.at(FrequencyMhz));
-        const auto& expectedPeer = request.fields.at(Remote);
+        const auto expectedFrequency = request.fields.frequency_mhz;
+        const auto expectedPeer = bytes(request.fields.remote);
         auto lastScan = Clock::time_point{};
         for (;;) {
             operation.checkpoint();
@@ -1435,7 +1432,7 @@ private:
         if (before && (before->isState != wlan_interface_state_connected ||
             previous.empty() || !savedProfile(previous))) throw Error{Approval};
         const auto unique = nonce();
-        Intent intent{IntentType::Sta, unique, previous, L"BetterHv-" + unique, hex(request.fields.at(Ssid)),
+        Intent intent{IntentType::Sta, unique, previous, L"BetterHv-" + unique, hex(bytes(request.fields.ssid)),
                       Phase::Prepared};
         operation.checkpoint();
         journal_.write(intent);
@@ -1447,7 +1444,7 @@ private:
         operation.checkpoint();
         return joinStaIntent([&] { operation.checkpoint(); }, [&](Phase phase) { recordPhase(*intent_, phase); },
             [&] {
-                auto profile = temporaryProfile(intent, request.fields.at(Pass));
+                auto profile = temporaryProfile(intent, text(request.fields.pass));
                 WLAN_CONNECTION_PARAMETERS connection{};
                 connection.wlanConnectionMode = wlan_connection_mode_temporary_profile;
                 connection.strProfile = profile.c_str();
@@ -1495,7 +1492,7 @@ private:
         // its exact SSID and BSSID to constrain a current BSS observation on the
         // same group port. The BSSID is only compared with another BSSID.
         GUID groupGuid{};
-        if (gcSsid_.empty() || ConvertInterfaceLuidToGuid(&address.luid, &groupGuid) != NO_ERROR) return 0;
+        if (!gcSsid_.len || ConvertInterfaceLuidToGuid(&address.luid, &groupGuid) != NO_ERROR) return 0;
         DWORD size = 0;
         PVOID data = nullptr;
         const auto status = WlanQueryInterface(wlan_.value, &groupGuid, wlan_intf_opcode_current_connection,
@@ -1504,8 +1501,8 @@ private:
         if (status != ERROR_SUCCESS || size != sizeof(WLAN_CONNECTION_ATTRIBUTES) || !current ||
             current->isState != wlan_interface_state_connected) return 0;
         const auto& ssid = current->wlanAssociationAttributes.dot11Ssid;
-        if (ssid.uSSIDLength != gcSsid_.size() ||
-            !std::ranges::equal(std::span(ssid.ucSSID).first(gcSsid_.size()), gcSsid_)) return 0;
+        if (ssid.uSSIDLength != gcSsid_.len ||
+            !std::ranges::equal(std::span(ssid.ucSSID).first(gcSsid_.len), bytes(gcSsid_))) return 0;
         const auto frequency = connectionBssFrequency(groupGuid, *current);
         return validGroupFrequency(frequency) ? frequency : 0;
     }
@@ -1569,7 +1566,7 @@ private:
             throw gcError(GroupLost, UplinkChanged);
     }
 
-    Fields startAp(Operation& operation) {
+    void startAp(Operation& operation, Fields& fields) {
         snapshotUplink();
         const auto existing = interfaceAddresses();
         auto id = nonce();
@@ -1618,15 +1615,12 @@ private:
                 }
                 if (selected) {
                     address_ = selected;
-                    auto fields = endpoints(*selected);
+                    fields = endpoints(*selected);
                     groupFrequency_ = groupFrequency(*selected);
-                    if (groupFrequency_) fields.emplace(FrequencyMhz, scalar(groupFrequency_));
-                    const auto encodedSsid = to_string(ssid);
-                    fields.emplace(Ssid, Bytes(encodedSsid.begin(), encodedSsid.end()));
-                    Bytes password(pass.size());
-                    std::ranges::transform(pass, password.begin(), [](wchar_t c) { return static_cast<uint8_t>(c); });
-                    fields.emplace(Pass, std::move(password));
-                    return fields;
+                    fields.frequency_mhz = groupFrequency_;
+                    fields.ssid = buffer<pt_wfd_ssid>(to_string(ssid));
+                    setBuffer(fields.pass, pass);
+                    return;
                 }
             }
             std::this_thread::sleep_for(50ms);
@@ -1659,12 +1653,13 @@ private:
 
     Fields joinGc(const Frame& request, Operation& rawOperation) {
         const auto& fields = request.fields;
-        strictGc_ = fields.contains(Ssid);
-        if (strictGc_) gcSsid_ = fields.at(Ssid);
+        strictGc_ = fields.ssid.len != 0;
+        if (strictGc_) gcSsid_ = fields.ssid;
         if (discovery_ && discovery_->generation == request.generation) {
-            if (!strictGc_ || !fields.contains(Aep) || fields.at(Ssid) != discovery_->ssid ||
-                fields.at(Remote) != discovery_->remote || fields.at(FrequencyMhz) != discovery_->frequency ||
-                fields.at(Aep) != discovery_->aep) throw gcError(Endpoint, CorrelationMissing);
+            if (!strictGc_ || !std::ranges::equal(bytes(fields.ssid), bytes(discovery_->ssid)) ||
+                !std::ranges::equal(bytes(fields.remote), bytes(discovery_->remote)) ||
+                fields.frequency_mhz != discovery_->frequency || text(fields.aep) != text(discovery_->aep))
+                throw gcError(Endpoint, CorrelationMissing);
             discovery_.reset();
         } else {
             snapshotUplink();
@@ -1672,8 +1667,7 @@ private:
         PreserveOperation operation(rawOperation, [&] { verifyGcUplink(); });
         const auto selected = selectGc(request, operation);
         const auto target = selected.Id();
-        const auto encoded = to_string(target);
-        const Bytes aep(encoded.begin(), encoded.end());
+        const auto aep = buffer<pt_wfd_aep>(to_string(target));
         const WiFiDirectConnectionParameters parameters;
         parameters.GroupOwnerIntent(0);
         parameters.PreferredPairingProcedure(WiFiDirectPairingProcedure::Invitation);
@@ -1682,7 +1676,7 @@ private:
         if (!alreadyPaired) {
             if (!selected.Pairing().CanPair()) throw Error{Approval};
             if (strictGc_) operation.checkpoint();
-            if (request.fields.contains(SystemPairing)) {
+            if (fields.system_pairing) {
                 pendingPair_ = selected.Pairing().PairAsync(DevicePairingProtectionLevel::Default, parameters);
                 const auto status = await(pendingPair_, &operation).Status();
                 pendingPair_ = nullptr;
@@ -1724,7 +1718,7 @@ private:
                 const auto remote = hostAddress(pair.RemoteHostName());
                 const auto information = localHost ? localHost.IPInformation() : nullptr;
                 const auto adapter = information ? information.NetworkAdapter() : nullptr;
-                const auto adapterGuid = adapter ? std::optional{wireGuid(adapter.NetworkAdapterId())} : std::nullopt;
+                const auto adapterGuid = adapter ? std::optional{canonicalGuid(adapter.NetworkAdapterId())} : std::nullopt;
                 selector.consider(candidates, local, remote, [&](const auto& candidate) {
                     return followsGroupAdapter(candidate);
                 }, adapterGuid, interfaceGuid);
@@ -1737,7 +1731,8 @@ private:
                     throw Error{Interface};
                 address_ = local;
                 remote_ = endpoint->remote;
-                if (strictGc_ && remote_ != fields.at(Remote)) throw gcError(Endpoint, RemoteMismatch);
+                if (strictGc_ && !std::ranges::equal(remote_, bytes(fields.remote)))
+                    throw gcError(Endpoint, RemoteMismatch);
                 if (strictGc_) {
                     const auto until = std::min(operation.deadline() - 150ms, Clock::now() + 3s);
                     do {
@@ -1749,12 +1744,12 @@ private:
                         std::this_thread::sleep_for(50ms);
                     } while (Clock::now() < until);
                     if (!groupFrequency_) throw gcError(Endpoint, FrequencyUnavailable);
-                    if (groupFrequency_ != number(fields.at(FrequencyMhz))) throw gcError(Endpoint, FrequencyMismatch);
+                    if (groupFrequency_ != fields.frequency_mhz) throw gcError(Endpoint, FrequencyMismatch);
                 }
                 operation.checkpoint();
                 auto result = endpoints(local);
-                result.emplace(Remote, remote_);
-                if (groupFrequency_) result.emplace(FrequencyMhz, scalar(groupFrequency_));
+                result.remote = buffer<pt_wfd_address>(remote_);
+                result.frequency_mhz = groupFrequency_;
                 return result;
             }
             std::this_thread::sleep_for(50ms);
@@ -1789,7 +1784,7 @@ private:
         return true;
     }
 
-    void pairGc(const DeviceInformation& selected, Operation& operation, const Bytes& aep,
+    void pairGc(const DeviceInformation& selected, Operation& operation, const pt_wfd_aep& aep,
                 const WiFiDirectConnectionParameters& parameters, bool systemConfirm = false) {
         const auto pairing = selected.Pairing().Custom();
         auto inbox = std::make_shared<PairingInbox<DevicePairingRequestedEventArgs, Deferral>>();
@@ -1837,24 +1832,32 @@ private:
             candidateDevice.c_str(), -1, TRUE) == CSTR_EQUAL;
     }
 
-    static void replyToPairing(Operation& operation, const Bytes& aep, const DevicePairingRequestedEventArgs& args) {
+    static void replyToPairing(Operation& operation, const pt_wfd_aep& aep, const DevicePairingRequestedEventArgs& args) {
         const auto kind = args.PairingKind();
-        const auto code = kind == DevicePairingKinds::ConfirmOnly ? 1 :
+        const uint32_t code = kind == DevicePairingKinds::ConfirmOnly ? 1 :
             kind == DevicePairingKinds::DisplayPin ? 2 : kind == DevicePairingKinds::ProvidePin ? 3 : 0;
         if (!code) throw Error{Unsupported};
-        Fields fields{{Aep, aep}, {PairKind, scalar(code, 1)}};
+        Fields fields{.pair_kind = code, .aep = aep};
+        pt_wfd_pin answer{};
+        struct ClearPins {
+            pt_wfd_pin& display;
+            pt_wfd_pin& answer;
+            ~ClearPins() {
+                SecureZeroMemory(&display, sizeof(display));
+                SecureZeroMemory(&answer, sizeof(answer));
+            }
+        } clear{fields.pin, answer};
         if (code == 2) {
-            const auto pin = to_string(args.Pin());
-            fields.emplace(Pin, Bytes(pin.begin(), pin.end()));
+            const auto pin = args.Pin();
+            const std::wstring_view digits(pin);
+            if (digits.size() < 4 || digits.size() > std::size(fields.pin.data) ||
+                !std::ranges::all_of(digits, [](wchar_t ch) { return ch >= L'0' && ch <= L'9'; }))
+                throw Error{Auth};
+            setBuffer(fields.pin, digits);
         }
-        auto answer = operation.pair(std::move(fields));
-        if (number(answer.fields.at(Consent)) != 1) throw Error{Denied};
-        if (code == 3) {
-            auto& pin = answer.fields.at(Pin);
-            const auto value = to_hstring(std::string_view(reinterpret_cast<const char*>(pin.data()), pin.size()));
-            SecureZeroMemory(pin.data(), pin.size());
-            args.Accept(value);
-        } else args.Accept();
+        if (!operation.pair(fields, answer)) throw Error{Denied};
+        if (code == 3) args.Accept(to_hstring(text(answer)));
+        else args.Accept();
     }
 
     bool addressPresent() {
@@ -1887,11 +1890,14 @@ private:
     std::optional<InterfaceAddress> address_;
     ULONG groupFrequency_ = 0;
     Address remote_;
-    Bytes gcSsid_;
+    pt_wfd_ssid gcSsid_{};
     bool strictGc_ = false;
     struct Discovery {
         uint64_t generation;
-        Bytes ssid, remote, frequency, aep;
+        pt_wfd_ssid ssid;
+        pt_wfd_address remote;
+        uint32_t frequency;
+        pt_wfd_aep aep;
     };
     std::optional<Discovery> discovery_;
     DefaultRoutes originalDefaults_;
@@ -1961,7 +1967,7 @@ void verifyJournal() {
     Intent strict{IntentType::Sta, operation, L"saved-profile", L"BetterHv-" + operation,
         L"4449524543542d6162", Phase::Owned, StrictStaIntent{801, L"70656572", std::wstring(64, L'a'), true}};
     const std::string testPassword = "test-wireless-passphrase";
-    const auto profile = temporaryProfile(strict, Bytes(testPassword.begin(), testPassword.end()));
+    const auto profile = temporaryProfile(strict, testPassword);
     if (profile.find(L"test-wireless-passphrase") == std::wstring::npos) throw Error{Internal};
     reopened.write(strict);
     const auto loadedStrict = Journal(key, sid).read();

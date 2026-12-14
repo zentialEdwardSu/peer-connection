@@ -1,6 +1,6 @@
 #pragma once
 
-#include "pt_wfd_protocol.hpp"
+#include "pt_wfd_types.hpp"
 #include <windows.h>
 #include <wlanapi.h>
 #include <atomic>

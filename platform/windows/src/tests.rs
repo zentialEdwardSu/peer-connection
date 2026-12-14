@@ -4,7 +4,7 @@ use crate::{
     legacy_sta::{LegacyStaAssociation, LegacyStaRecovery},
     network::{Interface, Network},
     session::{Session, WfdApi},
-    wire::{Fields, Frame, Kind, Tag},
+    wfd::{Buffer, Fields, Frame, Kind},
 };
 use peer_platform::{PathKind, Socket, WifiRole, WirelessAttempt, WirelessDriver, WirelessPlan};
 use std::{
@@ -23,45 +23,32 @@ const WAIT: Duration = Duration::from_secs(3);
 const ADAPTER: [u8; 16] = [0x11; 16];
 
 #[test]
-fn wire_has_exact_header_and_rejects_invalid_tlvs() {
-    let frame = Frame::request(
-        Kind::StartAp,
-        0x0102,
-        0x0304,
+fn direct_abi_checks_lengths_and_rejects_invalid_events() {
+    assert_eq!(Buffer::<4>::new(b"abcd").unwrap().bytes().unwrap(), b"abcd");
+    assert!(Buffer::<4>::new(b"abcde").is_err());
+    assert!(Buffer::<4>::new(b"a\0b").unwrap().text().is_err());
+    let mut event = Frame::request(
+        Kind::CEREMONY,
+        1,
+        1,
         0,
-        Fields::from([
-            (Tag::Remaining, 500u32.to_le_bytes().to_vec()),
-            (Tag::Consent, vec![1]),
-        ]),
+        Fields {
+            pair_kind: 2,
+            aep: Buffer::new(b"endpoint").unwrap(),
+            pin: Buffer::new(b"1234").unwrap(),
+            ..Fields::default()
+        },
     );
-    let bytes = frame.encode().unwrap();
-    assert_eq!(
-        &bytes[..40],
-        &[
-            51, 0, 0, 0, 1, 0, 2, 0, 3, 0, 0, 0, 0, 0, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0, 4, 3, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        ]
-    );
-    assert_eq!(&bytes[40..], &[6, 1, 0, 1, 15, 4, 0, 244, 1, 0, 0]);
-    assert_eq!(
-        Frame::decode(&bytes).unwrap().number(Tag::Remaining),
-        Ok(500)
-    );
-    for (index, value) in [
-        (0, 52),
-        (4, 2),
-        (6, 0),
-        (10, 1),
-        (40, 17),
-        (41, 255),
-        (43, 2),
-        (44, 6),
-    ] {
-        let mut invalid = bytes.clone();
-        invalid[index] = value;
-        assert!(Frame::decode(&invalid).is_err());
-    }
-    assert!(Frame::decode(&bytes[..39]).is_err());
+    event.check_event().unwrap();
+    event.fields.pin = Buffer::new(b"12ab").unwrap();
+    assert!(event.check_event().is_err());
+    event.kind = Kind::START_AP;
+    assert!(event.check_event().is_err());
+    event.kind = Kind::UP;
+    assert!(event.check_event().is_err());
+    event.lease = 1;
+    event.fields.sta_uplink_changed = 3;
+    assert!(event.check_event().is_err());
 }
 
 #[derive(Default)]
@@ -106,7 +93,7 @@ struct Observed {
 
 impl MockWfd {
     fn push(&self, frame: Frame) {
-        assert!(frame.valid());
+        frame.check_event().unwrap();
         self.queue.lock().unwrap().push_back(frame);
     }
 
@@ -129,7 +116,12 @@ impl WfdApi for MockWfd {
     #[allow(clippy::too_many_lines)]
     fn submit(&self, context: u64, frame: Frame) -> Result<(), Error> {
         assert_eq!(context, 17);
-        assert!(frame.valid());
+        assert_ne!(frame.id, 0);
+        assert_ne!(frame.generation, 0);
+        assert_eq!(frame.lease != 0, frame.kind == Kind::RELEASE);
+        if frame.kind.cancellable() {
+            assert!((1..=60_000).contains(&frame.fields.remaining_ms));
+        }
         {
             let mut operations = self.operations.lock().unwrap();
             assert!(operations.last().is_none_or(|prior| prior.id < frame.id) || frame.id == 1);
@@ -138,85 +130,91 @@ impl WfdApi for MockWfd {
                 id: frame.id,
                 generation: frame.generation,
                 lease: frame.lease,
-                target: frame.number(Tag::Target).ok(),
-                consent: frame.number(Tag::Consent).ok(),
-                sta_allow_disruption: frame.number(Tag::StaAllowDisruption).ok(),
+                target: (frame.fields.target != 0).then_some(frame.fields.target),
+                consent: Some(frame.fields.consent.into()),
+                sta_allow_disruption: (frame.fields.sta_allow_disruption != 0)
+                    .then_some(frame.fields.sta_allow_disruption.into()),
             });
         }
         match frame.kind {
-            Kind::Query => {
+            Kind::QUERY => {
                 self.push(Frame::request(
-                    Kind::Caps,
+                    Kind::CAPS,
                     frame.id,
                     frame.generation + 1,
                     0,
-                    Fields::from([(Tag::Modes, vec![0; 4])]),
+                    Fields::default(),
                 ));
                 self.push(reply(
                     &frame,
-                    Kind::Caps,
-                    Fields::from([(Tag::Modes, vec![self.modes, 0, 0, 0])]),
+                    Kind::CAPS,
+                    Fields {
+                        modes: self.modes.into(),
+                        ..Fields::default()
+                    },
                 ));
             }
-            Kind::StaCheck => {
+            Kind::STA_CHECK => {
                 let associated = self.sta_associated.load(Ordering::Acquire);
-                self.push(
-                    if associated && frame.number(Tag::StaAllowDisruption) != Ok(1) {
-                        sta_disruption_denied(&frame)
-                    } else {
-                        reply(
-                            &frame,
-                            Kind::Done,
-                            Fields::from([(
-                                Tag::StaAssociation,
-                                vec![if associated { 2 } else { 1 }],
-                            )]),
-                        )
-                    },
-                );
+                self.push(if associated && frame.fields.sta_allow_disruption != 1 {
+                    sta_disruption_denied(&frame)
+                } else {
+                    reply(
+                        &frame,
+                        Kind::DONE,
+                        Fields {
+                            sta_association: if associated { 2 } else { 1 },
+                            ..Fields::default()
+                        },
+                    )
+                });
             }
-            Kind::RecoverSta => {
-                let mut fields = Fields::new();
+            Kind::RECOVER_STA => {
+                let mut fields = Fields::default();
                 if let Some((outcome, changed)) = self.sta_recovery {
-                    fields.insert(Tag::StaRecoveryOutcome, vec![outcome]);
+                    fields.sta_recovery_outcome = outcome.into();
                     if let Some(changed) = changed {
-                        fields.insert(Tag::StaUplinkChanged, vec![changed]);
+                        fields.sta_uplink_changed = u32::from(changed) + 1;
                     }
                 }
-                let mut event = reply(&frame, Kind::Done, fields);
+                let mut event = reply(&frame, Kind::DONE, fields);
                 if self.sta_recovery.is_some_and(|(outcome, _)| outcome == 5) {
-                    event.kind = Kind::Failed;
+                    event.kind = Kind::FAILED;
                     event.status = 13;
                 }
                 self.push(event);
             }
-            Kind::FindGc => {
-                if frame.fields.contains_key(&Tag::Ssid) {
-                    assert_eq!(frame.get(Tag::Ssid)?, b"DIRECT-BH-0123456789");
-                    assert!(!frame.fields.contains_key(&Tag::Pass));
-                    assert!(!frame.fields.contains_key(&Tag::Consent));
-                    if self.behavior == Behavior::MissingAep {
-                        self.push(reply(&frame, Kind::ScanEnd, Fields::new()));
-                        return Ok(());
-                    }
-                } else {
+            Kind::FIND_GC => {
+                if frame.fields.ssid.is_empty() {
                     self.push(reply(
                         &frame,
-                        Kind::Found,
-                        Fields::from([(Tag::Aep, b"another device".to_vec())]),
+                        Kind::FOUND,
+                        Fields {
+                            aep: Buffer::new(b"another device")?,
+                            ..Fields::default()
+                        },
                     ));
+                } else {
+                    assert_eq!(frame.fields.ssid.bytes()?, b"DIRECT-BH-0123456789");
+                    assert!(frame.fields.pass.is_empty());
+                    assert_eq!(frame.fields.consent, 0);
+                    if self.behavior == Behavior::MissingAep {
+                        self.push(reply(&frame, Kind::SCAN_END, Fields::default()));
+                        return Ok(());
+                    }
                 }
                 self.push(reply(
                     &frame,
-                    Kind::Found,
-                    Fields::from([
-                        (Tag::Aep, b"authorized AEP".to_vec()),
-                        (Tag::Name, "Android \u{2603}".as_bytes().to_vec()),
-                    ]),
+                    Kind::FOUND,
+                    Fields {
+                        aep: Buffer::new(b"authorized AEP")?,
+                        name: Buffer::new("Android \u{2603}".as_bytes())?,
+                        ..Fields::default()
+                    },
                 ));
-                self.push(reply(&frame, Kind::ScanEnd, Fields::new()));
+                self.push(reply(&frame, Kind::SCAN_END, Fields::default()));
             }
-            Kind::JoinGc if matches!(self.behavior, Behavior::Pair | Behavior::PairConfirm) => {
+            Kind::JOIN_GC if matches!(self.behavior, Behavior::Pair | Behavior::PairConfirm) => {
                 let ceremony = if self.behavior == Behavior::Pair {
                     3
                 } else {
@@ -224,123 +222,116 @@ impl WfdApi for MockWfd {
                 };
                 self.push(reply(
                     &frame,
-                    Kind::Ceremony,
-                    Fields::from([
-                        (Tag::Aep, b"authorized AEP".to_vec()),
-                        (Tag::PairKind, vec![ceremony]),
-                    ]),
+                    Kind::CEREMONY,
+                    Fields {
+                        aep: Buffer::new(b"authorized AEP")?,
+                        pair_kind: ceremony,
+                        ..Fields::default()
+                    },
                 ));
                 *self.pending.lock().unwrap() = Some(frame);
             }
-            Kind::JoinSta | Kind::StartAp
+            Kind::JOIN_STA | Kind::START_AP
                 if matches!(self.behavior, Behavior::Cancel | Behavior::LateUp) =>
             {
                 *self.pending.lock().unwrap() = Some(frame);
             }
-            Kind::JoinSta if self.behavior == Behavior::Fail => {
+            Kind::JOIN_STA if self.behavior == Behavior::Fail => {
                 let mut failed = reply(
                     &frame,
-                    Kind::Failed,
-                    Fields::from([
-                        (Tag::ErrorDomain, vec![2]),
-                        (Tag::ErrorValue, 0x8000_4005u32.to_le_bytes().to_vec()),
-                    ]),
+                    Kind::FAILED,
+                    Fields {
+                        error_domain: 2,
+                        error_value: 0x8000_4005,
+                        ..Fields::default()
+                    },
                 );
                 failed.status = 13;
                 self.push(failed);
             }
-            Kind::JoinSta if frame.fields.contains_key(&Tag::Remote) => {
-                assert_eq!(frame.get(Tag::Ssid)?, b"DIRECT-example");
-                assert_eq!(frame.get(Tag::Pass)?, b"test-password");
-                assert_eq!(frame.get(Tag::Remote)?, [192, 168, 49, 1]);
-                assert_eq!(frame.number(Tag::FrequencyMhz)?, 5745);
+            Kind::JOIN_STA if !frame.fields.remote.is_empty() => {
+                assert_eq!(frame.fields.ssid.bytes()?, b"DIRECT-example");
+                assert_eq!(frame.fields.pass.bytes()?, b"test-password");
+                assert_eq!(frame.fields.remote.bytes()?, [192, 168, 49, 1]);
+                assert_eq!(frame.fields.frequency_mhz, 5745);
                 let associated = self.sta_associated.load(Ordering::Acquire);
-                if associated && frame.number(Tag::StaAllowDisruption) != Ok(1) {
+                if associated && frame.fields.sta_allow_disruption != 1 {
                     self.push(sta_disruption_denied(&frame));
                     return Ok(());
                 }
                 *self.sta_displaced.lock().unwrap() = Some(associated);
                 self.push(self.sta_up(&frame, associated));
             }
-            Kind::StartAp => {
+            Kind::START_AP => {
                 let mut event = up(&frame);
                 if let Some(frequency) = self.frequency_mhz {
-                    event
-                        .fields
-                        .insert(Tag::FrequencyMhz, frequency.to_le_bytes().to_vec());
+                    event.fields.frequency_mhz = frequency;
                 }
                 self.push(event);
             }
-            Kind::JoinGc if self.behavior == Behavior::Offered => {
-                assert_eq!(frame.get(Tag::Aep)?, b"authorized AEP");
-                assert_eq!(frame.number(Tag::SystemPairing)?, 1);
-                assert_eq!(frame.number(Tag::FrequencyMhz)?, 5745);
-                assert!(!frame.fields.contains_key(&Tag::Pass));
-                self.push(reply(
-                    &frame,
-                    Kind::Progress,
-                    Fields::from([(Tag::PhaseCode, vec![1])]),
-                ));
+            Kind::JOIN_GC if self.behavior == Behavior::Offered => {
+                assert_eq!(frame.fields.aep.bytes()?, b"authorized AEP");
+                assert_eq!(frame.fields.system_pairing, 1);
+                assert_eq!(frame.fields.frequency_mhz, 5745);
+                assert!(frame.fields.pass.is_empty());
                 let mut event = up(&frame);
                 if let Some(frequency) = self.frequency_mhz {
-                    event
-                        .fields
-                        .insert(Tag::FrequencyMhz, frequency.to_le_bytes().to_vec());
+                    event.fields.frequency_mhz = frequency;
                 }
                 self.push(event);
             }
-            Kind::JoinSta | Kind::JoinGc => self.push(up(&frame)),
-            Kind::Answer => {
+            Kind::JOIN_STA | Kind::JOIN_GC => self.push(up(&frame)),
+            Kind::ANSWER => {
                 match self.behavior {
-                    Behavior::Pair => assert_eq!(frame.get(Tag::Pin)?, b"1234"),
-                    Behavior::PairConfirm => assert!(!frame.fields.contains_key(&Tag::Pin)),
+                    Behavior::Pair => assert_eq!(frame.fields.pin.bytes()?, b"1234"),
+                    Behavior::PairConfirm => assert!(frame.fields.pin.is_empty()),
                     _ => panic!("unexpected pairing response"),
                 }
-                self.push(reply(&frame, Kind::Done, Fields::new()));
+                self.push(reply(&frame, Kind::DONE, Fields::default()));
                 let original = self.pending.lock().unwrap().take().unwrap();
-                assert_eq!(frame.number(Tag::Target)?, original.id);
+                assert_eq!(frame.fields.target, original.id);
                 self.push(up(&original));
             }
-            Kind::Cancel => {
+            Kind::CANCEL => {
                 let original = self.pending.lock().unwrap().take().unwrap();
-                assert_eq!(frame.number(Tag::Target)?, original.id);
+                assert_eq!(frame.fields.target, original.id);
                 if self.behavior == Behavior::LateUp {
-                    if original.fields.contains_key(&Tag::Remote) {
+                    if original.fields.remote.is_empty() {
+                        self.push(up(&original));
+                    } else {
                         *self.sta_displaced.lock().unwrap() = Some(false);
                         self.push(self.sta_up(&original, false));
-                    } else {
-                        self.push(up(&original));
                     }
                     return Err(Error::status("mock cancel", 15));
                 }
-                self.push(reply(&frame, Kind::Done, Fields::new()));
-                let mut failed = reply(&original, Kind::Failed, Fields::new());
+                self.push(reply(&frame, Kind::DONE, Fields::default()));
+                let mut failed = reply(&original, Kind::FAILED, Fields::default());
                 failed.status = 11;
-                if original.fields.contains_key(&Tag::Remote) {
+                if !original.fields.remote.is_empty() {
                     failed.fields = sta_cleanup_fields(true);
                 }
                 self.push(failed);
             }
-            Kind::Release
+            Kind::RELEASE
                 if self.behavior == Behavior::RetryRelease
                     && self
                         .operations()
                         .iter()
-                        .filter(|&&kind| kind == Kind::Release)
+                        .filter(|&&kind| kind == Kind::RELEASE)
                         .count()
                         == 1 =>
             {
                 return Err(Error::status("mock release backpressure", 21));
             }
-            Kind::Release => {
+            Kind::RELEASE => {
                 let displaced = self.sta_displaced.lock().unwrap().take();
                 self.push(reply(
                     &frame,
-                    Kind::Done,
-                    displaced.map_or_else(Fields::new, sta_cleanup_fields),
+                    Kind::DONE,
+                    displaced.map_or_else(Fields::default, sta_cleanup_fields),
                 ));
             }
-            _ => self.push(reply(&frame, Kind::Done, Fields::new())),
+            _ => self.push(reply(&frame, Kind::DONE, Fields::default())),
         }
         Ok(())
     }
@@ -364,19 +355,10 @@ impl WfdApi for MockWfd {
 impl MockWfd {
     fn sta_up(&self, request: &Frame, changed: bool) -> Frame {
         let mut event = up(request);
-        event.fields.insert(
-            Tag::Remote,
-            self.sta_observed_remote
-                .unwrap_or([192, 168, 49, 1])
-                .to_vec(),
-        );
-        event.fields.insert(
-            Tag::FrequencyMhz,
-            self.frequency_mhz.unwrap_or(5745).to_le_bytes().to_vec(),
-        );
-        event
-            .fields
-            .insert(Tag::StaUplinkChanged, vec![u8::from(changed)]);
+        event.fields.remote =
+            Buffer::new(&self.sta_observed_remote.unwrap_or([192, 168, 49, 1])).unwrap();
+        event.fields.frequency_mhz = self.frequency_mhz.unwrap_or(5745);
+        event.fields.sta_uplink_changed = u32::from(changed) + 1;
         event
     }
 }
@@ -384,21 +366,23 @@ impl MockWfd {
 fn sta_disruption_denied(request: &Frame) -> Frame {
     let mut response = reply(
         request,
-        Kind::Failed,
-        Fields::from([
-            (Tag::ErrorDomain, vec![7]),
-            (Tag::ErrorValue, 4u32.to_le_bytes().to_vec()),
-        ]),
+        Kind::FAILED,
+        Fields {
+            error_domain: 7,
+            error_value: 4,
+            ..Fields::default()
+        },
     );
     response.status = 7;
     response
 }
 
 fn sta_cleanup_fields(changed: bool) -> Fields {
-    Fields::from([
-        (Tag::StaUplinkChanged, vec![u8::from(changed)]),
-        (Tag::StaRecoveryOutcome, vec![if changed { 1 } else { 2 }]),
-    ])
+    Fields {
+        sta_uplink_changed: u32::from(changed) + 1,
+        sta_recovery_outcome: if changed { 1 } else { 2 },
+        ..Fields::default()
+    }
 }
 
 fn reply(request: &Frame, kind: Kind, fields: Fields) -> Frame {
@@ -406,23 +390,24 @@ fn reply(request: &Frame, kind: Kind, fields: Fields) -> Frame {
 }
 
 fn up(request: &Frame) -> Frame {
-    let mut fields = Fields::from([
-        (Tag::Guid, ADAPTER.to_vec()),
-        (Tag::Luid, 17u64.to_le_bytes().to_vec()),
-        (Tag::IfIndex, 23u32.to_le_bytes().to_vec()),
-        (Tag::Local, vec![192, 168, 49, 42]),
-    ]);
+    let mut fields = Fields {
+        guid: ADAPTER,
+        luid: 17,
+        if_index: 23,
+        local: Buffer::new(&[192, 168, 49, 42]).unwrap(),
+        ..Fields::default()
+    };
     match request.kind {
-        Kind::StartAp => {
-            fields.insert(Tag::Ssid, b"DIRECT-example".to_vec());
-            fields.insert(Tag::Pass, b"some-password".to_vec());
+        Kind::START_AP => {
+            fields.ssid = Buffer::new(b"DIRECT-example").unwrap();
+            fields.pass = Buffer::new(b"some-password").unwrap();
         }
-        Kind::JoinGc => {
-            fields.insert(Tag::Remote, vec![192, 168, 49, 1]);
+        Kind::JOIN_GC => {
+            fields.remote = Buffer::new(&[192, 168, 49, 1]).unwrap();
         }
         _ => {}
     }
-    Frame::request(Kind::Up, request.id, request.generation, request.id, fields)
+    Frame::request(Kind::UP, request.id, request.generation, request.id, fields)
 }
 
 #[derive(Default)]
@@ -583,7 +568,7 @@ fn strict_station_accepts_idle_without_spoofing_concurrency_or_sending_disruptio
             .iter()
             .all(|operation| operation.sta_allow_disruption.is_none())
     );
-    assert!(!api.operations().contains(&Kind::Recover));
+    assert!(!api.operations().contains(&Kind::RECOVER));
 }
 
 #[test]
@@ -612,7 +597,7 @@ fn strict_station_consent_cannot_override_host_policy_or_expand_idle_preflight()
                 .lock()
                 .unwrap()
                 .iter()
-                .all(|op| { op.kind != Kind::JoinSta || op.sta_allow_disruption.is_none() })
+                .all(|op| { op.kind != Kind::JOIN_STA || op.sta_allow_disruption.is_none() })
         );
     }
 }
@@ -641,7 +626,7 @@ fn strict_station_rejects_active_adapter_without_consent_and_rechecks_after_idle
         WindowsWireless::failure_status(&error).unwrap().native,
         Some((7, 4))
     );
-    assert!(!api.operations().contains(&Kind::Release));
+    assert!(!api.operations().contains(&Kind::RELEASE));
     assert_eq!(radio.legacy_sta_status().uplink_changed, None);
 
     let radio = driver(
@@ -713,7 +698,7 @@ fn strict_station_rejects_ordinary_plans_and_old_bridges_without_joining() {
         .err()
         .unwrap();
     assert_eq!(error.kind(), io::ErrorKind::Unsupported);
-    assert_eq!(api.operations(), [Kind::Query; 3]);
+    assert_eq!(api.operations(), [Kind::QUERY; 3]);
 }
 
 #[test]
@@ -736,7 +721,7 @@ fn strict_station_releases_unverified_peer_frequency_and_overlapping_route() {
         assert!(radio.prepare(&attempt(25), &offered_station()).is_err());
         assert_eq!(
             api.operations(),
-            [Kind::Query, Kind::JoinSta, Kind::Release]
+            [Kind::QUERY, Kind::JOIN_STA, Kind::RELEASE]
         );
         assert!(network.bound.lock().unwrap().is_empty());
         assert_eq!(
@@ -769,11 +754,11 @@ fn station_control_checks_host_cancellation_before_recovery_admission() {
 
     let recovery = attempt(29);
     let error = radio
-        .recover_legacy_sta_with_cancel(&recovery, || api.operations().contains(&Kind::Query))
+        .recover_legacy_sta_with_cancel(&recovery, || api.operations().contains(&Kind::QUERY))
         .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::Interrupted);
     assert!(!recovery.was_authorized());
-    assert_eq!(api.operations(), [Kind::Query]);
+    assert_eq!(api.operations(), [Kind::QUERY]);
 }
 
 #[test]
@@ -805,7 +790,7 @@ fn strict_station_reports_recovery_on_cancel_and_restart() {
                     .kind()
             }
         });
-        until(|| api.operations().contains(&Kind::JoinSta));
+        until(|| api.operations().contains(&Kind::JOIN_STA));
         attempt.cancel();
         assert_eq!(worker.join().unwrap(), io::ErrorKind::Interrupted);
         let status = radio.legacy_sta_status();
@@ -836,7 +821,7 @@ fn strict_station_reports_recovery_on_cancel_and_restart() {
     let status = radio.legacy_sta_status();
     assert_eq!(status.recovery, Some(LegacyStaRecovery::RestoreFailed));
     assert_eq!(status.uplink_changed, Some(true));
-    assert_eq!(api.operations(), [Kind::Query, Kind::RecoverSta]);
+    assert_eq!(api.operations(), [Kind::QUERY, Kind::RECOVER_STA]);
 }
 
 #[test]
@@ -857,7 +842,7 @@ fn go_frequency_is_native_observation_and_is_invalidated_on_loss() {
         assert!(lease.tcp_socket().is_err());
         assert_eq!(lease.operating_frequency_mhz(), None);
         lease.close().unwrap();
-        assert!(api.operations().contains(&Kind::Release));
+        assert!(api.operations().contains(&Kind::RELEASE));
     }
 }
 
@@ -883,7 +868,7 @@ fn wireless_modes_are_host_allowlisted_and_query_filters_hardware() {
     assert!(provider.preflight(&station()).unwrap().credentials_ready);
     let unsupported = provider.prepare(&attempt(2), &station()).err().unwrap();
     assert_eq!(unsupported.kind(), io::ErrorKind::Unsupported);
-    assert_eq!(api.operations(), [Kind::Recover, Kind::Query]);
+    assert_eq!(api.operations(), [Kind::RECOVER, Kind::QUERY]);
     assert_eq!(api.closes.load(Ordering::Acquire), 1);
 }
 
@@ -919,14 +904,14 @@ fn sta_lease_binds_data_plane_and_release_precedes_next_recovery() {
     assert_eq!(
         api.operations(),
         [
-            Kind::Recover,
-            Kind::Query,
-            Kind::JoinSta,
-            Kind::Release,
-            Kind::Release,
-            Kind::Recover,
-            Kind::Query,
-            Kind::JoinSta,
+            Kind::RECOVER,
+            Kind::QUERY,
+            Kind::JOIN_STA,
+            Kind::RELEASE,
+            Kind::RELEASE,
+            Kind::RECOVER,
+            Kind::QUERY,
+            Kind::JOIN_STA,
         ]
     );
     let requests = api.operations.lock().unwrap();
@@ -955,7 +940,7 @@ fn lease_keeps_native_context_open_after_wireless_driver_drops() {
     assert!(lease.is_lost());
     assert_eq!(
         api.operations(),
-        [Kind::Recover, Kind::Query, Kind::JoinSta, Kind::Release]
+        [Kind::RECOVER, Kind::QUERY, Kind::JOIN_STA, Kind::RELEASE]
     );
     assert_eq!(api.closes.load(Ordering::Acquire), 1);
     drop(lease);
@@ -980,7 +965,7 @@ fn soft_ap_credentials_are_lease_scoped_and_loss_is_correlated() {
     assert_eq!(lease.credentials().unwrap().ssid, b"DIRECT-example");
     let id = api.operations.lock().unwrap().last().unwrap().id;
     for generation in [6, 7] {
-        let mut loss = Frame::request(Kind::Lost, id, generation, id, Fields::new());
+        let mut loss = Frame::request(Kind::LOST, id, generation, id, Fields::default());
         loss.status = 20;
         api.push(loss);
         if generation == 6 {
@@ -1014,7 +999,7 @@ fn autonomous_go_uses_its_own_interface_and_returns_group_credentials() {
     lease.close().unwrap();
     assert_eq!(
         api.operations(),
-        [Kind::Query, Kind::StartAp, Kind::Release]
+        [Kind::QUERY, Kind::START_AP, Kind::RELEASE]
     );
 }
 
@@ -1041,7 +1026,7 @@ fn gc_pairs_only_authorized_endpoint_and_checks_authenticated_remote() {
     assert_eq!(status.native, None);
     assert_eq!(
         api.operations(),
-        [Kind::Query, Kind::JoinGc, Kind::Answer, Kind::Release]
+        [Kind::QUERY, Kind::JOIN_GC, Kind::ANSWER, Kind::RELEASE]
     );
     assert_eq!(api.closes.load(Ordering::Acquire), 1);
     let operations = api.operations.lock().unwrap();
@@ -1071,7 +1056,7 @@ fn gc_confirmation_acquires_lease_for_authenticated_peer() {
         Some(Ipv4Addr::new(192, 168, 49, 1).into())
     );
     let operations = api.operations.lock().unwrap();
-    assert_eq!(operations[2].kind, Kind::Answer);
+    assert_eq!(operations[2].kind, Kind::ANSWER);
     assert_eq!(operations[2].consent, Some(1));
     assert_eq!(operations[2].target, lease.lease_id());
     drop(operations);
@@ -1109,14 +1094,14 @@ fn gc_discovery_and_reconnect_skip_station_recovery() {
     assert_eq!(
         api.operations(),
         [
-            Kind::Query,
-            Kind::FindGc,
-            Kind::Query,
-            Kind::JoinGc,
-            Kind::Release,
-            Kind::Query,
-            Kind::JoinGc,
-            Kind::Release,
+            Kind::QUERY,
+            Kind::FIND_GC,
+            Kind::QUERY,
+            Kind::JOIN_GC,
+            Kind::RELEASE,
+            Kind::QUERY,
+            Kind::JOIN_GC,
+            Kind::RELEASE,
         ],
     );
 }
@@ -1166,7 +1151,7 @@ fn offered_gc_resolves_before_authorizing_and_validates_the_observed_lease() {
         if behavior == Behavior::MissingAep {
             assert!(result.is_err());
             assert!(!attempt.was_authorized());
-            assert_eq!(api.operations(), [Kind::Query, Kind::FindGc]);
+            assert_eq!(api.operations(), [Kind::QUERY, Kind::FIND_GC]);
             continue;
         }
         assert!(attempt.was_authorized());
@@ -1181,7 +1166,7 @@ fn offered_gc_resolves_before_authorizing_and_validates_the_observed_lease() {
         }
         assert_eq!(
             api.operations(),
-            [Kind::Query, Kind::FindGc, Kind::JoinGc, Kind::Release]
+            [Kind::QUERY, Kind::FIND_GC, Kind::JOIN_GC, Kind::RELEASE]
         );
     }
 }
@@ -1204,17 +1189,17 @@ fn cancellation_targets_exact_request_and_releases_late_up() {
         let source = operation.clone();
         let result = thread::scope(|scope| {
             let run = scope.spawn(|| provider.prepare(&operation, &station()));
-            until(|| api.operations().contains(&Kind::JoinSta));
+            until(|| api.operations().contains(&Kind::JOIN_STA));
             source.cancel();
             run.join().unwrap()
         });
         assert_eq!(result.err().unwrap().kind(), io::ErrorKind::Interrupted);
         let requests = api.operations.lock().unwrap();
-        assert_eq!(requests[3].kind, Kind::Cancel);
+        assert_eq!(requests[3].kind, Kind::CANCEL);
         assert_eq!(requests[3].target, Some(requests[2].id));
         assert_eq!(requests[3].generation, 99);
         if behavior == Behavior::LateUp {
-            assert_eq!(requests[4].kind, Kind::Release);
+            assert_eq!(requests[4].kind, Kind::RELEASE);
             assert_eq!(requests[4].lease, requests[2].id);
         }
         assert_eq!(api.closes.load(Ordering::Acquire), 1);
@@ -1229,14 +1214,15 @@ fn direct_session_reports_native_error_domain_and_value() {
         ..MockWfd::default()
     });
     let connection = Session::open(api, &ADAPTER).unwrap();
-    let fields = Fields::from([
-        (Tag::Ssid, b"ssid".to_vec()),
-        (Tag::Pass, b"test-password".to_vec()),
-        (Tag::Consent, vec![1]),
-        (Tag::Remaining, 200u32.to_le_bytes().to_vec()),
-    ]);
+    let fields = Fields {
+        ssid: Buffer::new(b"ssid").unwrap(),
+        pass: Buffer::new(b"test-password").unwrap(),
+        consent: 1,
+        remaining_ms: 200,
+        ..Fields::default()
+    };
     let error = connection
-        .request(Kind::JoinSta, 1, fields, &|| Ok(()), |_, _| Ok(()))
+        .request(Kind::JOIN_STA, 1, fields, &|| Ok(()), |_, _| Ok(()))
         .err()
         .unwrap();
     assert!(matches!(

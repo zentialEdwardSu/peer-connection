@@ -1,6 +1,6 @@
 #pragma once
 
-#include "pt_wfd_protocol.hpp"
+#include "pt_wfd_types.hpp"
 #include <optional>
 #include <utility>
 #include <string_view>
@@ -66,7 +66,7 @@ inline StrictStaAction strictStaAction(const Intent& intent, StaConnection conne
 }
 
 inline bool staSubnetContains(const Bytes& local, const Bytes& remote, unsigned prefix) {
-    if (!validRequestField(Remote, local) || !validRequestField(Remote, remote) || local == remote ||
+    if (!directIpv4(local) || !directIpv4(remote) || local == remote ||
         prefix == 0 || prefix > 31) return false;
     auto ipv4 = [](const Bytes& ip) {
         return static_cast<uint32_t>(ip[0]) << 24 | static_cast<uint32_t>(ip[1]) << 16 |

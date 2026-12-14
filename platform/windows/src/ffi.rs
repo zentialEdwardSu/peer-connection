@@ -2,7 +2,7 @@ use crate::{
     Error,
     ble::{BlePoll, MAX_VALUE, RadioApi},
     session::WfdApi,
-    wire,
+    wfd,
 };
 use peer_platform::{BleLinkId, BleStartState};
 use std::{
@@ -22,7 +22,6 @@ use windows_sys::Win32::{
         LoadLibraryExW,
     },
 };
-use zeroize::Zeroizing;
 
 struct Library(isize);
 
@@ -138,11 +137,13 @@ exports! {
 }
 
 exports! {
+    WfdVersion { pt_wfd_abi_version: unsafe extern "C" fn() -> u32 }
+}
+exports! {
     WfdExports {
-        pt_wfd_abi_version: unsafe extern "C" fn() -> u32,
         pt_wfd_open: unsafe extern "C" fn(u32, *const u8, *mut u64) -> i32,
-        pt_wfd_submit: unsafe extern "C" fn(u64, *const u8, u32) -> i32,
-        pt_wfd_poll: unsafe extern "C" fn(u64, u32, *mut u8, u32, *mut u32) -> i32,
+        pt_wfd_submit_v2: unsafe extern "C" fn(u64, *const wfd::Frame) -> i32,
+        pt_wfd_poll_v2: unsafe extern "C" fn(u64, u32, *mut wfd::Frame) -> i32,
         pt_wfd_close: unsafe extern "C" fn(u64) -> i32,
     }
 }
@@ -154,21 +155,17 @@ pub(crate) struct WfdDll {
 
 impl WfdDll {
     fn load(library: Arc<Library>) -> Result<Self, Error> {
-        Self::load_for_radio(library, false)
-    }
-
-    fn load_for_radio(library: Arc<Library>, allow_legacy: bool) -> Result<Self, Error> {
-        let exports = WfdExports::load(&library)?;
-        // SAFETY: this version export takes no arguments and has no side effects.
-        let version = unsafe { (exports.pt_wfd_abi_version)() };
-        if version != wire::ABI && !(allow_legacy && version == 0x0001_0001) {
+        let abi = WfdVersion::load(&library)?;
+        // SAFETY: This stable export has no arguments. Check it before loading any v2 symbols.
+        let version = unsafe { (abi.pt_wfd_abi_version)() };
+        if version != wfd::ABI {
             return Err(Error::Native {
                 operation: "check WFD DLL ABI",
-                detail: format!("expected {:#x}, got {version:#x}", wire::ABI),
+                detail: format!("expected {:#x}, got {version:#x}", wfd::ABI),
             });
         }
         Ok(Self {
-            exports,
+            exports: WfdExports::load(&library)?,
             _library: library,
         })
     }
@@ -201,11 +198,7 @@ impl Dll {
             Err(error) if require_ble_stop_confirmation => return Err(error),
             Err(_) => None,
         };
-        let wfd = Arc::new(if require_ble_stop_confirmation {
-            WfdDll::load(library)?
-        } else {
-            WfdDll::load_for_radio(library, true)?
-        });
+        let wfd = Arc::new(WfdDll::load(library)?);
         Ok(Self {
             radio,
             ble,
@@ -573,45 +566,30 @@ impl WfdApi for WfdDll {
         let mut context = 0;
         // SAFETY: guid contains exactly 16 bytes, and context points to writable u64 storage.
         let result =
-            unsafe { (self.exports.pt_wfd_open)(wire::ABI, guid.as_ptr(), &raw mut context) };
+            unsafe { (self.exports.pt_wfd_open)(wfd::ABI, guid.as_ptr(), &raw mut context) };
         status("open WFD context", result)?;
-        if !(1..=wire::MAX_ID).contains(&context) {
+        if !(1..=wfd::MAX_ID).contains(&context) {
             return Err(malformed_output("open WFD context"));
         }
         Ok(context)
     }
 
-    fn submit(&self, context: u64, request: wire::Frame) -> Result<(), Error> {
-        let bytes = Zeroizing::new(request.encode()?);
-        let len = u32::try_from(bytes.len()).map_err(|_| malformed_output("submit WFD frame"))?;
-        // SAFETY: the context token is numeric, and the DLL copies bytes before returning.
-        status("submit WFD frame", unsafe {
-            (self.exports.pt_wfd_submit)(context, bytes.as_ptr(), len)
+    fn submit(&self, context: u64, request: wfd::Frame) -> Result<(), Error> {
+        // SAFETY: the v2 DLL copies the request before returning. No borrowed data escapes.
+        status("submit WFD request", unsafe {
+            (self.exports.pt_wfd_submit_v2)(context, &raw const request)
         })
     }
 
-    fn poll(&self, context: u64, timeout: u32) -> Result<Option<wire::Frame>, Error> {
-        let mut bytes = Zeroizing::new([0u8; wire::LIMIT]);
-        let mut used = 0;
-        // SAFETY: bytes is writable for the frame limit, and used is writable u32 storage.
-        let result = unsafe {
-            (self.exports.pt_wfd_poll)(
-                context,
-                timeout,
-                bytes.as_mut_ptr(),
-                u32::try_from(wire::LIMIT).expect("frame limit"),
-                &raw mut used,
-            )
-        };
+    fn poll(&self, context: u64, timeout: u32) -> Result<Option<wfd::Frame>, Error> {
+        let mut event = wfd::Frame::default();
+        // SAFETY: event is caller-owned repr(C) storage with no invalid bit patterns.
+        let result = unsafe { (self.exports.pt_wfd_poll_v2)(context, timeout, &raw mut event) };
         if result == 6 {
             return Ok(None);
         }
-        status("poll WFD frame", result)?;
-        let used = usize::try_from(used).expect("Windows usize fits u32");
-        if !(wire::HEADER..=wire::LIMIT).contains(&used) {
-            return Err(malformed_output("poll WFD frame"));
-        }
-        wire::Frame::decode(&bytes[..used]).map(Some)
+        status("poll WFD event", result)?;
+        Ok(Some(event))
     }
 
     fn close(&self, context: u64) -> Result<(), Error> {
@@ -656,7 +634,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rejects_previous_wfd_minor_while_loading_dll() {
+    fn rejects_legacy_wfd_before_loading_typed_functions() {
         let Some(path) = std::env::var_os("PEER_WINDOWS_OLD_WFD_DLL_TEST") else {
             return;
         };
@@ -664,12 +642,9 @@ mod tests {
         let error = WfdDll::load(library)
             .err()
             .expect("old DLL must fail to load");
-        assert_eq!(
-            error,
-            Error::Native {
-                operation: "check WFD DLL ABI",
-                detail: "expected 0x10002, got 0x10001".into(),
-            }
+        assert!(
+            matches!(error, Error::Native { operation: "check WFD DLL ABI", detail }
+            if detail.starts_with("expected 0x20000, got 0x1"))
         );
     }
 
@@ -732,7 +707,7 @@ mod tests {
         use crate::{
             legacy_sta::{LegacyStaAssociation, LegacyStaRecovery, StaStatus},
             session::Session,
-            wire::{Fields, Kind, Tag},
+            wfd::{Buffer, Fields, Kind},
         };
         let Some(path) = std::env::var_os("PEER_WINDOWS_WFD_FAKE_TEST") else {
             return;
@@ -756,41 +731,43 @@ mod tests {
                 ))
             }
         };
-        let caps = session.control(Kind::Query, 3, &check).unwrap();
-        assert_eq!(caps.event.number(Tag::Modes), Ok(11));
+        let caps = session.control(Kind::QUERY, 3, &check).unwrap();
+        assert_eq!(caps.event.fields.modes, 11);
         session.recover(3, &check).unwrap();
-        let fields = Fields::from([
-            (Tag::Consent, vec![1]),
-            (Tag::Remaining, 1500u32.to_le_bytes().to_vec()),
-        ]);
+        let fields = Fields {
+            consent: 1,
+            remaining_ms: 1500,
+            ..Fields::default()
+        };
         let up = session
-            .request(Kind::StartAp, 3, fields, &check, |_, _| unreachable!())
+            .request(Kind::START_AP, 3, fields, &check, |_, _| unreachable!())
             .unwrap();
-        assert_eq!(up.event.get(Tag::Ssid), Ok(b"s".as_slice()));
+        assert_eq!(up.event.fields.ssid.bytes().unwrap(), b"s");
         let token = up.lease.unwrap();
         token.close().unwrap();
         assert!(token.loss.is_lost());
         session.recover(4, &check).unwrap();
 
         // Cross the actual C ABI for the new control operations and lease retirement.
-        // An idle station needs no disruption authorization, even on the wire.
-        session.control(Kind::RecoverSta, 5, &check).unwrap();
-        session.control(Kind::StaCheck, 6, &check).unwrap();
+        // An idle station needs no disruption authorization, even at the native boundary.
+        session.control(Kind::RECOVER_STA, 5, &check).unwrap();
+        session.control(Kind::STA_CHECK, 6, &check).unwrap();
         assert_eq!(status.get().association, Some(LegacyStaAssociation::Idle));
-        let fields = Fields::from([
-            (Tag::Consent, vec![1]),
-            (Tag::Remaining, 1500u32.to_le_bytes().to_vec()),
-            (Tag::Ssid, b"DIRECT-fixture".to_vec()),
-            (Tag::Pass, b"fixture-password".to_vec()),
-            (Tag::Remote, vec![192, 168, 49, 1]),
-            (Tag::FrequencyMhz, 5745u32.to_le_bytes().to_vec()),
-        ]);
+        let fields = Fields {
+            consent: 1,
+            remaining_ms: 1500,
+            ssid: Buffer::new(b"DIRECT-fixture").unwrap(),
+            pass: Buffer::new(b"fixture-password").unwrap(),
+            remote: Buffer::new(&[192, 168, 49, 1]).unwrap(),
+            frequency_mhz: 5745,
+            ..Fields::default()
+        };
         let sta = session
-            .request(Kind::JoinSta, 7, fields, &check, |_, _| unreachable!())
+            .request(Kind::JOIN_STA, 7, fields, &check, |_, _| unreachable!())
             .unwrap();
-        assert_eq!(sta.event.get(Tag::Local).unwrap(), &[192, 168, 49, 2]);
-        assert_eq!(sta.event.get(Tag::Remote).unwrap(), &[192, 168, 49, 1]);
-        assert_eq!(sta.event.number(Tag::FrequencyMhz), Ok(5745));
+        assert_eq!(sta.event.fields.local.bytes().unwrap(), &[192, 168, 49, 2]);
+        assert_eq!(sta.event.fields.remote.bytes().unwrap(), &[192, 168, 49, 1]);
+        assert_eq!(sta.event.fields.frequency_mhz, 5745);
         assert_eq!(status.get().uplink_changed, Some(false));
         assert_eq!(status.get().recovery, Some(LegacyStaRecovery::Pending));
         sta.lease.unwrap().close().unwrap();

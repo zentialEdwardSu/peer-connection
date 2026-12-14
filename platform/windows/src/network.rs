@@ -1,4 +1,4 @@
-use crate::wire::{Frame, Tag};
+use crate::wfd::Frame;
 use peer_platform::{LeaseLoss, PathKind, Socket, WifiCredentials, WifiRole, WirelessLease};
 use std::{
     io,
@@ -16,18 +16,16 @@ pub(crate) struct Interface {
 
 impl Interface {
     pub(crate) fn parse(frame: &Frame) -> Result<Self, crate::Error> {
-        let address = address(frame.get(Tag::Local)?)?;
-        if !usable(address) {
+        let fields = &frame.fields;
+        let address = address(fields.local.bytes()?)?;
+        if !usable(address) || fields.if_index == 0 || fields.luid == 0 {
             return Err(crate::Error::status("validate WLAN endpoint", 26));
         }
-        let index = u32::try_from(frame.number(Tag::IfIndex)?).expect("validated interface index");
-        let luid = frame.number(Tag::Luid)?;
-        let guid = frame.get(Tag::Guid)?.try_into().expect("validated GUID");
         Ok(Self {
             address,
-            index,
-            luid,
-            guid,
+            index: fields.if_index,
+            luid: fields.luid,
+            guid: fields.guid,
         })
     }
 
