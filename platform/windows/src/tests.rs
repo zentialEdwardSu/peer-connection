@@ -66,7 +66,7 @@ fn wire_has_exact_header_and_rejects_invalid_tlvs() {
 
 #[derive(Default)]
 struct MockWfd {
-    queue: Mutex<VecDeque<Vec<u8>>>,
+    queue: Mutex<VecDeque<Frame>>,
     operations: Mutex<Vec<Observed>>,
     closes: AtomicUsize,
     pending: Mutex<Option<Frame>>,
@@ -105,11 +105,9 @@ struct Observed {
 }
 
 impl MockWfd {
-    fn push(&self, frame: &Frame) {
-        self.queue
-            .lock()
-            .unwrap()
-            .push_back(frame.encode().unwrap());
+    fn push(&self, frame: Frame) {
+        assert!(frame.valid());
+        self.queue.lock().unwrap().push_back(frame);
     }
 
     fn operations(&self) -> Vec<Kind> {
@@ -129,9 +127,9 @@ impl WfdApi for MockWfd {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn submit(&self, context: u64, bytes: &[u8]) -> Result<(), Error> {
+    fn submit(&self, context: u64, frame: Frame) -> Result<(), Error> {
         assert_eq!(context, 17);
-        let frame = Frame::decode(bytes)?;
+        assert!(frame.valid());
         {
             let mut operations = self.operations.lock().unwrap();
             assert!(operations.last().is_none_or(|prior| prior.id < frame.id) || frame.id == 1);
@@ -147,14 +145,14 @@ impl WfdApi for MockWfd {
         }
         match frame.kind {
             Kind::Query => {
-                self.push(&Frame::request(
+                self.push(Frame::request(
                     Kind::Caps,
                     frame.id,
                     frame.generation + 1,
                     0,
                     Fields::from([(Tag::Modes, vec![0; 4])]),
                 ));
-                self.push(&reply(
+                self.push(reply(
                     &frame,
                     Kind::Caps,
                     Fields::from([(Tag::Modes, vec![self.modes, 0, 0, 0])]),
@@ -163,7 +161,7 @@ impl WfdApi for MockWfd {
             Kind::StaCheck => {
                 let associated = self.sta_associated.load(Ordering::Acquire);
                 self.push(
-                    &if associated && frame.number(Tag::StaAllowDisruption) != Ok(1) {
+                    if associated && frame.number(Tag::StaAllowDisruption) != Ok(1) {
                         sta_disruption_denied(&frame)
                     } else {
                         reply(
@@ -190,7 +188,7 @@ impl WfdApi for MockWfd {
                     event.kind = Kind::Failed;
                     event.status = 13;
                 }
-                self.push(&event);
+                self.push(event);
             }
             Kind::FindGc => {
                 if frame.fields.contains_key(&Tag::Ssid) {
@@ -198,17 +196,17 @@ impl WfdApi for MockWfd {
                     assert!(!frame.fields.contains_key(&Tag::Pass));
                     assert!(!frame.fields.contains_key(&Tag::Consent));
                     if self.behavior == Behavior::MissingAep {
-                        self.push(&reply(&frame, Kind::ScanEnd, Fields::new()));
+                        self.push(reply(&frame, Kind::ScanEnd, Fields::new()));
                         return Ok(());
                     }
                 } else {
-                    self.push(&reply(
+                    self.push(reply(
                         &frame,
                         Kind::Found,
                         Fields::from([(Tag::Aep, b"another device".to_vec())]),
                     ));
                 }
-                self.push(&reply(
+                self.push(reply(
                     &frame,
                     Kind::Found,
                     Fields::from([
@@ -216,7 +214,7 @@ impl WfdApi for MockWfd {
                         (Tag::Name, "Android \u{2603}".as_bytes().to_vec()),
                     ]),
                 ));
-                self.push(&reply(&frame, Kind::ScanEnd, Fields::new()));
+                self.push(reply(&frame, Kind::ScanEnd, Fields::new()));
             }
             Kind::JoinGc if matches!(self.behavior, Behavior::Pair | Behavior::PairConfirm) => {
                 let ceremony = if self.behavior == Behavior::Pair {
@@ -224,7 +222,7 @@ impl WfdApi for MockWfd {
                 } else {
                     1
                 };
-                self.push(&reply(
+                self.push(reply(
                     &frame,
                     Kind::Ceremony,
                     Fields::from([
@@ -249,7 +247,7 @@ impl WfdApi for MockWfd {
                     ]),
                 );
                 failed.status = 13;
-                self.push(&failed);
+                self.push(failed);
             }
             Kind::JoinSta if frame.fields.contains_key(&Tag::Remote) => {
                 assert_eq!(frame.get(Tag::Ssid)?, b"DIRECT-example");
@@ -258,11 +256,11 @@ impl WfdApi for MockWfd {
                 assert_eq!(frame.number(Tag::FrequencyMhz)?, 5745);
                 let associated = self.sta_associated.load(Ordering::Acquire);
                 if associated && frame.number(Tag::StaAllowDisruption) != Ok(1) {
-                    self.push(&sta_disruption_denied(&frame));
+                    self.push(sta_disruption_denied(&frame));
                     return Ok(());
                 }
                 *self.sta_displaced.lock().unwrap() = Some(associated);
-                self.push(&self.sta_up(&frame, associated));
+                self.push(self.sta_up(&frame, associated));
             }
             Kind::StartAp => {
                 let mut event = up(&frame);
@@ -271,14 +269,14 @@ impl WfdApi for MockWfd {
                         .fields
                         .insert(Tag::FrequencyMhz, frequency.to_le_bytes().to_vec());
                 }
-                self.push(&event);
+                self.push(event);
             }
             Kind::JoinGc if self.behavior == Behavior::Offered => {
                 assert_eq!(frame.get(Tag::Aep)?, b"authorized AEP");
                 assert_eq!(frame.number(Tag::SystemPairing)?, 1);
                 assert_eq!(frame.number(Tag::FrequencyMhz)?, 5745);
                 assert!(!frame.fields.contains_key(&Tag::Pass));
-                self.push(&reply(
+                self.push(reply(
                     &frame,
                     Kind::Progress,
                     Fields::from([(Tag::PhaseCode, vec![1])]),
@@ -289,19 +287,19 @@ impl WfdApi for MockWfd {
                         .fields
                         .insert(Tag::FrequencyMhz, frequency.to_le_bytes().to_vec());
                 }
-                self.push(&event);
+                self.push(event);
             }
-            Kind::JoinSta | Kind::JoinGc => self.push(&up(&frame)),
+            Kind::JoinSta | Kind::JoinGc => self.push(up(&frame)),
             Kind::Answer => {
                 match self.behavior {
                     Behavior::Pair => assert_eq!(frame.get(Tag::Pin)?, b"1234"),
                     Behavior::PairConfirm => assert!(!frame.fields.contains_key(&Tag::Pin)),
                     _ => panic!("unexpected pairing response"),
                 }
-                self.push(&reply(&frame, Kind::Done, Fields::new()));
+                self.push(reply(&frame, Kind::Done, Fields::new()));
                 let original = self.pending.lock().unwrap().take().unwrap();
                 assert_eq!(frame.number(Tag::Target)?, original.id);
-                self.push(&up(&original));
+                self.push(up(&original));
             }
             Kind::Cancel => {
                 let original = self.pending.lock().unwrap().take().unwrap();
@@ -309,19 +307,19 @@ impl WfdApi for MockWfd {
                 if self.behavior == Behavior::LateUp {
                     if original.fields.contains_key(&Tag::Remote) {
                         *self.sta_displaced.lock().unwrap() = Some(false);
-                        self.push(&self.sta_up(&original, false));
+                        self.push(self.sta_up(&original, false));
                     } else {
-                        self.push(&up(&original));
+                        self.push(up(&original));
                     }
                     return Err(Error::status("mock cancel", 15));
                 }
-                self.push(&reply(&frame, Kind::Done, Fields::new()));
+                self.push(reply(&frame, Kind::Done, Fields::new()));
                 let mut failed = reply(&original, Kind::Failed, Fields::new());
                 failed.status = 11;
                 if original.fields.contains_key(&Tag::Remote) {
                     failed.fields = sta_cleanup_fields(true);
                 }
-                self.push(&failed);
+                self.push(failed);
             }
             Kind::Release
                 if self.behavior == Behavior::RetryRelease
@@ -336,18 +334,18 @@ impl WfdApi for MockWfd {
             }
             Kind::Release => {
                 let displaced = self.sta_displaced.lock().unwrap().take();
-                self.push(&reply(
+                self.push(reply(
                     &frame,
                     Kind::Done,
                     displaced.map_or_else(Fields::new, sta_cleanup_fields),
                 ));
             }
-            _ => self.push(&reply(&frame, Kind::Done, Fields::new())),
+            _ => self.push(reply(&frame, Kind::Done, Fields::new())),
         }
         Ok(())
     }
 
-    fn poll(&self, context: u64, timeout: u32) -> Result<Option<Vec<u8>>, Error> {
+    fn poll(&self, context: u64, timeout: u32) -> Result<Option<Frame>, Error> {
         assert_eq!(context, 17);
         let next = self.queue.lock().unwrap().pop_front();
         if next.is_none() {
@@ -984,7 +982,7 @@ fn soft_ap_credentials_are_lease_scoped_and_loss_is_correlated() {
     for generation in [6, 7] {
         let mut loss = Frame::request(Kind::Lost, id, generation, id, Fields::new());
         loss.status = 20;
-        api.push(&loss);
+        api.push(loss);
         if generation == 6 {
             thread::sleep(Duration::from_millis(30));
             assert!(!lease.loss().is_lost());

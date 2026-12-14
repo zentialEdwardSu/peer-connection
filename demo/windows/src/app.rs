@@ -7,7 +7,7 @@ use crate::{
     state::{self, State},
 };
 use peer_platform::{BleDriver, BleRole};
-use peer_platform_windows::WindowsPlatform;
+use peer_platform_windows::{WindowsKeyProtection, WindowsPlatform};
 use peer_runtime::{
     Error, PeerRuntime,
     bootstrap::{
@@ -105,6 +105,13 @@ fn execute(args: args::Args) -> Result<()> {
     let _interrupt = Interrupt::install()?;
     let state = State::open(args.state_dir)
         .map_err(|_| Failure::new(3, "Private state unavailable or already in use."))?;
+    let open = || {
+        PeerRuntime::open_protected(state.runtime(), &WindowsKeyProtection)
+            .map_err(|_| Failure::new(4, "Cannot open protected identity or trust store."))
+    };
+    if let Command::Peers(command) = args.command {
+        return peers(&open()?, command);
+    }
     let path = state::dll_path()
         .map_err(|_| Failure::new(3, "Missing notelink_windows.dll next to peer-demo.exe."))?;
     let platform = if matches!(args.command, Command::Connect(_)) {
@@ -123,60 +130,56 @@ fn execute(args: args::Args) -> Result<()> {
         println!("WLAN {outcome} · {}", guid_string(guid));
         return Ok(());
     }
-    let executor = tokio::runtime::Runtime::new()?;
-    let runtime = PeerRuntime::open_protected(state.runtime(), &platform)
-        .map_err(|_| Failure::new(4, "Cannot open protected identity or trust store."))?;
-    let app = App {
-        executor,
-        runtime,
+    let Command::Connect(options) = args.command else {
+        unreachable!()
+    };
+    App {
+        executor: tokio::runtime::Runtime::new()?,
+        runtime: open()?,
         state,
         platform,
-    };
-    match args.command {
-        Command::Peers(command) => app.peers(command),
-        Command::Connect(options) => app.connect(options),
-        _ => unreachable!(),
     }
+    .connect(options)
+}
+
+fn peers(runtime: &PeerRuntime, command: Peers) -> Result<()> {
+    let peers = runtime.paired_peers();
+    let show = |id, resume: bool| {
+        let status = if resume { "ready" } else { "unavailable" };
+        println!("{} · BLE resume {status}", hex(id));
+    };
+    let id = match command {
+        Peers::List => {
+            println!("Local public ID {}", hex(runtime.peer_id()));
+            if peers.is_empty() {
+                println!("No paired peers.");
+            }
+            for (id, resume) in peers {
+                show(id, resume);
+            }
+            return Ok(());
+        }
+        Peers::Show(id) | Peers::Forget(id) => id,
+    };
+    let (_, resume) = peers
+        .into_iter()
+        .find(|(peer, _)| *peer == id)
+        .ok_or_else(|| Failure::new(4, "Unknown peer ID."))?;
+    if matches!(command, Peers::Forget(_)) {
+        let mut console = Console::open()?;
+        console.status(&format!("Forget {} on this account? [y/N]", hex(id)));
+        require_yes(&mut console, Instant::now() + Duration::from_secs(60))?;
+        tokio::runtime::Runtime::new()?
+            .block_on(runtime.revoke(id))
+            .map_err(Failure::runtime)?;
+        console.status("Peer forgotten on this account.");
+    } else {
+        show(id, resume);
+    }
+    Ok(())
 }
 
 impl App {
-    fn peers(&self, command: Peers) -> Result<()> {
-        let peers = self.runtime.paired_peers();
-        let show = |id, resume: bool| {
-            let status = if resume { "ready" } else { "unavailable" };
-            println!("{} · BLE resume {status}", hex(id));
-        };
-        let id = match command {
-            Peers::List => {
-                println!("Local public ID {}", hex(self.runtime.peer_id()));
-                if peers.is_empty() {
-                    println!("No paired peers.");
-                }
-                for (id, resume) in peers {
-                    show(id, resume);
-                }
-                return Ok(());
-            }
-            Peers::Show(id) | Peers::Forget(id) => id,
-        };
-        let (_, resume) = peers
-            .into_iter()
-            .find(|(peer, _)| *peer == id)
-            .ok_or_else(|| Failure::new(4, "Unknown peer ID."))?;
-        if matches!(command, Peers::Forget(_)) {
-            let mut console = Console::open()?;
-            console.status(&format!("Forget {} on this account? [y/N]", hex(id)));
-            require_yes(&mut console, Instant::now() + Duration::from_secs(60))?;
-            self.executor
-                .block_on(self.runtime.revoke(id))
-                .map_err(Failure::runtime)?;
-            console.status("Peer forgotten on this account.");
-        } else {
-            show(id, resume);
-        }
-        Ok(())
-    }
-
     fn connect(&self, options: Connect) -> Result<()> {
         let inbox = state::downloads()
             .map_err(|_| Failure::new(6, "The Downloads\\PeerDemo folder is unavailable."))?;

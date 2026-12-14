@@ -21,8 +21,17 @@ constexpr size_t eventLimit = 64;
 
 struct Pending {
     Frame frame;
-    Bytes request;
-    Clock::time_point deadline;
+    Clock::time_point deadline{};
+
+    explicit Pending(Frame request) : frame(std::move(request)) {}
+    Pending(const Pending&) = default;
+    Pending(Pending&&) = default;
+    ~Pending() {
+        for (const auto tag : {Pass, Pin}) {
+            if (const auto field = frame.fields.find(tag); field != frame.fields.end())
+                SecureZeroMemory(field->second.data(), field->second.size());
+        }
+    }
 };
 
 class Context {
@@ -33,15 +42,17 @@ public:
 
     Status submit(const uint8_t* data, uint32_t size) {
         if (!data) return Format;
-        Frame frame = decodeRequest(std::span(data, size));
+        Pending request(decodeRequest(std::span(data, size)));
+        const auto& frame = request.frame;
         std::lock_guard lock(mutex_);
         if (closing_) return Cancelled;
         const auto existing = pending_.find(frame.id);
         if (existing != pending_.end()) {
-            return std::ranges::equal(existing->second.request, std::span(data, size)) ? Ok : Format;
+            // Request decoding requires canonical headers and field order.
+            return existing->second.frame == frame ? Ok : Format;
         }
         if (frame.id <= lastId_) return Stale;
-        if (frame.kind == Cancel) return cancel(std::move(frame), data, size);
+        if (frame.kind == Cancel) return cancel(std::move(request));
         if (frame.kind == Answer) {
             if (!ceremony_ || ceremony_->operation != number(frame.fields.at(Target)) ||
                 ceremony_->generation != frame.generation) return Stale;
@@ -56,8 +67,8 @@ public:
         if (frame.kind == Answer) ceremony_.reset();
         const auto remaining = frame.fields.contains(Remaining) ? number(frame.fields.at(Remaining)) : 60000;
         const auto id = frame.id;
-        auto deadline = Clock::now() + std::chrono::milliseconds(remaining);
-        pending_.emplace(id, Pending{std::move(frame), Bytes(data, data + size), deadline});
+        request.deadline = Clock::now() + std::chrono::milliseconds(remaining);
+        pending_.emplace(id, std::move(request));
         queue_.push_back(id);
         lastId_ = id;
         changed_.notify_all();
@@ -99,7 +110,8 @@ private:
         bool needsPin;
     };
 
-    Status cancel(Frame frame, const uint8_t* data, uint32_t size) {
+    Status cancel(Pending&& request) {
+        const auto& frame = request.frame;
         const auto target = number(frame.fields.at(Target));
         const auto operation = pending_.find(target);
         if (operation == pending_.end() || operation->second.frame.generation != frame.generation ||
@@ -107,7 +119,7 @@ private:
         const auto waiting = std::ranges::find(queue_, target);
         if (waiting != queue_.end()) {
             if (events_.size() + pending_.size() + (cancellable_ ? 3 : 2) > eventLimit) return Quota;
-            const auto original = operation->second.frame;
+            const auto& original = operation->second.frame;
             queue_.erase(waiting);
             lastId_ = frame.id;
             finish(frame, event(frame, Done));
@@ -123,7 +135,8 @@ private:
         ceremony_.reset();
         queue_.push_front(frame.id);
         const auto id = frame.id;
-        pending_.emplace(id, Pending{std::move(frame), Bytes(data, data + size), operation->second.deadline});
+        request.deadline = operation->second.deadline;
+        pending_.emplace(id, std::move(request));
         changed_.notify_all();
         return Ok;
     }
@@ -209,11 +222,8 @@ private:
     }
 
     void finish(const Frame& request, const Frame& terminal) {
-        auto pending = pending_.find(request.id);
-        if (pending != pending_.end()) {
-            SecureZeroMemory(pending->second.request.data(), pending->second.request.size());
-            pending_.erase(pending);
-        }
+        const auto id = request.id;
+        pending_.erase(id);
         if (!closing_) emit(terminal);
     }
 
@@ -267,7 +277,7 @@ private:
                 changed_.wait_for(lock, 100ms, [&] { return closing_ || !queue_.empty(); });
                 if (closing_) break;
                 if (!queue_.empty()) {
-                    pending = pending_.at(queue_.front());
+                    pending.emplace(pending_.at(queue_.front()));
                     queue_.pop_front();
                     const auto kind = pending->frame.kind;
                     if (kind == FindGc || kind == JoinSta || kind == StartAp || kind == JoinGc)
@@ -367,13 +377,11 @@ private:
                             auto fields = platform.start(request, operation);
                             operation.seal();
                             terminal = event(request, Up, std::move(fields), request.id);
-                            lease = request;
+                            lease = Frame{request.kind, request.id, request.generation, request.id};
                             strictStaLease = reportSta;
                             requireHealthyRelease = strictStaLease || request.kind == StartAp ||
                                 (request.kind == JoinGc && request.fields.contains(Ssid));
                             preservationFailure.reset();
-                            lease->lease = request.id;
-                            lease->fields.clear();
                             leaseLost = false;
                         } catch (...) {
                             try {

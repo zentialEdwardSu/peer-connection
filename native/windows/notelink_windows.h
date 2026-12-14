@@ -8,15 +8,7 @@
 #define NL_API extern "C" __declspec(dllimport)
 #endif
 
-enum nl_capability {
-    NL_CAP_BLE_PERIPHERAL = 1,
-    NL_CAP_LAN = 2,
-    NL_CAP_DPAPI = 4,
-    NL_CAP_BLE_CENTRAL = 8
-};
-
 NL_API int32_t nl_initialize();
-NL_API int32_t nl_capabilities();
 /* Fixed bootstrap UUIDs. Optional service hint, at most 31 bytes.
  * 0 is Ready, 1 is ReadyWithoutHint, -1 is Failed. */
 NL_API int32_t nl_ble_supported_v2();
@@ -59,14 +51,5 @@ NL_API int32_t nl_ble_discovery_stop_confirmed_v5(uint64_t generation);
 NL_API int32_t nl_ble_discovery_poll_v5(uint64_t* generation, int32_t* type, uint64_t* link, uint8_t* payload,
     int32_t capacity, int32_t* length, int32_t timeout_ms);
 
-NL_API int32_t nl_lan_info(char* ipv4, int32_t ipv4_capacity, uint8_t* ssid, int32_t ssid_capacity);
-NL_API int32_t nl_protect(const uint8_t* input, int32_t input_length, uint8_t* output, int32_t output_capacity);
-NL_API int32_t nl_unprotect(const uint8_t* input, int32_t input_length, uint8_t* output, int32_t output_capacity);
 NL_API int32_t nl_last_error(char* output, int32_t capacity);
 NL_API void nl_shutdown();
-
-/* 0 queries status, 1 starts/reuses, and 2 stops only with the owning token.
- * Active sharing returns the canonical private interface GUID when available.
- * On a discovery failure after start, token still reports the new ownership. */
-NL_API int32_t nl_mobile_hotspot(uint32_t operation, uint64_t* token, uint32_t* active,
-    uint8_t* guid, char* error, uint32_t capacity);

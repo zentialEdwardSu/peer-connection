@@ -44,7 +44,7 @@ Replace angle-bracket placeholders. When several interfaces match, run `devices`
 
 Use `text` for a single line and `status` for the current connection. The peers commands read the SDK’s paired IDs and resume status directly. The demo no longer reads or updates `peers.bin`.
 
-Use Ctrl+C for orderly interruption. Exit codes include 0 success, 2 arguments, 3 interface or permissions, 4 trust, 5 timeout or lost connection, 6 transfer failure, 7 cleanup unconfirmed, 8 user network change and 130 interruption. The default private directory is `%LOCALAPPDATA%\PeerConnectionDemo\runtime\`. Keep its DPAPI-protected state with the same account. `--state-dir` selects an alternate private directory.
+Use Ctrl+C for orderly interruption. Exit codes include 0 success, 2 arguments, 3 interface or permissions, 4 trust, 5 timeout or lost connection, 6 transfer failure, 7 cleanup unconfirmed, 8 user network change and 130 interruption. The default private directory is `%LOCALAPPDATA%\PeerConnectionDemo\runtime\`. Keep its DPAPI-protected state with the same account. The `peers` commands use DPAPI directly and can run without the DLL. Keep the DLL next to the executable for `connect` and `recover`. `--state-dir` selects an alternate private directory.
 
 ## Android
 

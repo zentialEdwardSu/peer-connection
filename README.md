@@ -124,7 +124,7 @@ place of the former `establish_lan` and `establish_p2p` entry points. For direct
 
 Open a `PeerRuntime` per device identity directory. The host opens a TCP listener with `host` or a TCP and UDP listener on the same port with `host_quic`. Share the host's single-use invitation code out of band. Use `client().pair` for the first connection and `client().connect` with the expected peer ID for subsequent connections. The host receives sessions through `accept`. Both peers can call, notify, and open or accept duplex pipes. QUIC is a default feature of `peer-runtime`.
 
-Applications can pass an OS key protector to `PeerRuntime::open_protected`. Windows provides DPAPI. The Android SDK wraps its Ed25519 identity with an Android Keystore AES-GCM key. The identity directory also contains the pin database and must be private to the user or application.
+Applications can pass an OS key protector to `PeerRuntime::open_protected`. On Windows, pass `&WindowsKeyProtection` to use DPAPI without loading the radio DLL. The Android SDK wraps its Ed25519 identity with an Android Keystore AES-GCM key. The identity directory also contains the pin database and must be private to the user or application.
 
 ### Components
 
@@ -133,7 +133,7 @@ Applications can pass an OS key protector to `PeerRuntime::open_protected`. Wind
 | `crates/peer-proto`, `crates/peer-core` | Wire codecs and deterministic session state |
 | `crates/peer-security`, `crates/peer-quic`, `crates/peer-runtime` | Pairing, pinning, TLS, native QUIC streams, and the Tokio SDK |
 | `crates/peer-platform` | Wi-Fi capabilities and policy, request authorization, lease-bound TCP and UDP sockets, BLE events, and key protection |
-| `native/windows`, `platform/windows` | MSVC DLL and Rust driver for Wi-Fi Direct, temporary WLAN association and recovery, BLE Central and Peripheral, interface binding, and DPAPI |
+| `native/windows`, `platform/windows` | Rust bindings for LAN, DPAPI, Mobile Hotspot and Internet Connection Sharing. The MSVC bridge handles BLE, Wi-Fi Direct and WLAN recovery |
 | `platform/android`, `bindings/android` | Rust JNI bridge and standalone Android library for Wi-Fi preparation, network-bound sockets, BLE, Keystore, and the Kotlin SDK |
 | `platform/linux`, `platform/kindle` | Scoped Linux sockets, supplicant control, restore journal, Kindle LIPC, power and ACE probes |
 | `bindings/c` | Rust shared library, public C header, and compiled consumer test |

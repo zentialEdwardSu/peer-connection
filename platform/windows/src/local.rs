@@ -6,14 +6,16 @@ use crate::{
 };
 use peer_platform::{LeaseLoss, LocalInterfaceLease, PathKind, Socket};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io,
     net::{IpAddr, Ipv4Addr, TcpListener, UdpSocket},
     sync::Arc,
 };
 use windows_sys::Win32::{
     NetworkManagement::{
-        IpHelper::{IF_TYPE_IEEE80211, IF_TYPE_SOFTWARE_LOOPBACK, MIB_IF_ROW2},
+        IpHelper::{
+            IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211, IF_TYPE_SOFTWARE_LOOPBACK, MIB_IF_ROW2,
+        },
         Ndis::{IfOperStatusUp, NdisPhysicalMediumNative802_11, NdisPhysicalMediumWirelessLan},
     },
     Networking::WinSock::IpDadStatePreferred,
@@ -86,6 +88,58 @@ fn physical_adapter(row: &MIB_IF_ROW2) -> Option<WindowsPhysicalAdapter> {
         is_wifi: row.Type == IF_TYPE_IEEE80211
             || row.PhysicalMediumType == NdisPhysicalMediumNative802_11
             || row.PhysicalMediumType == NdisPhysicalMediumWirelessLan,
+    })
+}
+
+/// Reads current IPv4 LAN addresses and the active Wi-Fi SSID.
+///
+/// # Errors
+/// Returns the address enumeration error or [`io::ErrorKind::AddrNotAvailable`]
+/// when there are no eligible LAN addresses.
+pub fn windows_lan_info() -> io::Result<crate::LanInfo> {
+    let table = net_ffi::Table::load(true)?;
+    let mut seen = HashSet::new();
+    let mut addresses = Vec::new();
+    for (_, luid, index, _) in net_ffi::default_routes()? {
+        if !seen.insert((luid, index)) {
+            continue;
+        }
+        let Ok(adapter) = net_ffi::interface_row(luid) else {
+            continue;
+        };
+        if adapter.OperStatus != IfOperStatusUp
+            || adapter.InterfaceIndex != index
+            || !matches!(adapter.Type, IF_TYPE_IEEE80211 | IF_TYPE_ETHERNET_CSMACD)
+        {
+            continue;
+        }
+        let description = adapter_name(&adapter.Description);
+        if ["Hyper-V", "Virtual", "VPN"]
+            .iter()
+            .any(|name| description.contains(name))
+        {
+            continue;
+        }
+        for row in table.rows() {
+            if row.InterfaceIndex == index
+                && net_ffi::luid(row) == luid
+                && let Some(IpAddr::V4(address)) = net_ffi::row_ip(row)
+                && !address.is_link_local()
+            {
+                addresses.push((adapter.Type != IF_TYPE_IEEE80211, address));
+            }
+        }
+    }
+    if addresses.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "No LAN IPv4 address is available",
+        ));
+    }
+    addresses.sort_by_key(|(ethernet, _)| *ethernet);
+    Ok(crate::LanInfo {
+        addresses: addresses.into_iter().map(|(_, address)| address).collect(),
+        ssid: crate::wlan::connected_ssid(),
     })
 }
 

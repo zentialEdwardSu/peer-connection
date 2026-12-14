@@ -1,15 +1,23 @@
-//! Windows BLE, Wi-Fi Direct, LAN and key protection through the native bridge.
+//! Windows BLE, Wi-Fi Direct, LAN and key protection.
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod adapter_devices;
 #[cfg(any(windows, test))]
 mod ble;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod dpapi;
 #[cfg(any(windows, test))]
 mod driver;
 #[cfg(windows)]
+pub use dpapi::WindowsKeyProtection;
+#[cfg(windows)]
 #[allow(unsafe_code)]
 mod ffi;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod hotspot;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod ics;
@@ -21,11 +29,11 @@ mod local;
 #[allow(unsafe_code)]
 mod net_ffi;
 #[cfg(windows)]
-pub use ffi::MobileHotspot;
+pub use hotspot::MobileHotspot;
 #[cfg(windows)]
 pub use local::{
     WindowsIpv4Gateway, WindowsLocalInterface, WindowsPhysicalAdapter, windows_ipv4_gateways,
-    windows_local_interfaces, windows_physical_adapters,
+    windows_lan_info, windows_local_interfaces, windows_physical_adapters,
 };
 #[cfg(any(windows, test))]
 mod network;
@@ -58,17 +66,17 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-/// LAN addresses advertised by the native bridge and the active Wi-Fi SSID.
+/// LAN addresses and the active Wi-Fi SSID.
 #[cfg(windows)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LanInfo {
-    /// Reachable IPv4 addresses, in native priority order.
+    /// Reachable IPv4 addresses, with Wi-Fi before Ethernet.
     pub addresses: Vec<Ipv4Addr>,
     /// Raw SSID bytes, empty when the system is using Ethernet.
     pub ssid: Vec<u8>,
 }
 
-/// Process-owned handle to the Windows native BLE, WLAN and DPAPI entry points.
+/// Process-owned handle to the Windows native BLE and Wi-Fi Direct bridge.
 #[cfg(windows)]
 pub struct WindowsPlatform {
     dll: Arc<ffi::Dll>,
@@ -153,18 +161,18 @@ impl WindowsPlatform {
     /// # Errors
     /// Returns the native error if Windows cannot supply the LAN addresses.
     pub fn lan_info(&self) -> io::Result<LanInfo> {
-        self.dll.lan().map_err(Into::into)
+        local::windows_lan_info()
     }
 }
 
 #[cfg(windows)]
 impl peer_platform::KeyProtection for WindowsPlatform {
     fn protect(&self, input: &[u8]) -> io::Result<Vec<u8>> {
-        self.dll.transform(input, true).map_err(Into::into)
+        WindowsKeyProtection.protect(input)
     }
 
     fn unprotect(&self, input: &[u8]) -> io::Result<Vec<u8>> {
-        self.dll.transform(input, false).map_err(Into::into)
+        WindowsKeyProtection.unprotect(input)
     }
 }
 

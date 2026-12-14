@@ -3,7 +3,7 @@ use peer_ipc::Command;
 use peer_platform::{LocalInterfaceLease, PathKind};
 use peer_platform_windows::{MobileHotspot, WindowsLocalInterface, windows_local_interfaces};
 use peer_runtime::InvitationIssuer;
-use std::{io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{sync::Mutex, task::JoinHandle};
 
 #[derive(Default)]
@@ -80,14 +80,7 @@ impl State {
         if command == Command::HotspotStart {
             if active.is_none() {
                 let controller = tokio::task::spawn_blocking(|| {
-                    let path = match std::env::var_os("PEER_HOTSPOT_DLL") {
-                        Some(path) => PathBuf::from(path),
-                        None => std::env::current_exe()?.with_file_name("notelink_windows.dll"),
-                    };
-                    if !path.is_absolute() {
-                        return Err(io::ErrorKind::InvalidInput.into());
-                    }
-                    let mut controller = MobileHotspot::load(&path)?;
+                    let mut controller = MobileHotspot::new();
                     controller.start()?;
                     Ok::<_, io::Error>(controller)
                 })

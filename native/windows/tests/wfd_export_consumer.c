@@ -11,11 +11,10 @@ int wmain(int argc, wchar_t** argv) {
         return 2;
     }
     const char* symbols[] = {
-        "nl_initialize", "nl_capabilities", "nl_ble_supported_v2", "nl_ble_start_v2",
+        "nl_initialize", "nl_ble_supported_v2", "nl_ble_start_v2",
         "nl_ble_poll_v2", "nl_ble_notify_v2", "nl_ble_disconnect_v2", "nl_ble_stop_v2",
         "nl_ble_stop_confirmed_v3", "nl_ble_central_supported_v4", "nl_ble_scan_start_v4",
         "nl_ble_connect_v4", "nl_ble_write_v4", "nl_ble_central_stop_confirmed_v4",
-        "nl_lan_info", "nl_protect", "nl_unprotect",
         "nl_last_error", "nl_shutdown", "pt_wfd_abi_version", "pt_wfd_open", "pt_wfd_submit",
         "pt_wfd_poll", "pt_wfd_close"
     };

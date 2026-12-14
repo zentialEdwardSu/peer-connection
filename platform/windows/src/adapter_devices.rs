@@ -1,4 +1,5 @@
 use std::{collections::HashMap, io, mem::size_of, ptr::null};
+use windows::{Win32::System::Com::CLSIDFromString, core::PCWSTR};
 use windows_sys::{
     Win32::{
         Devices::DeviceAndDriverInstallation::{
@@ -8,10 +9,7 @@ use windows_sys::{
             SetupDiOpenDevRegKey,
         },
         Foundation::{ERROR_NO_MORE_ITEMS, GetLastError, INVALID_HANDLE_VALUE},
-        System::{
-            Com::CLSIDFromString,
-            Registry::{KEY_QUERY_VALUE, RRF_RT_REG_SZ, RegCloseKey, RegGetValueW},
-        },
+        System::Registry::{KEY_QUERY_VALUE, RRF_RT_REG_SZ, RegCloseKey, RegGetValueW},
     },
     core::GUID,
 };
@@ -152,7 +150,6 @@ fn interface_guid(devices: &DeviceInfo, device: &SP_DEVINFO_DATA) -> Option<[u8;
     if key == INVALID_HANDLE_VALUE {
         return None;
     }
-    let name: Vec<u16> = "NetCfgInstanceId\0".encode_utf16().collect();
     let mut value = [0u16; 48];
     let mut length = 96;
     // SAFETY: key is a live HKEY, name is NUL-terminated, and value is writable.
@@ -160,7 +157,7 @@ fn interface_guid(devices: &DeviceInfo, device: &SP_DEVINFO_DATA) -> Option<[u8;
         let status = RegGetValueW(
             key,
             null(),
-            name.as_ptr(),
+            windows_sys::w!("NetCfgInstanceId"),
             RRF_RT_REG_SZ,
             std::ptr::null_mut(),
             value.as_mut_ptr().cast(),
@@ -172,10 +169,10 @@ fn interface_guid(devices: &DeviceInfo, device: &SP_DEVINFO_DATA) -> Option<[u8;
     if status != 0 {
         return None;
     }
-    let mut guid = GUID::default();
     // SAFETY: RegGetValueW ensures NUL termination for a successful REG_SZ query.
-    (unsafe { CLSIDFromString(value.as_ptr(), &raw mut guid) } == 0)
-        .then(|| crate::net_ffi::canonical(guid))
+    unsafe { CLSIDFromString(PCWSTR(value.as_ptr())) }
+        .ok()
+        .map(|guid| guid.to_u128().to_be_bytes())
 }
 
 fn wide(data: &[u16]) -> String {

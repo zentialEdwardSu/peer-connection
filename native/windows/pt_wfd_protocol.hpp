@@ -43,6 +43,7 @@ struct Frame {
     uint64_t lease = 0;
     Status status = Ok;
     Fields fields = {};
+    bool operator==(const Frame&) const = default;
 };
 
 inline uint64_t number(std::span<const uint8_t> bytes) {

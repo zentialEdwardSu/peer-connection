@@ -250,7 +250,7 @@ impl Frame {
         self.get(tag).map(number)
     }
 
-    fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         use Kind::{
             Answer, Cancel, Caps, Ceremony, Done, Failed, FindGc, Found, JoinGc, JoinSta, Lost,
             Progress, Query, Recover, RecoverSta, Release, ScanEnd, StaCheck, StartAp, Up,

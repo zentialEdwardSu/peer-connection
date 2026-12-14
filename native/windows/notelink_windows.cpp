@@ -2,13 +2,8 @@
 #include "ble_advertising.hpp"
 #include "ble_central.hpp"
 
-#include <winsock2.h>
-#include <ws2tcpip.h>
 #include <windows.h>
 #include <objbase.h>
-#include <wincrypt.h>
-#include <wlanapi.h>
-#include <iphlpapi.h>
 #include <winrt/Windows.Devices.Bluetooth.h>
 #include <winrt/Windows.Devices.Bluetooth.GenericAttributeProfile.h>
 #include <winrt/Windows.Foundation.h>
@@ -393,28 +388,9 @@ GattLocalCharacteristic create_characteristic(
     return result.Characteristic();
 }
 
-int copy_blob(DATA_BLOB const& blob, uint8_t* output, int capacity) {
-    if (output == nullptr || capacity < static_cast<int>(blob.cbData)) {
-        return blob.cbData == 0 ? 0 : -static_cast<int>(blob.cbData);
-    }
-    std::memcpy(output, blob.pbData, blob.cbData);
-    return static_cast<int>(blob.cbData);
-}
 }
 
 int32_t nl_initialize() { return guarded(ensure_apartment); }
-
-int32_t nl_capabilities() {
-    int result = NL_CAP_DPAPI;
-    if (nl_ble_supported_v2() == 1) result |= NL_CAP_BLE_PERIPHERAL;
-    if (nl_ble_central_supported_v4() == 1) result |= NL_CAP_BLE_CENTRAL;
-    char address[64]{};
-    uint8_t ssid[DOT11_SSID_MAX_LENGTH]{};
-    if (nl_lan_info(address, static_cast<int32_t>(sizeof(address)), ssid, static_cast<int32_t>(sizeof(ssid))) >= 0) {
-        result |= NL_CAP_LAN;
-    }
-    return result;
-}
 
 int32_t nl_ble_supported_v2() {
     try {
@@ -1001,138 +977,6 @@ int32_t nl_ble_discovery_poll_v5(uint64_t* generation, int32_t* type, uint64_t* 
     return 0;
 }
 
-
-namespace {
-std::string connected_ssid() {
-    HANDLE client = nullptr;
-    DWORD negotiated = 0;
-    PWLAN_INTERFACE_INFO_LIST interfaces = nullptr;
-    std::string result;
-    if (WlanOpenHandle(2, nullptr, &negotiated, &client) != ERROR_SUCCESS) return result;
-    if (WlanEnumInterfaces(client, nullptr, &interfaces) == ERROR_SUCCESS) {
-        for (DWORD index = 0; index < interfaces->dwNumberOfItems && result.empty(); ++index) {
-            auto& item = interfaces->InterfaceInfo[index];
-            if (item.isState != wlan_interface_state_connected) continue;
-            PVOID data = nullptr;
-            DWORD size = 0;
-            WLAN_OPCODE_VALUE_TYPE opcode = wlan_opcode_value_type_invalid;
-            if (WlanQueryInterface(client, &item.InterfaceGuid, wlan_intf_opcode_current_connection, nullptr,
-                    &size, &data, &opcode) == ERROR_SUCCESS) {
-                auto connection = static_cast<WLAN_CONNECTION_ATTRIBUTES*>(data);
-                auto& ssid = connection->wlanAssociationAttributes.dot11Ssid;
-                result.assign(reinterpret_cast<char*>(ssid.ucSSID), ssid.uSSIDLength);
-                WlanFreeMemory(data);
-            }
-        }
-        WlanFreeMemory(interfaces);
-    }
-    WlanCloseHandle(client, nullptr);
-    return result;
-}
-}
-
-int32_t nl_lan_info(char* ipv4, int32_t ipv4_capacity, uint8_t* ssid, int32_t ssid_capacity) {
-    // ipv4 receives a comma-separated list: Wi-Fi addresses first, then Ethernet.
-    if (ipv4 == nullptr || ipv4_capacity < INET_ADDRSTRLEN || ssid == nullptr || ssid_capacity < DOT11_SSID_MAX_LENGTH) {
-        set_error("LAN info output buffer is too small");
-        return -1;
-    }
-    ULONG adapter_size = 16 * 1024;
-    std::vector<uint8_t> adapter_buffer(adapter_size);
-    auto adapters = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(adapter_buffer.data());
-    ULONG flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
-    DWORD adapter_result = GetAdaptersAddresses(AF_INET, flags, nullptr, adapters, &adapter_size);
-    if (adapter_result == ERROR_BUFFER_OVERFLOW) {
-        adapter_buffer.resize(adapter_size);
-        adapters = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(adapter_buffer.data());
-        adapter_result = GetAdaptersAddresses(AF_INET, flags, nullptr, adapters, &adapter_size);
-    }
-    if (adapter_result != NO_ERROR) {
-        set_error("Unable to enumerate LAN addresses");
-        return -1;
-    }
-    std::vector<std::string> wifi;
-    std::vector<std::string> ethernet;
-    for (auto adapter = adapters; adapter != nullptr; adapter = adapter->Next) {
-        if (adapter->OperStatus != IfOperStatusUp) continue;
-        bool is_wifi = adapter->IfType == IF_TYPE_IEEE80211;
-        bool is_ethernet = adapter->IfType == IF_TYPE_ETHERNET_CSMACD;
-        if (!is_wifi && !is_ethernet) continue;
-        // Skip Hyper-V/WSL/VPN virtual switches; they are not reachable from the Note.
-        std::wstring description = adapter->Description ? adapter->Description : L"";
-        if (description.find(L"Hyper-V") != std::wstring::npos ||
-            description.find(L"Virtual") != std::wstring::npos ||
-            description.find(L"VPN") != std::wstring::npos) {
-            continue;
-        }
-        if (adapter->FirstGatewayAddress == nullptr) continue;
-        for (auto address = adapter->FirstUnicastAddress; address != nullptr; address = address->Next) {
-            if (address->Address.lpSockaddr == nullptr || address->Address.lpSockaddr->sa_family != AF_INET) continue;
-            auto value = reinterpret_cast<sockaddr_in*>(address->Address.lpSockaddr);
-            char text[INET_ADDRSTRLEN]{};
-            if (InetNtopA(AF_INET, &value->sin_addr, text, sizeof(text)) == nullptr) continue;
-            std::string host(text);
-            if (host.rfind("169.254.", 0) == 0) continue;
-            (is_wifi ? wifi : ethernet).push_back(host);
-        }
-    }
-    std::string joined;
-    for (auto const* list : {&wifi, &ethernet}) {
-        for (auto const& host : *list) {
-            if (!joined.empty()) joined += ',';
-            joined += host;
-        }
-    }
-    if (joined.empty()) {
-        set_error("No LAN IPv4 address is available");
-        return -1;
-    }
-    if (static_cast<int32_t>(joined.size()) >= ipv4_capacity) {
-        joined.resize(static_cast<size_t>(ipv4_capacity - 1));
-        auto comma = joined.rfind(',');
-        if (comma != std::string::npos) joined.resize(comma);
-    }
-    std::memcpy(ipv4, joined.c_str(), joined.size() + 1);
-    auto name = connected_ssid();
-    auto ssid_length = static_cast<int32_t>(std::min<size_t>(name.size(), static_cast<size_t>(ssid_capacity)));
-    if (ssid_length > 0) std::memcpy(ssid, name.data(), static_cast<size_t>(ssid_length));
-    return ssid_length;
-}
-
-int32_t nl_protect(const uint8_t* input, int32_t input_length, uint8_t* output, int32_t output_capacity) {
-    if (input_length < 0 || (input_length > 0 && input == nullptr)) {
-        set_error("Invalid DPAPI input");
-        return -1;
-    }
-    DATA_BLOB source{static_cast<DWORD>(input_length), const_cast<BYTE*>(input)};
-    DATA_BLOB encrypted{};
-    if (!CryptProtectData(&source, L"Peer transport data", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &encrypted)) {
-        set_error("CryptProtectData failed");
-        return -1;
-    }
-    int result = copy_blob(encrypted, output, output_capacity);
-    LocalFree(encrypted.pbData);
-    return result;
-}
-
-int32_t nl_unprotect(const uint8_t* input, int32_t input_length, uint8_t* output, int32_t output_capacity) {
-    if (input_length < 0 || (input_length > 0 && input == nullptr)) {
-        set_error("Invalid DPAPI input");
-        return -1;
-    }
-    DATA_BLOB source{static_cast<DWORD>(input_length), const_cast<BYTE*>(input)};
-    DATA_BLOB decrypted{};
-    if (!CryptUnprotectData(&source, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &decrypted)) {
-        set_error("CryptUnprotectData failed");
-        return -1;
-    }
-    int result = copy_blob(decrypted, output, output_capacity);
-    if (decrypted.pbData != nullptr) {
-        SecureZeroMemory(decrypted.pbData, decrypted.cbData);
-    }
-    LocalFree(decrypted.pbData);
-    return result;
-}
 
 int32_t nl_last_error(char* output, int32_t capacity) {
     std::lock_guard lock(g_mutex);

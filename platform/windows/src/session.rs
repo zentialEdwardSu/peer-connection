@@ -20,8 +20,8 @@ const TICK: Duration = Duration::from_millis(25);
 
 pub(crate) trait WfdApi: Send + Sync + 'static {
     fn open(&self, guid: &[u8; 16]) -> Result<u64, Error>;
-    fn submit(&self, context: u64, bytes: &[u8]) -> Result<(), Error>;
-    fn poll(&self, context: u64, timeout_ms: u32) -> Result<Option<Vec<u8>>, Error>;
+    fn submit(&self, context: u64, request: Frame) -> Result<(), Error>;
+    fn poll(&self, context: u64, timeout_ms: u32) -> Result<Option<Frame>, Error>;
     fn close(&self, context: u64) -> Result<(), Error>;
 }
 
@@ -348,10 +348,10 @@ impl Shared {
         state.next += 1;
         let id = state.next;
         let sta_join = kind == Kind::JoinSta && fields.contains_key(&Tag::Remote);
-        let mut bytes = Frame::request(kind, id, generation, lease, fields).encode()?;
-        let result = self.api.submit(self.context, &bytes);
-        crate::wipe(&mut bytes);
-        result?;
+        self.api.submit(
+            self.context,
+            Frame::request(kind, id, generation, lease, fields),
+        )?;
         if kind == Kind::StaCheck {
             self.sta_status.begin_check();
         } else if kind == Kind::RecoverSta || sta_join {
@@ -373,10 +373,8 @@ impl Shared {
         while !self.stop.load(Ordering::Acquire) {
             self.maintain(retirements);
             match self.api.poll(self.context, 25) {
-                Ok(Some(mut bytes)) => {
-                    let frame = Frame::decode(&bytes);
-                    crate::wipe(&mut bytes);
-                    if let Err(error) = frame.and_then(|event| self.route(event)) {
+                Ok(Some(event)) => {
+                    if let Err(error) = self.route(event) {
                         self.fail(error);
                     }
                 }

@@ -22,6 +22,7 @@ use windows_sys::Win32::{
         LoadLibraryExW,
     },
 };
+use zeroize::Zeroizing;
 
 struct Library(isize);
 
@@ -60,85 +61,6 @@ impl Drop for Library {
     }
 }
 
-/// Ownership token for the optional mobile hotspot export of the native bridge.
-pub struct MobileHotspot {
-    _library: Library,
-    call: unsafe extern "C" fn(u32, *mut u64, *mut u32, *mut u8, *mut c_char, u32) -> i32,
-    token: u64,
-}
-
-impl MobileHotspot {
-    /// Opens the explicit bridge path without initializing another WFD session.
-    /// # Errors
-    /// Returns an error for a missing DLL or hotspot export.
-    pub fn load(path: &Path) -> std::io::Result<Self> {
-        let library = Library::open(path)?;
-        // SAFETY: library is retained and the exported signature matches notelink_windows.h.
-        let call = unsafe {
-            let func = GetProcAddress(library.0 as _, c"nl_mobile_hotspot".as_ptr().cast())
-                .ok_or_else(std::io::Error::last_os_error)?;
-            std::mem::transmute::<
-                unsafe extern "system" fn() -> isize,
-                unsafe extern "C" fn(u32, *mut u64, *mut u32, *mut u8, *mut c_char, u32) -> i32,
-            >(func)
-        };
-        Ok(Self {
-            _library: library,
-            call,
-            token: 0,
-        })
-    }
-
-    fn invoke(&mut self, op: u32) -> std::io::Result<()> {
-        let mut active = 0;
-        let mut guid = [0u8; 16];
-        let mut error = [0u8; 512];
-        // SAFETY: all buffers and out-parameters remain valid throughout the synchronous call.
-        let status = unsafe {
-            (self.call)(
-                op,
-                &raw mut self.token,
-                &raw mut active,
-                guid.as_mut_ptr(),
-                error.as_mut_ptr().cast(),
-                512,
-            )
-        };
-        if status == 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::other("Windows Mobile Hotspot unavailable"))
-        }
-    }
-
-    /// Starts or reuses sharing on the current uplink.
-    /// # Errors
-    /// Returns an error if `WinRT` cannot enable sharing.
-    pub fn start(&mut self) -> std::io::Result<()> {
-        self.invoke(1)
-    }
-    /// Whether this controller started sharing.
-    #[must_use]
-    pub fn owned(&self) -> bool {
-        self.token != 0
-    }
-    /// Stops only a session started by this controller.
-    /// # Errors
-    /// Returns an error if `WinRT` cannot stop sharing.
-    pub fn stop(&mut self) -> std::io::Result<()> {
-        if self.owned() {
-            self.invoke(2)?;
-        }
-        Ok(())
-    }
-}
-
-impl Drop for MobileHotspot {
-    fn drop(&mut self) {
-        let _ = self.stop();
-    }
-}
-
 macro_rules! exports {
     ($group:ident { $($name:ident: $signature:ty),+ $(,)? }) => {
         // Keep fields named after their exported C symbols.
@@ -170,9 +92,6 @@ macro_rules! exports {
 exports! {
     RadioExports {
         nl_initialize: unsafe extern "C" fn() -> i32,
-        nl_lan_info: unsafe extern "C" fn(*mut c_char, i32, *mut u8, i32) -> i32,
-        nl_protect: unsafe extern "C" fn(*const u8, i32, *mut u8, i32) -> i32,
-        nl_unprotect: unsafe extern "C" fn(*const u8, i32, *mut u8, i32) -> i32,
         nl_last_error: unsafe extern "C" fn(*mut c_char, i32) -> i32,
         nl_shutdown: unsafe extern "C" fn(),
     }
@@ -354,77 +273,6 @@ impl Dll {
             Ok(())
         } else {
             Err(self.last_error(operation))
-        }
-    }
-
-    pub(crate) fn lan(&self) -> Result<crate::LanInfo, Error> {
-        let _lock = self.calls.lock().unwrap();
-        let mut address = vec![0u8; 16_384];
-        let mut ssid = [0u8; 32];
-        // SAFETY: output buffers remain writable for their stated capacities.
-        let result = unsafe {
-            (self.radio.nl_lan_info)(address.as_mut_ptr().cast(), 16_384, ssid.as_mut_ptr(), 32)
-        };
-        let name = usize::try_from(result)
-            .ok()
-            .and_then(|len| ssid.get(..len))
-            .ok_or_else(|| self.last_error("query Windows LAN"))?;
-        let addresses = terminated(&address)?
-            .split(',')
-            .map(str::parse)
-            .collect::<Result<_, _>>()
-            .map_err(|_| malformed_output("query Windows LAN"))?;
-        Ok(crate::LanInfo {
-            addresses,
-            ssid: name.to_vec(),
-        })
-    }
-
-    pub(crate) fn transform(&self, input: &[u8], protect: bool) -> Result<Vec<u8>, Error> {
-        let operation = if protect {
-            "DPAPI protect"
-        } else {
-            "DPAPI unprotect"
-        };
-        let len = length(input.len())?;
-        let transform = if protect {
-            self.radio.nl_protect
-        } else {
-            self.radio.nl_unprotect
-        };
-        let _lock = self.calls.lock().unwrap();
-        let mut output = vec![0; 4096];
-        loop {
-            // SAFETY: input/output are independent buffers, each valid for its stated
-            // length. DPAPI does not retain either pointer.
-            let result = unsafe {
-                transform(
-                    input.as_ptr(),
-                    len,
-                    output.as_mut_ptr(),
-                    length(output.len())?,
-                )
-            };
-            if let Ok(written) = usize::try_from(result) {
-                if written > output.len() {
-                    crate::wipe(&mut output);
-                    return Err(malformed_output(operation));
-                }
-                output.truncate(written);
-                return Ok(output);
-            }
-            let needed = usize::try_from(result.unsigned_abs()).expect("Windows usize fits u32");
-            if needed <= output.len() {
-                crate::wipe(&mut output);
-                return Err(self.last_error(operation));
-            }
-            if needed > 1024 * 1024 {
-                return Err(Error::Native {
-                    operation,
-                    detail: "DPAPI output exceeds 1 MiB".into(),
-                });
-            }
-            output.resize(needed, 0);
         }
     }
 }
@@ -733,7 +581,8 @@ impl WfdApi for WfdDll {
         Ok(context)
     }
 
-    fn submit(&self, context: u64, bytes: &[u8]) -> Result<(), Error> {
+    fn submit(&self, context: u64, request: wire::Frame) -> Result<(), Error> {
+        let bytes = Zeroizing::new(request.encode()?);
         let len = u32::try_from(bytes.len()).map_err(|_| malformed_output("submit WFD frame"))?;
         // SAFETY: the context token is numeric, and the DLL copies bytes before returning.
         status("submit WFD frame", unsafe {
@@ -741,8 +590,8 @@ impl WfdApi for WfdDll {
         })
     }
 
-    fn poll(&self, context: u64, timeout: u32) -> Result<Option<Vec<u8>>, Error> {
-        let mut bytes = vec![0u8; wire::LIMIT];
+    fn poll(&self, context: u64, timeout: u32) -> Result<Option<wire::Frame>, Error> {
+        let mut bytes = Zeroizing::new([0u8; wire::LIMIT]);
         let mut used = 0;
         // SAFETY: bytes is writable for the frame limit, and used is writable u32 storage.
         let result = unsafe {
@@ -762,8 +611,7 @@ impl WfdApi for WfdDll {
         if !(wire::HEADER..=wire::LIMIT).contains(&used) {
             return Err(malformed_output("poll WFD frame"));
         }
-        bytes.truncate(used);
-        Ok(Some(bytes))
+        wire::Frame::decode(&bytes[..used]).map(Some)
     }
 
     fn close(&self, context: u64) -> Result<(), Error> {
@@ -803,14 +651,6 @@ fn malformed_output(operation: &'static str) -> Error {
     }
 }
 
-fn terminated(bytes: &[u8]) -> Result<&str, Error> {
-    let nul = bytes
-        .iter()
-        .position(|byte| *byte == 0)
-        .ok_or_else(|| malformed_output("read native string"))?;
-    str::from_utf8(&bytes[..nul]).map_err(|_| malformed_output("read native string"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -834,7 +674,7 @@ mod tests {
     }
 
     #[test]
-    fn load_real_dll_and_round_trip_dpapi() {
+    fn load_real_dll_and_check_wireless_exports() {
         let Some(path) = std::env::var_os("PEER_WINDOWS_DLL_TEST") else {
             return;
         };
@@ -842,12 +682,6 @@ mod tests {
         assert!(dll.supports_confirmed_stop());
         assert!(dll.central_exports().is_ok());
         dll.initialize().unwrap();
-        let value = vec![0x6d; 8192];
-        let protected = dll.transform(&value, true).unwrap();
-        assert_ne!(value, protected);
-        assert_eq!(dll.transform(&protected, false).unwrap(), value);
-        let invalid = dll.transform(b"invalid DPAPI blob", false).unwrap_err();
-        assert!(invalid.to_string().contains("CryptUnprotectData"));
         assert_eq!(
             dll.wfd().open(&[0; 16]).unwrap_err(),
             Error::status("open WFD context", 26)
