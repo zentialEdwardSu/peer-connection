@@ -1,12 +1,12 @@
 use std::{sync::Arc, time::Duration};
 
 use peer_connectiond::{PIPE_LIMIT, PIPE_SERVICE, PeerId};
-use peer_runtime::{Carrier, ConnectedPeer, Event, IncomingPipe, PeerRuntime, Pipe};
+use peer_runtime::{ConnectedPeer, Event, IncomingPipe, PeerRuntime, Pipe};
 use tokio::time::timeout;
 
 use crate::{
     Failure,
-    state::{App, EndpointAnnouncement, Operation, Outcome, Session},
+    state::{App, EndpointAnnouncement, Session},
 };
 
 const ENDPOINT_SERVICE: &[u8] = b"peer-connectiond/endpoint/v1\0";
@@ -109,7 +109,6 @@ impl App {
                         } else {
                             Err(Failure::InvalidRequest)
                         };
-                        self.note(Operation::RememberEndpoint, crate::outcome(&result));
                         if result.is_ok() {
                             let _ = call.reply(Vec::new()).await;
                         } else {
@@ -138,14 +137,8 @@ impl App {
             let app = Arc::clone(self);
             tokio::spawn(async move {
                 let _permit = permit;
-                let result = timeout(PIPE_TIMEOUT, echo(offer, &app.platform))
-                    .await
-                    .unwrap_or(Err(Failure::Timeout));
-                app.note(Operation::Pipe, crate::outcome(&result));
+                let _ = timeout(PIPE_TIMEOUT, echo(offer, &app.platform)).await;
             });
-        } else {
-            // Dropping an offer makes the runtime reject it.
-            self.note(Operation::Pipe, Outcome::Error(Failure::Capacity));
         }
     }
 
@@ -166,16 +159,8 @@ impl App {
         let session = self.session(id).ok_or(Failure::Disconnected)?;
         timeout(PIPE_TIMEOUT, async {
             let pipe = session.peer.open_pipe(PIPE_SERVICE).await?;
-            let carrier = pipe.carrier();
             let _power = self.platform.transfer(!data.is_empty(), PIPE_TIMEOUT).await;
-            let result = exchange(pipe, data).await;
-            let operation = match carrier {
-                Carrier::Tcp => Operation::PipeTcp,
-                Carrier::Quic => Operation::PipeQuic,
-                Carrier::Gatt => Operation::Pipe,
-            };
-            self.note(operation, crate::outcome(&result));
-            result
+            exchange(pipe, data).await
         })
         .await
         .map_err(|_| Failure::Timeout)?

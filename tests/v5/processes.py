@@ -135,11 +135,10 @@ def run(binaries, tcp_only, kindle):
         b = bob.start()
         a_id, b_id = a["peer_id"], b["peer_id"]
         assert a_id != b_id
-        for command in ("probe", "status", "diagnostics"):
+        for command in ("probe", "status"):
             platform = alice.command(command)["platform"]
             assert platform["profile"] == ("kindle" if kindle else "default")
             if platform["os"] == "linux":
-                assert platform["memory_kib"]["rss"] > 0
                 assert any(i["loopback"] for i in platform["hardware"]["interfaces"])
                 assert platform["hardware"]["kindle"]["wifi"]["wlan0_protected"]
         assert bool(alice.command("probe")["quic"]) != tcp_only
@@ -176,9 +175,6 @@ def run(binaries, tcp_only, kindle):
             for device, peer in ((alice, b_id), (bob, a_id)):
                 [session] = sessions(device, peer)
                 assert session["carrier"] == "quic"
-                udp = session["quic"]
-                assert udp["backend"] in ("native", "plain") and udp["mtu"] >= 1200
-                assert udp["receive_buffer"]["effective"] > 0 and udp["send_buffer"]["effective"] > 0
 
         # Overlap four independent CLI/IPC/pipe lifetimes in both directions.
         payloads = [b"wp4-private-pipe-body\x00" + n.to_bytes(1, "big") + os.urandom(49152)
@@ -190,7 +186,6 @@ def run(binaries, tcp_only, kindle):
             list(pool.map(exchange, range(4)))
         alice.command("pipe", b_id, "unknown-private-service", data=b"denied", expect=False)
         for device in (alice, bob):
-            assert device.command("diagnostics")
             device.stop()
         # The dialer remembers the previously authenticated endpoint; restore its port.
         a2 = alice.start()
@@ -216,7 +211,6 @@ def run(binaries, tcp_only, kindle):
         until(lambda: not active(bob, a_id))
         alice.command("connect", b_id, expect=False)
         for device in (alice, bob):
-            device.command("diagnostics")
             device.stop()
         # Match encoded or raw credentials as well as the short code and business marker.
         secrets = [code, b"wp4-private-pipe-body", b"unknown-private-service"]

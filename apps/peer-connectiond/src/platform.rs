@@ -25,8 +25,6 @@ pub(crate) struct Platform {
     power: Option<std::sync::Arc<peer_platform_kindle::KindlePowerManager>>,
     #[cfg(target_os = "linux")]
     probe: tokio::sync::Mutex<(std::time::Instant, Value)>,
-    #[cfg(target_os = "linux")]
-    hold_errors: std::sync::atomic::AtomicUsize,
 }
 
 impl Platform {
@@ -50,8 +48,6 @@ impl Platform {
             power,
             #[cfg(target_os = "linux")]
             probe: tokio::sync::Mutex::new((std::time::Instant::now(), probe)),
-            #[cfg(target_os = "linux")]
-            hold_errors: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -142,9 +138,6 @@ impl Platform {
             report["hardware"] = cached.1.clone();
         }
         report["power"] = json!(self.power.as_ref().map(|power| power.snapshot()));
-        report["power_hold_errors"] =
-            json!(self.hold_errors.load(std::sync::atomic::Ordering::Relaxed));
-        report["memory_kib"] = memory();
         report
     }
 
@@ -158,15 +151,10 @@ impl Platform {
             return None;
         }
         let manager = std::sync::Arc::clone(self.power.as_ref()?);
-        if let Ok(Ok(hold)) =
-            tokio::task::spawn_blocking(move || manager.acquire_transfer(ttl)).await
-        {
-            Some(hold)
-        } else {
-            self.hold_errors
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            None
-        }
+        tokio::task::spawn_blocking(move || manager.acquire_transfer(ttl))
+            .await
+            .ok()?
+            .ok()
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -194,19 +182,4 @@ fn linux_probe(kindle: &peer_platform_kindle::KindleProbe) -> Value {
             .collect::<Vec<_>>()
     });
     json!({"interfaces": interfaces, "kindle": kindle})
-}
-
-#[cfg(target_os = "linux")]
-fn memory() -> Value {
-    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-    let kib = |field| -> Option<u64> {
-        status
-            .lines()
-            .find_map(|line| line.strip_prefix(field))?
-            .split_whitespace()
-            .next()?
-            .parse()
-            .ok()
-    };
-    json!({"rss": kib("VmRSS:"), "peak_rss": kib("VmHWM:")})
 }

@@ -561,7 +561,6 @@ dependencies = [
  "peer-platform-kindle",
  "peer-platform-linux",
  "peer-platform-windows",
- "peer-proto",
  "peer-runtime",
  "serde",
  "serde_json",

@@ -13,7 +13,7 @@ use serde_json::json;
 use zeroize::Zeroizing;
 
 const USAGE: &str = "usage: peerctl (--state-dir DIR | --profile kindle) COMMAND
-  probe | status | discover [IP:PORT | --gateway] | diagnostics | shutdown
+  probe | status | discover [IP:PORT | --gateway] | shutdown
   hotspot start | hotspot stop | hotspot status
   p2p list | p2p pair AEP PORT | p2p connect AEP PORT PEER_ID
   invite --output NEW_FILE
@@ -209,7 +209,6 @@ impl Invocation {
             (Some("pipe"), [peer, name]) => (Command::Pipe, pipe_body(peer, name)?),
             (Some("disconnect"), [peer]) => (Command::Disconnect, encode(&parse_peer(peer)?)?),
             (Some("unpair"), [peer]) => (Command::Unpair, encode(&parse_peer(peer)?)?),
-            (Some("diagnostics"), []) => (Command::Diagnostics, Vec::new()),
             (Some("shutdown"), []) => (Command::Shutdown, Vec::new()),
             _ => return Err(USAGE),
         };

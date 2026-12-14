@@ -89,8 +89,7 @@ pub enum Command {
     Status = 2,
     /// Inspect discovered peers.
     Discover = 3,
-    /// Inspect diagnostic counters.
-    Diagnostics = 4,
+    // 4 was the retired diagnostics command. Keep its wire value reserved.
     /// Create a pairing invitation.
     Invite = 5,
     /// Pair using an invitation.
@@ -124,11 +123,7 @@ impl Command {
     #[must_use]
     pub const fn role(self) -> Role {
         match self {
-            Self::Probe
-            | Self::Status
-            | Self::Discover
-            | Self::Diagnostics
-            | Self::HotspotStatus => Role::Read,
+            Self::Probe | Self::Status | Self::Discover | Self::HotspotStatus => Role::Read,
             Self::Invite
             | Self::Pair
             | Self::Connect

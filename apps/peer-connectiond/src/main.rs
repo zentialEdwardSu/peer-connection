@@ -1,15 +1,5 @@
 //! Local owner of authenticated peer sessions and persistent trust.
 
-#[cfg(windows)]
-mod ble_bootstrap;
-#[cfg(any(windows, target_os = "linux"))]
-mod ble_diagnostic_options;
-#[cfg(windows)]
-mod ble_echo;
-#[cfg(any(windows, target_os = "linux"))]
-mod ble_handoff;
-#[cfg(target_os = "linux")]
-mod ble_kindle;
 mod hotspot;
 #[cfg(target_os = "linux")]
 mod kindle_lease;
@@ -18,7 +8,6 @@ mod p2p;
 mod platform;
 mod session;
 mod state;
-mod tuning;
 
 use std::{
     env,
@@ -36,10 +25,9 @@ use peer_runtime::{Error, Host, InvitationIssuer, PeerRuntime, TransportPolicy};
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::{sync::watch, task::JoinSet, time::timeout};
 
-use state::{App, Operation, Outcome, valid_endpoint, wait_closed};
+use state::{App, valid_endpoint, wait_closed};
 
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug)]
 enum Failure {
     InvalidRequest,
     Unsupported,
@@ -97,13 +85,6 @@ impl From<Error> for Failure {
             Error::Security(_) => Self::Authentication,
             _ => Self::Transport,
         }
-    }
-}
-
-fn outcome<T>(result: &Result<T, Failure>) -> Outcome {
-    match result {
-        Ok(_) => Outcome::Ok,
-        Err(error) => Outcome::Error(*error),
     }
 }
 
@@ -284,12 +265,6 @@ struct DiscoveryResponse {
 }
 
 #[derive(Serialize)]
-struct Diagnostics {
-    platform: serde_json::Value,
-    events: Vec<state::Diagnostic>,
-}
-
-#[derive(Serialize)]
 struct Changed {
     changed: bool,
 }
@@ -299,25 +274,6 @@ fn no_body(body: &[u8]) -> Result<(), Failure> {
         Ok(())
     } else {
         Err(Failure::InvalidRequest)
-    }
-}
-
-fn operation(command: Command) -> Operation {
-    match command {
-        Command::Probe => Operation::Probe,
-        Command::Status => Operation::Status,
-        Command::Discover => Operation::Discover,
-        Command::Invite => Operation::Invite,
-        Command::Pair => Operation::Pair,
-        Command::Connect => Operation::Connect,
-        Command::Direct => Operation::Direct,
-        Command::Pipe => Operation::Pipe,
-        Command::Disconnect => Operation::Disconnect,
-        Command::Unpair => Operation::Unpair,
-        Command::Diagnostics => Operation::Diagnostics,
-        Command::Shutdown => Operation::Shutdown,
-        Command::HotspotStart | Command::HotspotStop | Command::HotspotStatus => Operation::Hotspot,
-        Command::P2pList | Command::P2pJoin => Operation::P2p,
     }
 }
 
@@ -581,13 +537,6 @@ async fn dispatch(
             wait_closed(&peers).await;
             response(&Changed { changed })
         }
-        Command::Diagnostics => {
-            no_body(body)?;
-            response(&Diagnostics {
-                platform: app.platform.report().await,
-                events: app.diagnostics(),
-            })
-        }
         Command::Shutdown => {
             no_body(body)?;
             app.begin_shutdown();
@@ -644,7 +593,6 @@ fn submit_request(
         let body = zeroize::Zeroizing::new(std::mem::take(&mut request.body));
         let result = dispatch(&app, command, &body, issuer).await;
         let shutdown = matches!(command, Command::Shutdown) && result.is_ok();
-        app.note(operation(command), outcome(&result));
         let reply = match result {
             Ok(bytes) => Response::Ok(bytes),
             Err(error) => Response::Error(error.code().into()),
@@ -665,7 +613,6 @@ fn open_runtime(options: &Options) -> Result<(PeerRuntime, std::path::PathBuf), 
         PeerRuntime::open(&directory)
     }
     .map_err(|_| "cannot open peer identity and pins")?;
-    let runtime = tuning::configure(runtime, options.profile.compact())?;
     let runtime = if let Some(source) = options.interface {
         let lease = local::lease(source).map_err(|_| "unable to select local interface address")?;
         runtime
@@ -742,8 +689,7 @@ async fn run(options: Options) -> Result<(), &'static str> {
             _ = requests.join_next(), if !requests.is_empty() => Work::Finished,
             accepted = host.accept() => {
                 let Some(peer) = accepted else { break Err("peer listener closed"); };
-                let result = app.start_session(peer, false, &app.runtime, None, Some(app.tcp));
-                app.note(Operation::Accept, outcome(&result));
+                let _ = app.start_session(peer, false, &app.runtime, None, Some(app.tcp));
                 Work::Finished
             }
             pending = server.accept(), if clients.len() < task_limit => match pending {
@@ -792,32 +738,6 @@ fn main() -> std::process::ExitCode {
     #[cfg(target_os = "linux")]
     if env::args_os()
         .nth(1)
-        .is_some_and(|arg| arg == "kindle-lease-test")
-    {
-        return kindle_lease::command(env::args_os().skip(2));
-    }
-    #[cfg(any(windows, target_os = "linux"))]
-    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("ble-handoff")) {
-        return ble_handoff::command(env::args_os().skip(2));
-    }
-    #[cfg(target_os = "linux")]
-    if env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == "ble-kindle-test")
-    {
-        return ble_kindle::command(env::args_os().skip(2));
-    }
-    #[cfg(windows)]
-    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("ble-bootstrap")) {
-        return ble_bootstrap::command(env::args_os().skip(2));
-    }
-    #[cfg(windows)]
-    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("ble-echo")) {
-        return ble_echo::command(env::args_os().skip(2));
-    }
-    #[cfg(target_os = "linux")]
-    if env::args_os()
-        .nth(1)
         .is_some_and(|arg| arg == "kindle-group")
     {
         return kindle_lease::legacy_command();
@@ -827,16 +747,6 @@ fn main() -> std::process::ExitCode {
         .is_some_and(|arg| arg == "--help" || arg == "-h")
     {
         println!("{USAGE}");
-        #[cfg(any(windows, target_os = "linux"))]
-        println!("{}", ble_handoff::USAGE);
-        #[cfg(windows)]
-        println!("{}", ble_echo::USAGE);
-        #[cfg(windows)]
-        println!("{}", ble_bootstrap::USAGE);
-        #[cfg(target_os = "linux")]
-        println!("{}", ble_kindle::USAGE);
-        #[cfg(target_os = "linux")]
-        println!("{}", kindle_lease::USAGE);
         #[cfg(target_os = "linux")]
         println!(
             "       peer-connectiond --profile kindle --kindle-group-owner IPv4 [--kindle-group-frequency same|auto|MHZ] [--kindle-group-heartbeat]"

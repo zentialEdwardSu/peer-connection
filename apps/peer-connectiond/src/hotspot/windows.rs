@@ -1,4 +1,4 @@
-use crate::{App, Failure, Operation, outcome, response};
+use crate::{App, Failure, response};
 use peer_ipc::Command;
 use peer_platform::{LocalInterfaceLease, PathKind};
 use peer_platform_windows::{MobileHotspot, WindowsLocalInterface, windows_local_interfaces};
@@ -154,8 +154,7 @@ async fn listen(app: &Arc<App>, interface: &WindowsLocalInterface) -> Result<Lis
     let task = tokio::spawn(async move {
         while let Some(peer) = host.accept().await {
             let Some(app) = owner.upgrade() else { break };
-            let result = app.start_session(peer, false, &runtime, None, Some(tcp));
-            app.note(Operation::Accept, outcome(&result));
+            let _ = app.start_session(peer, false, &runtime, None, Some(tcp));
         }
     });
     Ok(Listener {

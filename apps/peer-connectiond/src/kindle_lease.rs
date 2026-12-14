@@ -1,7 +1,7 @@
 use std::{
     ffi::OsString,
     io::{self, BufRead, IsTerminal, Read},
-    net::{Ipv4Addr, SocketAddrV4},
+    net::Ipv4Addr,
     process::ExitCode,
     sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
@@ -12,7 +12,6 @@ use peer_platform_kindle::{GroupChannel, KindleGroupDriver};
 use peer_runtime::PeerRuntime;
 use zeroize::Zeroizing;
 
-pub(super) const USAGE: &str = "usage: peer-connectiond kindle-lease-test OWNER_IPV4 [--frequency same|auto|MHZ] [--heartbeat] [--probe-port PORT]";
 const SETUP: Duration = Duration::from_secs(90);
 const HEARTBEAT: Duration = Duration::from_secs(3);
 
@@ -110,7 +109,7 @@ pub(super) async fn finish_group(
     result
 }
 
-pub(super) fn channel(value: &str) -> Option<GroupChannel> {
+fn channel(value: &str) -> Option<GroupChannel> {
     match value {
         "same" => Some(GroupChannel::Same),
         "auto" => Some(GroupChannel::Auto),
@@ -118,76 +117,7 @@ pub(super) fn channel(value: &str) -> Option<GroupChannel> {
     }
 }
 
-pub(super) fn command(mut args: impl Iterator<Item = OsString>) -> ExitCode {
-    let mut result = || -> io::Result<()> {
-        let owner = args
-            .next()
-            .and_then(|v| v.to_str()?.parse().ok())
-            .ok_or_else(invalid_options)?;
-        let mut options = GroupOptions {
-            owner,
-            channel: GroupChannel::Same,
-            heartbeat: false,
-        };
-        let mut port = None;
-        while let Some(arg) = args.next() {
-            match arg.to_str() {
-                Some("--frequency") => {
-                    options.channel = args
-                        .next()
-                        .as_deref()
-                        .and_then(std::ffi::OsStr::to_str)
-                        .and_then(channel)
-                        .ok_or_else(invalid_options)?;
-                }
-                Some("--heartbeat") => options.heartbeat = true,
-                Some("--probe-port") => {
-                    port = Some(
-                        args.next()
-                            .and_then(|v| v.to_str()?.parse::<u16>().ok())
-                            .filter(|port| *port != 0)
-                            .ok_or_else(invalid_options)?,
-                    );
-                }
-                _ => return Err(invalid_options()),
-            }
-        }
-        let executor = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()?;
-        executor.block_on(async {
-            let lease = acquire(options).await?;
-            let probe =
-                port.map(|port| verify_connectivity(lease.clone(), SocketAddrV4::new(owner, port)));
-            if let Some(probe) = probe {
-                let connection = probe.await;
-                let closed = close(lease.clone()).await;
-                connection?;
-                closed?;
-            } else {
-                close(lease.clone()).await?;
-            }
-            let frequency = lease
-                .operating_frequency_mhz()
-                .ok_or_else(|| io::Error::other("frequency unavailable"))?;
-            println!(
-                "source_ip={} frequency_mhz={frequency} wlan0_preserved=true",
-                lease.local_addr()
-            );
-            Ok(())
-        })
-    };
-    match result() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("kindle-lease-test failed ({:?})\n{USAGE}", error.kind());
-            ExitCode::FAILURE
-        }
-    }
-}
-
-pub(super) async fn acquire(options: GroupOptions) -> io::Result<Arc<dyn WirelessLease>> {
+async fn acquire(options: GroupOptions) -> io::Result<Arc<dyn WirelessLease>> {
     if !options.owner.is_private() || io::stdin().is_terminal() {
         return Err(invalid_options());
     }
@@ -254,23 +184,6 @@ fn read_line(reader: &mut impl BufRead, max: usize) -> io::Result<Zeroizing<Vec<
 }
 
 fn start_heartbeat() -> io::Result<impl Fn() -> bool + Send + Sync + 'static> {
-    let (live, ready) = heartbeat_reader()?;
-    ready.recv_timeout(HEARTBEAT).map_err(io::Error::other)?;
-    Ok(live)
-}
-
-pub(super) fn with_handoff_heartbeat(driver: KindleGroupDriver) -> io::Result<KindleGroupDriver> {
-    if io::stdin().is_terminal() {
-        return Err(invalid_options());
-    }
-    let (live, _) = heartbeat_reader()?;
-    Ok(driver.with_original_heartbeat(live))
-}
-
-fn heartbeat_reader() -> io::Result<(
-    impl Fn() -> bool + Send + Sync + 'static,
-    mpsc::Receiver<()>,
-)> {
     let last = Arc::new(Mutex::new(None));
     let update = last.clone();
     let (received, ready) = mpsc::sync_channel(1);
@@ -292,12 +205,12 @@ fn heartbeat_reader() -> io::Result<(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         })?;
-    let live = move || {
+    ready.recv_timeout(HEARTBEAT).map_err(io::Error::other)?;
+    Ok(move || {
         last.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_some_and(|at| at.elapsed() < HEARTBEAT)
-    };
-    Ok((live, ready))
+    })
 }
 
 fn echo_pulse() -> bool {
@@ -309,29 +222,7 @@ fn echo_pulse() -> bool {
         .is_ok()
 }
 
-async fn verify_connectivity(
-    lease: Arc<dyn WirelessLease>,
-    endpoint: SocketAddrV4,
-) -> io::Result<()> {
-    let mut loss = lease.loss().subscribe();
-    let connect = async {
-        let socket = tokio::task::spawn_blocking(move || lease.tcp_socket())
-            .await
-            .map_err(io::Error::other)??;
-        socket.set_nonblocking(true)?;
-        let socket = tokio::net::TcpSocket::from_std_stream(socket.into());
-        let _ = socket.connect(endpoint.into()).await?;
-        Ok(())
-    };
-    tokio::select! {
-        biased;
-        _ = loss.wait_for(|lost| *lost) => Err(io::ErrorKind::NotConnected.into()),
-        result = tokio::time::timeout(Duration::from_secs(5), connect) =>
-            result.map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?,
-    }
-}
-
-pub(super) async fn close(lease: Arc<dyn WirelessLease>) -> io::Result<()> {
+async fn close(lease: Arc<dyn WirelessLease>) -> io::Result<()> {
     tokio::task::spawn_blocking(move || {
         lease.close()?;
         lease.close()

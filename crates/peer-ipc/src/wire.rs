@@ -11,11 +11,10 @@ const TAG_LEN: usize = 32;
 const FRAME_HEADER_LEN: usize = 5;
 const MAGIC: &[u8; 4] = b"PCIP";
 const ROLES: [Role; 3] = Role::ALL;
-const COMMANDS: [Command; 17] = [
+const COMMANDS: [Command; 16] = [
     Command::Probe,
     Command::Status,
     Command::Discover,
-    Command::Diagnostics,
     Command::Invite,
     Command::Pair,
     Command::Connect,

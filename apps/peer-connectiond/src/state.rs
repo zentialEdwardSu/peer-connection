@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::BTreeMap,
     fs::File,
     io::{self, Read, Write},
     net::{IpAddr, SocketAddr},
@@ -17,9 +17,6 @@ use tokio::sync::{Mutex as AsyncMutex, Semaphore, watch};
 use crate::Failure;
 
 const LIMIT: usize = 256;
-fn diagnostic_limit(profile: crate::platform::Profile) -> usize {
-    if profile.compact() { 16 } else { 64 }
-}
 const ROUTES_SIZE_LIMIT: u64 = 128 * 1024;
 
 pub(crate) struct App {
@@ -47,8 +44,6 @@ struct State {
     sessions: BTreeMap<PeerId, Sessions>,
     announcements: BTreeMap<PeerId, Announcement>,
     dials: BTreeMap<PeerId, Weak<PendingDial>>,
-    events: VecDeque<Diagnostic>,
-    event_sequence: u64,
     generation: u64,
     shutting_down: bool,
 }
@@ -87,48 +82,8 @@ pub(crate) struct Session {
     pub(crate) announcement_slot: Arc<AsyncMutex<()>>,
 }
 
-#[derive(Clone, Copy, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Operation {
-    Probe,
-    Status,
-    Discover,
-    Hotspot,
-    P2p,
-    Invite,
-    Pair,
-    Connect,
-    Direct,
-    Pipe,
-    PipeTcp,
-    PipeQuic,
-    Disconnect,
-    Unpair,
-    Diagnostics,
-    Shutdown,
-    Accept,
-    RememberEndpoint,
-}
-
-#[derive(Clone, Copy, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Outcome {
-    Ok,
-    Error(Failure),
-}
-
-#[derive(Clone, Copy, Serialize)]
-pub(crate) struct Diagnostic {
-    sequence: u64,
-    operation: Operation,
-    outcome: Outcome,
-}
-
 #[derive(Serialize)]
 pub(crate) struct SessionStatus {
-    #[cfg(feature = "quic")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    quic: Option<serde_json::Value>,
     peer_id: PeerId,
     carrier: &'static str,
     path: &'static str,
@@ -187,8 +142,6 @@ impl App {
                 sessions: BTreeMap::new(),
                 announcements: BTreeMap::new(),
                 dials: BTreeMap::new(),
-                events: VecDeque::with_capacity(diagnostic_limit(profile)),
-                event_sequence: 0,
                 generation: 0,
                 shutting_down: false,
             }),
@@ -197,24 +150,6 @@ impl App {
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().expect("daemon state mutex poisoned")
-    }
-
-    pub(crate) fn note(&self, operation: Operation, outcome: Outcome) {
-        let mut state = self.lock();
-        if state.events.len() == diagnostic_limit(self.platform.profile) {
-            state.events.pop_front();
-        }
-        state.event_sequence += 1;
-        let sequence = state.event_sequence;
-        state.events.push_back(Diagnostic {
-            sequence,
-            operation,
-            outcome,
-        });
-    }
-
-    pub(crate) fn diagnostics(&self) -> Vec<Diagnostic> {
-        self.lock().events.iter().copied().collect()
     }
 
     pub(crate) fn endpoint(&self, id: PeerId) -> Result<SocketAddr, Failure> {
@@ -508,8 +443,6 @@ impl App {
             .iter()
             .flat_map(|(id, sessions)| {
                 sessions.all().map(|s| SessionStatus {
-                    #[cfg(feature = "quic")]
-                    quic: crate::tuning::stats(&s.peer),
                     peer_id: *id,
                     path: s.peer.path_kind().as_str(),
                     carrier: match s.peer.control_route().carrier {
