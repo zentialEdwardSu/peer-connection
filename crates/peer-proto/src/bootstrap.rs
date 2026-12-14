@@ -28,16 +28,10 @@ pub const MAX_PAYLOAD: usize = 1024;
 /// Upper bound on per-link storage for the reassembly state.
 pub const MAX_BUFFERED: usize = 8192;
 
-/// Logical records in the diagnostic or secure BLE bootstrap exchange.
+/// Logical records in the secure BLE bootstrap exchange.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum RecordKind {
-    /// Initiator's challenge.
-    Challenge = 0x01,
-    /// Responder's copy of the challenge.
-    Echo = 0x02,
-    /// Initiator's acknowledgement.
-    Ack = 0x03,
     /// Bootstrap initiator's pairing hello.
     PairHelloA = 0x10,
     /// Bootstrap responder's pairing hello.
@@ -69,9 +63,6 @@ impl TryFrom<u8> for RecordKind {
 
     fn try_from(value: u8) -> Result<Self, Error> {
         match value {
-            0x01 => Ok(Self::Challenge),
-            0x02 => Ok(Self::Echo),
-            0x03 => Ok(Self::Ack),
             0x10 => Ok(Self::PairHelloA),
             0x11 => Ok(Self::PairHelloB),
             0x12 => Ok(Self::SpakePointA),
@@ -90,13 +81,6 @@ impl TryFrom<u8> for RecordKind {
 }
 
 impl RecordKind {
-    fn mode(self) -> Mode {
-        match self {
-            Self::Challenge | Self::Echo | Self::Ack => Mode::Diagnostic,
-            _ => Mode::Secure,
-        }
-    }
-
     /// Returns a handshake flight's fixed sequence within its sending direction.
     #[must_use]
     pub const fn handshake_sequence(self) -> Option<u16> {
@@ -117,7 +101,6 @@ impl RecordKind {
             return Err(Error::TooLarge);
         }
         let valid = match self {
-            Self::Challenge | Self::Echo | Self::Ack => true,
             Self::PairHelloA | Self::PairHelloB => length == 36,
             Self::SpakePointA | Self::SpakePointB => length == 65,
             Self::ConfirmA | Self::ConfirmB => length == 32,
@@ -157,8 +140,6 @@ pub enum Error {
     Malformed,
     /// A different record is already in progress.
     InProgress,
-    /// A repeated fragment carried different bytes.
-    ConflictingDuplicate,
     /// A record kind belongs to the other link mode.
     WrongMode,
     /// An already received secure fragment or record was replayed.
@@ -176,7 +157,6 @@ impl fmt::Display for Error {
             Self::TooLarge => "BLE record payload exceeds 1024 bytes",
             Self::Malformed => "malformed BLE fragment or record",
             Self::InProgress => "another BLE record is already in progress",
-            Self::ConflictingDuplicate => "BLE fragment does not match its earlier copy",
             Self::WrongMode => "BLE record is not allowed in the current link mode",
             Self::Replay => "BLE secure fragment or record was replayed",
             Self::Expired => "BLE secure record reassembly expired",
@@ -292,7 +272,7 @@ impl Pending {
         }
     }
 
-    fn add(&mut self, fragment: &Fragment<'_>, mode: Mode) -> Result<Option<Record>, Error> {
+    fn add(&mut self, fragment: &Fragment<'_>) -> Result<Option<Record>, Error> {
         let Fragment {
             kind,
             index,
@@ -323,14 +303,7 @@ impl Pending {
         let end = (start + stride).min(self.expected);
         let destination = &mut self.body[start..end];
         if index < self.next {
-            if mode == Mode::Secure {
-                return Err(Error::Replay);
-            }
-            return if destination == bytes {
-                Ok(None)
-            } else {
-                Err(Error::ConflictingDuplicate)
-            };
+            return Err(Error::Replay);
         }
         if destination.len() != bytes.len() {
             return Err(Error::Malformed);
@@ -348,18 +321,11 @@ impl Pending {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    Diagnostic,
-    Secure,
-}
-
 /// Receiver state for one direction of one GATT link.
 ///
 /// Only one logical record is buffered at a time. Senders advance sequences strictly
 /// within a link. Recreate the receiver on disconnect or before exhausting sequences.
 pub struct Reassembler {
-    mode: Mode,
     expired: bool,
     timeout: Duration,
     pending: Option<Pending>,
@@ -369,26 +335,14 @@ pub struct Reassembler {
 const _: () = assert!(size_of::<Reassembler>() + MAX_PAYLOAD <= MAX_BUFFERED);
 
 impl Reassembler {
-    /// Creates a diagnostic receiver with a timeout measured from the first fragment.
+    /// Creates a receiver that rejects replay. Expiry requires a fresh link.
     #[must_use]
-    pub const fn new(timeout: Duration) -> Self {
+    pub const fn new_secure(timeout: Duration) -> Self {
         Self {
-            mode: Mode::Diagnostic,
             expired: false,
             timeout,
             pending: None,
             completed: 0,
-        }
-    }
-
-    /// Creates a secure receiver that rejects diagnostic kinds and fragment replays.
-    ///
-    /// An expired partial record requires a fresh link and receiver.
-    #[must_use]
-    pub const fn new_secure(timeout: Duration) -> Self {
-        Self {
-            mode: Mode::Secure,
-            ..Self::new(timeout)
         }
     }
 
@@ -400,7 +354,7 @@ impl Reassembler {
             .is_some_and(|pending| now.saturating_duration_since(pending.started) >= self.timeout)
         {
             self.pending = None;
-            self.expired = self.mode == Mode::Secure;
+            self.expired = true;
             true
         } else {
             false
@@ -410,23 +364,15 @@ impl Reassembler {
     /// Accepts one GATT value, yielding a record only on first complete reception.
     ///
     /// # Errors
-    /// Returns an error for malformed data, an interleaved record, or a record
-    /// from the wrong mode. Secure receivers also return an error for replay.
+    /// Returns an error for malformed, interleaved or replayed records.
     pub fn push(&mut self, now: Instant, mtu: u16, wire: &[u8]) -> Result<Option<Record>, Error> {
         self.expire(now);
         if self.expired {
             return Err(Error::Expired);
         }
         let fragment = Fragment::parse(mtu, wire)?;
-        if fragment.kind.mode() != self.mode {
-            return Err(Error::WrongMode);
-        }
         if fragment.sequence <= self.completed {
-            return if self.mode == Mode::Diagnostic {
-                Ok(None)
-            } else {
-                Err(Error::Replay)
-            };
+            return Err(Error::Replay);
         }
         if self
             .pending
@@ -441,7 +387,7 @@ impl Reassembler {
         let pending = self
             .pending
             .get_or_insert_with(|| Pending::new(now, &fragment));
-        let result = pending.add(&fragment, self.mode);
+        let result = pending.add(&fragment);
         if let Ok(Some(record)) = &result {
             self.completed = record.sequence;
         }
@@ -458,7 +404,7 @@ mod tests {
 
     fn record(sequence: u16, size: usize) -> Record {
         Record {
-            kind: RecordKind::Challenge,
+            kind: RecordKind::EncryptedOffer,
             sequence,
             payload: vec![0xf2; size],
         }
@@ -469,8 +415,11 @@ mod tests {
         let now = Instant::now();
         for (mtu, limit) in [(23, 20), (185, 182), (517, 512)] {
             assert_eq!(value_limit(mtu), Ok(limit));
-            let mut receiver = Reassembler::new(Duration::from_secs(1));
-            for (len, sequence) in (0..=MAX_PAYLOAD).zip(1..=u16::MAX) {
+            let mut receiver = Reassembler::new_secure(Duration::from_secs(1));
+            for (len, sequence) in (0..=MAX_PAYLOAD)
+                .filter(|&n| RecordKind::EncryptedOffer.validate_length(n).is_ok())
+                .zip(1..=u16::MAX)
+            {
                 let record = record(sequence, len);
                 let fragments = encode(&record, mtu).unwrap();
                 assert!(fragments.iter().all(|value| value.len() <= limit));
@@ -480,7 +429,6 @@ mod tests {
                     if let Some(result) = result {
                         assert!(delivered.replace(result).is_none());
                     }
-                    assert_eq!(receiver.push(now, mtu, fragment), Ok(None));
                 }
                 assert_eq!(delivered.as_ref(), Some(&record));
             }
@@ -490,8 +438,8 @@ mod tests {
     #[test]
     fn learns_the_senders_smaller_stride() {
         let now = Instant::now();
-        let expected = record(1, MAX_PAYLOAD);
-        let mut receiver = Reassembler::new(Duration::from_secs(1));
+        let expected = record(1, 179);
+        let mut receiver = Reassembler::new_secure(Duration::from_secs(1));
         let fragments = encode(&expected, 23).unwrap();
         let delivered = fragments
             .iter()
@@ -499,7 +447,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(delivered, [expected]);
         assert_eq!(
-            receiver.push(now, 23, &encode(&record(2, 100), 185).unwrap()[0]),
+            receiver.push(now, 23, &encode(&record(2, 84), 185).unwrap()[0]),
             Err(Error::Malformed)
         );
     }
@@ -507,7 +455,7 @@ mod tests {
     #[test]
     fn rejects_truncation_padding_and_inconsistent_headers() {
         let now = Instant::now();
-        let fragments = encode(&record(1, 21), 23).unwrap();
+        let fragments = encode(&record(1, 52), 23).unwrap();
         let mut variants = vec![
             fragments[1][..fragments[1].len() - 1].to_vec(),
             [fragments[1].as_slice(), &[0]].concat(),
@@ -518,65 +466,37 @@ mod tests {
             variants.push(modified);
         }
         for invalid in variants {
-            let mut receiver = Reassembler::new(Duration::from_secs(1));
+            let mut receiver = Reassembler::new_secure(Duration::from_secs(1));
             assert_eq!(receiver.push(now, 23, &fragments[0]), Ok(None));
             assert_eq!(receiver.push(now, 23, &invalid), Err(Error::Malformed));
         }
         let mut invalid = fragments[0].clone();
         invalid[HEADER..HEADER + LENGTH].copy_from_slice(&1025_u16.to_be_bytes());
-        let mut receiver = Reassembler::new(Duration::from_secs(1));
+        let mut receiver = Reassembler::new_secure(Duration::from_secs(1));
         assert_eq!(receiver.push(now, 23, &invalid), Err(Error::TooLarge));
         assert_eq!(
             encode(&record(1, MAX_PAYLOAD + 1), 23),
             Err(Error::TooLarge)
         );
-        assert_eq!(encode(&record(1, 1), 22), Err(Error::Mtu));
-        assert_eq!(encode(&record(0, 1), 23), Err(Error::Malformed));
+        assert_eq!(encode(&record(1, 52), 22), Err(Error::Mtu));
+        assert_eq!(encode(&record(0, 52), 23), Err(Error::Malformed));
     }
 
     #[test]
     fn rejects_reordering_gaps_and_conflicting_duplicates() {
         let now = Instant::now();
-        let mut receiver = Reassembler::new(Duration::from_secs(1));
-        let fragments = encode(&record(1, 40), 23).unwrap();
-        let future = encode(&record(2, 1), 23).unwrap();
+        let mut receiver = Reassembler::new_secure(Duration::from_secs(1));
+        let fragments = encode(&record(1, 52), 23).unwrap();
+        let future = encode(&record(2, 52), 23).unwrap();
         assert_eq!(receiver.push(now, 23, &future[0]), Err(Error::Malformed));
         assert_eq!(receiver.push(now, 23, &fragments[1]), Err(Error::Malformed));
         assert_eq!(receiver.push(now, 23, &fragments[0]), Ok(None));
         assert_eq!(receiver.push(now, 23, &future[0]), Err(Error::InProgress));
         assert_eq!(receiver.push(now, 23, &fragments[2]), Err(Error::Malformed));
         assert_eq!(receiver.push(now, 23, &fragments[0]), Ok(None));
-        assert_eq!(receiver.push(now, 23, &fragments[0]), Ok(None));
         let mut conflicting = fragments[0].clone();
         conflicting[HEADER + LENGTH] ^= 1;
-        assert_eq!(
-            receiver.push(now, 23, &conflicting),
-            Err(Error::ConflictingDuplicate)
-        );
-    }
-
-    #[test]
-    fn timeout_starts_at_first_fragment_and_allows_retry() {
-        let now = Instant::now();
-        let timeout = Duration::from_millis(10);
-        let expected = record(1, 26);
-        let fragments = encode(&expected, 23).unwrap();
-        let mut receiver = Reassembler::new(timeout);
-        assert_eq!(receiver.push(now, 23, &fragments[0]), Ok(None));
-        assert_eq!(
-            receiver.push(now + timeout / 2, 23, &fragments[0]),
-            Ok(None)
-        );
-        assert_eq!(
-            receiver.push(now + timeout, 23, &fragments[1]),
-            Err(Error::Malformed)
-        );
-        assert_eq!(receiver.push(now + timeout, 23, &fragments[0]), Ok(None));
-        assert_eq!(
-            receiver.push(now + timeout, 23, &fragments[1]),
-            Ok(Some(expected))
-        );
-        assert!(!receiver.expire(now + 2 * timeout));
+        assert_eq!(receiver.push(now, 23, &conflicting), Err(Error::Replay));
     }
 
     #[test]
@@ -614,60 +534,20 @@ mod tests {
     }
 
     #[test]
-    fn diagnostic_golden_fragments_preserve_all_kinds_at_each_mtu() {
-        let challenge = record(1, 500);
-        let expected_ack = vec![vec![0x10, 3, 0, 2, 0, 1, 0, 0]];
-        for (mtu, stride, count) in [(23, 14, 36), (247, 238, 3), (517, 506, 1)] {
-            let expected_challenge: Vec<_> = (0..count)
-                .map(|index| {
-                    let mut fragment = vec![0x10, 1, 0, 1, index, count];
-                    let remaining = 502 - usize::from(index) * stride;
-                    let body = remaining.min(stride);
-                    if index == 0 {
-                        fragment.extend_from_slice(&[0x01, 0xf4]);
-                    }
-                    fragment.resize(HEADER + body, 0xf2);
-                    fragment
-                })
-                .collect();
-            assert_eq!(encode(&challenge, mtu).unwrap(), expected_challenge);
-            let mut echo = challenge.clone();
-            echo.kind = RecordKind::Echo;
-            let expected_echo: Vec<_> = expected_challenge
-                .into_iter()
-                .map(|mut value| {
-                    value[1] = 2;
-                    value
-                })
-                .collect();
-            assert_eq!(encode(&echo, mtu).unwrap(), expected_echo);
-            let ack = Record {
-                kind: RecordKind::Ack,
-                ..record(2, 0)
-            };
-            assert_eq!(encode(&ack, mtu).unwrap(), expected_ack);
-        }
-    }
-
-    #[test]
     fn rejects_cross_mode_records_and_secure_replay_or_sequence_gaps() {
         let now = Instant::now();
         let timeout = Duration::from_secs(1);
         let mut secure = Reassembler::new_secure(timeout);
-        let mut diagnostic = Reassembler::new(timeout);
         let hello = Record {
             kind: RecordKind::PairHelloA,
             ..record(1, 36)
         };
         let hello_values = encode(&hello, 23).unwrap();
-        assert_eq!(
-            diagnostic.push(now, 23, &hello_values[0]),
-            Err(Error::WrongMode)
-        );
-        assert_eq!(
-            secure.push(now, 23, &encode(&record(1, 36), 23).unwrap()[0]),
-            Err(Error::WrongMode)
-        );
+        for obsolete in 1..=3 {
+            let mut value = hello_values[0].clone();
+            value[1] = obsolete;
+            assert_eq!(secure.push(now, 23, &value), Err(Error::Malformed));
+        }
         assert_eq!(
             secure.push(now, 23, &hello_values[1]),
             Err(Error::Malformed)
@@ -688,10 +568,6 @@ mod tests {
         assert_eq!(secure.push(now, 23, &hello_values[1]), Ok(None));
         assert_eq!(secure.push(now, 23, &hello_values[2]), Ok(Some(hello)));
         assert_eq!(secure.push(now, 23, &hello_values[0]), Err(Error::Replay));
-        assert_eq!(
-            secure.push(now, 23, &encode(&record(1, 36), 23).unwrap()[0]),
-            Err(Error::WrongMode)
-        );
     }
 
     #[test]

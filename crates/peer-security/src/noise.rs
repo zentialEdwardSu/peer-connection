@@ -12,15 +12,11 @@ use zeroize::Zeroizing;
 use self::state::{CipherState, PUBLIC_LEN, SymmetricState, TAG_LEN, sha256};
 use crate::{
     Error, Identity, PeerId, PinStore,
-    bootstrap::{
-        BootstrapChannel, BootstrapError, BootstrapKind, BootstrapRole,
-        diagnostic::{REVOCATION_EPOCH, peer_id},
-    },
+    bootstrap::{BootstrapChannel, BootstrapError, BootstrapKind, BootstrapRole},
     storage::NoisePin,
 };
 
 const PROLOGUE: &[u8] = b"peer-connection\0ble-bootstrap\x01NNpsk0";
-const DIAGNOSTIC_PROLOGUE: &[u8] = b"peer-connection\0ble-bootstrap-diagnostic\x01NNpsk0";
 
 /// Size of each BLE Noise handshake message with an empty payload.
 pub const HANDSHAKE_LEN: usize = PUBLIC_LEN + TAG_LEN;
@@ -68,7 +64,7 @@ pub struct NoiseInitiator {
     state: SymmetricState,
     private: agreement::EphemeralPrivateKey,
     local: PeerId,
-    pin: Option<NoisePin>,
+    pin: NoisePin,
 }
 
 impl NoiseInitiator {
@@ -87,32 +83,10 @@ impl NoiseInitiator {
             .pop()
             .ok_or(NoiseError::NoPsk)?;
         let local = identity.peer_id();
-        Self::start_exchange(local, Some(pin), &prologue(local, expected), &psk)
-    }
-
-    pub(crate) fn start_diagnostic(
-        psk: &[u8; 32],
-    ) -> Result<(Self, [u8; HANDSHAKE_LEN]), NoiseError> {
-        Self::start_exchange(
-            peer_id(BootstrapRole::Initiator),
-            None,
-            &diagnostic_prologue(),
-            psk,
-        )
-    }
-
-    fn start_exchange(
-        local: PeerId,
-        pin: Option<NoisePin>,
-        prologue: &[u8],
-        psk: &[u8; 32],
-    ) -> Result<(Self, [u8; HANDSHAKE_LEN]), NoiseError> {
-        let mut state = SymmetricState::new(prologue, psk)?;
+        let mut state = SymmetricState::new(&prologue(local, expected), &psk)?;
         let private = generate_ephemeral()?;
         let init = send_init(&mut state, &private, &[])?;
-        if let Some(pin) = &pin {
-            pin.ensure_current()?;
-        }
+        pin.ensure_current()?;
         Ok((
             Self {
                 state,
@@ -132,9 +106,7 @@ impl NoiseInitiator {
     pub fn finish(mut self, reply: &[u8]) -> Result<BootstrapChannel, NoiseError> {
         let (remote, payload) = handshake_parts(reply)?;
         receive_reply(&mut self.state, self.private, remote, payload)?;
-        if let Some(pin) = &self.pin {
-            pin.ensure_current()?;
-        }
+        self.pin.ensure_current()?;
         channel(self.state, BootstrapRole::Initiator, self.local, self.pin)
     }
 }
@@ -142,7 +114,7 @@ impl NoiseInitiator {
 /// A responder waiting for an authenticated Request after sending its Noise Reply.
 pub struct NoiseResponder {
     channel: BootstrapChannel,
-    confirmation: Option<PinConfirmation>,
+    confirmation: PinConfirmation,
 }
 
 struct PinConfirmation {
@@ -181,53 +153,25 @@ impl NoiseResponder {
         if ambiguous {
             return Err(NoiseError::Authentication);
         }
-        let (pin, state) = matched.ok_or(NoiseError::Authentication)?;
-        Self::respond(
-            local,
-            state,
-            remote,
-            Some(PinConfirmation {
-                pin,
-                init_hash,
-                attempt,
-            }),
-        )
-    }
-
-    pub(crate) fn reply_diagnostic(
-        psk: &[u8; 32],
-        init: &[u8],
-    ) -> Result<(Self, [u8; HANDSHAKE_LEN]), NoiseError> {
-        let (remote, payload) = handshake_parts(init)?;
-        let mut state = SymmetricState::new(&diagnostic_prologue(), psk)?;
-        receive_init(&mut state, remote, payload)?;
-        Self::respond(peer_id(BootstrapRole::Responder), state, remote, None)
-    }
-
-    fn respond(
-        local: PeerId,
-        mut state: SymmetricState,
-        remote: &[u8],
-        confirmation: Option<PinConfirmation>,
-    ) -> Result<(Self, [u8; HANDSHAKE_LEN]), NoiseError> {
+        let (pin, mut state) = matched.ok_or(NoiseError::Authentication)?;
         let private = generate_ephemeral()?;
         let reply = send_reply(&mut state, private, remote, &[])?;
-        let pin = confirmation.as_ref().map(|confirmation| &confirmation.pin);
-        if let Some(pin) = pin {
-            pin.ensure_current()?;
-        }
-        let channel = channel(state, BootstrapRole::Responder, local, pin.cloned())?;
+        pin.ensure_current()?;
+        let channel = channel(state, BootstrapRole::Responder, local, pin.clone())?;
         Ok((
             Self {
                 channel,
-                confirmation,
+                confirmation: PinConfirmation {
+                    pin,
+                    init_hash,
+                    attempt,
+                },
             },
             fixed_handshake(reply),
         ))
     }
 
     /// Authenticate the Request and return the identity of the matching current pin.
-    /// Diagnostic channels have no authenticated pin and cannot use this entry point.
     ///
     /// # Errors
     /// Rejects missing pins, replay, stale trust or invalid ciphertext.
@@ -236,12 +180,7 @@ impl NoiseResponder {
         sequence: u16,
         ciphertext: &[u8],
     ) -> Result<(BootstrapChannel, Zeroizing<Vec<u8>>, PeerId), NoiseError> {
-        let peer = self
-            .confirmation
-            .as_ref()
-            .ok_or(NoiseError::Authentication)?
-            .pin
-            .peer;
+        let peer = self.confirmation.pin.peer;
         let (channel, plaintext) = self.confirm(sequence, ciphertext)?;
         Ok((channel, plaintext, peer))
     }
@@ -264,11 +203,10 @@ impl NoiseResponder {
                 BootstrapError::Revoked => NoiseError::StalePin,
                 _ => NoiseError::Request(error),
             })?;
-        if let Some(confirmation) = self.confirmation {
-            confirmation
-                .pin
-                .confirm_init(confirmation.init_hash, confirmation.attempt)?;
-        }
+        let confirmation = self.confirmation;
+        confirmation
+            .pin
+            .confirm_init(confirmation.init_hash, confirmation.attempt)?;
         Ok((self.channel, request))
     }
 }
@@ -276,26 +214,22 @@ impl NoiseResponder {
 pub(crate) struct NoiseTransport {
     outbound: CipherState,
     inbound: CipherState,
-    pin: Option<NoisePin>,
+    pin: NoisePin,
 }
 
 impl NoiseTransport {
     pub(crate) fn seal(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, NoiseError> {
-        match &self.pin {
-            Some(pin) => pin.with_current(|| self.outbound.encrypt(&[], plaintext)),
-            None => self.outbound.encrypt(&[], plaintext),
-        }
+        self.pin
+            .with_current(|| self.outbound.encrypt(&[], plaintext))
     }
 
     pub(crate) fn open(&mut self, ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, NoiseError> {
-        match &self.pin {
-            Some(pin) => pin.with_current(|| self.inbound.decrypt(&[], ciphertext)),
-            None => self.inbound.decrypt(&[], ciphertext),
-        }
+        self.pin
+            .with_current(|| self.inbound.decrypt(&[], ciphertext))
     }
 
-    pub(crate) fn pin(&self) -> Option<&NoisePin> {
-        self.pin.as_ref()
+    pub(crate) fn pin(&self) -> &NoisePin {
+        &self.pin
     }
 }
 
@@ -303,7 +237,7 @@ fn channel(
     state: SymmetricState,
     role: BootstrapRole,
     local: PeerId,
-    pin: Option<NoisePin>,
+    pin: NoisePin,
 ) -> Result<BootstrapChannel, NoiseError> {
     let transcript = state.transcript();
     let binding = state.binding();
@@ -312,10 +246,7 @@ fn channel(
         BootstrapRole::Initiator => (initiator, responder),
         BootstrapRole::Responder => (responder, initiator),
     };
-    let (remote, epoch) = pin.as_ref().map_or_else(
-        || (peer_id(role.peer()), REVOCATION_EPOCH),
-        |pin| (pin.peer, pin.epoch),
-    );
+    let (remote, epoch) = (pin.peer, pin.epoch);
     let transport = NoiseTransport {
         outbound,
         inbound,
@@ -331,16 +262,6 @@ fn prologue(initiator: PeerId, responder: PeerId) -> [u8; PROLOGUE.len() + 64] {
     prologue[..PROLOGUE.len()].copy_from_slice(PROLOGUE);
     prologue[PROLOGUE.len()..PROLOGUE.len() + 32].copy_from_slice(&initiator);
     prologue[PROLOGUE.len() + 32..].copy_from_slice(&responder);
-    prologue
-}
-
-fn diagnostic_prologue() -> [u8; DIAGNOSTIC_PROLOGUE.len() + 64] {
-    // A local diagnostic PSK cannot authenticate against the production Noise context.
-    let mut prologue = [0; DIAGNOSTIC_PROLOGUE.len() + 64];
-    prologue[..DIAGNOSTIC_PROLOGUE.len()].copy_from_slice(DIAGNOSTIC_PROLOGUE);
-    prologue[DIAGNOSTIC_PROLOGUE.len()..DIAGNOSTIC_PROLOGUE.len() + 32]
-        .copy_from_slice(&peer_id(BootstrapRole::Initiator));
-    prologue[DIAGNOSTIC_PROLOGUE.len() + 32..].copy_from_slice(&peer_id(BootstrapRole::Responder));
     prologue
 }
 

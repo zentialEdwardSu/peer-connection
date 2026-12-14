@@ -6,25 +6,14 @@ use super::*;
 use crate::{AuthenticatedPin, client_config, server_config};
 
 #[test]
-fn diagnostic_psk_cannot_authenticate_with_the_production_prologue() {
-    let psk = Zeroizing::new([0xB4; 32]);
-    let (_, init) = NoiseInitiator::start_diagnostic(&psk).unwrap();
-    let production = prologue(
-        peer_id(BootstrapRole::Initiator),
-        peer_id(BootstrapRole::Responder),
-    );
-    let mut state = SymmetricState::new(&production, &psk).unwrap();
+fn resume_rejects_an_unrelated_prologue() {
+    let psk = [0xB4; 32];
+    let mut foreign = SymmetricState::new(b"other protocol", &psk).unwrap();
+    let init = send_init(&mut foreign, &generate_ephemeral().unwrap(), &[]).unwrap();
+    let mut state = SymmetricState::new(&prologue([1; 32], [2; 32]), &psk).unwrap();
     let (remote, payload) = handshake_parts(&init).unwrap();
     assert!(matches!(
         receive_init(&mut state, remote, payload),
-        Err(NoiseError::Authentication)
-    ));
-
-    let mut state = SymmetricState::new(&production, &psk).unwrap();
-    let private = generate_ephemeral().unwrap();
-    let init = send_init(&mut state, &private, &[]).unwrap();
-    assert!(matches!(
-        NoiseResponder::reply_diagnostic(&psk, &init),
         Err(NoiseError::Authentication)
     ));
 }

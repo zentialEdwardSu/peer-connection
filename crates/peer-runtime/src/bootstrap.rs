@@ -2,7 +2,6 @@
 //!
 //! After resumption the responder confirms the initiator by authenticating and
 //! decoding its Request. The responder may start Wi-Fi admission after that Request.
-//! C0/C1 should measure the Kindle BLE cold start against the two-second target.
 
 use std::fmt;
 
@@ -16,7 +15,6 @@ use peer_security::{
 };
 
 mod ble;
-pub mod diagnostic;
 pub mod handoff;
 mod pair;
 pub mod production;

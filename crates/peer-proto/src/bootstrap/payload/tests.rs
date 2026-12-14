@@ -240,7 +240,7 @@ fn rejects_noncanonical_request_accept_abort_and_output_length() {
         );
     }
     assert_eq!(
-        BootstrapMessage::decode(RecordKind::Ack, &[1]),
+        BootstrapMessage::decode(RecordKind::PairHelloA, &[1]),
         Err(Error::WrongMode)
     );
     let mut output = [7; 2];

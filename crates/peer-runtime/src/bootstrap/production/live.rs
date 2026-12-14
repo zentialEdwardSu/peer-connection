@@ -337,7 +337,9 @@ impl PeerRuntime {
                             None
                         },
                         preferred_frequency_mhz: options.preferred_frequency_mhz,
+                        #[cfg(test)]
                         udp_unavailable: false,
+                        #[cfg(test)]
                         wrong_credentials: false,
                     };
                     establish(executor, &ble, attempt, Route::P2p(self, &p2p), &mut stage)
@@ -506,11 +508,6 @@ pub fn establish_p2p(
     p2p: &P2p,
     on_stage: &mut dyn FnMut(HandoffStage) -> io::Result<()>,
 ) -> Result<HandoffSession, Error> {
-    if p2p.udp_unavailable || p2p.wrong_credentials {
-        return Err(Error::Protocol(
-            "fault injection is unavailable for a live handoff",
-        ));
-    }
     if p2p.port.is_some() && p2p.client_mode.is_some() {
         return Err(Error::Protocol("client options require BLE central"));
     }
@@ -833,21 +830,17 @@ fn lan_handoff(
     let exchange = attempt.exchange(
         BleSetup {
             responder: port.is_some(),
-            mode: "live",
-            network: "lan",
+            network: REQUEST.mode,
             selected,
         },
-        &mut |_| on_stage(HandoffStage::AdvertisingReady),
+        || on_stage(HandoffStage::AdvertisingReady),
         |link, deadline| {
-            let start = Instant::now();
             let Authenticated {
                 promotion,
                 channel,
                 request,
                 deadline,
             } = handshake.run(link, REQUEST, deadline)?;
-            let handshake = start.elapsed();
-            let start = Instant::now();
             let sequence = promotion.sequence();
             check_lan_request(request, matches!(promotion, Promotion::Pair(_)))?;
             promotion.check_channel(runtime, &channel).map_err(auth)?;
@@ -884,8 +877,6 @@ fn lan_handoff(
                 endpoint,
                 state: promotion,
                 deadline,
-                handshake,
-                handoff: start.elapsed(),
             })
         },
     );

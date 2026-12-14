@@ -10,12 +10,12 @@ use rand::{SeedableRng, rngs::StdRng};
 use ring::{digest, pbkdf2, rand::SecureRandom};
 use zeroize::Zeroizing;
 
-use super::{BootstrapChannel, BootstrapError, BootstrapHello, BootstrapRole, Purpose};
+use super::{BootstrapChannel, BootstrapError, BootstrapHello, BootstrapRole};
 use crate::PeerId;
 
 const ITERATIONS: NonZeroU32 = NonZeroU32::new(100_000).unwrap();
 const DOMAIN: &[u8] = b"peer-connection/ble-bootstrap/v1/SPAKE2-P256-SHA256";
-const DIAGNOSTIC_DOMAIN: &[u8] = b"peer-connection/ble-bootstrap/diagnostic/v1/SPAKE2-P256-SHA256";
+
 const PARTY_A: &[u8] = b"initiator";
 const PARTY_B: &[u8] = b"responder";
 
@@ -113,7 +113,6 @@ struct Context {
     caps_b: u16,
     invitation_deadline: Instant,
     revocation_epoch: u64,
-    purpose: Purpose,
 }
 
 impl SpakeExchange {
@@ -133,39 +132,14 @@ impl SpakeExchange {
         local_peer: PeerId,
         revocation_epoch: u64,
     ) -> Result<Self, BootstrapError> {
-        Self::start_with_purpose(
-            role,
-            local_hello,
-            remote_hello,
-            invitation,
-            local_peer,
-            revocation_epoch,
-            Purpose::Production,
-        )
-    }
-
-    pub(super) fn start_with_purpose(
-        role: BootstrapRole,
-        local_hello: BootstrapHello,
-        remote_hello: BootstrapHello,
-        invitation: SpakeInvitation,
-        local_peer: PeerId,
-        revocation_epoch: u64,
-        purpose: Purpose,
-    ) -> Result<Self, BootstrapError> {
         ensure_live(invitation.deadline)?;
         let (a, b) = role.ordered(local_hello, remote_hello);
         if a.0[..32] == b.0[..32] {
             return Err(BootstrapError::Authentication);
         }
 
-        // Keep diagnostic codes in their own transcript domain even if a code is reused.
-        let domain = match purpose {
-            Purpose::Production => DOMAIN,
-            Purpose::Diagnostic => DIAGNOSTIC_DOMAIN,
-        };
         let aad = [
-            domain,
+            DOMAIN,
             &[0, BootstrapRole::Initiator as u8],
             &a.0,
             &[BootstrapRole::Responder as u8],
@@ -217,7 +191,6 @@ impl SpakeExchange {
                 caps_b: b.capabilities(),
                 invitation_deadline: deadline,
                 revocation_epoch,
-                purpose,
             },
         })
     }
@@ -306,7 +279,6 @@ impl ConfirmState {
             self.context.revocation_epoch,
             transcript,
             self.output.session_key.as_bytes(),
-            self.context.purpose,
         )
     }
 }

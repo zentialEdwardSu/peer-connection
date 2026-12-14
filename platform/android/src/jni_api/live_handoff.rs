@@ -506,8 +506,6 @@ jni!(
                 port,
                 client_mode: None,
                 preferred_frequency_mhz: None,
-                udp_unavailable: false,
-                wrong_credentials: false,
             };
             production::establish_p2p(executor, &scope.runtime, request, &p2p, &mut on_stage)?
         } else {

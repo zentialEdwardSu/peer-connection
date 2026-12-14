@@ -1,7 +1,6 @@
 //! Authenticated BLE bootstrap for initial pairing and pinned reconnect.
 
 mod channel;
-pub mod diagnostic;
 mod spake;
 
 pub use channel::{BootstrapChannel, BootstrapKind, BootstrapProof, PendingBootstrap};
@@ -13,12 +12,6 @@ pub use spake::{
 const VERSION: u16 = 1;
 const VERSION_FLAGS: u8 = 0x10;
 const CAPABILITY_MASK: u16 = 0x0007;
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(crate) enum Purpose {
-    Production,
-    Diagnostic,
-}
 
 /// An ordered role in the BLE bootstrap.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

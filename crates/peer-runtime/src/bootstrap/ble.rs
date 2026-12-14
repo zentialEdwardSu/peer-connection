@@ -4,9 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use peer_platform::{
-    BleDriver, BleEvent, BleFailure, BleGeneration, BleLinkId, BleStartState, CandidateId,
-};
+use peer_platform::{BleDriver, BleEvent, BleFailure, BleGeneration, BleLinkId, CandidateId};
 use peer_proto::bootstrap::{self, Reassembler, Record};
 
 use super::{decode_handshake, encode_handshake};
@@ -15,7 +13,7 @@ const POLL: Duration = Duration::from_millis(50);
 const FRAGMENT_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_SEEN_LINKS: usize = 64;
 
-/// Software ATT MTU used for secure diagnostic records.
+/// Software ATT MTU used for secure records.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Mtu {
     /// Limit both directions to the minimum ATT MTU.
@@ -63,11 +61,7 @@ impl<'a> Activity<'a> {
         }
     }
 
-    pub(super) fn start(
-        &mut self,
-        advertise: bool,
-        deadline: Instant,
-    ) -> io::Result<BleStartState> {
+    pub(super) fn start(&mut self, advertise: bool, deadline: Instant) -> io::Result<()> {
         self.remaining(deadline, "BLE start timed out")?;
         // Stop even if the driver's start call reports a partial failure.
         self.started = true;
@@ -81,7 +75,7 @@ impl<'a> Activity<'a> {
         )?;
         loop {
             match self.next(deadline, "BLE start timed out")? {
-                BleEvent::Started { state, .. } => return Ok(state),
+                BleEvent::Started { .. } => return Ok(()),
                 BleEvent::LinkReady { link, .. } => self.reject_link(link)?,
                 _ => {}
             }
@@ -122,29 +116,7 @@ impl<'a> Activity<'a> {
         mtu: Mtu,
         deadline: Instant,
     ) -> io::Result<RecordLink<'_, 'a>> {
-        self.link_with_receiver(
-            outgoing,
-            mtu,
-            deadline,
-            Reassembler::new_secure(FRAGMENT_TIMEOUT),
-        )
-    }
-
-    pub(super) fn echo_link(
-        &mut self,
-        mtu: Mtu,
-        deadline: Instant,
-    ) -> io::Result<RecordLink<'_, 'a>> {
-        self.link_with_receiver(true, mtu, deadline, Reassembler::new(FRAGMENT_TIMEOUT))
-    }
-
-    fn link_with_receiver(
-        &mut self,
-        outgoing: bool,
-        mtu: Mtu,
-        deadline: Instant,
-        receiver: Reassembler,
-    ) -> io::Result<RecordLink<'_, 'a>> {
+        let receiver = Reassembler::new_secure(FRAGMENT_TIMEOUT);
         loop {
             match self.next(deadline, "BLE link ready timed out")? {
                 BleEvent::LinkReady {
@@ -164,8 +136,6 @@ impl<'a> Activity<'a> {
                         mtu,
                         negotiated,
                         receiver,
-                        tx_fragments: 0,
-                        rx_fragments: 0,
                     });
                 }
                 BleEvent::Failed {
@@ -208,7 +178,7 @@ impl<'a> Activity<'a> {
         }
         if self.seen_links.len() == MAX_SEEN_LINKS {
             let _ = self.ble.disconnect(self.generation, link);
-            return Err(invalid("too many BLE links in this diagnostic run"));
+            return Err(invalid("too many BLE links in this exchange"));
         }
         Ok(self.seen_links.insert(link))
     }
@@ -224,7 +194,7 @@ impl<'a> Activity<'a> {
         if (self.cancelled)() {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
-                "secure BLE diagnostic cancelled",
+                "BLE exchange cancelled",
             ));
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -292,8 +262,6 @@ pub(super) struct RecordLink<'a, 'b> {
     mtu: Mtu,
     negotiated: u16,
     receiver: Reassembler,
-    tx_fragments: usize,
-    rx_fragments: usize,
 }
 
 enum LinkEvent {
@@ -325,15 +293,6 @@ impl RecordLink<'_, '_> {
         Ok(record.payload)
     }
 
-    pub(super) fn counts(&self) -> (u16, u16, usize, usize) {
-        (
-            self.negotiated,
-            self.mtu.effective(self.negotiated),
-            self.tx_fragments,
-            self.rx_fragments,
-        )
-    }
-
     pub(super) fn send(&mut self, record: &Record, deadline: Instant) -> io::Result<()> {
         const TIMEOUT: &str = "BLE record write timed out";
         // Apply a queued MTU update before freezing the record's fragment size.
@@ -350,7 +309,6 @@ impl RecordLink<'_, '_> {
                 .ble
                 .send(self.activity.generation, self.link, &fragment);
             platform(sent, "BLE record write failed")?;
-            self.tx_fragments += 1;
             self.activity.remaining(deadline, TIMEOUT)?;
         }
         Ok(())
@@ -376,7 +334,6 @@ impl RecordLink<'_, '_> {
                     let &mut (_, mtu) = first_fragment.get_or_insert_with(|| {
                         (now + FRAGMENT_TIMEOUT, self.mtu.effective(self.negotiated))
                     });
-                    self.rx_fragments += 1;
                     let record = self
                         .receiver
                         .push(now, mtu, &bytes)
@@ -430,11 +387,6 @@ impl RecordLink<'_, '_> {
                 return Ok(false);
             }
         }
-    }
-
-    pub(super) fn disconnect(&mut self, deadline: Instant) -> io::Result<()> {
-        self.request_disconnect(deadline)?;
-        self.wait_closed(deadline)
     }
 
     fn request_disconnect(&mut self, deadline: Instant) -> io::Result<()> {

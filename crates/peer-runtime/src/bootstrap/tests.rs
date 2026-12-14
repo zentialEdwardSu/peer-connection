@@ -201,7 +201,7 @@ fn rejects_replaced_handshake_kind_sequence_and_length() {
         ));
     }
     assert!(matches!(
-        encode_handshake(RecordKind::Echo, &[]),
+        encode_handshake(RecordKind::EncryptedRequest, &[]),
         Err(Error::Wire(bootstrap::Error::WrongMode))
     ));
 }

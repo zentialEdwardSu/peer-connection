@@ -13,13 +13,14 @@ use peer_platform::{
 };
 use socket2::{Domain, Protocol, Type};
 
+mod radio;
+use super::attempts::{Verification, verify, verify_pair};
+use super::p2p::{verify_p2p_pair, verify_p2p_resume};
 use super::*;
-use crate::bootstrap::{
-    ConnectOptions, ConnectionRoute, WifiDirectOptions,
-    diagnostic::tests::{Driver, Duplex, Fault},
-    tests::noise_tls,
-};
+use crate::bootstrap::handoff::Report;
+use crate::bootstrap::{ConnectOptions, ConnectionRoute, WifiDirectOptions, tests::noise_tls};
 use crate::{Carrier, Error};
+use radio::{Driver, Duplex, Fault};
 
 const MIB: u64 = 1024 * 1024;
 
@@ -599,13 +600,10 @@ fn first_production_pair_promotes_after_confirmed_stop_then_resumes_without_code
         );
         let client = client.unwrap();
         let server = server.unwrap();
-        assert_eq!(client.peer_id(), devices.peripheral.runtime().peer_id());
-        assert_eq!(server.peer_id(), devices.central.runtime().peer_id());
+        assert_eq!(client.peer, devices.peripheral.runtime().peer_id());
+        assert_eq!(server.peer, devices.central.runtime().peer_id());
         for report in [client, server] {
-            let line = report.to_string();
-            assert!(line.contains("carrier=Tcp"));
-            assert!(line.contains("rpc_bidi_verified=true"));
-            assert!(line.contains("sha256_verified=true fin_verified=true"));
+            assert_eq!(report.carrier, Carrier::Tcp);
         }
     });
 
@@ -766,24 +764,14 @@ fn check_transfer_reports(
     carrier: Carrier,
 ) {
     for report in reports {
-        let line = report.to_string();
-        assert!(
-            line.contains(&format!("session_reused={prewarm} carrier={carrier:?}")),
-            "{line}"
-        );
-        assert!(line.contains(&format!("pipe_bytes={bytes}")), "{line}");
-        assert!(
-            line.contains("sha256_verified=true fin_verified=true"),
-            "{line}"
-        );
+        assert_eq!(report.reused, prewarm);
+        assert_eq!(report.carrier, carrier);
+        assert_eq!(report.bytes, bytes);
         if !prewarm && udp_unavailable {
-            let millis: u64 = line
-                .split_ascii_whitespace()
-                .find_map(|field| field.strip_prefix("v5_connect_ms="))
-                .unwrap()
-                .parse()
-                .unwrap();
-            assert!(millis < 5000, "TCP fallback exceeded five seconds: {line}");
+            assert!(
+                report.connect < Duration::from_secs(5),
+                "TCP fallback exceeded five seconds"
+            );
         }
     }
 }
@@ -1361,18 +1349,15 @@ fn p2p_first_pair_then_resume_use_observed_channel_and_release_both_leases() {
     ] {
         let radio = Duplex::new(247, Fault::None);
         let (client, owner) = p2p.run(&radio, mode, false, no_udp, bytes, Duration::from_secs(40));
-        let (client, owner) = (client.unwrap().to_string(), owner.unwrap().to_string());
         let carrier = if mode == "resume" && !no_udp && cfg!(feature = "quic") {
-            "Quic"
+            Carrier::Quic
         } else {
-            "Tcp"
+            Carrier::Tcp
         };
-        for result in [client, owner] {
-            assert!(result.contains("ble_stopped=true route=p2p"));
-            assert!(result.contains(&format!("carrier={carrier}")));
-            assert!(result.contains(&format!("pipe_bytes={bytes}")));
-            assert!(result.contains("operating_frequency_mhz=5745 band=Ghz5 channel=149"));
-            assert!(result.contains("sha256_verified=true fin_verified=true"));
+        for result in [client.unwrap(), owner.unwrap()] {
+            assert_eq!(result.carrier, carrier);
+            assert_eq!(result.bytes, bytes);
+            assert_eq!(result.frequency, Some((5745, WifiBand::Ghz5, 149)));
         }
         P2pFixture::assert_closed(&p2p.owner);
         P2pFixture::assert_closed(&p2p.client);
@@ -1394,11 +1379,8 @@ fn p2p_local_udp_unavailable_still_uses_the_same_lease_for_tcp() {
         let radio = Duplex::new(247, Fault::None);
         let (client, owner) = p2p.run(&radio, "resume", false, false, MIB, Duration::from_secs(15));
         for verified in [client.unwrap(), owner.unwrap()] {
-            assert!(
-                verified
-                    .to_string()
-                    .contains("route=p2p session_reused=false carrier=Tcp")
-            );
+            assert_eq!(verified.carrier, Carrier::Tcp);
+            assert!(!verified.reused);
         }
         blocked.udp_blocked.store(false, Ordering::Release);
         P2pFixture::assert_closed(&p2p.owner);

@@ -11,6 +11,7 @@ use super::{
     decode_handshake,
 };
 
+#[cfg(test)]
 pub(super) fn exchange(
     link: &mut RecordLink<'_, '_>,
     deadline: Instant,

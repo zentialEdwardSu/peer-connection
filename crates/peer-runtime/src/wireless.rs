@@ -174,7 +174,7 @@ impl PeerRuntime {
         Ok(self.scoped(route))
     }
 
-    /// Wait for preparation and cleanup before allowing handoff diagnostics to read OS state.
+    /// Wait for the platform worker to finish cleanup even when the handoff is cancelled.
     pub(crate) async fn prepare_wireless_drained(
         &self,
         driver: Arc<dyn WirelessDriver>,
