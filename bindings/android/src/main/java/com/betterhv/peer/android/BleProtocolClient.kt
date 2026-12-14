@@ -1,23 +1,31 @@
 package com.betterhv.peer.android
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
-import android.bluetooth.BluetoothGattCallback
 import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothManager
-import android.bluetooth.BluetoothProfile
-import android.bluetooth.BluetoothStatusCodes
 import android.content.Context
+import android.content.pm.PackageManager
 import android.os.Build
-import android.util.Log
+import android.os.Handler
+import android.os.HandlerThread
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import no.nordicsemi.android.ble.BleManager
+import no.nordicsemi.android.ble.ConnectRequest
+import no.nordicsemi.android.ble.Request
+import no.nordicsemi.android.ble.callback.FailCallback
+import no.nordicsemi.android.ble.observer.ConnectionObserver
+import java.util.concurrent.atomic.AtomicBoolean
 
 class BleUnsupportedException(message: String = "Peer does not expose the Transport control characteristic") :
   IllegalStateException(message)
@@ -27,351 +35,299 @@ open class BleLinkException(message: String, cause: Throwable? = null) : Illegal
 internal class GattStatusException(stage: String, val status: Int) :
   BleLinkException("GATT $stage failed (status $status)")
 
-internal class GattConnectTimeout : BleLinkException("GATT connection timed out")
-
+internal class GattCloseException(cause: Throwable) : BleLinkException("GATT client close failed", cause)
 internal class BleOverflowException : BleLinkException("BLE receive queue overflow")
 
 internal fun retryableGattStatus(status: Int): Boolean = status == 133 || status == 62 || status == 143
 internal fun attValueLimit(mtu: Int): Int = (mtu - 3).coerceIn(0, 512)
 
-/**
- * GATT client for the Transport control characteristic, carrying opaque V5 bootstrap packets.
- *
- * Android allows exactly one outstanding GATT operation per connection, so every step waits for
- * its callback: connect → MTU → service discovery → CCCD write. Each record write waits for
- * `onCharacteristicWrite` too; without that, a burst of fragments is silently dropped as busy.
- */
+private fun requireConnectPermission(context: Context) {
+  if (Build.VERSION.SDK_INT >= 31 &&
+    context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+    throw SecurityException("Bluetooth Connect permission is required")
+  }
+}
+
+/** GATT Central for the Transport control characteristic, carrying opaque V5 bootstrap packets. */
+@SuppressLint("MissingPermission")
 class BleProtocolClient private constructor(
   private val context: Context,
   private val device: BluetoothDevice,
   private val profile: BleProfileConfig,
+  private val autoConnect: Boolean,
 ) : AutoCloseable {
+  private class Target(val gatt: BluetoothGatt, val control: BluetoothGattCharacteristic, val cccd: BluetoothGattDescriptor)
+
   private val incoming = BleValueInbox()
   private val writeLock = Mutex()
-  private val instanceLock = Any()
-  private val disconnected = CompletableDeferred<Unit>()
+  private val mtuLock = Any()
+  private val connected = CompletableDeferred<Unit>()
+  private val ready = CompletableDeferred<Unit>()
   private val gattClosed = CompletableDeferred<Result<Unit>>()
-  @Volatile private var gatt: BluetoothGatt? = null
-  @Volatile private var control: BluetoothGattCharacteristic? = null
+  private val closed = AtomicBoolean()
+  private val thread = HandlerThread("Peer BLE GATT").apply { start() }
+  private val handler = Handler(thread.looper)
+  private val manager = try { Central() } catch (failure: Throwable) {
+    thread.quitSafely()
+    throw failure
+  }
   @Volatile private var subscribed = false
-  @Volatile private var pending: CompletableDeferred<Int>? = null
-  @Volatile private var pendingKind = Op.NONE
-  @Volatile private var negotiatedMtu = DEFAULT_ATT_MTU
+  @Volatile private var negotiatedMtu = 23
   private var mtuListener: ((Int) -> Unit)? = null
-  @Volatile private var closed = false
-
-  private enum class Op { NONE, CONNECT, MTU, SERVICES, DESCRIPTOR, WRITE, UNSUBSCRIBE }
+  private lateinit var connection: ConnectRequest
+  private var wasConnected = false // These two flags are confined to the Nordic callback handler.
+  private var disconnectObserved = false
 
   val maxRecordBytes: Int get() = attValueLimit(negotiatedMtu)
-
   val address: String get() = device.address
   val mtu: Int get() = negotiatedMtu
 
-  private val callback = object : BluetoothGattCallback() {
-    override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
-      if (!current(gatt)) return
-      if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
-        complete(Op.CONNECT, status)
-      } else if (newState == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS) {
-        val failure = GattStatusException("connection", status)
-        disconnected.complete(Unit)
-        pending?.completeExceptionally(failure)
-        incoming.close(if (status == BluetoothGatt.GATT_SUCCESS) null else failure)
-      }
-    }
+  private inner class Central : BleManager(context, handler), ConnectionObserver {
+    @Volatile var target: Target? = null
+      private set
 
-    override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
-      val listener = synchronized(instanceLock) {
-        if (!current(gatt)) return
-        val changed = status == BluetoothGatt.GATT_SUCCESS && mtu in DEFAULT_ATT_MTU..MAX_MTU &&
-          mtu != negotiatedMtu
-        if (changed) negotiatedMtu = mtu
-        complete(Op.MTU, status)
-        if (changed) mtuListener else null
-      }
-      listener?.invoke(mtu)
-    }
+    init { setConnectionObserver(this) }
 
-    override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-      if (current(gatt)) complete(Op.SERVICES, status)
-    }
-
-    override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
-      if (!current(gatt) || descriptor.uuid != profile.cccdUuid || descriptor.characteristic !== control) return
-      when (pendingKind) {
-        Op.DESCRIPTOR -> {
-          subscribed = status == BluetoothGatt.GATT_SUCCESS
-          complete(Op.DESCRIPTOR, status)
+    // The request-level callback sees our own MTU request. The GATT hook also sees MTU updates
+    // initiated by another Android GATT client sharing this physical link.
+    @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
+    override fun getGattCallback() = object : BleManagerGattCallback() {
+      override fun isRequiredServiceSupported(gatt: BluetoothGatt): Boolean {
+        val control = gatt.getService(profile.serviceUuid)?.getCharacteristic(profile.controlUuid)
+        val descriptor = control?.getDescriptor(profile.cccdUuid)
+        val writeProperties = BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE
+        if (control == null || descriptor == null || control.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY == 0 ||
+          control.properties and writeProperties == 0) {
+          failOpen(BleUnsupportedException())
+          return false
         }
-        Op.UNSUBSCRIBE -> {
-          if (status == BluetoothGatt.GATT_SUCCESS) subscribed = false
-          complete(Op.UNSUBSCRIBE, status)
+        target = Target(gatt, control, descriptor)
+        return true
+      }
+
+      override fun onServicesInvalidated() { target = null }
+
+      override fun onMtuChanged(gatt: BluetoothGatt, newMtu: Int) {
+        if (closed.get() || newMtu !in 23..517) return
+        val listener = synchronized(mtuLock) {
+          if (newMtu == negotiatedMtu) return
+          negotiatedMtu = newMtu
+          mtuListener
         }
-        else -> Unit
+        listener?.invoke(newMtu)
       }
     }
 
-    override fun onCharacteristicWrite(
-      gatt: BluetoothGatt,
-      characteristic: BluetoothGattCharacteristic,
-      status: Int,
-    ) {
-      if (current(gatt) && characteristic === control) complete(Op.WRITE, status)
-    }
+    fun negotiateMtu() = requestMtu(517)
 
-    @Deprecated("API 33 callback")
-    override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
-      @Suppress("DEPRECATION")
-      accept(gatt, characteristic, characteristic.value ?: return)
-    }
-
-    override fun onCharacteristicChanged(
-      gatt: BluetoothGatt,
-      characteristic: BluetoothGattCharacteristic,
-      value: ByteArray,
-    ) = accept(gatt, characteristic, value)
-
-    private fun accept(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray) {
-      if (!current(gatt) || !subscribed || characteristic !== control) return
-      if (value.isEmpty() || value.size > maxRecordBytes) {
-        incoming.close(BleLinkException("Invalid BLE notification length"))
-      } else {
-        incoming.offer(value)
+    fun subscription(target: Target, enable: Boolean): Request {
+      if (enable) {
+        setNotificationCallback(target.control).with { _, data ->
+          val value = data.value
+          if (!closed.get() && subscribed && this.target === target) {
+            if (value == null || value.size !in 1..maxRecordBytes) {
+              incoming.close(BleLinkException("Invalid BLE notification length"))
+            } else incoming.offer(value)
+          }
+        }
+        // BleManager's enableNotifications only writes the standard descriptor. A custom profile
+        // may supply a different CCCD. Use the Nordic queue for both variants.
+        check(target.gatt.setCharacteristicNotification(target.control, true)) { "Could not enable control notifications" }
       }
+      return writeDescriptor(target.cccd, if (enable) BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+        else BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE)
+    }
+
+    fun write(target: Target, record: ByteArray): Request {
+      val type = if (target.control.properties and BluetoothGattCharacteristic.PROPERTY_WRITE != 0) {
+        BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+      } else BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+      return writeCharacteristic(target.control, record, type)
+    }
+
+    override fun onDeviceConnecting(device: BluetoothDevice) = Unit
+    override fun onDeviceConnected(device: BluetoothDevice) {
+      wasConnected = true
+      connected.complete(Unit)
+    }
+    override fun onDeviceReady(device: BluetoothDevice) { ready.complete(Unit) }
+    override fun onDeviceDisconnecting(device: BluetoothDevice) = Unit
+
+    override fun onDeviceFailedToConnect(device: BluetoothDevice, reason: Int) {
+      // Auto-connect's ConnectRequest finishes when the system starts waiting for the peer.
+      if (autoConnect) failOpen(when (reason) {
+        ConnectionObserver.REASON_NOT_SUPPORTED -> BleUnsupportedException()
+        ConnectionObserver.REASON_TIMEOUT -> GattStatusException("connect", FailCallback.REASON_TIMEOUT)
+        else -> BleLinkException("GATT connection failed (reason $reason)")
+      })
+    }
+
+    override fun onDeviceDisconnected(device: BluetoothDevice, reason: Int) {
+      disconnectObserved = true
+      val failure = BleLinkException("GATT disconnected (reason $reason)")
+      failOpen(failure)
+      incoming.close(failure.takeUnless { reason == ConnectionObserver.REASON_SUCCESS ||
+        reason == ConnectionObserver.REASON_TERMINATE_LOCAL_HOST })
     }
   }
 
-  private fun current(callbackGatt: BluetoothGatt): Boolean =
-    synchronized(instanceLock) { !closed && gatt === callbackGatt }
-
-  internal fun observeMtu(listener: (Int) -> Unit): Int = synchronized(instanceLock) {
+  internal fun observeMtu(listener: (Int) -> Unit): Int = synchronized(mtuLock) {
     mtuListener = listener
     negotiatedMtu
   }
 
-  private fun complete(op: Op, status: Int) {
-    if (pendingKind == op) pending?.complete(status)
+  private fun failOpen(failure: Exception) {
+    connected.completeExceptionally(failure)
+    ready.completeExceptionally(failure)
   }
 
-  /** Runs one GATT operation and waits for its callback status. */
-  private suspend fun await(op: Op, timeoutMillis: Long, start: () -> Boolean): Int {
-    if (closed || disconnected.isCompleted) throw BleLinkException("GATT disconnected")
-    val waiter = CompletableDeferred<Int>()
-    pending = waiter
-    pendingKind = op
+  private fun statusFailure(stage: String, status: Int): Exception {
+    try { requireConnectPermission(context) } catch (failure: SecurityException) { return failure }
+    return when (status) {
+      FailCallback.REASON_DEVICE_NOT_SUPPORTED -> BleUnsupportedException()
+      FailCallback.REASON_BLUETOOTH_DISABLED -> BleUnavailableException("Bluetooth is off")
+      else -> GattStatusException(stage, status)
+    }
+  }
+
+  private suspend fun Request.await(stage: String, timeout: Long, onDone: () -> Unit = {}) {
+    if (closed.get()) throw BleLinkException("GATT is closed")
+    requireConnectPermission(context)
+    val result = CompletableDeferred<Unit>()
+    done { onDone(); result.complete(Unit) }
+      .fail { _, status -> result.completeExceptionally(statusFailure(stage, status)) }
+      .invalid { result.completeExceptionally(BleLinkException("GATT refused $stage")) }
+      .enqueue()
+    withTimeoutOrNull(timeout) { result.await() } ?: throw BleLinkException("GATT $stage timed out")
+  }
+
+  private suspend fun open(connectTimeoutMillis: Long) {
+    connection = manager.connect(device).useAutoConnect(autoConnect, false)
+      .fail { _, status -> failOpen(statusFailure("connect", status)) }
+      .invalid { failOpen(BleLinkException("GATT refused connect")) }
+    connection.enqueue()
+    val connectionBudget = if (autoConnect) 30_000L else connectTimeoutMillis
+    withTimeoutOrNull(connectionBudget) { connected.await() }
+      ?: throw GattStatusException("connect", FailCallback.REASON_TIMEOUT)
+    withTimeoutOrNull(6_000L) { ready.await() } ?: throw BleLinkException("GATT service discovery timed out")
     try {
-      if (!start()) throw BleLinkException("GATT refused $op")
-      return withTimeoutOrNull(timeoutMillis) { waiter.await() } ?: if (op == Op.CONNECT) {
-        throw GattConnectTimeout()
-      } else {
-        throw BleLinkException("GATT $op timed out after $timeoutMillis ms")
-      }
-    } finally {
-      pendingKind = Op.NONE
-      pending = null
+      manager.negotiateMtu().await("MTU request", 1_500L)
+    } catch (failure: GattStatusException) {
+      // An explicitly rejected request retired from Nordic's queue leaves the default MTU usable.
+      if (failure.status in listOf(5, 8, 15) ||
+        (failure.status < 0 && failure.status != FailCallback.REASON_NULL_ATTRIBUTE)) throw failure
     }
+    val target = manager.target ?: throw BleLinkException("GATT is not ready")
+    manager.subscription(target, true).await("subscription", 3_000L) { subscribed = true }
   }
-
-  @SuppressLint("MissingPermission")
-  @Suppress("DEPRECATION")
-  private suspend fun open(autoConnect: Boolean, connectTimeoutMillis: Long) {
-    var active: BluetoothGatt? = null
-    val connectStatus = await(Op.CONNECT, if (autoConnect) AUTO_CONNECT_TIMEOUT_MILLIS else connectTimeoutMillis) {
-      synchronized(instanceLock) {
-        active = device.connectGatt(context, autoConnect, callback, BluetoothDevice.TRANSPORT_LE)
-        gatt = active
-        active != null
-      }
-    }
-    val connected = checkNotNull(active)
-    if (connectStatus != BluetoothGatt.GATT_SUCCESS) throw GattStatusException("connect", connectStatus)
-    connected.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
-    try {
-      await(Op.MTU, MTU_TIMEOUT_MILLIS) { connected.requestMtu(MAX_MTU) }
-    } catch (error: BleLinkException) {
-      if (error is GattStatusException || disconnected.isCompleted) throw error
-      // Rejected or unanswered MTU requests leave the session at the ATT default.
-    }
-    val servicesStatus = await(Op.SERVICES, SERVICE_TIMEOUT_MILLIS) { connected.discoverServices() }
-    if (servicesStatus != BluetoothGatt.GATT_SUCCESS) throw GattStatusException("service discovery", servicesStatus)
-    val characteristic = connected.getService(profile.serviceUuid)?.getCharacteristic(profile.controlUuid)
-      ?: throw BleUnsupportedException()
-    val writeProperties = BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE
-    if (characteristic.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY == 0 ||
-      characteristic.properties and writeProperties == 0) throw BleUnsupportedException("Control properties are unsupported")
-    control = characteristic
-    if (!connected.setCharacteristicNotification(characteristic, true)) {
-      throw BleLinkException("Could not enable control notifications")
-    }
-    val descriptor = characteristic.getDescriptor(profile.cccdUuid)
-      ?: throw BleLinkException("Control characteristic has no CCCD")
-    val cccdStatus = await(Op.DESCRIPTOR, DESCRIPTOR_TIMEOUT_MILLIS) {
-      writeDescriptor(connected, descriptor, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
-    }
-    if (cccdStatus != BluetoothGatt.GATT_SUCCESS) throw GattStatusException("subscription", cccdStatus)
-  }
-
-  @SuppressLint("MissingPermission")
-  private fun writeDescriptor(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, value: ByteArray): Boolean =
-    if (Build.VERSION.SDK_INT >= 33) {
-      val result = gatt.writeDescriptor(descriptor, value)
-      if (result == BluetoothStatusCodes.ERROR_MISSING_BLUETOOTH_CONNECT_PERMISSION) {
-        throw SecurityException("Bluetooth Connect permission is required")
-      }
-      result == BluetoothStatusCodes.SUCCESS
-    } else {
-      @Suppress("DEPRECATION")
-      descriptor.value = value
-      @Suppress("DEPRECATION")
-      gatt.writeDescriptor(descriptor)
-    }
 
   /** Writes one record and waits until the stack accepted it. */
-  @SuppressLint("MissingPermission")
-  suspend fun send(record: ByteArray) {
+  suspend fun send(record: ByteArray) = writeLock.withLock {
     require(record.size in 1..maxRecordBytes) {
       "Record ${record.size} is outside the negotiated packet size $maxRecordBytes"
     }
-    writeLock.withLock {
-      val active = gatt ?: throw BleLinkException("GATT is closed")
-      val characteristic = control ?: throw BleLinkException("GATT is not ready")
-      try {
-        repeat(WRITE_ATTEMPTS) { attempt ->
-          var busy = false
-          val status = try {
-            await(Op.WRITE, WRITE_TIMEOUT_MILLIS) {
-              val started = write(active, characteristic, record)
-              busy = Build.VERSION.SDK_INT >= 33 && started == BluetoothStatusCodes.ERROR_GATT_WRITE_REQUEST_BUSY
-              if (Build.VERSION.SDK_INT >= 33 && started == BluetoothStatusCodes.ERROR_MISSING_BLUETOOTH_CONNECT_PERMISSION) {
-                throw SecurityException("Bluetooth Connect permission is required")
-              }
-              started == BluetoothStatusCodes.SUCCESS
-            }
-          } catch (failure: BleLinkException) {
-            if (!busy) throw failure
-            null
-          }
-          if (status == BluetoothGatt.GATT_SUCCESS) return
-          if (status != null) throw GattStatusException("write", status)
-          delay(BUSY_BACKOFF_MILLIS * (attempt + 1))
+    val target = manager.target ?: throw BleLinkException("GATT is not ready")
+    try {
+      repeat(6) { attempt ->
+        try {
+          manager.write(target, record).await("write", 2_000L)
+          return@withLock
+        } catch (failure: GattStatusException) {
+          // Nordic reports a rejected Android write submission as REASON_NULL_ATTRIBUTE.
+          if (failure.status != FailCallback.REASON_NULL_ATTRIBUTE || manager.target !== target || attempt == 5) throw failure
+          delay(8L * (attempt + 1))
         }
-        throw BleLinkException("GATT write was busy repeatedly")
-      } catch (failure: Exception) {
-        // Retire the GATT instance so a late completion cannot satisfy a future write.
-        closeWithFailure(failure)
-        throw failure
       }
-    }
-  }
-
-  @SuppressLint("MissingPermission")
-  private fun write(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, record: ByteArray): Int {
-    val type = if (characteristic.properties and BluetoothGattCharacteristic.PROPERTY_WRITE != 0) {
-      BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-    } else {
-      BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-    }
-    return if (Build.VERSION.SDK_INT >= 33) {
-      gatt.writeCharacteristic(characteristic, record, type)
-    } else {
-      @Suppress("DEPRECATION")
-      characteristic.writeType = type
-      @Suppress("DEPRECATION")
-      characteristic.value = record
-      @Suppress("DEPRECATION")
-      if (gatt.writeCharacteristic(characteristic)) BluetoothStatusCodes.SUCCESS else -1
+    } catch (failure: Exception) {
+      closeWithFailure(failure)
+      throw failure
     }
   }
 
   suspend fun receive(): ByteArray? = incoming.receive()
 
-  @SuppressLint("MissingPermission")
-  internal suspend fun unsubscribe(): Unit = withTimeout(UNSUBSCRIBE_TIMEOUT_MILLIS) {
+  internal suspend fun unsubscribe(): Unit = withTimeout(1_000L) {
     writeLock.withLock {
-      val active = gatt ?: return@withLock
-      val characteristic = control ?: return@withLock
+      if (closed.get()) return@withLock
+      val target = manager.target ?: return@withLock
       if (!subscribed) return@withLock
-      val descriptor = characteristic.getDescriptor(profile.cccdUuid)
-        ?: throw BleLinkException("Control characteristic has no CCCD")
-      val status = await(Op.UNSUBSCRIBE, UNSUBSCRIBE_TIMEOUT_MILLIS) {
-        writeDescriptor(active, descriptor, BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE)
-      }
-      if (status != BluetoothGatt.GATT_SUCCESS) throw GattStatusException("unsubscribe", status)
-      active.setCharacteristicNotification(characteristic, false)
+      manager.subscription(target, false).await("unsubscribe", 1_000L) { subscribed = false }
+      target.gatt.setCharacteristicNotification(target.control, false)
     }
   }
 
-  @SuppressLint("MissingPermission")
   override fun close() = closeWithFailure(null)
 
   internal suspend fun awaitGattClose() = gattClosed.await().getOrThrow()
 
-  @SuppressLint("MissingPermission")
   private fun closeWithFailure(failure: Throwable?) {
-    val active = synchronized(instanceLock) {
-      if (closed) return
-      closed = true
-      gatt.also { gatt = null }
-    }
-    pending?.completeExceptionally(BleLinkException("Link closed"))
+    if (!closed.compareAndSet(false, true)) return
     incoming.close(failure)
-    disconnected.complete(Unit)
-    control = null
-    val disconnectFailure = runCatching { active?.disconnect() }.exceptionOrNull()
-    val closeFailure = runCatching { active?.close() }.exceptionOrNull()
-    gattClosed.complete((closeFailure ?: disconnectFailure)?.let { Result.failure(it) } ?: Result.success(Unit))
+    handler.post {
+      fun finish(stopFailure: Throwable? = null) {
+        if (gattClosed.isCompleted) return
+        val result = runCatching { manager.close(); requireConnectPermission(context) }
+        val cause = stopFailure ?: result.exceptionOrNull()
+        gattClosed.complete(if (cause == null) Result.success(Unit) else Result.failure(GattCloseException(cause)))
+        thread.quitSafely()
+      }
+      try {
+        if (!wasConnected && !manager.isConnected) {
+          if (::connection.isInitialized) connection.cancelPendingConnection()
+          finish()
+          return@post
+        }
+        handler.postDelayed({ finish(BleLinkException("GATT disconnect was not confirmed")) }, 1_500L)
+        manager.disconnect().timeout(1_000L)
+          .done { finish() }
+          .fail { _, status -> finish(statusFailure("disconnect", status)) }
+          .invalid { finish(if (disconnectObserved) null else BleLinkException("GATT disconnect was not confirmed")) }
+          .enqueue()
+      } catch (failure: Exception) {
+        finish(failure)
+      }
+    }
   }
 
   companion object {
-    private const val TAG = "TransportBle"
-    private const val MAX_MTU = 517
-    private const val DEFAULT_ATT_MTU = 23
-    private const val CONNECT_TIMEOUT_MILLIS = 6_000L
-    private const val AUTO_CONNECT_TIMEOUT_MILLIS = 30_000L
-    private const val MTU_TIMEOUT_MILLIS = 1_500L
-    private const val SERVICE_TIMEOUT_MILLIS = 6_000L
-    private const val DESCRIPTOR_TIMEOUT_MILLIS = 3_000L
-    private const val UNSUBSCRIBE_TIMEOUT_MILLIS = 1_000L
-    private const val WRITE_TIMEOUT_MILLIS = 2_000L
-    private const val WRITE_ATTEMPTS = 6
-    private const val BUSY_BACKOFF_MILLIS = 8L
     private const val CONNECT_ATTEMPTS = 2
 
-    /**
-     * Opens a ready link. Android's `GATT_ERROR (133)` on the first connect after a scan is
-     * common and transient, so one retry is made with a fresh `BluetoothGatt`.
-     */
+    /** Opens a ready link. A transient connection failure gets one retry with a fresh manager. */
     suspend fun connect(
       context: Context,
       address: String,
       autoConnect: Boolean = false,
       profile: BleProfileConfig = BleProfileConfig(),
       attempts: Int = CONNECT_ATTEMPTS,
-      connectTimeoutMillis: Long = CONNECT_TIMEOUT_MILLIS,
+      connectTimeoutMillis: Long = 6_000L,
     ): BleProtocolClient {
-      val manager = context.applicationContext.getSystemService(BluetoothManager::class.java)
-      val adapter = manager?.adapter ?: throw BleUnsupportedException("Bluetooth is unavailable")
+      val app = context.applicationContext
+      requireConnectPermission(app)
+      val adapter = app.getSystemService(BluetoothManager::class.java)?.adapter
+        ?: throw BleUnsupportedException("Bluetooth is unavailable")
       if (!adapter.isEnabled) throw BleUnavailableException("Bluetooth is off")
       val remote = adapter.getRemoteDevice(address)
       val limit = attempts.coerceIn(1, CONNECT_ATTEMPTS)
       repeat(limit) { attempt ->
-        val client = BleProtocolClient(context.applicationContext, remote, profile)
+        val client = BleProtocolClient(app, remote, profile, autoConnect)
         try {
-          val started = System.nanoTime()
-          client.open(autoConnect, connectTimeoutMillis)
-          Log.i(TAG, "GATT link ready mtu=${client.mtu} in ${(System.nanoTime() - started) / 1_000_000} ms")
+          client.open(connectTimeoutMillis)
           return client
-        } catch (error: Throwable) {
+        } catch (failure: Throwable) {
           client.close()
-          Log.w(TAG, "GATT link attempt ${attempt + 1} failed: ${error.message}")
-          val transient = error is GattConnectTimeout || error is GattStatusException && retryableGattStatus(error.status)
-          if (!transient || attempt + 1 == limit) throw error
-          delay(RETRY_DELAY_MILLIS)
+          withContext(NonCancellable) {
+            try { client.awaitGattClose() } catch (unconfirmed: GattCloseException) {
+              unconfirmed.addSuppressed(failure)
+              throw unconfirmed
+            }
+          }
+          val transient = failure is GattStatusException &&
+            (failure.status == FailCallback.REASON_TIMEOUT || retryableGattStatus(failure.status))
+          if (!transient || attempt + 1 == limit) throw failure
+          delay(250L)
         }
       }
       error("GATT attempt limit exhausted")
     }
-
-    private const val RETRY_DELAY_MILLIS = 250L
   }
 }

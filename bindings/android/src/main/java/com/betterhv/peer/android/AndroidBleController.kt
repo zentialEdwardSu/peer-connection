@@ -199,6 +199,7 @@ internal class AndroidBleController(
         } catch (cancelled: CancellationException) {
           throw cancelled
         } catch (failure: Exception) {
+          if (failure is GattCloseException) synchronized(lock) { session.linkCloseFailure = failure }
           failLink(session, link, failure)
         } finally {
           client?.close()
@@ -356,6 +357,7 @@ internal class AndroidBleController(
     is SecurityException -> 1
     is BleUnavailableException -> 2
     is BleOverflowException -> 3
+    is GattCloseException -> if (failure.cause is SecurityException) 1 else 4
     is GattStatusException -> if (failure.status == 5 || failure.status == 8 || failure.status == 15) 1 else 4
     else -> 4
   }

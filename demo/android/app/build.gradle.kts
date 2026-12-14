@@ -45,6 +45,7 @@ val sdkAar = providers.gradleProperty("peer.demo.aar")
 
 dependencies {
     implementation(files(sdkAar))
+    runtimeOnly("no.nordicsemi.android:ble:2.11.0") // A local AAR has no dependency metadata.
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
     implementation("com.google.code.gson:gson:2.11.0") {
         exclude(group = "com.google.errorprone", module = "error_prone_annotations")

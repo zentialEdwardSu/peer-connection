@@ -199,6 +199,10 @@ ctest --test-dir target/c-consumer -C Debug --output-on-failure
 ```
 
 The Android build starts in `bindings/android`. Install the configured Android SDK platform, an Android NDK, Cargo NDK, and the Rust targets `aarch64-linux-android` and `x86_64-linux-android`. Run `bash gradlew assembleRelease` or `.\gradlew.bat assembleRelease` in PowerShell. The AAR packages the Rust libraries for arm64-v8a and x86_64.
+The GATT Central uses Nordic BLE. Apps consuming a local AAR must declare
+`runtimeOnly("no.nordicsemi.android:ble:2.11.0")` alongside the existing
+coroutines dependency, as in [the demo](demo/android/app/build.gradle.kts).
+Gradle needs to cache those dependencies before the first offline build.
 
 To run JVM tests on an SDK-only host, use the command below in PowerShell. In Bash, replace `.\gradlew.bat` with `bash gradlew`. This check skips native libraries. Build with native libraries enabled for device testing.
 
