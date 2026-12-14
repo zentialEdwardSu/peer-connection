@@ -17,14 +17,12 @@ internal class GoGroup(
   val passphrase: String?,
   val interfaceName: String?,
   val deviceAddress: String?,
-  val deviceName: String?,
   val frequencyMhz: Int = 0,
 )
 
 internal class GoEndpoint(
   val address: InetAddress,
   val index: Int,
-  val deviceName: String?,
   val network: Long = 0L,
   val prefixLength: Int = 0,
 )
@@ -159,7 +157,6 @@ internal class UpgradeGo(
     requiresSystemName: Boolean,
     remainingMillis: Long,
     authorize: () -> Unit,
-    publish: (GoGroup, GoEndpoint) -> Unit,
   ): WirelessBinding {
     var submitted = false
     var observed: GoGroup? = null
@@ -189,7 +186,6 @@ internal class UpgradeGo(
           androidWirelessError(WirelessError.ERROR_CONNECTION_REFUSED, "Wi-Fi Direct group changed during setup")
         }
         requirePermission()
-        publish(group, endpoint)
         lease(group, endpoint, name, password).also { prepared = it }
       } ?: androidWirelessError(WirelessError.ERROR_CONNECTION_TIMEOUT, "Wi-Fi Direct setup timed out")
     } catch (failure: Throwable) {

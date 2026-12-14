@@ -605,7 +605,6 @@ version = "0.1.0"
 dependencies = [
  "jni",
  "peer-platform",
- "peer-proto",
  "peer-runtime",
  "socket2",
  "tokio",

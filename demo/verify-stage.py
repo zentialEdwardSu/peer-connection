@@ -38,13 +38,17 @@ def android():
     sdk = ROOT / "bindings/android/build/outputs/aar/peer-android-release.aar"
     with ZipFile(sdk) as aar:
         with ZipFile(BytesIO(aar.read("classes.jar"))) as classes:
-            debug = ("AndroidBleBootstrapDiagnostic", "AndroidBleLanHandoff", "BleHandoffBridge")
+            excluded = ("AndroidBleBootstrapDiagnostic", "AndroidBleLanHandoff", "BleHandoffBridge",
+                        "AndroidBleEchoDiagnostic", "AndroidWifiDirectExperiment")
             for item in classes.namelist():
-                require(not Path(item).name.startswith(debug), f"debug class in release AAR {item}")
+                require(not Path(item).name.startswith(excluded), f"diagnostic class in release AAR {item}")
         libraries = {
             f"lib/{abi}/libpeer_platform_android.so": aar.read(f"jni/{abi}/libpeer_platform_android.so")
             for abi in ("arm64-v8a", "x86_64")
         }
+        for path, data in libraries.items():
+            for method in (b"bleEchoRound", b"bleEchoPeripheral", b"bleBootstrapPeripheral", b"bleBootstrapCentral"):
+                require(b"NativeBridge_" + method not in data, f"diagnostic JNI export in {path}")
         for name in ANDROID:
             with ZipFile(STAGE / "android" / name) as apk:
                 require(apk.testzip() is None, f"CRC error in {name}")

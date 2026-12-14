@@ -1,5 +1,6 @@
 use std::{
     io,
+    net::{IpAddr, Ipv4Addr, TcpListener, UdpSocket},
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -12,7 +13,7 @@ use jni::{
     objects::{GlobalRef, JByteArray, JClass, JObject, JValue},
     sys::{jboolean, jint, jlong, jobject},
 };
-use peer_platform::{BleRole, LeaseLoss, PathKind};
+use peer_platform::{BleRole, LeaseLoss, LocalInterfaceLease, PathKind, Socket};
 use peer_runtime::{
     Carrier, ConnectedPeer,
     bootstrap::{
@@ -28,10 +29,64 @@ use zeroize::Zeroizing;
 use super::{
     Entry, Handle, JResult, Resource, as_u64, bytes, close,
     discovery::{RadioAdmission, Selection},
-    duration, entries, entry, executor,
-    handoff::LanLease,
-    invalid, lock, lookup, message, next, optional_array, read_byte_range, scope, store,
+    duration, entries, entry, executor, invalid, lock, lookup, message, next, optional_array,
+    read_byte_range, scope, store,
 };
+
+struct LanLease {
+    source: Ipv4Addr,
+    index: u32,
+    network: u64,
+    loss: LeaseLoss,
+}
+
+impl LanLease {
+    fn socket(&self, port: u16, kind: crate::sockets::Kind) -> io::Result<Socket> {
+        if self.loss.is_lost() {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        let socket =
+            crate::sockets::bound(self.local_addr(), self.index, self.network, port, kind)?;
+        if self.loss.is_lost() {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        Ok(socket)
+    }
+}
+
+impl LocalInterfaceLease for LanLease {
+    fn path_kind(&self) -> PathKind {
+        PathKind::Lan
+    }
+    fn local_addr(&self) -> IpAddr {
+        self.source.into()
+    }
+    fn interface_index(&self) -> u32 {
+        self.index
+    }
+    fn lease_id(&self) -> Option<u64> {
+        Some(self.network)
+    }
+    fn loss(&self) -> &LeaseLoss {
+        &self.loss
+    }
+    fn tcp_socket(&self) -> io::Result<Socket> {
+        self.socket(0, crate::sockets::Kind::Stream)
+    }
+    fn tcp_listener(&self, port: u16) -> io::Result<TcpListener> {
+        let socket = self.socket(port, crate::sockets::Kind::Listener)?;
+        socket.listen(128)?;
+        Ok(socket.into())
+    }
+    fn udp_socket(&self, port: u16) -> io::Result<UdpSocket> {
+        self.socket(port, crate::sockets::Kind::Datagram)
+            .map(Into::into)
+    }
+    fn close(&self) -> io::Result<()> {
+        self.loss.mark_lost();
+        Ok(())
+    }
+}
 
 struct InvitationReply {
     allowed: bool,

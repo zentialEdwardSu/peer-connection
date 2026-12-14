@@ -1,7 +1,5 @@
 package com.betterhv.peer.android
 
-import java.util.function.Consumer
-
 internal object NativeBridge {
   init { System.loadLibrary("peer_platform_android") }
 
@@ -57,9 +55,6 @@ internal object NativeBridge {
   @JvmStatic external fun wirelessFailed(handle: Long, id: Long, generation: Long, reason: Int)
   @JvmStatic external fun wirelessLost(handle: Long, id: Long, generation: Long)
 
-  @JvmStatic @JvmOverloads
-  fun openBle(platform: Any, awaitRadioStop: Boolean = false): Long = openBleAdapter(platform, awaitRadioStop)
-  @JvmStatic private external fun openBleAdapter(platform: Any, awaitRadioStop: Boolean): Long
   @JvmStatic external fun bleStart(handle: Long, generation: Long, role: Int, hint: ByteArray?)
   @JvmStatic external fun bleConnect(handle: Long, generation: Long, candidate: Long)
   @JvmStatic external fun bleStop(handle: Long, generation: Long)
@@ -67,13 +62,6 @@ internal object NativeBridge {
   @JvmStatic external fun bleDisconnect(handle: Long, generation: Long, link: Long)
   @JvmStatic external fun bleEvent(handle: Long, generation: Long, type: Int, id: Long, data: ByteArray?,
     extra: ByteArray?, value: Int, flag: Int): Boolean
-  @JvmStatic external fun bleEchoRound(handle: Long, generation: Long, forceMtu23: Boolean, challenge: ByteArray): String
-  @JvmStatic external fun bleEchoPeripheral(handle: Long, generation: Long, forceMtu23: Boolean, rounds: Int,
-    progress: Consumer<String>)
-  @JvmStatic external fun bleBootstrapCentral(handle: Long, generation: Long, mode: String, mtu: Int, rounds: Int,
-    filesDirectory: String, progress: Consumer<String>)
-  @JvmStatic external fun bleBootstrapPeripheral(handle: Long, generation: Long, mode: String, mtu: Int, rounds: Int,
-    filesDirectory: String, progress: Consumer<String>)
   @JvmStatic external fun pollBle(handle: Long, timeout: Long): AndroidBleEvent?
 
   @JvmStatic external fun pairedPeers(handle: Long): Array<AndroidPairedPeer>

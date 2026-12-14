@@ -27,14 +27,14 @@ class AndroidWirelessAdmissionTest {
       assertEquals(WirelessError.ERROR_UNSUPPORTED_MODE, opened.errorCode())
       awaitRelease(service)
       assertEquals(if (knownSystemOnly) 0 else 1, service.creates)
-      assertEquals(0, service.publications)
+      assertEquals(0, service.endpointLookups)
       assertEquals(0, service.removes)
       assertEquals(1, service.closes)
     }
   }
 
   @Test
-  fun successfulCreateDoesNotPublishReplacementGroupOrDeleteIt() = runBlocking {
+  fun successfulCreateDoesNotBindOrDeleteReplacementGroup() = runBlocking {
     val service = P2p()
     service.onGroup = { if (service.lookups == 1) null else other }
     assertEquals(WirelessError.ERROR_CONNECTION_TIMEOUT, runCatching {
@@ -42,12 +42,12 @@ class AndroidWirelessAdmissionTest {
     }.errorCode())
     awaitRelease(service)
     assertEquals(1, service.creates)
-    assertEquals(0, service.publications)
+    assertEquals(0, service.endpointLookups)
     assertEquals(0, service.removes)
   }
 
   @Test
-  fun verifiedGroupPublishesRealNameAndClosesOnceAfterTransientQueryTimeout() = runBlocking {
+  fun verifiedGroupStaysBoundAndClosesOnceAfterTransientQueryTimeout() = runBlocking {
     val service = P2p()
     val verifiedAgain = CompletableDeferred<Unit>()
     service.onGroup = {
@@ -62,7 +62,8 @@ class AndroidWirelessAdmissionTest {
     val binding = setup(service)
     withTimeout(2500) { verifiedAgain.await() }
     assertFalse(binding.isLost)
-    assertEquals("Framework Device", service.name)
+    assertEquals(address, binding.localAddress)
+    assertEquals(2, binding.interfaceIndex)
     assertArrayEquals(name.encodeToByteArray(), binding.ssid)
     assertArrayEquals(password.encodeToByteArray(), binding.passphrase)
     binding.close()
@@ -73,14 +74,14 @@ class AndroidWirelessAdmissionTest {
   }
 
   @Test
-  fun replacementAfterPublicationIsNeverRemoved() = runBlocking {
+  fun replacementAfterLeaseAcquisitionIsNeverRemoved() = runBlocking {
     val service = P2p()
     service.onGroup = { if (service.lookups == 1) null else owned }
     val binding = setup(service)
     service.onGroup = { other }
     binding.close()
     awaitRelease(service)
-    assertEquals(1, service.publications)
+    assertEquals(1, service.endpointLookups)
     assertEquals(0, service.removes)
     assertEquals(1, service.closes)
   }
@@ -105,7 +106,7 @@ class AndroidWirelessAdmissionTest {
     attempt.cancelAndJoin()
     late.complete(owned)
     awaitRelease(service)
-    assertEquals(0, service.publications)
+    assertEquals(0, service.endpointLookups)
     assertEquals(0, service.removes)
     assertEquals(1, service.closes)
   }
@@ -122,7 +123,7 @@ class AndroidWirelessAdmissionTest {
     }.errorCode())
     late.complete(Unit)
     awaitRelease(creating)
-    assertEquals(0, creating.publications)
+    assertEquals(0, creating.endpointLookups)
     assertEquals(1, creating.removes)
   }
 
@@ -318,10 +319,7 @@ class AndroidWirelessAdmissionTest {
   ) = UpgradeGo(service, CoroutineScope(coroutineContext + SupervisorJob()), { true }, {
     service.releases++
     service.released.complete(Unit)
-  }, recovery).host(name, password, systemOnly, remaining, {}) { _, endpoint ->
-    service.publications++
-    service.name = endpoint.deviceName
-  }
+  }, recovery).host(name, password, systemOnly, remaining, {})
 
   private suspend fun awaitRelease(service: P2p) = withTimeout(4500) { service.released.await() }
 
@@ -333,8 +331,7 @@ class AndroidWirelessAdmissionTest {
     var removes = 0
     var closes = 0
     var releases = 0
-    var publications = 0
-    var name: String? = null
+    var endpointLookups = 0
     val released = CompletableDeferred<Unit>()
     val closed = CompletableDeferred<Unit>()
     var onGroup: suspend () -> GoGroup? = { null }
@@ -351,7 +348,10 @@ class AndroidWirelessAdmissionTest {
       onCreate()
     }
 
-    override suspend fun endpoint(group: GoGroup) = GoEndpoint(address, 2, group.deviceName)
+    override suspend fun endpoint(group: GoGroup): GoEndpoint {
+      endpointLookups++
+      return GoEndpoint(address, 2)
+    }
 
     override suspend fun remove() {
       removes++
@@ -368,8 +368,8 @@ class AndroidWirelessAdmissionTest {
     const val name = "DIRECT-BH-a01020304"
     const val password = "configured-password"
     val address: InetAddress = InetAddress.getLoopbackAddress()
-    val owned = GoGroup(true, name, password, "group0", "owner", "Framework Device")
-    val other = GoGroup(true, "DIRECT-ZZ-user", "user-secret", "group0", "owner", "Other")
+    val owned = GoGroup(true, name, password, "group0", "owner")
+    val other = GoGroup(true, "DIRECT-ZZ-user", "user-secret", "group0", "owner")
   }
 }
 

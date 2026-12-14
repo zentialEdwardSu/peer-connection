@@ -4,7 +4,6 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.wifi.p2p.WifiP2pConfig
-import android.net.wifi.p2p.WifiP2pDevice
 import android.net.wifi.p2p.WifiP2pGroup
 import android.net.wifi.p2p.WifiP2pInfo
 import android.net.wifi.p2p.WifiP2pManager
@@ -49,28 +48,6 @@ internal class WifiDirectController(context: Context) : AutoCloseable {
     ?: error("Wi-Fi Direct is unsupported")
   private val channel = manager.initialize(app, app.mainLooper, null)
 
-  internal class HostedGroup(val deviceName: String, val frequencyMhz: Int)
-
-  internal suspend fun hostedGroup(lease: AndroidLeaseDetails, ssid: String): HostedGroup =
-    withTimeout(5_000L) {
-      val service = upgradeGoService()
-      val group = service.group()
-      check(group != null && group.owner && group.name == ssid) { "Wi-Fi Direct group changed" }
-      val endpoint = service.endpoint(group)
-      check(endpoint.address == lease.endpoint(0).address && endpoint.index == lease.interfaceIndex) {
-        "Wi-Fi Direct owner address changed"
-      }
-      val name = checkNotNull(endpoint.deviceName?.takeIf(String::isNotBlank)) {
-        "Android did not report the Wi-Fi Direct device name"
-      }
-      HostedGroup(name, group.frequencyMhz)
-    }
-
-  internal suspend fun awaitGroupRemoval(ssid: String) = withTimeout(8_000L) {
-    while (requestGroupInfo()?.let { it.isGroupOwner && it.networkName == ssid } == true) {
-      delay(100)
-    }
-  }
   /** Creates a group on a dedicated channel for one upgrade generation. */
   @SuppressLint("MissingPermission")
   internal suspend fun ensureHostedGroup(
@@ -85,7 +62,7 @@ internal class WifiDirectController(context: Context) : AutoCloseable {
     return UpgradeGo(service, CoroutineScope(Dispatchers.IO + SupervisorJob()), permission, released, recovery).host(
       ssid, passphrase, Build.MODEL.equals("N10Pro", ignoreCase = true),
       attempt.remainingMillis, attempt::authorizeSideEffect,
-    ) { _, _ -> }
+    )
   }
 
   @SuppressLint("MissingPermission")
@@ -94,7 +71,7 @@ internal class WifiDirectController(context: Context) : AutoCloseable {
 
     override suspend fun group() = requestGroupInfo()?.let {
       GoGroup(it.isGroupOwner, it.networkName, it.passphrase, it.`interface`,
-        it.owner?.deviceAddress, it.owner?.deviceName, it.frequency)
+        it.owner?.deviceAddress, it.frequency)
     }
 
     override suspend fun create(name: String, passphrase: String) {
@@ -127,7 +104,6 @@ internal class WifiDirectController(context: Context) : AutoCloseable {
         }
         endpoint
       } ?: throw AndroidWirelessException(WirelessError.ERROR_INVALID_ENDPOINT, "Wi-Fi Direct owner interface unavailable")
-      val name = group.deviceName?.takeIf(String::isNotBlank) ?: requestDeviceInfo()?.deviceName
       val network = app.getSystemService(ConnectivityManager::class.java)?.let { connectivity ->
         @Suppress("DEPRECATION")
         connectivity.allNetworks.firstOrNull { candidate ->
@@ -137,7 +113,7 @@ internal class WifiDirectController(context: Context) : AutoCloseable {
       }
       val prefix = networkInterface.interfaceAddresses.singleOrNull { it.address == address }
         ?.networkPrefixLength?.toInt() ?: 0
-      return GoEndpoint(address, networkInterface.index, name, network?.networkHandle ?: 0L, prefix)
+      return GoEndpoint(address, networkInterface.index, network?.networkHandle ?: 0L, prefix)
     }
 
     override suspend fun remove() = action { manager.removeGroup(channel, it) }
@@ -213,11 +189,6 @@ internal class WifiDirectController(context: Context) : AutoCloseable {
   @SuppressLint("MissingPermission")
   private suspend fun requestConnectionInfo(): WifiP2pInfo = suspendCancellableCoroutine { continuation ->
     manager.requestConnectionInfo(channel) { info -> continuation.resume(info) }
-  }
-
-  @SuppressLint("MissingPermission")
-  private suspend fun requestDeviceInfo(): WifiP2pDevice? = suspendCancellableCoroutine { continuation ->
-    manager.requestDeviceInfo(channel) { device -> continuation.resume(device) }
   }
 
   @SuppressLint("MissingPermission")

@@ -2,7 +2,6 @@ use std::{
     collections::HashMap,
     io,
     ops::Range,
-    path::Path,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicI64, Ordering},
@@ -16,10 +15,9 @@ use jni::{
     sys::{jboolean, jbyte, jbyteArray, jint, jlong, jobject, jobjectArray, jstring},
 };
 use peer_platform::{
-    AttemptScope, BleCandidate, BleDriver, BleEvent, BleFailure, BleGeneration, BleLinkId, BleRole,
+    AttemptScope, BleCandidate, BleDriver, BleEvent, BleFailure, BleGeneration, BleLinkId,
     BleStartState, CandidateId, ConnectionPolicy, WifiRole, WirelessAttempt, WirelessPlan,
 };
-use peer_runtime::bootstrap::diagnostic::{Mode, Mtu};
 use peer_runtime::{
     Carrier, ConnectedPeer, Event, Host, IncomingCall, IncomingPipe, InvitationIssuer, PeerRuntime,
     Pipe, PipeReader, PipeWriter, TransportPolicy,
@@ -106,13 +104,6 @@ struct PipeHandle {
     stop: watch::Sender<bool>,
 }
 
-struct BleHandle {
-    platform: Arc<AndroidPlatform>,
-    diagnostic: Mutex<()>,
-    closed: AtomicBool,
-    lan_loss: peer_platform::LeaseLoss,
-}
-
 impl PipeHandle {
     async fn run<T, E: From<peer_runtime::Error>>(
         &self,
@@ -130,7 +121,6 @@ impl PipeHandle {
 #[derive(Clone)]
 enum Resource {
     Scope(Scope),
-    Ble(Arc<BleHandle>),
     Host(Arc<HostHandle>),
     Peer(ConnectedPeer),
     Call(Arc<Mutex<Option<IncomingCall>>>),
@@ -198,7 +188,6 @@ fn app(handle: Handle) -> io::Result<Arc<App>> {
 fn ble_platform(handle: Handle) -> io::Result<Arc<AndroidPlatform>> {
     match lookup(handle)?.1 {
         Resource::Scope(scope) => Ok(scope.app.platform.clone()),
-        Resource::Ble(ble) => Ok(ble.platform.clone()),
         _ => Err(invalid("invalid BLE platform handle")),
     }
 }
@@ -245,11 +234,6 @@ fn save_pipe(owner: Handle, pipe: Pipe) -> io::Result<Handle> {
 fn close_resource(resource: Resource) {
     match resource {
         Resource::Peer(peer) => peer.close(),
-        Resource::Ble(ble) => {
-            ble.closed.store(true, Ordering::Release);
-            ble.lan_loss.mark_lost();
-            ble.platform.close();
-        }
         Resource::Pipe(pipe) => {
             pipe.stop.send_replace(true);
         }
@@ -1349,44 +1333,6 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_openBleAdapter(
-        adapter: JObject<'_>,
-        await_radio_stop: jboolean,
-    ) -> jlong,
-    0,
-    |env| { open_ble(env, &adapter, 0, await_radio_stop != 0) }
-);
-
-fn open_ble(
-    env: &mut JNIEnv<'_>,
-    adapter: &JObject<'_>,
-    flags: i32,
-    await_radio_stop: bool,
-) -> JResult<jlong> {
-    let id = next()?;
-    let platform = Arc::new(AndroidPlatform::new(
-        env.get_java_vm()?,
-        env.new_global_ref(adapter)?,
-        id,
-        flags,
-        await_radio_stop,
-    ));
-    lock(entries()).insert(
-        id,
-        Entry {
-            owner: id,
-            resource: Resource::Ble(Arc::new(BleHandle {
-                platform,
-                diagnostic: Mutex::default(),
-                closed: AtomicBool::default(),
-                lan_loss: peer_platform::LeaseLoss::default(),
-            })),
-        },
-    );
-    Ok(id)
-}
-
-jni!(
     Java_com_betterhv_peer_android_NativeBridge_bleStart(
         handle: jlong,
         generation: jlong,
@@ -1642,230 +1588,8 @@ jni!(
     }
 );
 
-jni!(
-    Java_com_betterhv_peer_android_NativeBridge_bleEchoRound(
-        handle: jlong,
-        generation: jlong,
-        force_mtu_23: jboolean,
-        challenge: JByteArray<'_>,
-    ) -> jstring,
-    std::ptr::null_mut(),
-    |env| {
-        let platform = legacy_ble_platform(handle)?;
-        let challenge = bytes(env, &challenge, crate::ble_diagnostic::CHALLENGE_BYTES)?;
-        let result = crate::ble_diagnostic::run(
-            &*platform,
-            BleGeneration(as_u64(generation)),
-            force_mtu_23 != 0,
-            &challenge,
-        );
-        Ok(env.new_string(result)?.into_raw())
-    }
-);
-
-jni!(
-    Java_com_betterhv_peer_android_NativeBridge_bleEchoPeripheral(
-        handle: jlong,
-        generation: jlong,
-        force_mtu_23: jboolean,
-        rounds: jint,
-        progress: JObject<'_>,
-    ) -> (),
-    (),
-    |env| {
-        let Resource::Ble(ble) = lookup(handle)?.1 else {
-            return Err(invalid("peripheral echo requires a BLE-only handle").into());
-        };
-        let _operation = ble
-            .diagnostic
-            .try_lock()
-            .map_err(|_| message("peripheral echo already running"))?;
-        let rounds = u32::try_from(rounds).map_err(message)?;
-        if progress.is_null() {
-            return Err(invalid("missing BLE echo progress callback").into());
-        }
-
-        with_ble_progress(env, &progress, |report| {
-            crate::ble_diagnostic::run_peripheral(
-                &*ble.platform,
-                BleGeneration(as_u64(generation)),
-                force_mtu_23 != 0,
-                rounds,
-                &ble.closed,
-                report,
-            )
-        })
-    }
-);
-
-jni!(
-    Java_com_betterhv_peer_android_NativeBridge_bleBootstrapCentral(
-        handle: jlong,
-        generation: jlong,
-        mode: JString<'_>,
-        mtu: jint,
-        rounds: jint,
-        files_directory: JString<'_>,
-        progress: JObject<'_>,
-    ) -> (),
-    (),
-    |env| {
-        run_ble_bootstrap(
-            env,
-            handle,
-            BleRole::Central,
-            &BootstrapArgs {
-                generation,
-                mode,
-                mtu,
-                rounds,
-                files_directory,
-                progress,
-            },
-        )
-    }
-);
-
-jni!(
-    Java_com_betterhv_peer_android_NativeBridge_bleBootstrapPeripheral(
-        handle: jlong,
-        generation: jlong,
-        mode: JString<'_>,
-        mtu: jint,
-        rounds: jint,
-        files_directory: JString<'_>,
-        progress: JObject<'_>,
-    ) -> (),
-    (),
-    |env| {
-        run_ble_bootstrap(
-            env,
-            handle,
-            BleRole::Peripheral,
-            &BootstrapArgs {
-                generation,
-                mode,
-                mtu,
-                rounds,
-                files_directory,
-                progress,
-            },
-        )
-    }
-);
-
-struct BootstrapArgs<'local> {
-    generation: jlong,
-    mode: JString<'local>,
-    mtu: jint,
-    rounds: jint,
-    files_directory: JString<'local>,
-    progress: JObject<'local>,
-}
-
-fn run_ble_bootstrap(
-    env: &mut JNIEnv<'_>,
-    handle: jlong,
-    role: BleRole,
-    args: &BootstrapArgs<'_>,
-) -> JResult<()> {
-    let Resource::Ble(ble) = lookup(handle)?.1 else {
-        let reason = match role {
-            BleRole::Central => "bootstrap central requires a BLE-only handle",
-            BleRole::Peripheral => "bootstrap peripheral requires a BLE-only handle",
-        };
-        return Err(invalid(reason).into());
-    };
-    let _operation = ble
-        .diagnostic
-        .try_lock()
-        .map_err(|_| message("BLE diagnostic already running"))?;
-    let mode = match string(env, &args.mode)?.as_str() {
-        "pair" => Mode::Pair,
-        "resume" => Mode::Resume,
-        _ => return Err(invalid("invalid BLE bootstrap mode").into()),
-    };
-    let mtu = match args.mtu {
-        0 => Mtu::Negotiated,
-        23 => Mtu::Force23,
-        247 => Mtu::Cap247,
-        _ => return Err(invalid("invalid BLE bootstrap MTU mode").into()),
-    };
-    let rounds = u8::try_from(args.rounds)
-        .ok()
-        .filter(|rounds| (1..=30).contains(rounds))
-        .ok_or_else(|| invalid("BLE bootstrap requires 1 through 30 rounds"))?;
-    let generation_span = match role {
-        BleRole::Central => i64::from(rounds - 1),
-        BleRole::Peripheral => 0,
-    };
-    let generation = args
-        .generation
-        .checked_add(generation_span)
-        .filter(|_| args.generation > 0)
-        .map(|_| as_u64(args.generation))
-        .ok_or_else(|| invalid("invalid BLE bootstrap generation"))?;
-    if args.progress.is_null() {
-        return Err(invalid("missing BLE bootstrap progress callback").into());
-    }
-    let directory = string(env, &args.files_directory)?;
-    let session = crate::ble_diagnostic::bootstrap_diagnostic::Session {
-        first_generation: BleGeneration(generation),
-        role,
-        mode,
-        mtu,
-        rounds,
-    };
-    with_ble_progress(env, &args.progress, |report| {
-        session.run(
-            &*ble.platform,
-            Path::new(&directory),
-            &|| ble.closed.load(Ordering::Acquire),
-            report,
-        )
-    })
-}
-
-#[path = "jni_api/handoff.rs"]
-mod handoff;
-
 #[path = "jni_api/discovery.rs"]
 mod discovery;
 
 #[path = "jni_api/live_handoff.rs"]
 mod live_handoff;
-
-fn with_ble_progress(
-    env: &mut JNIEnv<'_>,
-    progress: &JObject<'_>,
-    run: impl FnOnce(&mut dyn FnMut(String) -> io::Result<()>) -> io::Result<()>,
-) -> JResult<()> {
-    let mut thrown = None;
-    let result = run(&mut |line| {
-        if thrown.is_some() {
-            return Err(message("BLE progress callback failed"));
-        }
-        let result = (|| {
-            let line = env.auto_local(env.new_string(line)?);
-            env.call_method(
-                progress,
-                "accept",
-                "(Ljava/lang/Object;)V",
-                &[JValue::Object(line.as_ref())],
-            )?
-            .v()
-        })();
-        if matches!(result, Err(jni::errors::Error::JavaException)) {
-            // Clear the exception while the runner disconnects and stops the generation.
-            let exception = env.exception_occurred();
-            env.exception_clear().map_err(message)?;
-            thrown = Some(exception.map_err(message)?);
-        }
-        result.map_err(message)
-    });
-    if let Some(exception) = thrown {
-        env.throw(exception)?;
-    }
-    result?;
-    Ok(())
-}

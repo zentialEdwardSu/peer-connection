@@ -2,7 +2,6 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod android;
-mod ble_diagnostic;
 mod jni_api;
 mod sockets;
 

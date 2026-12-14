@@ -4,7 +4,6 @@ import org.jetbrains.kotlin.gradle.tasks.KotlinJvmCompile
 
 plugins {
     id("com.android.library") version "9.3.2"
-    id("com.android.application") version "9.3.2" apply false
 }
 
 android {

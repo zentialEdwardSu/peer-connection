@@ -13,7 +13,6 @@ quic = ["peer-runtime/quic"]
 [dependencies]
 jni = "0.21.1"
 peer-platform = { path = "../../crates/peer-platform" }
-peer-proto = { path = "../../crates/peer-proto" }
 peer-runtime = { path = "../../crates/peer-runtime", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 socket2 = { version = "0.6", features = ["all"] }
