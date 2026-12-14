@@ -205,8 +205,6 @@ typedef aceBT_status_t (*ace_bt_request_mtu_fn)(aceBT_bleConnHandle conn, int32_
 typedef aceBT_status_t (*ace_bt_get_mtu_fn)(aceBT_sessionHandle session,
     aceBT_bleConnHandle conn, int32_t *out_mtu);
 typedef aceBT_status_t (*ace_bt_discover_uuid_fn)(aceBT_bleConnHandle conn, aceBT_uuid_t uuid);
-typedef aceBT_status_t (*ace_bt_discover_all_fn)(aceBT_sessionHandle session,
-                                                aceBT_bleConnHandle conn);
 typedef aceBT_status_t (*ace_bt_get_service_fn)(aceBT_bleConnHandle conn, aceBT_uuid_t uuid);
 typedef aceBT_status_t (*ace_bt_clone_service_fn)(void **out, void *source, uint32_t count);
 typedef aceBT_status_t (*ace_bt_cleanup_service_fn)(void *services, uint32_t count);

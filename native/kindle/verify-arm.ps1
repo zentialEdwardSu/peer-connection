@@ -92,17 +92,9 @@ foreach ($name in $apiNames) {
         throw "Missing Thumb call to abi_mock_$name"
     }
 }
-$discoverAll = $probeFunctions["discover_all"]
-if ($discoverAll -notmatch '(?m)R_ARM_THM_CALL\s+abi_mock_discover_all\s*$') {
-    throw "Missing Thumb call to optional abi_mock_discover_all"
-}
-$discoverAllCall = ($discoverAll -split '\bbl\s', 2)[0]
-if ($discoverAllCall -match '\br[01]\b' -or $discoverAllCall -match '\[sp') {
-    throw "Expected discover-all session and connection forwarded unchanged in r0 and r1"
-}
 $setConnParam = $probeFunctions["set_conn_param"]
 if ($setConnParam -notmatch '(?m)R_ARM_THM_CALL\s+abi_mock_set_conn_param\s*$') {
-    throw "Missing Thumb call to optional abi_mock_set_conn_param"
+    throw "Missing Thumb call to abi_mock_set_conn_param"
 }
 $setConnParamCall = ($setConnParam -split '\bbl\s', 2)[0]
 if ($setConnParamCall -match '\br[012]\b' -or $setConnParamCall -match '\[sp') {
@@ -180,6 +172,5 @@ $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $helper).Hash.ToLowerInva
 "Verified ARMv7 hard-float ELF. Dependencies are $($needed -join ', ')."
 "glibc symbol versions are $($versions -join ', ')."
 "SHA-256 $digest"
-"Verified $($apiNames.Count) ACE entry points and $($callbackOffsets.Count) callback slots in the separate Thumb-2 object."
-"Verified 2 optional ACE entry points, discover-all and set-connection-parameter."
+"Verified $($apiNames.Count + 1) ACE entry points and $($callbackOffsets.Count) callback slots in the separate Thumb-2 object."
 "Verified connect, UUID, characteristic pointer, and by-value characteristic arguments."

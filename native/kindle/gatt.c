@@ -2,27 +2,20 @@
 
 #include "gatt.h"
 #include "ace_runtime.h"
-#include "framing.h"
 
-#include <errno.h>
-#include <fcntl.h>
 #include <float.h>
-#include <inttypes.h>
 #include <stdatomic.h>
 #include <string.h>
-#include <unistd.h>
 
 enum {
     EVENT_CAPACITY = 32,
     MAX_SERVICES = 32,
     MAX_CHARACTERISTICS = 64,
     MAX_DESCRIPTORS = 16,
-    CHALLENGE_SIZE = 196,
     MAX_CONNECT_ATTEMPTS = 3,
     CONNECT_RETRY_BACKOFF_MS = 200,
     CONNECT_CALLBACK_BUDGET_MS = 200,
     CONN_PARAM_TIMEOUT_MS = 20,
-    FRAGMENT_TIMEOUT_MS = 3000,
     MTU_TIMEOUT_MS = 5000,
     UNSUBSCRIBE_GRACE_MS = 1000,
     PENDING_CONNECTION_GRACE_MS = 1000,
@@ -63,10 +56,6 @@ enum phase {
     PHASE_MTU,
     PHASE_DISCOVER,
     PHASE_DATABASE,
-    PHASE_SUBSCRIBE,
-    PHASE_WRITE,
-    PHASE_FINAL_WRITE,
-    PHASE_ECHO,
     PHASE_RAW_SUBSCRIBE,
     PHASE_RAW_IDLE,
     PHASE_RAW_WRITE,
@@ -81,8 +70,7 @@ enum event_kind {
     EVENT_DISCOVERED,
     EVENT_DATABASE,
     EVENT_DESCRIPTOR_WRITTEN,
-    EVENT_WRITTEN,
-    EVENT_NOTIFY
+    EVENT_WRITTEN
 };
 
 /* The queue owns the snapshot until the control thread can rebase it.
@@ -92,7 +80,6 @@ struct database_snapshot {
     aceBT_bleGattService_t service;
     aceBT_bleGattsCharRec_t control;
     aceBT_bleGattDescriptor_t descriptors[MAX_DESCRIPTORS];
-    struct ace_gatt_db_summary summary;
     const char *reject_reason;
 };
 
@@ -109,10 +96,6 @@ struct gatt_event {
         } connection;
         int32_t mtu;
         struct database_snapshot database;
-        struct {
-            uint16_t size;
-            uint8_t bytes[ACE_FRAME_MAX_VALUE];
-        } notification;
     } detail;
 };
 
@@ -423,56 +406,15 @@ static const char *inline_cccd_rejection(const aceBT_bleGattCharacteristicsValue
     return "inline_uuid_not_cccd";
 }
 
-static struct ace_gatt_service_summary summarize_service(const aceBT_bleGattService_t *service)
-{
-    uint16_t no_descriptors;
-    /* The stock ACE database builder stores the total descriptor count at +0x1c. */
-    memcpy(&no_descriptors, service->opaque_1c, sizeof no_descriptors);
-    return (struct ace_gatt_service_summary) {
-        .present = true,
-        .uuid = service->uuid,
-        .service_type = service->service_type,
-        .no_chars = service->no_characteristics,
-        .no_included = service->no_included_services,
-        .no_descriptors = no_descriptors
-    };
-}
-
-static struct ace_gatt_char_summary summarize_char(const aceBT_bleGattCharacteristicsValue_t *value)
-{
-    return (struct ace_gatt_char_summary) {
-        .present = true,
-        .uuid = value->uuid,
-        .inline_uuid = value->inline_desc.uuid,
-        .has_inline_desc = value->has_inline_desc,
-        .is_notify = value->is_notify,
-        .no_descriptors = value->no_descriptors
-    };
-}
-
-static struct ace_gatt_desc_summary summarize_desc(const aceBT_bleGattDescriptor_t *desc)
-{
-    return (struct ace_gatt_desc_summary) {
-        .present = true,
-        .uuid = desc->uuid,
-        .is_notify = desc->is_notify
-    };
-}
-
 static const char *copy_database(struct database_snapshot *snapshot,
                                  const aceBT_bleGattService_t *services, uint32_t count)
 {
-    struct ace_gatt_db_summary *summary = &snapshot->summary;
-    summary->present = true;
-    summary->count = count;
     if (!count)
         return "empty_db";
     if (!services)
         return "services_null";
     if (count > MAX_SERVICES)
         return "services_limit";
-    for (uint32_t i = 0; i < count && i < ACE_GATT_SERVICE_SUMMARY_CAP; ++i)
-        summary->services[i] = summarize_service(&services[i]);
     const aceBT_bleGattService_t *service = NULL;
     for (uint32_t i = 0; i < count; ++i) {
         if (!same_uuid(&services[i].uuid, &service_uuid))
@@ -480,7 +422,6 @@ static const char *copy_database(struct database_snapshot *snapshot,
         if (service)
             return "service_duplicate";
         service = &services[i];
-        summary->matched_service = summarize_service(service);
     }
     if (!service)
         return "service_missing";
@@ -498,13 +439,10 @@ static const char *copy_database(struct database_snapshot *snapshot,
     for (unsigned int i = 0; i < service->no_characteristics; ++i) {
         if (!characteristic)
             return "chars_short";
-        if (i == 0)
-            summary->first_char = summarize_char(&characteristic->value);
         if (same_uuid(&characteristic->value.uuid, &control_uuid)) {
             if (control)
                 return "control_duplicate";
             control = characteristic;
-            summary->matched_char = summarize_char(&control->value);
         }
         characteristic = characteristic->next;
     }
@@ -533,24 +471,16 @@ static const char *copy_database(struct database_snapshot *snapshot,
 
     const aceBT_bleGattDescriptor_t *source = control->value.descs.first;
     const aceBT_bleGattDescriptor_t *unflagged_cccd = NULL;
-    struct ace_gatt_desc_summary duplicate_cccd = {0};
     unsigned int matched_cccd = 0;
     for (unsigned int i = 0; i < value->no_descriptors; ++i) {
         if (!source)
             return "descriptors_short";
-        if (i == 0)
-            summary->first_desc = summarize_desc(source);
         if (source->is_notify) {
             if (!is_cccd(&source->uuid)) {
-                summary->offending_desc = summarize_desc(source);
                 return expanded_cccd_with_short_type(&source->uuid) ? "notify_cccd_type16_expanded"
                                                                     : "notify_uuid_not_cccd";
             }
             ++matched_cccd;
-            if (matched_cccd == 1)
-                summary->matched_desc = summarize_desc(source);
-            if (matched_cccd == 2)
-                duplicate_cccd = summarize_desc(source);
         } else if (is_cccd(&source->uuid) ||
                    (!unflagged_cccd && expanded_cccd_with_short_type(&source->uuid)))
             unflagged_cccd = source;
@@ -568,16 +498,13 @@ static const char *copy_database(struct database_snapshot *snapshot,
         return inline_cccd_rejection(value);
     if (!matched_cccd) {
         if (unflagged_cccd) {
-            summary->offending_desc = summarize_desc(unflagged_cccd);
             return expanded_cccd_with_short_type(&unflagged_cccd->uuid)
                 ? "notify_cccd_type16_expanded" : "desc_is_notify_zero";
         }
         return "notify_cccd_missing";
     }
-    if (matched_cccd > 1) {
-        summary->offending_desc = duplicate_cccd;
+    if (matched_cccd > 1)
         return "notify_cccd_duplicate";
-    }
     return NULL;
 }
 
@@ -602,7 +529,7 @@ static void on_descriptor_written(aceBT_bleConnHandle conn, aceBT_bleGattCharact
 {
     unsigned int window = connection_window(conn);
     enum phase phase = window & PHASE_MASK;
-    if (phase != PHASE_SUBSCRIBE && phase != PHASE_RAW_SUBSCRIBE && phase != PHASE_UNSUBSCRIBE)
+    if (phase != PHASE_RAW_SUBSCRIBE && phase != PHASE_UNSUBSCRIBE)
         return;
     if (!is_cccd(&value.inline_desc.uuid) && !is_cccd(&value.uuid) &&
         !same_uuid(&value.uuid, &control_uuid))
@@ -617,7 +544,7 @@ static void on_written(aceBT_bleConnHandle conn, aceBT_bleGattCharacteristicsVal
 {
     unsigned int window = connection_window(conn);
     enum phase phase = window & PHASE_MASK;
-    if ((phase != PHASE_WRITE && phase != PHASE_FINAL_WRITE && phase != PHASE_RAW_WRITE) ||
+    if (phase != PHASE_RAW_WRITE ||
         !same_uuid(&value.uuid, &control_uuid))
         return;
     struct event_slot *slot = reserve_event(window, EVENT_WRITTEN, conn, status);
@@ -629,29 +556,15 @@ static void on_notification(aceBT_bleConnHandle conn, aceBT_bleGattCharacteristi
 {
     unsigned int window = connection_window(conn);
     enum phase phase = window & PHASE_MASK;
-    if (phase != PHASE_FINAL_WRITE && phase != PHASE_ECHO && !raw_phase(phase))
+    if (!raw_phase(phase) || !same_uuid(&value.uuid, &control_uuid))
         return;
-    if (!same_uuid(&value.uuid, &control_uuid))
-        return;
-    if (raw_phase(phase)) {
-        unsigned int mtu = atomic_load_explicit(&att_mtu, memory_order_acquire);
-        if (!value.blob_data || !value.blob_size || value.blob_size > 512 ||
-            mtu < 23 || value.blob_size > mtu - 3) {
-            mark_round(&malformed_att_round, window);
-            return;
-        }
-        queue_att(window, ACE_GATT_ATT_NOTIFY, value.blob_size, value.blob_data);
+    unsigned int mtu = atomic_load_explicit(&att_mtu, memory_order_acquire);
+    if (!value.blob_data || !value.blob_size || value.blob_size > 512 ||
+        mtu < 23 || value.blob_size > mtu - 3) {
+        mark_round(&malformed_att_round, window);
         return;
     }
-    struct event_slot *slot = reserve_event(window, EVENT_NOTIFY, conn, 0);
-    if (!slot)
-        return;
-    slot->event.detail.notification.size = value.blob_size;
-    if (!value.blob_data || !value.blob_size || value.blob_size > ACE_FRAME_MAX_VALUE)
-        slot->event.status = -1;
-    else
-        memcpy(slot->event.detail.notification.bytes, value.blob_data, value.blob_size);
-    publish_event(slot);
+    queue_att(window, ACE_GATT_ATT_NOTIFY, value.blob_size, value.blob_data);
 }
 
 static aceBT_bleGattClientCallbacks_t callbacks = {
@@ -664,30 +577,22 @@ static aceBT_bleGattClientCallbacks_t callbacks = {
     .get_gatt_db = on_database
 };
 
-bool ace_gatt_register(struct ace_runtime *runtime, struct ace_call *call)
+bool ace_gatt_register(struct ace_runtime *runtime)
 {
     if (ace_stop_requested(runtime))
         return false;
-    double started = ace_now_ms();
-    call->attempted = true;
-    call->status = runtime->api->gatt_register(runtime->session, &callbacks);
-    call->ms = ace_elapsed_ms(runtime, started);
-    registered = call->status == 0;
+    registered = runtime->api->gatt_register(runtime->session, &callbacks) == 0;
     if (!registered)
         ace_fail(runtime, "aceBT_bleRegisterGattClient failed");
-    return registered && runtime->error == NULL;
+    return registered;
 }
 
-void ace_gatt_deregister(struct ace_runtime *runtime, struct ace_call *call)
+void ace_gatt_deregister(struct ace_runtime *runtime)
 {
     if (!registered)
         return;
     registered = false;
-    double started = ace_now_ms();
-    call->attempted = true;
-    call->status = runtime->api->gatt_deregister(runtime->session);
-    call->ms = ace_elapsed_ms(runtime, started);
-    if (call->status != 0)
+    if (runtime->api->gatt_deregister(runtime->session) != 0)
         ace_fail(runtime, "aceBT_bleDeRegisterGattClient failed");
 }
 
@@ -759,18 +664,8 @@ static void retain_connection(struct gatt_link *link, const struct gatt_event *e
     atomic_store_explicit(&callback_conn, link->conn, memory_order_release);
 }
 
-static void record_failure(struct gatt_link *link, enum ace_failure_phase phase,
-                           aceBT_status_t status, uint32_t state)
+static void fail_on_link_loss(struct gatt_link *link)
 {
-    if (!link->round->failure.phase)
-        link->round->failure = (struct ace_failure_detail) {phase, status, state};
-}
-
-static void fail_on_link_loss(struct gatt_link *link, const struct gatt_event *event)
-{
-    if (link->setting_up)
-        record_failure(link, ACE_FAILURE_LINK_SETUP, event->status,
-                       event->detail.connection.state);
     if (link->setting_up || !raw_phase(link->window & PHASE_MASK))
         ace_fail(link->runtime, "ACE link closed during GATT exchange");
 }
@@ -794,7 +689,6 @@ static bool apply_connection(struct gatt_link *link, const struct gatt_event *ev
         if (has_live_handle && link->retry_window && event->window >= link->retry_window) {
             link->connecting = false;
             retain_connection(link, event);
-            record_failure(link, ACE_FAILURE_CONNECT_CALLBACK, event->status, state);
             ace_fail(link->runtime, "ACE connection callback returned a handle during retry backoff");
         }
         return false;
@@ -808,11 +702,8 @@ static bool apply_connection(struct gatt_link *link, const struct gatt_event *ev
         return false;
     link->disconnected = true;
     link->disconnected_at = event->timestamp;
-    if (event->status != 0 && !link->round->cleanup_error) {
+    if (event->status != 0 && !link->round->cleanup_error)
         link->round->cleanup_error = "ACE disconnect callback reported failure";
-        if (!link->setting_up)
-            record_failure(link, ACE_FAILURE_SESSION, event->status, state);
-    }
     return true;
 }
 
@@ -824,10 +715,6 @@ static bool matches_event(struct gatt_link *link, const struct gatt_event *event
         return apply_connection(link, event);
     if (event->conn != link->conn)
         return false;
-    if (event->kind == EVENT_NOTIFY) {
-        enum phase phase = link->window & PHASE_MASK;
-        return phase == PHASE_FINAL_WRITE || phase == PHASE_ECHO;
-    }
     return event->window == link->window;
 }
 
@@ -838,7 +725,7 @@ static bool ready_for_request(struct gatt_link *link)
     struct gatt_event event;
     for (size_t i = 0; i < EVENT_CAPACITY && pop_event(&event); ++i) {
         if (event.kind == EVENT_CONNECTION && matches_event(link, &event)) {
-            fail_on_link_loss(link, &event);
+            fail_on_link_loss(link);
             return false;
         }
     }
@@ -873,7 +760,7 @@ static bool next_event(struct gatt_link *link, struct gatt_event *event,
             return false;
         if (!cleanup && event->kind == EVENT_CONNECTION &&
             (link->window & PHASE_MASK) != PHASE_CONNECT) {
-            fail_on_link_loss(link, event);
+            fail_on_link_loss(link);
             return false;
         }
         return true;
@@ -892,36 +779,17 @@ static bool wait_event(struct gatt_link *link, enum event_kind kind, struct gatt
 
 static bool check_status(struct gatt_link *link, aceBT_status_t status, const char *failure)
 {
-    if (status != 0) {
-        if (link->setting_up)
-            record_failure(link, ACE_FAILURE_LINK_SETUP, status, ACE_FAILURE_NO_STATE);
+    if (status != 0)
         ace_fail(link->runtime, failure);
-    }
     return link->runtime->error == NULL;
 }
 
-static void record_connect_callback(struct ace_gatt_round *round, const struct gatt_event *event)
-{
-    round->connect_callback = (struct ace_gatt_connect_callback) {
-        .received = true,
-        .status = event->status,
-        .state = event->detail.connection.state
-    };
-    if (!round->first_connect_error.received &&
-        (event->status != 0 || event->detail.connection.state != ACE_BT_CONNECTION_CONNECTED ||
-         !event->conn))
-        round->first_connect_error = round->connect_callback;
-}
-
-static void read_inline_connect_callback(struct gatt_link *link, double returned_at)
+static void read_inline_connect_callback(struct gatt_link *link)
 {
     struct gatt_event event;
     for (size_t i = 0; i < EVENT_CAPACITY && link->connecting && pop_event(&event); ++i) {
-        if (event.kind != EVENT_CONNECTION || !matches_event(link, &event))
-            continue;
-        if (event.timestamp >= 0 && event.timestamp <= earlier(returned_at, link->deadline))
-            record_connect_callback(link->round, &event);
-        return;
+        if (event.kind == EVENT_CONNECTION && matches_event(link, &event))
+            return;
     }
 }
 
@@ -961,80 +829,56 @@ static bool connect_link(struct gatt_link *link)
 {
     if (!able_to_run(link, link->deadline))
         return false;
-    double started = ace_now_ms();
     struct ace_runtime *runtime = link->runtime;
-    struct ace_gatt_round *round = link->round;
-    bool connected = false;
+    unsigned int attempts = 0;
     atomic_store_explicit(&callback_peer_low, address_low(&link->address), memory_order_relaxed);
     atomic_store_explicit(&callback_peer_high, address_high(&link->address), memory_order_relaxed);
     while (true) {
         link->connecting = true;
         link->connect_accepted = false;
-        round->connect_callback = (struct ace_gatt_connect_callback) {0};
-        ++round->connect_attempts;
+        ++attempts;
         set_phase(link, PHASE_CONNECT);
         aceBT_status_t status = runtime->api->connect(runtime->session, &link->address,
                                                       0, 0, false, 10);
         if (status != 0) {
-            record_failure(link, ACE_FAILURE_CONNECT_SYNC, status, ACE_FAILURE_NO_STATE);
             ace_fail(runtime, "aceBt_bleConnect failed");
-            read_inline_connect_callback(link, ace_now_ms());
+            read_inline_connect_callback(link);
             break;
         }
         link->connect_accepted = true;
 
         struct gatt_event event;
         if (!wait_event(link, EVENT_CONNECTION, &event, link->deadline, false)) {
-            if (runtime->error == NULL && !ace_stop_requested(runtime)) {
-                record_failure(link, ACE_FAILURE_CONNECT_TIMEOUT,
-                               ACE_FAILURE_NO_STATUS, ACE_FAILURE_NO_STATE);
+            if (runtime->error == NULL && !ace_stop_requested(runtime))
                 ace_fail(runtime, "ACE connection callback timed out");
-            }
             break;
         }
-        record_connect_callback(round, &event);
         uint32_t state = event.detail.connection.state;
         if (state == ACE_BT_CONNECTION_CONNECTED && event.status == 0 && link->conn) {
             set_phase(link, PHASE_LINK);
-            connected = true;
-            break;
+            return runtime->error == NULL;
         }
         bool retryable = state == ACE_BT_CONNECTION_DISCONNECTED ||
                          (state == ACE_BT_CONNECTION_CONNECTED && event.status != 0 && !event.conn);
-        if (!retryable || round->connect_attempts == MAX_CONNECT_ATTEMPTS ||
+        if (!retryable || attempts == MAX_CONNECT_ATTEMPTS ||
             !wait_for_connect_retry(link)) {
-            if (runtime->error == NULL && !ace_stop_requested(runtime)) {
-                record_failure(link, ACE_FAILURE_CONNECT_CALLBACK, event.status, state);
+            if (runtime->error == NULL && !ace_stop_requested(runtime))
                 ace_fail(runtime, "ACE connection callback reported failure");
-            }
             break;
         }
     }
-    round->connect_ms = ace_elapsed_ms(runtime, started);
-    return connected && runtime->error == NULL;
+    return false;
 }
 
-static bool configure_conn_param(struct gatt_link *link, enum ace_gatt_conn_param param)
+static bool configure_conn_param(struct gatt_link *link)
 {
     struct ace_runtime *runtime = link->runtime;
-    struct ace_gatt_round *round = link->round;
-    if (param == ACE_GATT_CONN_PARAM_OFF || !runtime->api->set_conn_param)
-        return true;
-
-    double started = ace_now_ms();
+    double deadline = earlier(link->deadline, ace_now_ms() + CONN_PARAM_TIMEOUT_MS);
     set_phase(link, PHASE_CONN_PARAM);
-    round->conn_param_attempted = true;
-    round->conn_param_status = runtime->api->set_conn_param(runtime->session, &link->address,
-                                                           (uint32_t)param);
-    if (round->conn_param_status == 0) {
+    if (runtime->api->set_conn_param(runtime->session, &link->address, 1) == 0) {
         struct gatt_event event;
-        double deadline = earlier(link->deadline, started + CONN_PARAM_TIMEOUT_MS);
-        round->conn_param_callback_received = wait_event(link, EVENT_CONN_PARAM, &event,
-                                                         deadline, false);
-        if (round->conn_param_callback_received)
-            round->conn_param_callback_status = event.status;
+        wait_event(link, EVENT_CONN_PARAM, &event, deadline, false);
     }
-    round->conn_param_ms = ace_elapsed_ms(runtime, started);
     set_phase(link, PHASE_LINK);
     return ready_for_request(link);
 }
@@ -1044,46 +888,29 @@ static bool mtu_valid(int32_t mtu)
     return mtu >= 23 && mtu <= 517;
 }
 
-static bool configure_mtu(struct gatt_link *link, const struct ace_gatt_options *options)
+static bool configure_mtu(struct gatt_link *link)
 {
     if (!ready_for_request(link))
         return false;
-    double started = ace_now_ms();
     struct ace_runtime *runtime = link->runtime;
-    struct ace_gatt_round *round = link->round;
+    double deadline = earlier(link->deadline, ace_now_ms() + MTU_TIMEOUT_MS);
     int32_t mtu = 0;
-    if (options->request_mtu && runtime->api->request_mtu) {
+    set_phase(link, PHASE_MTU);
+    if (runtime->api->request_mtu(link->conn, 247) == 0) {
         struct gatt_event event;
-        double mtu_deadline = earlier(link->deadline, started + MTU_TIMEOUT_MS);
-        round->mtu_requested = true;
-        set_phase(link, PHASE_MTU);
-        round->mtu_request_status = runtime->api->request_mtu(link->conn, options->mtu);
-        round->mtu_callback_received = round->mtu_request_status == 0 &&
-            wait_event(link, EVENT_MTU, &event, mtu_deadline, false);
-        set_phase(link, PHASE_LINK);
-        if (round->mtu_callback_received) {
-            round->mtu_callback_status = event.status;
-            round->mtu_callback_value = event.detail.mtu;
-            if (event.status == 0)
-                mtu = event.detail.mtu;
-        } else if (round->mtu_request_status == 0) {
+        if (!wait_event(link, EVENT_MTU, &event, deadline, false)) {
+            set_phase(link, PHASE_LINK);
             ace_fail(runtime, "ACE MTU callback timed out");
-            round->mtu_ms = ace_elapsed_ms(runtime, started);
             return false;
         }
+        if (event.status == 0)
+            mtu = event.detail.mtu;
     }
-    if (!mtu_valid(mtu) && runtime->api->get_mtu && ready_for_request(link)) {
-        round->get_mtu_attempted = true;
-        round->get_mtu_status = runtime->api->get_mtu(runtime->session, link->conn,
-                                                     &round->get_mtu_value);
-        if (round->get_mtu_status == 0)
-            mtu = round->get_mtu_value;
-    }
-    if (!mtu_valid(mtu))
-        mtu = 23;
-    round->negotiated_mtu = (uint16_t)mtu;
-    round->software_mtu = options->request_mtu ? (uint16_t)mtu : 23;
-    round->mtu_ms = ace_elapsed_ms(runtime, started);
+    set_phase(link, PHASE_LINK);
+    if (!mtu_valid(mtu) && ready_for_request(link) &&
+        runtime->api->get_mtu(runtime->session, link->conn, &mtu) != 0)
+        mtu = 0;
+    link->round->software_mtu = mtu_valid(mtu) ? (uint16_t)mtu : 23;
     return ready_for_request(link);
 }
 
@@ -1107,52 +934,34 @@ static double diagnostic_elapsed_ms(double started)
 static bool discover_control(struct gatt_link *link)
 {
     struct ace_runtime *runtime = link->runtime;
-    struct ace_gatt_round *round = link->round;
     struct gatt_event event;
-    if (!round->skip_discover) {
-        set_phase(link, PHASE_DISCOVER);
-        double started = ace_now_ms();
-        bool requested;
-        if (round->discover_all)
-            requested = check_status(link, runtime->api->discover_all(runtime->session, link->conn),
-                                     "aceBT_bleDiscoverAllServices failed");
-        else
-            requested = check_status(link, runtime->api->discover(link->conn, service_uuid),
-                                     "aceBT_bleDiscoverPrimaryServicesByUuid failed");
-        round->discover_svc_call_ms = diagnostic_elapsed_ms(started);
-        bool received = requested && wait_event(link, EVENT_DISCOVERED, &event, link->deadline, false);
-        if (requested && !received)
-            ace_fail(runtime, "ACE service discovery callback timed out");
-        bool discovered = received &&
-            check_status(link, event.status, "ACE service discovery callback reported failure");
-        round->discover_svc_ms = diagnostic_elapsed_ms(started);
-        if (!discovered || !ready_for_request(link))
-            return false;
+    set_phase(link, PHASE_DISCOVER);
+    if (!check_status(link, runtime->api->discover(link->conn, service_uuid),
+                      "aceBT_bleDiscoverPrimaryServicesByUuid failed"))
+        return false;
+    if (!wait_event(link, EVENT_DISCOVERED, &event, link->deadline, false)) {
+        ace_fail(runtime, "ACE service discovery callback timed out");
+        return false;
     }
+    if (!check_status(link, event.status, "ACE service discovery callback reported failure") ||
+        !ready_for_request(link))
+        return false;
 
     set_phase(link, PHASE_DATABASE);
-    double started = ace_now_ms();
-    bool requested = check_status(link, runtime->api->get_service(link->conn, service_uuid),
-                                  "aceBT_bleGetServiceByUuid failed");
-    round->get_db_call_ms = diagnostic_elapsed_ms(started);
-    bool received = requested && wait_event(link, EVENT_DATABASE, &event, link->deadline, false);
-    if (requested && !received)
-        ace_fail(runtime, "ACE GATT database callback timed out");
-    struct database_snapshot *snapshot = &event.detail.database;
-    if (received) {
-        round->db_summary = snapshot->summary;
-        round->db_reject_reason = snapshot->reject_reason;
-    }
-    bool valid = received && !snapshot->reject_reason;
-    if (received && !valid)
-        ace_fail(runtime, "ACE GATT database has an unsupported bootstrap service");
-    round->get_db_ms = diagnostic_elapsed_ms(started);
-    if (!valid || !ready_for_request(link))
+    if (!check_status(link, runtime->api->get_service(link->conn, service_uuid),
+                      "aceBT_bleGetServiceByUuid failed"))
         return false;
-    if (round->skip_discover) {
-        set_phase(link, PHASE_LINK);
-        return true;
+    if (!wait_event(link, EVENT_DATABASE, &event, link->deadline, false)) {
+        ace_fail(runtime, "ACE GATT database callback timed out");
+        return false;
     }
+    struct database_snapshot *snapshot = &event.detail.database;
+    if (snapshot->reject_reason) {
+        ace_fail(runtime, "ACE GATT database has an unsupported bootstrap service");
+        return false;
+    }
+    if (!ready_for_request(link))
+        return false;
 
     prepare_clone_source(snapshot);
     /*
@@ -1205,9 +1014,9 @@ static aceBT_status_t set_notification(struct gatt_link *link, bool enable)
     return status;
 }
 
-static bool subscribe(struct gatt_link *link, bool raw)
+static bool subscribe(struct gatt_link *link)
 {
-    set_phase(link, raw ? PHASE_RAW_SUBSCRIBE : PHASE_SUBSCRIBE);
+    set_phase(link, PHASE_RAW_SUBSCRIBE);
     if (!check_status(link, set_notification(link, true), "aceBT_bleSetNotification failed")) {
         set_phase(link, PHASE_LINK);
         return false;
@@ -1219,30 +1028,8 @@ static bool subscribe(struct gatt_link *link, bool raw)
         return false;
     }
     link->subscribed = event.status == 0;
-    set_phase(link, raw ? PHASE_RAW_IDLE : PHASE_LINK);
+    set_phase(link, PHASE_RAW_IDLE);
     return check_status(link, event.status, "ACE CCCD write callback reported failure");
-}
-
-static bool fill_challenge(struct gatt_link *link, uint8_t challenge[CHALLENGE_SIZE])
-{
-    int source = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
-    if (source < 0) {
-        ace_fail(link->runtime, "cannot open system random source");
-        return false;
-    }
-    size_t size = 0;
-    while (size < CHALLENGE_SIZE && able_to_run(link, link->deadline)) {
-        ssize_t received = read(source, challenge + size, CHALLENGE_SIZE - size);
-        if (received < 0 && errno == EINTR)
-            continue;
-        if (received <= 0) {
-            ace_fail(link->runtime, "cannot read system random source");
-            break;
-        }
-        size += (size_t)received;
-    }
-    close(source);
-    return size == CHALLENGE_SIZE;
 }
 
 static aceBT_status_t write_value(struct gatt_link *link, uint8_t *bytes, size_t size, bool response)
@@ -1255,129 +1042,13 @@ static aceBT_status_t write_value(struct gatt_link *link, uint8_t *bytes, size_t
     return runtime->api->write_characteristics(runtime->session, link->conn, &value, request);
 }
 
-static bool write_fragment(struct gatt_link *link, uint8_t *bytes, size_t size, bool response)
-{
-    return check_status(link, write_value(link, bytes, size, response),
-                        "aceBT_bleWriteCharacteristics failed");
-}
-
-static bool wait_write(struct gatt_link *link)
-{
-    struct gatt_event event;
-    if (!wait_event(link, EVENT_WRITTEN, &event, link->deadline, false)) {
-        ace_fail(link->runtime, "ACE GATT characteristic write callback timed out");
-        return false;
-    }
-    return check_status(link, event.status, "ACE GATT characteristic write reported failure");
-}
-
-static bool receive_echo(struct gatt_link *link, const uint8_t challenge[CHALLENGE_SIZE],
-                         bool write_pending)
-{
-    struct ace_frame_receiver receiver;
-    struct ace_frame_record record;
-    struct gatt_event event;
-    bool echo_complete = false;
-    ace_frame_receiver_init(&receiver, FRAGMENT_TIMEOUT_MS);
-    while (write_pending || !echo_complete) {
-        double deadline = link->deadline;
-        if (receiver.pending)
-            deadline = earlier(deadline, receiver.started_ms + FRAGMENT_TIMEOUT_MS);
-        if (!next_event(link, &event, deadline, false)) {
-            ace_fail(link->runtime, receiver.pending && deadline < link->deadline
-                         ? "ACE echo reassembly timed out"
-                         : "ACE echo or final characteristic write callback timed out");
-            return false;
-        }
-        if (event.kind == EVENT_WRITTEN) {
-            if (!check_status(link, event.status, "ACE final characteristic write reported failure"))
-                return false;
-            write_pending = false;
-            continue;
-        }
-        if (event.kind != EVENT_NOTIFY)
-            continue;
-        if (!check_status(link, event.status, "ACE echo notification has invalid data"))
-            return false;
-        ++link->round->echo_fragments;
-        enum ace_frame_result result = ace_frame_push(&receiver, event.timestamp,
-            link->round->software_mtu, event.detail.notification.bytes,
-            event.detail.notification.size, &record);
-        if (result == ACE_FRAME_OK)
-            continue;
-        if (result != ACE_FRAME_COMPLETE) {
-            ace_fail(link->runtime, ace_frame_error(result));
-            return false;
-        }
-        if (echo_complete || record.kind != ACE_FRAME_ECHO || record.sequence != 1 ||
-            record.size != CHALLENGE_SIZE || memcmp(record.payload, challenge, CHALLENGE_SIZE) != 0) {
-            ace_fail(link->runtime, "ACE echo did not match the challenge");
-            return false;
-        }
-        echo_complete = true;
-    }
-    return true;
-}
-
-static bool exchange(struct gatt_link *link, bool response)
-{
-    uint8_t challenge[CHALLENGE_SIZE];
-    uint8_t wire[ACE_FRAME_MAX_VALUE];
-    struct ace_frame_sender sender;
-    uint16_t mtu = link->round->software_mtu;
-    if (!fill_challenge(link, challenge))
-        return false;
-    enum ace_frame_result encoded =
-        ace_frame_encode(&sender, mtu, ACE_FRAME_CHALLENGE, 1, challenge, sizeof challenge);
-    if (encoded != ACE_FRAME_OK) {
-        ace_fail(link->runtime, ace_frame_error(encoded));
-        return false;
-    }
-    for (size_t i = 0; i < sender.count; ++i) {
-        if (!ready_for_request(link))
-            return false;
-        bool final = i + 1 == sender.count;
-        /* The peripheral may send the entire echo before the final write returns. */
-        set_phase(link, final ? (response ? PHASE_FINAL_WRITE : PHASE_ECHO)
-                              : (response ? PHASE_WRITE : PHASE_LINK));
-        size_t wire_size = ace_frame_fragment(&sender, i, wire);
-        if (!write_fragment(link, wire, wire_size, response))
-            return false;
-        ++link->round->challenge_fragments;
-        if (response && !final && !wait_write(link))
-            return false;
-    }
-    return receive_echo(link, challenge, response);
-}
-
-static bool send_ack(struct gatt_link *link, bool response)
-{
-    if (!ready_for_request(link))
-        return false;
-    struct ace_frame_sender sender;
-    uint8_t wire[ACE_FRAME_MAX_VALUE];
-    enum ace_frame_result encoded =
-        ace_frame_encode(&sender, link->round->software_mtu, ACE_FRAME_ACK, 2, NULL, 0);
-    if (encoded != ACE_FRAME_OK) {
-        ace_fail(link->runtime, ace_frame_error(encoded));
-        return false;
-    }
-    set_phase(link, response ? PHASE_WRITE : PHASE_LINK);
-    size_t wire_size = ace_frame_fragment(&sender, 0, wire);
-    if (!write_fragment(link, wire, wire_size, response))
-        return false;
-    ++link->round->ack_fragments;
-    return !response || wait_write(link);
-}
-
 static void drain_teardown_events(struct gatt_link *link)
 {
     struct gatt_event event;
     for (size_t i = 0; i < EVENT_CAPACITY && pop_event(&event); ++i) {
         if (!matches_event(link, &event))
             continue;
-        if (((link->window & PHASE_MASK) == PHASE_SUBSCRIBE ||
-                  (link->window & PHASE_MASK) == PHASE_RAW_SUBSCRIBE) &&
+        if ((link->window & PHASE_MASK) == PHASE_RAW_SUBSCRIBE &&
                  event.kind == EVENT_DESCRIPTOR_WRITTEN) {
             link->subscribed = event.status == 0;
             set_phase(link, PHASE_LINK);
@@ -1412,25 +1083,21 @@ static const char *wait_for_unsubscribe(struct gatt_link *link, double deadline)
             return "cannot timestamp ACE GATT callback";
         if (event.timestamp > deadline)
             break;
-        link->round->unsubscribe_callback_received = true;
-        link->round->unsubscribe_callback_status = event.status;
         return event.status == 0 ? NULL : "ACE CCCD unsubscribe callback reported failure";
     }
     return diagnostic.error ? diagnostic.error : "ACE CCCD unsubscribe callback timed out";
 }
 
-static void unsubscribe(struct gatt_link *link)
+static double unsubscribe(struct gatt_link *link)
 {
     struct ace_gatt_round *round = link->round;
     double started = ace_now_ms();
     set_phase(link, PHASE_UNSUBSCRIBE);
-    round->unsubscribe_attempted = true;
-    round->unsubscribe_status = set_notification(link, false);
-    round->unsubscribe_error = round->unsubscribe_status == 0
+    round->unsubscribe_error = set_notification(link, false) == 0
         ? wait_for_unsubscribe(link, started + UNSUBSCRIBE_GRACE_MS)
         : "aceBT_bleSetNotification disable failed";
     set_phase(link, PHASE_LINK);
-    round->unsubscribe_ms = diagnostic_elapsed_ms(started);
+    return diagnostic_elapsed_ms(started);
 }
 
 static void wait_for_disconnect(struct gatt_link *link)
@@ -1448,9 +1115,9 @@ static void wait_for_disconnect(struct gatt_link *link)
 
     double unsubscribe_ms = 0;
     if (link->subscribed && link->conn && !link->disconnected) {
-        unsubscribe(link);
-        if (link->round->unsubscribe_ms > 0)
-            unsubscribe_ms = link->round->unsubscribe_ms;
+        double elapsed = unsubscribe(link);
+        if (elapsed > 0)
+            unsubscribe_ms = elapsed;
         drain_teardown_events(link);
     }
     link->round->peer_closed_before_disconnect = link->disconnected;
@@ -1458,10 +1125,8 @@ static void wait_for_disconnect(struct gatt_link *link)
         set_phase(link, PHASE_DISCONNECT);
         double deadline = ace_now_ms() + DISCONNECT_GRACE_MS;
         aceBT_status_t status = runtime->api->disconnect(link->conn);
-        if (status != 0) {
+        if (status != 0)
             link->round->cleanup_error = "aceBT_bleDisconnect failed";
-            record_failure(link, ACE_FAILURE_SESSION, status, ACE_FAILURE_NO_STATE);
-        }
         bool reported = status == 0 && wait_event(link, EVENT_CONNECTION, &event, deadline, true);
         if (!link->round->cleanup_error && (!reported || !link->disconnected))
             link->round->cleanup_error = "ACE disconnect callback did not confirm closure";
@@ -1470,42 +1135,21 @@ static void wait_for_disconnect(struct gatt_link *link)
     double unsubscribe_grace = earlier(unsubscribe_ms, UNSUBSCRIBE_GRACE_MS);
     if (link->disconnected && link->disconnected_at > link->deadline + unsubscribe_grace)
         ace_fail(runtime, "ACE GATT round deadline elapsed before disconnect");
-    link->round->disconnect_ms = ace_elapsed_ms(runtime, started);
-    if (link->round->disconnect_ms >= 0)
-        link->round->disconnect_ms -= unsubscribe_ms;
     set_phase(link, PHASE_OFF);
     atomic_store_explicit(&callback_conn, NULL, memory_order_release);
 }
 
-static bool start_link(struct gatt_link *link, const struct ace_gatt_options *options,
-                       double cold_started_at, bool raw)
+static bool start_link(struct gatt_link *link)
 {
-    struct ace_runtime *runtime = link->runtime;
     struct ace_gatt_round *round = link->round;
-    round->discover_all = options->discover_all;
-    round->skip_discover = options->skip_discover;
-    if (!connect_link(link)) {
-        record_failure(link, ACE_FAILURE_SESSION, ACE_FAILURE_NO_STATUS, ACE_FAILURE_NO_STATE);
+    if (!connect_link(link))
         return false;
-    }
     link->setting_up = true;
-    if (!ready_for_request(link) || !configure_conn_param(link, options->conn_param))
+    if (!ready_for_request(link) || !configure_conn_param(link) ||
+        !discover_control(link) || !configure_mtu(link))
         return false;
-    double started = ace_now_ms();
-    bool discovered = discover_control(link);
-    round->discover_ms = ace_elapsed_ms(runtime, started);
-    if (!discovered || options->skip_discover)
-        return discovered;
-    if (!configure_mtu(link, options))
-        return false;
-    if (raw)
-        atomic_store_explicit(&att_mtu, round->software_mtu, memory_order_relaxed);
-    started = ace_now_ms();
-    bool subscribed = subscribe(link, raw);
-    round->subscribe_ms = ace_elapsed_ms(runtime, started);
-    if (subscribed)
-        round->cold_start_ms = diagnostic_elapsed_ms(cold_started_at);
-    bool ready = subscribed && ready_for_request(link);
+    atomic_store_explicit(&att_mtu, round->software_mtu, memory_order_relaxed);
+    bool ready = subscribe(link) && ready_for_request(link);
     link->setting_up = false;
     return ready;
 }
@@ -1529,10 +1173,8 @@ static void close_link(struct gatt_link *link)
     wait_for_disconnect(link);
     if (link->cloned) {
         aceBT_status_t status = runtime->api->cleanup_service(link->cloned, 1);
-        if (status != 0 && !round->cleanup_error) {
+        if (status != 0 && !round->cleanup_error)
             round->cleanup_error = "aceBT_bleCleanupGattService failed";
-            record_failure(link, ACE_FAILURE_SESSION, status, ACE_FAILURE_NO_STATE);
-        }
     }
     if (round->cleanup_error)
         ace_fail(runtime, round->cleanup_error);
@@ -1540,28 +1182,12 @@ static void close_link(struct gatt_link *link)
     ace_stop_requested(runtime);
 }
 
-int ace_gatt_run(struct ace_runtime *runtime, const aceBT_bdAddr_t *target,
-                 const struct ace_gatt_options *options, struct ace_gatt_round *round,
-                 double cold_started_at, double deadline)
-{
-    struct gatt_link link = new_link(runtime, target, round, deadline);
-    if (start_link(&link, options, cold_started_at, false) && !options->skip_discover) {
-        double started = ace_now_ms();
-        bool echoed = exchange(&link, options->write_with_response);
-        round->echo_ms = ace_elapsed_ms(runtime, started);
-        if (echoed)
-            send_ack(&link, options->write_with_response);
-    }
-    close_link(&link);
-    return runtime->error == NULL ? 0 : -1;
-}
-
 bool ace_gatt_open_link(struct ace_runtime *runtime, const aceBT_bdAddr_t *target,
-                        const struct ace_gatt_options *options, struct ace_gatt_round *round,
-                        double cold_started_at, double deadline)
+                        struct ace_gatt_round *round,
+                        double deadline)
 {
     ipc_link = new_link(runtime, target, round, deadline);
-    if (!start_link(&ipc_link, options, cold_started_at, true))
+    if (!start_link(&ipc_link))
         return false;
     ipc_link.deadline = DBL_MAX;
     return ipc_link.subscribed;
@@ -1643,168 +1269,4 @@ void ace_gatt_close_link(void)
     /* Discard bytes from the closed phase without racing late publishers. */
     pop_att(0, NULL, NULL, NULL);
     ipc_link = (struct gatt_link) {0};
-}
-
-static void print_uuid_fields(FILE *stream, const aceBT_uuid_t *uuid)
-{
-    fputs("\"uuid_hex\":\"", stream);
-    for (size_t i = 0; i < sizeof uuid->uu; ++i)
-        fprintf(stream, "%02x", (unsigned int)uuid->uu[i]);
-    fprintf(stream, "\",\"type\":%" PRIu32, uuid->type);
-}
-
-static void print_service_summary(FILE *stream, const struct ace_gatt_service_summary *service)
-{
-    if (!service->present) {
-        fputs("null", stream);
-        return;
-    }
-    fputc('{', stream);
-    print_uuid_fields(stream, &service->uuid);
-    fprintf(stream, ",\"service_type\":%" PRIu32 ",\"no_chars\":%u,\"no_included\":%u"
-                    ",\"no_descriptors\":%u}",
-            service->service_type, (unsigned int)service->no_chars,
-            (unsigned int)service->no_included, (unsigned int)service->no_descriptors);
-}
-
-static void print_char_summary(FILE *stream, const struct ace_gatt_char_summary *characteristic)
-{
-    if (!characteristic->present) {
-        fputs("null", stream);
-        return;
-    }
-    fputc('{', stream);
-    print_uuid_fields(stream, &characteristic->uuid);
-    fprintf(stream, ",\"has_inline_desc\":%u,\"is_notify\":%u,\"no_descriptors\":%u"
-                    ",\"inline_desc\":{",
-            (unsigned int)characteristic->has_inline_desc, (unsigned int)characteristic->is_notify,
-            (unsigned int)characteristic->no_descriptors);
-    print_uuid_fields(stream, &characteristic->inline_uuid);
-    fputs("}}", stream);
-}
-
-static void print_desc_summary(FILE *stream, const struct ace_gatt_desc_summary *desc)
-{
-    if (!desc->present) {
-        fputs("null", stream);
-        return;
-    }
-    fputc('{', stream);
-    print_uuid_fields(stream, &desc->uuid);
-    fprintf(stream, ",\"is_notify\":%u}", (unsigned int)desc->is_notify);
-}
-
-static void print_db_summary(FILE *stream, const struct ace_gatt_db_summary *summary)
-{
-    if (!summary->present) {
-        fputs("null", stream);
-        return;
-    }
-    fprintf(stream, "{\"count\":%" PRIu32 ",\"first_service\":", summary->count);
-    print_service_summary(stream, &summary->services[0]);
-    fputs(",\"matched_service\":", stream);
-    print_service_summary(stream, &summary->matched_service);
-    fputs(",\"services\":[", stream);
-    for (size_t i = 0; i < ACE_GATT_SERVICE_SUMMARY_CAP && summary->services[i].present; ++i) {
-        if (i)
-            fputc(',', stream);
-        print_service_summary(stream, &summary->services[i]);
-    }
-    fputc(']', stream);
-    fputs(",\"first_char\":", stream);
-    print_char_summary(stream, &summary->first_char);
-    fputs(",\"matched_char\":", stream);
-    print_char_summary(stream, &summary->matched_char);
-    fputs(",\"first_desc\":", stream);
-    print_desc_summary(stream, &summary->first_desc);
-    fputs(",\"matched_desc\":", stream);
-    print_desc_summary(stream, &summary->matched_desc);
-    fputs(",\"offending_desc\":", stream);
-    print_desc_summary(stream, &summary->offending_desc);
-    fputc('}', stream);
-}
-
-static void print_optional_int(FILE *stream, const char *name, bool present, int32_t value)
-{
-    fprintf(stream, ",\"%s\":", name);
-    if (present)
-        fprintf(stream, "%" PRId32, value);
-    else
-        fputs("null", stream);
-}
-
-static void print_connect_callback(FILE *stream, const char *name,
-                                   const struct ace_gatt_connect_callback *callback)
-{
-    fprintf(stream, ",\"%s_status\":", name);
-    if (callback->received)
-        fprintf(stream, "%" PRId32 ",\"%s_state\":%" PRIu32,
-                callback->status, name, callback->state);
-    else
-        fprintf(stream, "null,\"%s_state\":null", name);
-}
-
-void ace_gatt_print_round(FILE *stream, const struct ace_gatt_round *round)
-{
-    fprintf(stream, ",\"discover_mode\":\"%s\",\"skip_discover\":%s,\"scan_ms\":%.3f"
-                    ",\"connect_ms\":%.3f,\"conn_param_ms\":%.3f,\"cold_start_ms\":%.3f,\"mtu_ms\":%.3f"
-                    ",\"discover_ms\":%.3f,\"discover_svc_ms\":%.3f,\"get_db_ms\":%.3f"
-                    ",\"discover_svc_call_ms\":%.3f,\"get_db_call_ms\":%.3f"
-                    ",\"subscribe_ms\":%.3f,\"echo_ms\":%.3f,\"unsubscribe_ms\":%.3f"
-                    ",\"disconnect_ms\":%.3f,\"negotiated_mtu\":%u,\"software_mtu\":%u"
-                    ",\"challenge_fragments\":%zu,\"echo_fragments\":%zu,\"ack_fragments\":%zu"
-                    ",\"cleanup_error\":",
-            round->skip_discover ? "cache-only" : (round->discover_all ? "all" : "uuid"),
-            round->skip_discover ? "true" : "false", round->scan_ms, round->connect_ms,
-            round->conn_param_ms, round->cold_start_ms, round->mtu_ms,
-            round->discover_ms, round->discover_svc_ms, round->get_db_ms,
-            round->discover_svc_call_ms, round->get_db_call_ms, round->subscribe_ms, round->echo_ms,
-            round->unsubscribe_ms, round->disconnect_ms, (unsigned int)round->negotiated_mtu,
-            (unsigned int)round->software_mtu, round->challenge_fragments,
-            round->echo_fragments, round->ack_fragments);
-    if (round->cleanup_error)
-        fprintf(stream, "\"%s\"", round->cleanup_error);
-    else
-        fputs("null", stream);
-    fprintf(stream, ",\"connect_attempts\":%u,\"connect_retry_count\":%u",
-            round->connect_attempts, round->connect_attempts ? round->connect_attempts - 1 : 0);
-    print_connect_callback(stream, "connect_callback", &round->connect_callback);
-    print_connect_callback(stream, "first_connect_error", &round->first_connect_error);
-    fprintf(stream, ",\"conn_param_attempted\":%s,\"conn_param_callback_received\":%s",
-            round->conn_param_attempted ? "true" : "false",
-            round->conn_param_callback_received ? "true" : "false");
-    print_optional_int(stream, "conn_param_status", round->conn_param_attempted,
-                       round->conn_param_status);
-    print_optional_int(stream, "conn_param_callback_status", round->conn_param_callback_received,
-                       round->conn_param_callback_status);
-    fprintf(stream, ",\"mtu_requested\":%s,\"mtu_callback_received\":%s"
-                    ",\"unsubscribe_attempted\":%s,\"unsubscribe_callback_received\":%s",
-            round->mtu_requested ? "true" : "false",
-            round->mtu_callback_received ? "true" : "false",
-            round->unsubscribe_attempted ? "true" : "false",
-            round->unsubscribe_callback_received ? "true" : "false");
-    print_optional_int(stream, "mtu_request_status", round->mtu_requested, round->mtu_request_status);
-    print_optional_int(stream, "mtu_callback_status", round->mtu_callback_received,
-                       round->mtu_callback_status);
-    print_optional_int(stream, "mtu_callback_value", round->mtu_callback_received,
-                       round->mtu_callback_value);
-    print_optional_int(stream, "get_mtu_status", round->get_mtu_attempted, round->get_mtu_status);
-    print_optional_int(stream, "get_mtu_value", round->get_mtu_attempted && round->get_mtu_status == 0,
-                       round->get_mtu_value);
-    print_optional_int(stream, "unsubscribe_status", round->unsubscribe_attempted,
-                       round->unsubscribe_status);
-    print_optional_int(stream, "unsubscribe_callback_status", round->unsubscribe_callback_received,
-                       round->unsubscribe_callback_status);
-    fputs(",\"unsubscribe_error\":", stream);
-    if (round->unsubscribe_error)
-        fprintf(stream, "\"%s\"", round->unsubscribe_error);
-    else
-        fputs("null", stream);
-    fputs(",\"db_reject_reason\":", stream);
-    if (round->db_reject_reason)
-        fprintf(stream, "\"%s\"", round->db_reject_reason);
-    else
-        fputs("null", stream);
-    fputs(",\"db_summary\":", stream);
-    print_db_summary(stream, &round->db_summary);
 }

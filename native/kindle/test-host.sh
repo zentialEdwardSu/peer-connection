@@ -11,11 +11,4 @@ mkdir -p -- "$output_dir"
     "$source_dir/beacon.c" "$source_dir/tests/abi_test.c" \
     -o "$output_dir/abi_test"
 "$output_dir/abi_test"
-bash "$source_dir/tests/test_loader.sh" "$output_dir/loader"
-bash "$source_dir/tests/test_session.sh" "$output_dir/session"
-
-"$cc" -std=c11 -Wall -Wextra -Werror \
-    "$source_dir/framing.c" "$source_dir/tests/framing_test.c" \
-    -I"$source_dir" -o "$output_dir/framing_test"
-"$output_dir/framing_test"
 bash "$source_dir/tests/test_active.sh" "$output_dir/active"

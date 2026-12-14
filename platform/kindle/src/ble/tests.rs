@@ -210,9 +210,6 @@ fn connected(driver: &KindleBleDriver, transport: Transport) {
             mtu: 247
         }
     );
-    let timing = driver.timing(GENERATION).unwrap();
-    assert!(timing.cold_start < WAIT);
-    assert_eq!(timing.phases_ms, Some([1, 2, 3, 4, 5, 6]));
 }
 
 fn reaped(pid: u32) -> bool {
@@ -326,19 +323,6 @@ fn terminal_failure_is_available_before_eof_and_after_stop() {
             driver.stop(GENERATION).unwrap_err().to_string(),
             "Kindle BLE platform operation failed"
         );
-        assert_eq!(
-            driver.failure(GENERATION),
-            Some(KindleBleFailure {
-                reason: BleFailure::Platform,
-                details: Some(KindleBleFailureDetails {
-                    stage: KindleBleFailureStage::PreLinkCallback,
-                    status: Some(10),
-                    state: Some(3),
-                    attempts: 2,
-                }),
-            })
-        );
-        assert_eq!(driver.failure(BleGeneration(GENERATION.0 - 1)), None);
         assert!(reaped(pid));
     }
 }
@@ -383,7 +367,6 @@ fn helper_exit_with_unread_start_ends_the_event_stream() {
             driver.next_event(WAIT).unwrap_err().kind(),
             io::ErrorKind::UnexpectedEof
         );
-        assert_eq!(driver.failure(GENERATION), None);
         assert_eq!(
             driver.stop(GENERATION).unwrap_err().kind(),
             io::ErrorKind::UnexpectedEof
@@ -424,7 +407,6 @@ fn failure_and_abrupt_death_wake_a_blocked_writer_and_consumer() {
                 );
             } else {
                 assert_eq!(report.unwrap_err().kind(), expected_kind);
-                assert_eq!(driver.failure(GENERATION), None);
             }
         });
         assert_eq!(driver.stop(GENERATION).unwrap_err().kind(), expected_kind);
@@ -434,23 +416,9 @@ fn failure_and_abrupt_death_wake_a_blocked_writer_and_consumer() {
 
 #[test]
 fn validates_typed_failures_and_accepts_legacy_reasons() {
-    assert_eq!(
-        failure(&[3]).unwrap(),
-        KindleBleFailure {
-            reason: BleFailure::Unavailable,
-            details: None,
-        }
-    );
+    assert_eq!(failure(&[3]).unwrap(), BleFailure::Unavailable);
     let mut extension = [5, 1, 0x80, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0];
-    assert_eq!(
-        failure(&extension).unwrap().details,
-        Some(KindleBleFailureDetails {
-            stage: KindleBleFailureStage::PreLinkConnect,
-            status: None,
-            state: None,
-            attempts: 0,
-        })
-    );
+    assert_eq!(failure(&extension).unwrap(), BleFailure::Platform);
     assert!(failure(&extension[..10]).is_err());
     assert!(failure(&[0]).is_err());
     extension[10] = 4;

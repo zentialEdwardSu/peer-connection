@@ -42,52 +42,6 @@ const CHECK_INTERVAL: Duration = Duration::from_millis(25);
 const SEND_TIMEOUT: Duration = Duration::from_secs(6);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// Link readiness measurements for one Kindle BLE diagnostic round.
-#[derive(Clone, Copy)]
-pub struct KindleBleTiming {
-    /// Wall time from before helper launch through receipt of `LinkReady`.
-    pub cold_start: Duration,
-    /// Optional helper measurements for scan, connect, parameters, discovery, MTU, and subscribe.
-    pub phases_ms: Option<[u32; 6]>,
-}
-
-/// A redacted terminal failure reported by the Kindle BLE helper.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct KindleBleFailure {
-    /// Platform-independent failure reason.
-    pub reason: BleFailure,
-    /// Additional details provided by helpers that implement failure telemetry.
-    pub details: Option<KindleBleFailureDetails>,
-}
-
-/// Numeric ACE diagnostics safe to report without device information.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct KindleBleFailureDetails {
-    /// Stage at which the terminal failure occurred.
-    pub stage: KindleBleFailureStage,
-    /// Raw ACE status, when reported.
-    pub status: Option<i32>,
-    /// Raw ACE connection state, when reported.
-    pub state: Option<u32>,
-    /// Number of connect calls made before the failure.
-    pub attempts: u8,
-}
-
-/// Stage at which the Kindle helper failed.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum KindleBleFailureStage {
-    /// The ACE connect call failed synchronously.
-    PreLinkConnect,
-    /// The ACE connection callback reported a failure.
-    PreLinkCallback,
-    /// The helper timed out before a connection was established.
-    PreLinkTimeout,
-    /// Setup failed after the connected callback.
-    PostConnectSetup,
-    /// The transport or ACE session failed.
-    Session,
-}
-
 /// Central-only BLE driver using a separate, explicitly selected Kindle helper.
 pub struct KindleBleDriver {
     helper: PathBuf,
@@ -113,8 +67,6 @@ enum Phase {
 
 struct Run {
     generation: BleGeneration,
-    began: Instant,
-    timing: Option<KindleBleTiming>,
     socket: Option<Arc<Socket>>,
     phase: Phase,
     sequence: u32,
@@ -123,7 +75,7 @@ struct Run {
     stop_ack: bool,
     write_error: Option<(io::ErrorKind, Instant)>,
     terminal: Option<io::ErrorKind>,
-    failure: Option<KindleBleFailure>,
+    failure: Option<BleFailure>,
     dynamic: bool,
     round_ended: bool,
     candidates: HashMap<CandidateId, Option<[u8; 10]>>,
@@ -154,30 +106,6 @@ impl KindleBleDriver {
         })
     }
 
-    /// Returns the `LinkReady` timing for the specified generation, when available.
-    #[must_use]
-    pub fn timing(&self, generation: BleGeneration) -> Option<KindleBleTiming> {
-        self.shared
-            .run
-            .lock()
-            .ok()?
-            .as_ref()
-            .filter(|run| run.generation == generation)
-            .and_then(|run| run.timing)
-    }
-
-    /// Returns a helper-reported failure for the specified generation, including after stop.
-    #[must_use]
-    pub fn failure(&self, generation: BleGeneration) -> Option<KindleBleFailure> {
-        self.shared
-            .run
-            .lock()
-            .ok()?
-            .as_ref()
-            .filter(|run| run.generation == generation)
-            .and_then(|run| run.failure)
-    }
-
     fn start(
         &self,
         generation: BleGeneration,
@@ -204,7 +132,6 @@ impl KindleBleDriver {
         if worker.is_some() {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
-        let began = Instant::now();
         let (socket, child_fd) = pair()?;
         let child = ChildGuard(
             Command::new(&self.helper)
@@ -222,8 +149,6 @@ impl KindleBleDriver {
         let socket = Arc::new(socket);
         let mut run = Run {
             generation,
-            began,
-            timing: None,
             socket: Some(Arc::clone(&socket)),
             phase: Phase::Starting,
             sequence: 0,
@@ -572,12 +497,8 @@ impl Run {
         }
         let event = match (kind, self.phase) {
             (LINK_READY, Phase::Connecting(expected)) if request == expected && object != 0 => {
-                let (mtu, phases_ms) = ready(body)?;
+                let mtu = ready(body)?;
                 self.phase = Phase::Linked(link, mtu);
-                self.timing = Some(KindleBleTiming {
-                    cold_start: self.began.elapsed(),
-                    phases_ms,
-                });
                 BleEvent::LinkReady {
                     generation,
                     link,
@@ -738,51 +659,30 @@ impl Run {
         self.events.push_back(BleEvent::Failed {
             generation: self.generation,
             link: (object != 0).then_some(BleLinkId(object)),
-            reason: failure.reason,
+            reason: failure,
         });
         Err(error)
     }
 }
 
-fn failure(body: &[u8]) -> io::Result<KindleBleFailure> {
-    let [reason, extra @ ..] = body else {
-        return Err(invalid());
-    };
-    let reason = match reason {
-        1 => BleFailure::Unsupported,
-        2 => BleFailure::PermissionDenied,
-        3 => BleFailure::Unavailable,
-        4 => BleFailure::Overflow,
-        5 => BleFailure::Platform,
+fn failure(body: &[u8]) -> io::Result<BleFailure> {
+    let reason = match body {
+        // Older helpers append a stage, raw status, link state, and attempt count.
+        [reason] | [reason, 1..=5, _, _, _, _, _, _, _, _, 0..=3] => reason,
         _ => return Err(invalid()),
     };
-    let details = match extra {
-        [] => None,
-        [stage, s0, s1, s2, s3, t0, t1, t2, t3, attempts @ 0..=3] => {
-            let stage = match stage {
-                1 => KindleBleFailureStage::PreLinkConnect,
-                2 => KindleBleFailureStage::PreLinkCallback,
-                3 => KindleBleFailureStage::PreLinkTimeout,
-                4 => KindleBleFailureStage::PostConnectSetup,
-                5 => KindleBleFailureStage::Session,
-                _ => return Err(invalid()),
-            };
-            let status = i32::from_be_bytes([*s0, *s1, *s2, *s3]);
-            let link_state = u32::from_be_bytes([*t0, *t1, *t2, *t3]);
-            Some(KindleBleFailureDetails {
-                stage,
-                status: (status != i32::MIN).then_some(status),
-                state: (link_state != u32::MAX).then_some(link_state),
-                attempts: *attempts,
-            })
-        }
-        _ => return Err(invalid()),
-    };
-    Ok(KindleBleFailure { reason, details })
+    match reason {
+        1 => Ok(BleFailure::Unsupported),
+        2 => Ok(BleFailure::PermissionDenied),
+        3 => Ok(BleFailure::Unavailable),
+        4 => Ok(BleFailure::Overflow),
+        5 => Ok(BleFailure::Platform),
+        _ => Err(invalid()),
+    }
 }
 
-fn failure_error(failure: KindleBleFailure) -> io::Error {
-    let (kind, message) = match failure.reason {
+fn failure_error(failure: BleFailure) -> io::Error {
+    let (kind, message) = match failure {
         BleFailure::Unsupported => (
             io::ErrorKind::Unsupported,
             "Kindle BLE operation unsupported",
@@ -824,16 +724,12 @@ fn mtu(body: &[u8]) -> io::Result<u16> {
     (23..=517).contains(&mtu).then_some(mtu).ok_or_else(invalid)
 }
 
-fn ready(body: &[u8]) -> io::Result<(u16, Option<[u32; 6]>)> {
-    let timings = match body.len() {
-        2 => None,
-        26 => Some(std::array::from_fn(|index| {
-            let offset = 2 + 4 * index;
-            u32::from_be_bytes(body[offset..offset + 4].try_into().unwrap())
-        })),
-        _ => return Err(invalid()),
-    };
-    Ok((mtu(&body[..2])?, timings))
+fn ready(body: &[u8]) -> io::Result<u16> {
+    match body.len() {
+        // Older helpers append six phase durations after the MTU.
+        2 | 26 => mtu(&body[..2]),
+        _ => Err(invalid()),
+    }
 }
 
 fn value_limit(mtu: u16) -> usize {

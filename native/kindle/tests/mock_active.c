@@ -25,7 +25,7 @@ static pthread_t control, worker;
 static bool worker_started, opened, closed, ble_owned, beacon_owned, scan_owned;
 static bool gatt_owned, subscribed, mtu_configured;
 static atomic_bool link_owned;
-static unsigned radio_calls, write_index, round_count, connect_calls;
+static unsigned radio_calls, connect_calls;
 static int session_token, scan_token, connection_token, unrelated_token;
 static aceBT_sessionCallbacks_t *session_callbacks;
 static aceBT_bleCallbacks_t *ble_callbacks;
@@ -51,29 +51,10 @@ static const aceBT_uuid_t cccd_expanded = {
      0x00, 0x10, 0x00, 0x00, 0x02, 0x29, 0x00, 0x00}, ACE_BT_UUID_128
 };
 
-static bool env_is(const char *key, const char *value)
-{
-    const char *text = getenv(key);
-    return text != NULL && strcmp(text, value) == 0;
-}
-
 static bool scenario(const char *name)
 {
-    return env_is("MOCK_ACE_SCENARIO", name);
-}
-
-static bool mode(const char *name)
-{
-#ifdef MOCK_ACE_IPC_B4
-    if (!getenv("MOCK_ACE_TEST_MODE"))
-        return strcmp(name, "ipc") == 0;
-#endif
-    return env_is("MOCK_ACE_TEST_MODE", name);
-}
-
-static bool gatt_mode(void)
-{
-    return mode("gatt-echo") || mode("ipc");
+    const char *selected = getenv("MOCK_ACE_SCENARIO");
+    return selected != NULL && strcmp(selected, name) == 0;
 }
 
 static bool inline_db(void)
@@ -143,7 +124,6 @@ aceBT_status_t aceBT_openSession(uint32_t type, aceBT_sessionCallbacks_t *callba
     CHECK(!opened && type == ACE_BT_SESSION_LE_ONLY && callbacks != NULL &&
           callbacks->size == sizeof *callbacks && callbacks->session_state_cb &&
           out != NULL && *out == NULL);
-    CHECK(mode("ble-register-check") || mode("scan") || gatt_mode());
     control = pthread_self();
     opened = true;
     session_callbacks = callbacks;
@@ -191,9 +171,9 @@ aceBT_status_t aceBT_bleRegister(aceBT_sessionHandle session, aceBT_bleCallbacks
           callbacks->common_cbs_size == 16 && callbacks->ble_registered_cb &&
           callbacks->adapter_state_cb == NULL && callbacks->bond_state_cb == NULL &&
           callbacks->reserved == NULL);
-    CHECK((callbacks->connection_state_change_cb != NULL) == gatt_mode());
-    CHECK((callbacks->mtu_updated_cb != NULL) == gatt_mode());
-    CHECK((callbacks->conn_priority_cb != NULL) == gatt_mode());
+    CHECK(callbacks->connection_state_change_cb != NULL);
+    CHECK(callbacks->mtu_updated_cb != NULL);
+    CHECK(callbacks->conn_priority_cb != NULL);
     ble_callbacks = callbacks;
     mock_ace_mark("ble-register\n");
     if (scenario("hang")) {
@@ -233,7 +213,7 @@ aceBT_status_t aceBT_RegisterBeaconClient(aceBT_sessionHandle session,
                                          aceBT_beaconCallbacks_t *callbacks)
 {
     check_session(session);
-    CHECK(!mode("ble-register-check") && ble_owned && !beacon_owned &&
+    CHECK(ble_owned && !beacon_owned &&
           callbacks != NULL && callbacks->size == sizeof *callbacks &&
           callbacks->adv_state_changed_cb == NULL && callbacks->scan_state_changed_cb &&
           callbacks->scan_results_cb && callbacks->beacon_client_registered_cb);
@@ -338,7 +318,7 @@ aceBT_status_t aceBT_bleRegisterGattClient(aceBT_sessionHandle session,
                                           aceBT_bleGattClientCallbacks_t *callbacks)
 {
     check_session(session);
-    CHECK(gatt_mode() && ble_owned && !gatt_owned &&
+    CHECK(ble_owned && !gatt_owned &&
           callbacks != NULL && callbacks->size == sizeof *callbacks &&
           callbacks->service_discovered && callbacks->write_char &&
           callbacks->notify_char && callbacks->write_desc && callbacks->get_gatt_db &&
@@ -469,8 +449,6 @@ aceBT_status_t aceBt_bleConnect(aceBT_sessionHandle session, aceBT_bdAddr_t *tar
     link_owned = true;
     subscribed = false;
     mtu_configured = false;
-    write_index = 0;
-    ++round_count;
     ble_callbacks->connection_state_change_cb(ACE_BT_CONNECTION_CONNECTED,
                                               scenario("connect-fail-with-handle") ? -4 : 0,
                                               &connection_token, target);
@@ -496,10 +474,8 @@ aceBT_status_t aceBt_bleSetConnParam(aceBT_sessionHandle session, aceBT_bdAddr_t
     check_session(session);
     CHECK(gatt_owned && link_owned && !cloned && !subscribed && !mtu_configured &&
           target && memcmp(target, &address, sizeof address) == 0);
-    CHECK(param == (scenario("conn-param-fast") || scenario("conn-param-sync-fail") ? 0u : 1u));
-    const char *test = getenv("MOCK_ACE_SCENARIO");
-    if (mode("ipc") || (test && strncmp(test, "conn-param-", strlen("conn-param-")) == 0))
-        mock_ace_mark("conn-param\n");
+    CHECK(param == 1);
+    mock_ace_mark("conn-param\n");
     if (scenario("conn-param-sync-fail"))
         return -11;
     if (scenario("conn-param-cancel"))
@@ -519,7 +495,7 @@ aceBT_status_t aceBt_bleSetConnParam(aceBT_sessionHandle session, aceBT_bdAddr_t
 static int32_t mock_mtu(void)
 {
     const char *value = getenv("MOCK_ACE_MTU");
-    return value ? (int32_t)strtol(value, NULL, 10) : (mode("ipc") ? 247 : 23);
+    return value ? (int32_t)strtol(value, NULL, 10) : 247;
 }
 
 static void *send_delayed_mtu(void *unused)
@@ -535,7 +511,7 @@ aceBT_status_t aceBT_bleRequestMtu(aceBT_bleConnHandle conn, int32_t mtu)
 {
     check_conn(conn);
     CHECK(cloned != NULL && !subscribed && !mtu_configured &&
-          mtu == (mode("ipc") ? 247 : mock_mtu()));
+          mtu == 247);
     mock_ace_mark("request-mtu\n");
     if (scenario("mtu-fallback"))
         return -4;
@@ -548,7 +524,7 @@ aceBT_status_t aceBT_bleRequestMtu(aceBT_bleConnHandle conn, int32_t mtu)
         mtu_configured = true;
         return 0;
     }
-    if (scenario("mtu-callback-fail") || (scenario("round-reset") && round_count == 1)) {
+    if (scenario("mtu-callback-fail")) {
         ble_callbacks->mtu_updated_cb(-4, conn, 23);
         return 0;
     }
@@ -598,19 +574,6 @@ aceBT_status_t aceBT_bleDiscoverPrimaryServicesByUuid(aceBT_bleConnHandle conn,
     mock_ace_mark("discover\n");
     return discover_services(conn);
 }
-
-#if defined(MOCK_ACE_DISCOVER_ALL_DATA)
-int aceBT_bleDiscoverAllServices = 1;
-#elif !defined(MOCK_ACE_NO_DISCOVER_ALL)
-aceBT_status_t aceBT_bleDiscoverAllServices(aceBT_sessionHandle session,
-                                           aceBT_bleConnHandle conn)
-{
-    check_session(session);
-    check_conn(conn);
-    mock_ace_mark("discover-all\n");
-    return discover_services(conn);
-}
-#endif
 
 struct mock_database {
     aceBT_bleGattService_t services[17];
@@ -879,7 +842,7 @@ aceBT_status_t aceBT_bleSetNotification(aceBT_sessionHandle session, aceBT_bleCo
         aceBT_bleGattCharacteristicsValue_t unrelated = {.uuid = service_uuid};
         gatt_callbacks->write_desc(conn, unrelated, -4);
         gatt_callbacks->write_desc(&unrelated_token, completion, -4);
-        if (scenario("unsubscribe-missing") || (scenario("round-reset") && round_count == 1))
+        if (scenario("unsubscribe-missing"))
             return 0;
         if (scenario("cancel-echo")) {
             pending_unsubscribe = completion;
@@ -910,53 +873,6 @@ aceBT_status_t aceBT_bleSetNotification(aceBT_sessionHandle session, aceBT_bleCo
 }
 
 
-enum { CHALLENGE_BYTES = 196, CHALLENGE_BODY = CHALLENGE_BYTES + 2, FRAME_HEADER = 6 };
-static uint8_t challenge[CHALLENGE_BODY], previous_challenge[CHALLENGE_BODY];
-
-static unsigned challenge_stride(void)
-{
-    unsigned limit = (unsigned)mock_mtu() - 3;
-    return (limit > 512 ? 512 : limit) - FRAME_HEADER;
-}
-
-static size_t fragment_size(unsigned index, unsigned stride)
-{
-    size_t remaining = CHALLENGE_BODY - index * stride;
-    return remaining < stride ? remaining : stride;
-}
-
-static void echo_challenge(aceBT_bleConnHandle conn, unsigned count, unsigned stride)
-{
-    mock_ace_mark("echo\n");
-    uint8_t *wire = mmap(NULL, page_size, PROT_READ | PROT_WRITE,
-                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    CHECK(wire != MAP_FAILED);
-    if (scenario("callback-uuid-order")) {
-        aceBT_bleGattCharacteristicsValue_t wrong_order = {.uuid = control_uuid};
-        reverse_uuid(&wrong_order.uuid);
-        gatt_callbacks->notify_char(conn, wrong_order);
-    }
-    unsigned iterations = scenario("echo-overflow") ? 128 : count;
-    for (unsigned i = 0; i < iterations; ++i) {
-        unsigned index = (i + (scenario("wrong-order") ? 1 : 0)) % count;
-        size_t bytes = fragment_size(index, stride);
-        wire[0] = 0x10;
-        wire[1] = 2;
-        wire[2] = 0;
-        wire[3] = scenario("wrong-order") && count == 1 ? 2 : 1;
-        wire[4] = (uint8_t)index;
-        wire[5] = (uint8_t)count;
-        memcpy(wire + FRAME_HEADER, challenge + index * stride, bytes);
-        if (scenario("tamper") && i + 1 == count)
-            wire[FRAME_HEADER + bytes - 1] ^= 0x80;
-        aceBT_bleGattCharacteristicsValue_t notification = {
-            .uuid = control_uuid, .blob_size = (uint16_t)(FRAME_HEADER + bytes), .blob_data = wire
-        };
-        gatt_callbacks->notify_char(conn, notification);
-    }
-    CHECK(munmap(wire, page_size) == 0);
-}
-
 static aceBT_status_t write_ipc(aceBT_bleConnHandle conn,
                                aceBT_bleGattCharacteristicsValue_t *value, uint32_t request)
 {
@@ -986,14 +902,6 @@ static aceBT_status_t write_ipc(aceBT_bleConnHandle conn,
         memset(bytes, 0xab, notification.blob_size);
         iterations = 34;
     }
-#ifdef MOCK_ACE_IPC_B4
-    CHECK(value->blob_size >= FRAME_HEADER && bytes[0] == 0x10 &&
-          (bytes[1] == 1 || bytes[1] == 3));
-    if (bytes[1] == 1)
-        bytes[1] = 2;
-    else
-        iterations = 0;
-#endif
     for (unsigned int i = 0; i < iterations; ++i)
         gatt_callbacks->notify_char(conn, notification);
     memset(bytes, 0, sizeof bytes);
@@ -1010,73 +918,7 @@ aceBT_status_t aceBT_bleWriteCharacteristics(aceBT_sessionHandle session, aceBT_
     CHECK(subscribed && cloned != NULL && value != NULL &&
           memcmp(&value->uuid, &control_uuid, sizeof value->uuid) == 0 &&
           value->blob_data != NULL);
-    if (mode("ipc"))
-        return write_ipc(conn, value, request);
-    CHECK(value->blob_size >= FRAME_HEADER + 2 &&
-          request == (env_is("MOCK_ACE_WRITE", "no-resp") ?
-                      ACE_BT_WRITE_NO_RESPONSE : ACE_BT_WRITE_RESPONSE));
-    if (!inline_db()) {
-        CHECK(value->no_descriptors == 2 && value->descs.first != NULL);
-        const aceBT_bleGattDescriptor_t *cccd = value->descs.first->next;
-        CHECK(cccd && value->descs.last == &cccd->next && cccd->blob_size == 0 &&
-              cccd->blob_data == NULL && cccd->is_notify);
-    }
-    unsigned stride = challenge_stride();
-    unsigned count = (CHALLENGE_BODY + stride - 1) / stride;
-    const uint8_t *wire = value->blob_data;
-
-    if (write_index == count) {
-        static const uint8_t ack[] = {0x10, 3, 0, 2, 0, 1, 0, 0};
-        CHECK(!scenario("tamper") && !scenario("wrong-order") &&
-              !scenario("echo-timeout") && !scenario("link-lost"));
-        CHECK(value->blob_size == sizeof ack && memcmp(wire, ack, sizeof ack) == 0);
-        ++write_index;
-        mock_ace_mark("ack\n");
-        if (request == ACE_BT_WRITE_RESPONSE)
-            gatt_callbacks->write_char(conn, *value, 0);
-        if (scenario("ack-link-lost")) {
-            link_owned = false;
-            mock_ace_mark("link-lost\n");
-            ble_callbacks->connection_state_change_cb(ACE_BT_CONNECTION_DISCONNECTED, 0,
-                                                      conn, &address);
-        }
-        return 0;
-    }
-
-    CHECK(write_index < count && wire[0] == 0x10 && wire[1] == 1 && wire[2] == 0 &&
-          wire[3] == 1 && wire[4] == write_index && wire[5] == count);
-    size_t bytes = fragment_size(write_index, stride);
-    CHECK(value->blob_size == FRAME_HEADER + bytes);
-    memcpy(challenge + write_index * stride, wire + FRAME_HEADER, bytes);
-    ++write_index;
-    mock_ace_mark("write\n");
-
-    if (scenario("write-fail"))
-        return -11;
-    if (scenario("early-echo") && write_index == count)
-        echo_challenge(conn, count, stride);
-    if (scenario("callback-uuid-order") && request == ACE_BT_WRITE_RESPONSE) {
-        aceBT_bleGattCharacteristicsValue_t wrong_order = *value;
-        reverse_uuid(&wrong_order.uuid);
-        gatt_callbacks->write_char(conn, wrong_order, -4);
-    }
-    if (request == ACE_BT_WRITE_RESPONSE)
-        gatt_callbacks->write_char(conn, *value, scenario("write-async-fail") ? -4 : 0);
-
-    if (write_index == count) {
-        CHECK(challenge[0] == 0 && challenge[1] == CHALLENGE_BYTES);
-        CHECK(round_count == 1 || memcmp(challenge, previous_challenge, sizeof challenge) != 0);
-        memcpy(previous_challenge, challenge, sizeof challenge);
-        if (scenario("link-lost")) {
-            link_owned = false;
-            mock_ace_mark("link-lost\n");
-            ble_callbacks->connection_state_change_cb(ACE_BT_CONNECTION_DISCONNECTED, 0,
-                                                      conn, &address);
-        } else if (!scenario("echo-timeout") && !scenario("cancel-echo") && !scenario("early-echo")) {
-            echo_challenge(conn, count, stride);
-        }
-    }
-    return 0;
+    return write_ipc(conn, value, request);
 }
 
 aceBT_status_t aceBT_enableRadio(void);

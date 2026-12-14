@@ -14,7 +14,6 @@ marker = root / "ipc-events"
 header = struct.Struct("!BBHIQQH")
 generation = 0x1020304050607080
 started, candidate, ready, mtu_changed, received, closed, stopped, failed, sent = range(0x81, 0x8a)
-no_status, no_state = -(2**31), 2**32 - 1
 
 
 def trace():
@@ -27,10 +26,6 @@ def packet(kind, request, obj=0, data=b"", *, gen=generation, flags=0):
 
 def stream_frame(body):
     return struct.pack("!I", len(body)) + body
-
-
-def failure_detail(phase, attempts, status=no_status, state=no_state):
-    return struct.pack("!BBiIB", 5, phase, status, state, attempts)
 
 
 class Session:
@@ -80,8 +75,7 @@ class Session:
 
     def connect(self, mtu):
         self.send(2, 2, 1)
-        info = self.event(ready, 2, 1)
-        assert len(info) == 26 and struct.unpack_from("!H", info)[0] == mtu, (info, trace())
+        self.event(ready, 2, 1, struct.pack("!H", mtu))
         assert trace().index("scan-stop") < trace().index("connect"), trace()
 
     def stop(self, request, failure=None):
@@ -99,16 +93,17 @@ class Session:
 
 
 @contextmanager
-def session(scenario="normal", *, stream=False, use_fd=False, mtu=23, variant="mock", timeout=8):
+def session(scenario="normal", *, stream=False, use_fd=False, mtu=23, variant="mock",
+            library=None, timeout=8):
     marker.unlink(missing_ok=True)
     sock_type = socket.SOCK_STREAM if stream else socket.SOCK_SEQPACKET
     parent, child = socket.socketpair(socket.AF_UNIX, sock_type)
     parent.settimeout(timeout)
     child_fd = child.fileno()
-    env = dict(os.environ, MOCK_ACE_TEST_MODE="ipc", MOCK_ACE_SCENARIO=scenario,
+    env = dict(os.environ, MOCK_ACE_SCENARIO=scenario,
                MOCK_ACE_MARKER=str(marker), MOCK_ACE_MTU=str(mtu))
     args = [root / variant, "--mode", "ipc", "--ipc-fd", str(child_fd if use_fd else 0),
-            "--lib", root / f"{variant}.so"]
+            "--lib", library if library is not None else root / f"{variant}.so"]
     with child:
         process = subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                    stdin=None if use_fd else child, pass_fds=(child_fd,) if use_fd else ())
@@ -227,10 +222,7 @@ with session("scan-overflow") as conn:
 
 with session("connect-status10-transient") as conn:
     conn.start()
-    conn.send(2, 2, 1)
-    info = conn.event(ready, 2, 1)
-    mtu, _, connect_ms, *_ = struct.unpack("!H6I", info)
-    assert mtu == 23 and connect_ms >= 195, (info, trace())
+    conn.connect(23)
     conn.stop(3)
     conn.finish()
     attempts = [entry for entry in trace() if entry.startswith("connect")]
@@ -239,22 +231,32 @@ with session("connect-status10-transient") as conn:
     owns_link_cleanup()
 print("ipc: retried status 10/state 3 and reached LinkReady")
 
-for scenario, detail, attempts, timeout in (
-    ("gatt-register-fail", failure_detail(5, 0, -11), 0, 8),
-    ("connect-inline-sync-fail", failure_detail(1, 1, -11), 1, 8),
-    ("connect-null-handle", failure_detail(2, 1, 0, 0), 1, 8),
-    ("connect-status10-exhausted", failure_detail(2, 3, 10, 3), 3, 8),
-    ("connect-missing", failure_detail(3, 1), 1, 22),
-    ("discover-fail", failure_detail(4, 1, -4), 1, 8),
-    ("missing-service", failure_detail(4, 1), 1, 8),
-    ("mtu-missing", failure_detail(4, 1), 1, 8),
-    ("cccd-fail", failure_detail(4, 1, -4), 1, 8),
-    ("ipc-subscribe-link-lost", failure_detail(4, 1, 0, 3), 1, 8),
+for scenario, attempts, timeout in (
+    ("gatt-register-fail", 0, 8),
+    ("connect-inline-sync-fail", 1, 8),
+    ("connect-null-handle", 1, 8),
+    ("connect-status10-exhausted", 3, 8),
+    ("connect-missing", 1, 22),
+    ("discover-fail", 1, 8),
+    ("missing-service", 1, 8),
+    ("mtu-missing", 1, 8),
+    ("cccd-fail", 1, 8),
+    ("ipc-subscribe-link-lost", 1, 8),
+    ("clone-fail", 1, 8),
+    ("db-zero-count", 1, 8),
+    ("db-null", 1, 8),
+    ("db-service-type", 1, 8),
+    ("db-control-order", 1, 8),
+    ("db-cycle", 1, 8),
+    ("db-included-list", 1, 8),
+    ("db-chars-short", 1, 8),
+    ("db-descs-long", 1, 8),
+    ("db-cccd-flag-missing", 1, 8),
 ):
     with session(scenario, timeout=timeout) as conn:
         conn.start()
         conn.send(2, 2, 1)
-        conn.event(failed, 2, data=detail)
+        conn.event(failed, 2, data=b"\x05")
         conn.finish(1)
         assert trace().count("connect") == attempts, trace()
         owns_scan_cleanup()
@@ -286,12 +288,11 @@ for terminator in ("stop", "disconnect"):
     with session("unsubscribe-callback-fail") as conn:
         conn.start()
         conn.connect(23)
-        detail = failure_detail(5, 1, -4)
         if terminator == "stop":
-            conn.stop(3, failure=detail)
+            conn.stop(3, failure=b"\x05")
         else:
             conn.send(4, 3, 1)
-            conn.event(failed, 3, data=detail)
+            conn.event(failed, 3, data=b"\x05")
         conn.finish(1)
         owns_link_cleanup()
     print(f"ipc: cleanup failure reported for {terminator} request")
@@ -389,12 +390,32 @@ with session("radio-off") as conn:
     conn.finish(1)
     assert trace() == ["loaded", "open", "radio", "close", "unloaded"], trace()
 
-for variant in ("priority-missing", "priority-data"):
+for variant in ("priority-missing", "priority-data", "dependency"):
     with session(variant=variant) as conn:
         conn.send(1, 1)
         conn.event(failed, 1, data=b"\x03")
         conn.finish(1)
         assert trace() == ["loaded", "unloaded"], trace()
+
+library = root / "mock.so"
+symlink = root / 'stock alias "test".so'
+symlink.symlink_to(library)
+with session(library=symlink) as conn:
+    conn.start()
+    conn.stop(2)
+    conn.finish()
+    owns_scan_cleanup()
+
+tampered = root / "tampered.so"
+tampered.write_bytes(library.read_bytes() + b"\0")
+fifo = root / "pipe.so"
+os.mkfifo(fifo)
+for library, failure in ((tampered, b"\x02"), (fifo, b"\x03")):
+    with session(library=library) as conn:
+        conn.send(1, 1)
+        conn.event(failed, 1, data=failure)
+        conn.finish(1)
+        assert not trace(), trace()
 
 for args in (["--ipc-fd", "0"], ["--ipc-fd", "1"], ["--ipc-fd", "999999"],
              ["--ipc-fd", "0", "--lib", str(root / "mock.so")]):
@@ -402,4 +423,4 @@ for args in (["--ipc-fd", "0"], ["--ipc-fd", "1"], ["--ipc-fd", "999999"],
                             stdin=subprocess.DEVNULL, capture_output=True, timeout=2)
     assert result.returncode == 1 and not result.stdout, result
 
-print("ipc: MTU change, overflow, stale generation, invalid framing, radio-off and descriptor validation")
+print("ipc: MTU, overflow, stale generation, invalid frames, library pin and descriptor checks")

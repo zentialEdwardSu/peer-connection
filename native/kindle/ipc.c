@@ -55,7 +55,6 @@ struct ipc_state {
     uint32_t stop_request;
     enum ace_ipc_failure failure;
     uint32_t failed_request;
-    struct ace_failure_detail failure_detail;
     struct ipc_request pending;
     uint8_t input[4 + IPC_MAX_PACKET];
     size_t input_size;
@@ -94,20 +93,6 @@ static void fail_ipc(struct ipc_state *ipc, enum ace_ipc_failure reason, uint32_
         ipc->failure = reason;
         ipc->failed_request = request;
     }
-}
-
-static void fail_ipc_with_detail(struct ipc_state *ipc, enum ace_ipc_failure reason,
-                                 uint32_t request, struct ace_failure_detail detail)
-{
-    if (ipc->failure == 0) {
-        ipc->failure_detail = detail;
-        fail_ipc(ipc, reason, request);
-    }
-}
-
-static struct ace_failure_detail session_failure(aceBT_status_t status)
-{
-    return (struct ace_failure_detail) {ACE_FAILURE_SESSION, status, ACE_FAILURE_NO_STATE};
 }
 
 static uint32_t operation_request(const struct ipc_state *ipc)
@@ -281,7 +266,7 @@ static bool on_scan_progress(const struct ace_scan_result *scan, void *context)
         ipc->started = true;
         ipc->active_request = 0;
     }
-    if (scan->overflow_count != 0) {
+    if (scan->overflowed) {
         fail_ipc(ipc, ACE_IPC_OVERFLOW, 0);
         return false;
     }
@@ -323,16 +308,10 @@ static bool on_scan_progress(const struct ace_scan_result *scan, void *context)
     return !ipc_stop(ipc) && ipc->pending.type != CONNECT;
 }
 
-static bool emit_link_ready(struct ipc_state *ipc, const struct ace_gatt_round *round)
+static bool emit_link_ready(struct ipc_state *ipc)
 {
-    double times[] = {round->scan_ms, round->connect_ms, round->conn_param_ms,
-                      round->discover_ms, round->mtu_ms, round->subscribe_ms};
-    uint8_t data[2 + 4 * (sizeof times / sizeof *times)];
+    uint8_t data[2];
     put_be(data, 2, ipc->mtu);
-    for (size_t i = 0; i < sizeof times / sizeof *times; ++i) {
-        double ms = times[i];
-        put_be(data + 2 + 4 * i, 4, ms >= 0 && ms <= UINT32_MAX ? (uint32_t)ms : 0);
-    }
     return emit(ipc, LINK_READY, ipc->active_request, link_id, data, sizeof data);
 }
 
@@ -411,8 +390,7 @@ int ace_ipc_run(int fd, ace_ipc_open_fn open_session, ace_ipc_close_fn close_ses
         return EXIT_FAILURE;
     }
     struct ace_runtime runtime = {.stop_check = ipc_stop, .stop_context = &ipc};
-    struct ace_registration ble = {0}, beacon = {0};
-    struct ace_call gatt_reg = {0}, gatt_dereg = {0};
+    bool ble_owned = false, beacon_owned = false;
     struct ace_gatt_round round = {0};
     bool link_open = false;
     while (ipc.pending.type == 0 && ace_poll(&runtime, DBL_MAX, false)) {
@@ -431,7 +409,7 @@ int ace_ipc_run(int fd, ace_ipc_open_fn open_session, ace_ipc_close_fn close_ses
             fail_ipc(&ipc, open_failure, ipc.active_request);
         goto cleanup;
     }
-    if (!ace_ble_register(&runtime, true, &ble) || !ace_beacon_register(&runtime, &beacon))
+    if (!ace_ble_register(&runtime, &ble_owned) || !ace_beacon_register(&runtime, &beacon_owned))
         goto cleanup;
 
     double scan_started = ace_now_ms();
@@ -439,13 +417,10 @@ int ace_ipc_run(int fd, ace_ipc_open_fn open_session, ace_ipc_close_fn close_ses
     const struct ace_scan_options scan_options = {
         .target_uuid = kindle_bootstrap_service_uuid,
         .dynamic_d1 = ipc.dynamic_d1,
-        .duration_ms = IPC_SCAN_MS,
-        .only_matches = true,
         .on_progress = on_scan_progress,
         .progress_context = &ipc,
     };
     bool scanned = ace_scan(&runtime, &scan_options, scan_started + IPC_SCAN_MS, &scan);
-    round.scan_ms = ace_elapsed_ms(&runtime, scan_started);
     if (scan.start_accepted && !scan.stopped) {
         uint32_t request = ipc.pending.type == CONNECT ? ipc.pending.id : ipc.active_request;
         fail_ipc(&ipc, ACE_IPC_PLATFORM, ipc.stop_request != 0 ? ipc.stop_request : request);
@@ -482,34 +457,20 @@ int ace_ipc_run(int fd, ace_ipc_open_fn open_session, ace_ipc_close_fn close_ses
         ace_gatt_select_d1(uuid);
     }
     ipc.pending.type = 0;
-    if (!ace_gatt_register(&runtime, &gatt_reg)) {
-        if (gatt_reg.attempted && gatt_reg.status != 0)
-            fail_ipc_with_detail(&ipc, ACE_IPC_PLATFORM, ipc.active_request,
-                                 session_failure(gatt_reg.status));
+    if (!ace_gatt_register(&runtime))
         goto cleanup;
-    }
-    const struct ace_gatt_options options = {
-        .mtu = 247, .request_mtu = true, .write_with_response = true,
-        .conn_param = ACE_GATT_CONN_PARAM_BALANCED,
-    };
     link_open = true;
-    if (!ace_gatt_open_link(&runtime, target, &options, &round, scan_started,
+    if (!ace_gatt_open_link(&runtime, target, &round,
                             ace_now_ms() + IPC_CONNECT_MS)) {
-        if (ipc.stop_request == 0 && !ipc.eof) {
-            struct ace_failure_detail detail = round.failure;
-            if (!detail.phase)
-                detail = (struct ace_failure_detail) {ACE_FAILURE_LINK_SETUP,
-                    ACE_FAILURE_NO_STATUS, ACE_FAILURE_NO_STATE};
-            fail_ipc_with_detail(&ipc, operation_failure(runtime.error),
-                                 ipc.active_request, detail);
-        }
+        if (ipc.stop_request == 0 && !ipc.eof)
+            fail_ipc(&ipc, operation_failure(runtime.error), ipc.active_request);
         goto cleanup;
     }
     if (ace_stop_requested(&runtime))
         goto cleanup;
     ipc.mtu = round.software_mtu;
     ipc.phase = LINKED;
-    if (!emit_link_ready(&ipc, &round))
+    if (!emit_link_ready(&ipc))
         goto cleanup;
     ipc.active_request = 0;
 
@@ -524,15 +485,14 @@ int ace_ipc_run(int fd, ace_ipc_open_fn open_session, ace_ipc_close_fn close_ses
                 fail_ipc(&ipc, ACE_IPC_UNSUPPORTED, request.id);
                 break;
             }
-            aceBT_status_t status = ACE_FAILURE_NO_STATUS;
+            aceBT_status_t status = 0;
             bool written = ace_gatt_write_att(request.body, request.size, true, &status,
                                               ace_now_ms() + IPC_WRITE_MS);
             if (ace_stop_requested(&runtime) || !poll_link(&ipc, &round, &link_open))
                 break;
             if (ipc.phase == LINKED) {
                 if (!written || status != 0) {
-                    fail_ipc_with_detail(&ipc, operation_failure(runtime.error), request.id,
-                                         session_failure(status));
+                    fail_ipc(&ipc, operation_failure(runtime.error), request.id);
                     break;
                 }
                 if (!emit(&ipc, SENT, request.id, link_id, NULL, 0))
@@ -556,53 +516,29 @@ int ace_ipc_run(int fd, ace_ipc_open_fn open_session, ace_ipc_close_fn close_ses
     }
 
 cleanup:
-    if (runtime.error != NULL && ipc.stop_request == 0 && !ipc.eof) {
-        struct ace_failure_detail detail = round.failure;
-        if (!detail.phase && ipc.phase == CONNECTING)
-            detail = session_failure(ACE_FAILURE_NO_STATUS);
-        fail_ipc_with_detail(&ipc, operation_failure(runtime.error), operation_request(&ipc),
-                             detail);
-    }
+    if (runtime.error != NULL && ipc.stop_request == 0 && !ipc.eof)
+        fail_ipc(&ipc, operation_failure(runtime.error), operation_request(&ipc));
     const char *operation_error = runtime.error;
     runtime.error = NULL;
     if (link_open)
         ace_gatt_close_link();
     if (runtime.api != NULL) {
-        ace_gatt_deregister(&runtime, &gatt_dereg);
-        ace_beacon_deregister(&runtime, &beacon);
-        ace_ble_deregister(&runtime, &ble);
+        ace_gatt_deregister(&runtime);
+        ace_beacon_deregister(&runtime, beacon_owned);
+        ace_ble_deregister(&runtime, ble_owned);
         close_session(&runtime, context);
     }
     if (round.cleanup_error != NULL)
         ace_fail(&runtime, round.cleanup_error);
     if (round.unsubscribe_error != NULL && !round.peer_closed_before_disconnect)
         ace_fail(&runtime, round.unsubscribe_error);
-    if (runtime.error != NULL) {
-        struct ace_failure_detail detail = round.failure;
-        if (!detail.phase && round.unsubscribe_error != NULL &&
-            !round.peer_closed_before_disconnect) {
-            aceBT_status_t status = round.unsubscribe_callback_received
-                ? round.unsubscribe_callback_status : round.unsubscribe_status;
-            detail = session_failure(status != 0 ? status : ACE_FAILURE_NO_STATUS);
-        }
-        if (!detail.phase && gatt_dereg.attempted && gatt_dereg.status != 0)
-            detail = session_failure(gatt_dereg.status);
-        fail_ipc_with_detail(&ipc, operation_failure(runtime.error),
-                             ipc.stop_request != 0 ? ipc.stop_request : operation_request(&ipc),
-                             detail);
-    }
+    if (runtime.error != NULL)
+        fail_ipc(&ipc, operation_failure(runtime.error),
+                 ipc.stop_request != 0 ? ipc.stop_request : operation_request(&ipc));
 
     if (ipc.failure != 0 && ipc.generation != 0) {
-        uint8_t body[11] = {(uint8_t)ipc.failure};
-        size_t size = 1;
-        if (ipc.failure_detail.phase) {
-            body[1] = (uint8_t)ipc.failure_detail.phase;
-            put_be(body + 2, 4, (uint32_t)ipc.failure_detail.status);
-            put_be(body + 6, 4, ipc.failure_detail.state);
-            body[10] = (uint8_t)round.connect_attempts;
-            size = sizeof body;
-        }
-        emit(&ipc, FAILED, ipc.failed_request, 0, body, size);
+        uint8_t reason = (uint8_t)ipc.failure;
+        emit(&ipc, FAILED, ipc.failed_request, 0, &reason, sizeof reason);
     } else if (ipc.stop_request != 0) {
         emit(&ipc, STOPPED, ipc.stop_request, 0, NULL, 0);
     }

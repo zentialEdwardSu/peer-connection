@@ -229,17 +229,6 @@ aceBT_status_t abi_probe_discover_uuid(aceBT_bleConnHandle conn, const aceBT_uui
 
 extern aceBT_status_t abi_mock_get_service(aceBT_bleConnHandle conn, aceBT_uuid_t uuid);
 
-extern aceBT_status_t abi_mock_discover_all(aceBT_sessionHandle session,
-                                            aceBT_bleConnHandle conn);
-CHECK_TYPE(discover_all, discover_all);
-
-aceBT_status_t abi_probe_discover_all(aceBT_sessionHandle session, aceBT_bleConnHandle conn)
-{
-    aceBT_status_t status = abi_mock_discover_all(session, conn);
-    completed_probe = 22;
-    return status;
-}
-
 CHECK_TYPE(get_service, get_service);
 
 aceBT_status_t abi_probe_get_service(aceBT_bleConnHandle conn, const aceBT_uuid_t *uuid)
