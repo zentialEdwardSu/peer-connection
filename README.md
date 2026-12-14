@@ -20,47 +20,27 @@ Android and Kindle retained their original WLANs in every applicable run. The in
 
 ### First pair and code-free resume
 
-Start the BLE Peripheral first. Once it reports `advertising=Ready`, start the Central. Use `peer-connectiond ble-handoff` on Windows and Kindle, and the [debug-only BLE activity](bindings/android/wifi-direct-demo/README.md) on Android.
+Use the [transfer demo](demo/README.md) on Windows, Android and Kindle. Choose the same network mode on both devices. Discovery selects the roles for the pair.
 
-1. For `pair`, enter the same fresh six-digit invitation privately on both devices. SPAKE2 authenticates the BLE exchange. The encrypted offer supplies the endpoint and first-pair identity. The Central waits for confirmed BLE shutdown before associating with a new group or dialing V5.
-2. The first V5 session uses the `PCV5\x02` TCP preface and mutual TLS. The TLS exporter proof (RFC 8446 §7.5) binds the session to the handoff. Each peer atomically stores its local pin and PSK after verification. Wait for both success reports and save the public peer IDs. See [interrupted pairing](docs/ble-c4a-acceptance.md#recovering-an-interrupted-pair) if only one side finishes.
+1. For `pair`, enter the six digits shown by the host on the connecting device. SPAKE2 authenticates the BLE exchange. The encrypted offer supplies the endpoint and first-pair identity. The Central waits for confirmed BLE shutdown before associating with a new group or dialing V5.
+2. The first V5 session uses the `PCV5\x02` TCP preface and mutual TLS. The TLS exporter proof (RFC 8446 §7.5) binds the session to the handoff. Each peer atomically stores its local pin and PSK after verification. If setup is interrupted, check the paired devices on both sides before retrying.
 3. For `resume`, reuse each device's private state and specify the other device's peer ID. Noise PSK authenticates BLE without an invitation. V5 prefers QUIC and can fall back to TCP within the deadline if UDP is unavailable. Authentication failures and revoked pins terminate the attempt.
 
 ### Shared IPv4 LAN
 
-Keep both devices on their current network. Bind the V5 listeners and outbound sockets to the selected LAN interface. For Windows ↔ Android, Windows advertises and Android scans. With Kindle, Windows or Android advertises and Kindle scans. The [LAN walkthrough](docs/ble-c4a-acceptance.md) includes private invitation staging, addresses, and resume commands.
+Keep both devices on their current network. Bind the V5 listeners and outbound sockets to the selected LAN interface. For Windows ↔ Android, Windows advertises and Android scans. With Kindle, Windows or Android advertises and Kindle scans.
 
 ### Direct Wi-Fi
 
 The Peripheral hosts the group and provides fresh credentials inside the authenticated BLE offer. Once BLE shutdown is confirmed, the Central joins using the offered channel and address. TCP and UDP stay on the verified interface. Loss of the lease ends the transfer.
 
-**Windows ↔ Android (Candidate B).** Android runs `UpgradeGo` as the Peripheral. Windows is the Central and calls `joinSta` with an in-memory temporary profile. It does not save a persistent `DIRECT-*` profile. Choose the physical adapter by GUID. An associated adapter requires a verifiable original profile and explicit `--allow-uplink-change true`. The default is `false`. Use USB ADB or another independent control path when switching the only Wi-Fi adapter.
+On Windows and Android, Android hosts and Windows joins as a temporary station. The Windows demo asks for confirmation before switching an active adapter. Wait for the original WLAN to be restored. If cleanup fails, use `peer-demo.exe recover --adapter <GUID>` with the original user and adapter. See the [CLI instructions](demo/README.md#windows-cli).
 
-Load the [PowerShell helpers and path variables](docs/ble-c4-p2p-handoff.md#c4-b-fix3-链路-2--candidate-b) first. Use separate terminals and wait for Android advertising readiness before each Windows command.
-
-```powershell
-# First pair
-Start-AndroidPair -Role peripheral -TimeoutMs 120000
-Start-WAWindows -Mode pair -AllowUplinkChange
-
-# A later connection, using the peer IDs from the first run
-Start-AndroidResume -Role peripheral -PeerId $WindowsId -TimeoutMs 120000
-Start-WAWindows -Mode resume -PeerId $AndroidId -AllowUplinkChange
-```
-
-Windows restores the original WLAN on release, including when the Android group disappears first. A manual switch to another network takes precedence. After a process kill, the next legacy station launch checks the journal before starting BLE. To recover explicitly, run the following under the same account with the same adapter.
-
-```powershell
-& $Daemon ble-handoff --mode recover --network p2p --role central --adapter $Adapter --dll $Dll
-```
-
-Treat `recovery_pending` and `restore_failed` as incomplete cleanup. A bare disconnect without a new association event can look like group loss. See the [recovery and override checks](docs/ble-c4-p2p-handoff.md#统一真机验收-wa-01-至-wa-13). For native group client diagnostics, BLE handoff accepts `--client-mode native_gc`. The [standalone demo procedure](docs/windows-android-wifi-direct.md) uses `peerctl p2p` and the OS picker.
-
-**Kindle ↔ Android.** Android hosts on its original WLAN frequency. The tested Kindle joined on channel 44 over a supervised `p2p0` interface. **Kindle ↔ Windows.** Windows hosted on channel 149 (5745 MHz) while the Kindle kept `wlan0` on channel 44. Keep the original SSH connection and heartbeat running. The [three-pair command table](docs/ble-c4-p2p-handoff.md#三条主链路) links each Peripheral to its Central command.
+With Kindle, Android or Windows hosts and Kindle joins over a supervised `p2p0` interface. Keep `wlan0` available for SSH.
 
 ### Optional Android group name
 
-In the demo, append `--es network_name NoteLink` to a P2P Peripheral `pair` or `resume` activity launch. The label is public and accepts 1–13 ASCII letters, digits, underscores, or hyphens. Keep private data out of it.
+A group label is public and accepts 1–13 ASCII letters, digits, underscores, or hyphens. Keep private data out of it.
 
 In Kotlin, set the label when opening the SDK. Supply the group owner role only on verified hardware and pass your application's approval handler. Opening the SDK alone does not create a group.
 
@@ -156,7 +136,7 @@ Applications can pass an OS key protector to `PeerRuntime::open_protected`. Wind
 | `platform/android`, `bindings/android` | Rust JNI bridge and standalone Android library for Wi-Fi preparation, network-bound sockets, BLE, Keystore, and the Kotlin SDK |
 | `platform/linux`, `platform/kindle` | Scoped Linux sockets, supplicant control, restore journal, Kindle LIPC, power and ACE probes |
 | `bindings/c` | Rust shared library, public C header, and compiled consumer test |
-| `crates/peer-ipc`, `apps/peer-connectiond`, `apps/peerctl` | Authenticated local IPC, single-owner daemon, and CLI. The daemon also provides `ble-handoff` on Windows and Linux, plus `ble-bootstrap` and `ble-echo` on Windows. |
+| `crates/peer-ipc`, `apps/peer-connectiond`, `apps/peerctl` | Authenticated local IPC, single-owner daemon, and CLI. |
 | `tests/v5` | Software E2E, fault injection, resumable transfer, and multi-process daemon/CLI harnesses |
 
 Pass ordered wireless proposals to `PeerRuntime::prepare_wireless`. A driver checks feasibility before the runtime applies policy. The driver authorizes the selected OS action once for the live request and generation. A returned scoped runtime uses the leased interface for discovery, TCP, and QUIC. Lease loss ends the affected hosts and sessions. Use `on_lease` for an externally owned lease. On Windows the application supplies verified Wi-Fi roles for the chosen adapter.
@@ -172,14 +152,13 @@ peer-connectiond --profile kindle
 # In a second shell
 peerctl --profile kindle probe
 peerctl --profile kindle status
-peerctl --profile kindle diagnostics
 ```
 
-All three reports include interface indices and scoped addresses on Linux, current and peak RSS in KiB, and Kindle observations. Since a firmware service can be absent or busy, the report distinguishes detected hardware, successful probes, and verified operations. Power protection is requested for active data exchange and expires on a suspend-aware clock. A present ACE library alone does not establish GATT support.
+The probe and status reports include interface and platform capabilities. Power protection is requested for active data exchange and expires on a suspend-aware clock. A present ACE library alone does not establish GATT support.
 
-The compact daemon runs two Tokio workers and allows four blocking threads, two incoming handshakes per carrier, two remote peer identities, four business Pipe operations, and 16 diagnostic events. Compact QUIC admits four Pipes per connection. Both profiles request a 1 MiB stream window and use independent 2 MiB connection receive and send windows. The default effective QUIC stream receive credit is 864 KiB, leaving 320 KiB of connection credit after two unread streams fill their windows. A 4 MiB connection receive window allows the full 1 MiB per stream. Per UDP socket, the effective receive buffer target is 2 MiB on Linux and Android and 1 MiB elsewhere. The send buffer target is 1 MiB on all platforms. The native Quinn UDP backend is tried first. A supported capability failure causes a fresh bind through the same lease before selecting the plain backend.
+The compact daemon runs two Tokio workers and allows four blocking threads, two incoming handshakes per carrier, two remote peer identities and four business Pipe operations. Compact QUIC admits four Pipes per connection. Both profiles request a 1 MiB stream window and use independent 2 MiB connection receive and send windows. The default effective QUIC stream receive credit is 864 KiB, leaving 320 KiB of connection credit after two unread streams fill their windows. A 4 MiB connection receive window allows the full 1 MiB per stream. Per UDP socket, the effective receive buffer target is 2 MiB on Linux and Android and 1 MiB elsewhere. The send buffer target is 1 MiB on all platforms. The native Quinn UDP backend is tried first. A supported capability failure causes a fresh bind through the same lease before selecting the plain backend.
 
-For device comparisons, set daemon environment variables before startup. `PEER_QUIC_UDP` accepts `auto`, `native` or `plain`. Each of `PEER_UDP_RECV_BUFFER_KIB` and `PEER_UDP_SEND_BUFFER_KIB` accepts 0 (keep the OS buffer), 1024 or 2048. Each direction takes its own value first, then the legacy `PEER_UDP_BUFFER_KIB` value, then the profile default. `PEER_QUIC_STREAM_KIB` accepts 128, 256, 512 or 1024. `PEER_QUIC_RECV_KIB` and `PEER_QUIC_SEND_KIB` independently accept 1024, 2048 or 4096. `PEER_TLS_ORDER` selects `architecture` or `baseline`. Inspect `peerctl status` during a transfer for the actual backend, socket buffer readback, fallback errno, path MTU, congestion window, RTT, Quinn I/O counters and endpoint UDP receive batches. Quinn's per-connection `rx_ios` counts QUIC packet handling. The endpoint counters cover the shared socket.
+Run controlled transport comparisons with the [standalone benchmark](tests/v5/examples/direct_one/main.rs). The SDK uses Quinn's built-in connection statistics. The benchmark owns the timing, read counters and reporting. Historical procedures for the removed BLE test commands, Android experiment app and packet counters apply to revision `e8135d6`.
 
 The `direct_one` benchmark accepts `PEER_BENCH_READ_MODE=chunk|into64|into128` and defaults to `into64`. Its output includes the selected mode, payload reads and requested and effective QUIC windows. See the audit for earlier device results and the same-channel retest procedure. [Performance audit](docs/v5-protocol-performance-audit.zh-CN.md#p0--p1-实施后的实机复测入口)
 
@@ -220,10 +199,10 @@ ctest --test-dir target/c-consumer -C Debug --output-on-failure
 
 The Android build starts in `bindings/android`. Install the configured Android SDK platform, an Android NDK, Cargo NDK, and the Rust targets `aarch64-linux-android` and `x86_64-linux-android`. Run `bash gradlew assembleRelease` or `.\gradlew.bat assembleRelease` in PowerShell. The AAR packages the Rust libraries for arm64-v8a and x86_64.
 
-To run JVM tests and compile the demo on an SDK-only host, use the command below in PowerShell. In Bash, replace `.\gradlew.bat` with `bash gradlew`. This check skips native libraries. Build with native libraries enabled for device testing.
+To run JVM tests on an SDK-only host, use the command below in PowerShell. In Bash, replace `.\gradlew.bat` with `bash gradlew`. This check skips native libraries. Build with native libraries enabled for device testing.
 
 ```powershell
-.\gradlew.bat '-Ppeer.android.skipNative' testDebugUnitTest :wifi-direct-demo:compileDebugKotlin
+.\gradlew.bat '-Ppeer.android.skipNative' testDebugUnitTest testReleaseUnitTest
 ```
 
 A host app targeting Android 17 (API 37) or above must declare `android.permission.ACCESS_LOCAL_NETWORK` in its own manifest for raw LAN sockets. Use `TransportPermissions.missingLocalNetworkPermissions(context)` to decide when to request it. [Android local network permissions](https://developer.android.com/privacy-and-security/local-network-permission)

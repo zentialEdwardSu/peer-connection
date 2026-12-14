@@ -1,5 +1,7 @@
 # Windows group client and Android group owner
 
+> Historical procedure for `e8135d6`. The diagnostic tools used here have been retired. See the [transfer demo](../demo/README.md) for the current workflow.
+
 Use Android as group owner and Windows as native group client. On the tested API 36 phone and Realtek Windows adapter, both 4 KiB echoes passed over the group interface, first on TCP and then on QUIC. Windows reconnected with the existing V5 pin after the Android group was recreated. The original wireless ADB session delivered 493 consecutive heartbeats. A separate Windows TCP connection bound to the original WLAN received 521 responses over 26 minutes. Both devices started on the same infrastructure WLAN.
 
 Android now requests its associated station frequency when creating a group and checks the frequency reported for the formed group before publishing its listener. Windows discovers the Android association endpoint (AEP), joins using OS pairing, and resolves the group socket addresses through WinRT. The Android device name identifies the AEP in the local picker. The V5 invitation establishes first trust and the pinned peer ID authenticates reconnects.
@@ -8,7 +10,7 @@ Android now requests its associated station frequency when creating a group and 
 
 Connect each device to its usual Wi-Fi and keep the original connections open during the run. Use the displayed group frequency and the source address and interface index returned by Windows to identify the data path.
 
-Build and start the [Android host](../bindings/android/wifi-direct-demo/README.md). It displays its discovery name, bound TCP endpoint and invitation. Use the TCP port shown by the running listener.
+Build and start the Android host from that revision. It displays its discovery name, bound TCP endpoint and invitation. Use the TCP port shown by the running listener.
 
 From the repository root on Windows, build and start a separate interactive daemon for the selected physical WLAN adapter:
 

@@ -1,5 +1,7 @@
 # M1.2-C4-A device acceptance
 
+> Historical procedure for `e8135d6`. The diagnostic tools used here have been retired. See the [transfer demo](../demo/README.md) for the current workflow.
+
 Use devices on the same IPv4 LAN for first BLE pairing. Windows advertises as Peripheral. Kindle scans as Central. Android supports either role through its debug Activity. Use a separate acceptance state on desktop or Kindle, or stop the ordinary daemon before opening its existing state. On Android stop any demo host using the same app-private state.
 
 Pair accepts one six-digit invitation on each endpoint. Enter the same fresh invitation privately on the intended devices. Start the Peripheral first and wait for `advertising=Ready mode=pair network=lan`. The Central gets the TCP endpoint and remote identity from the encrypted BLE offer. Both endpoints should report `pair=complete exporter_proof=true pins_confirmed=true` and `result=pass`. Check the TCP carrier, confirmed BLE stop, bidirectional RPC, Pipe SHA-256 and FIN, and matching handoff and transcript prefixes. Use the public PeerIds from the result for the subsequent `resume` run. Resume uses the new stored PSK and takes no invitation or provisioning step.

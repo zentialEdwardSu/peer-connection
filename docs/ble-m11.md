@@ -1,5 +1,7 @@
 # BLE bootstrap diagnostic
 
+> Historical procedure for `e8135d6`. The diagnostic tools used here have been retired. See the [transfer demo](../demo/README.md) for the current workflow.
+
 The Android central scans for bootstrap service `b6e4f100-77b7-4d35-9f52-3b4be45c3010`. Windows advertises that service and exposes Control characteristic `b6e4f110-77b7-4d35-9f52-3b4be45c3010` for writes and notifications. The link becomes ready after the central subscribes to Control via its CCCD. Each start uses a strictly increasing generation on its driver. Candidate and link handles belong to one generation. Each round opens a fresh link, and each receiver discards its reassembly state when that link closes.
 
 Android sends a 196-byte random challenge. Windows returns the same sequence and bytes as an echo. Android compares the bytes and sends an empty acknowledgement before disconnecting. Windows counts the round after the acknowledgement and link closure. The command and debug activity report round counts and timing without logging the challenge.

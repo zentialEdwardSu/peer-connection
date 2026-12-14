@@ -1,5 +1,7 @@
 # M1.2-C3 LAN handoff
 
+> Historical procedure for `e8135d6`. The diagnostic tools used here have been retired. See the [transfer demo](../demo/README.md) for the current workflow.
+
 Use two devices with existing reciprocal V5 pins and IPv4 addresses on the same LAN. Stop the ordinary daemon or demo host before opening its state with C3. Use each device's existing paired store. Android uses the Wi-Fi Direct demo's app-private `no_backup/peer-v5-wifi-direct-demo` store and the SDK's Android Keystore alias.
 
 `provision` arms a one-shot pinned TCP TLS exchange that derives the BLE PSK from the TLS exporter. Start the Peripheral first, wait for `provision=armed listening=…`, then start the Central against that address. Both ends should print `provision=complete`. On `provision=incomplete`, repeat provisioning on both ends.

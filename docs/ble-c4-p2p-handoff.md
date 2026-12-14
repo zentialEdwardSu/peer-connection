@@ -1,5 +1,7 @@
 # M1.2-C4-B 真机验收
 
+> Historical procedure for `e8135d6`. The diagnostic tools used here have been retired. See the [transfer demo](../demo/README.md) for the current workflow.
+
 先用本轮构建的 Windows EXE/DLL、Kindle ARMv7 daemon/helper 和 Android Debug APK。Android Release APK 用于检查分发包。停掉占用同一份状态目录或无线角色的旧 daemon、demo host 或手工 GO。三条链路均由 Peripheral 创建 GO，Central 加入 GO。链路 1、3 保留每端的原始上联。链路 2 使用文末 Candidate B，单网卡切换必须显式授权。确认 Windows 防火墙允许所选端口在 GO 接口入站。Kindle 使用已支持的 Scribe 2024 / 5.20.3、原有 WLAN 和现有的受信 SSH 连接。
 
 运行 Pair 时，在两个端点私下输入同一个新六位邀请码。先启动 Peripheral，等到 `advertising=Ready mode=pair network=p2p`，再启动 Central。双方出现 `pair=complete exporter_proof=true pins_confirmed=true` 后，记录各端公开的 PeerId。之后 Resume 仅传对端的公开 PeerId。邀请码、PSK 和组密码均通过私有输入或加密通道传递。
