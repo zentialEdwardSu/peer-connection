@@ -314,7 +314,9 @@ pub(crate) fn source(interface: &Interface, remote: Option<IpAddr>) -> Option<So
     if !interface.is_up {
         return None;
     }
-    let mut addresses: Vec<_> = interface
+    // Prefer globally scoped IPv4 on an unspecified peer. Actual address
+    // selection by subnet requires knowing the peer and kernel routing policy.
+    interface
         .addresses
         .iter()
         .copied()
@@ -331,15 +333,11 @@ pub(crate) fn source(interface: &Interface, remote: Option<IpAddr>) -> Option<So
                     _ => false,
                 })
         })
-        .collect();
-    // Prefer globally scoped IPv4 on an unspecified peer. Actual address
-    // selection by subnet requires knowing the peer and kernel routing policy.
-    addresses.sort_by_key(|addr| match addr {
-        SocketAddr::V4(addr) if !addr.ip().is_link_local() => 0,
-        SocketAddr::V6(addr) if addr.scope_id() == 0 => 1,
-        _ => 2,
-    });
-    addresses.first().copied()
+        .min_by_key(|addr| match addr {
+            SocketAddr::V4(addr) if !addr.ip().is_link_local() => 0,
+            SocketAddr::V6(addr) if addr.scope_id() == 0 => 1,
+            _ => 2,
+        })
 }
 
 #[allow(unsafe_code)]
