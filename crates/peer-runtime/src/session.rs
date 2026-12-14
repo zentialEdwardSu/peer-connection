@@ -109,24 +109,6 @@ impl ConnectedPeer {
         self.paths.preferred().map(|connection| connection.stats())
     }
 
-    /// Returns socket buffer and backend diagnostics for the live QUIC connection.
-    #[cfg(feature = "quic")]
-    #[must_use]
-    pub fn quic_udp_report(&self) -> Option<peer_quic::UdpReport> {
-        self.paths
-            .preferred()
-            .map(|connection| connection.udp_report())
-    }
-
-    /// Returns endpoint-wide UDP receive counters for the live QUIC connection.
-    #[cfg(feature = "quic")]
-    #[must_use]
-    pub fn quic_udp_receive_stats(&self) -> Option<peer_quic::UdpReceiveStats> {
-        self.paths
-            .preferred()
-            .map(|connection| connection.udp_receive_stats())
-    }
-
     /// Returns the authenticated public identity of the remote device.
     #[must_use]
     pub fn peer_id(&self) -> PeerId {

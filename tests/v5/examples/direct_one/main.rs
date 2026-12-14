@@ -49,8 +49,6 @@
 //! for each configuration.
 
 mod route;
-#[cfg(feature = "quic")]
-mod udp_queue;
 
 use std::{
     env,
@@ -393,10 +391,6 @@ async fn measure(
     total_bytes: usize,
     prepared: Vec<Payload>,
 ) -> Result {
-    #[cfg(feature = "quic")]
-    let udp = peer.quic_udp_report();
-    #[cfg(feature = "quic")]
-    let queue_before = udp.and_then(|report| udp_queue::sample(report.inode));
     let bytes = total_bytes / trial.pipes;
     let mut pipes = Vec::with_capacity(trial.pipes);
     for (lane, payload) in prepared.into_iter().enumerate() {
@@ -417,8 +411,6 @@ async fn measure(
         }
         pipes.push((pipe, payload));
     }
-    #[cfg(feature = "quic")]
-    let receive_before = peer.quic_udp_receive_stats();
     let start = Instant::now();
     let mut jobs = JoinSet::new();
     let send = trial.send;
@@ -440,10 +432,6 @@ async fn measure(
         receipts.push(result??);
     }
     let seconds = start.elapsed().as_secs_f64();
-    #[cfg(feature = "quic")]
-    let receive_after = peer.quic_udp_receive_stats();
-    #[cfg(feature = "quic")]
-    let queue_after = udp.and_then(|report| udp_queue::sample(report.inode));
     receipts.sort_unstable_by_key(|(lane, ..)| *lane);
     for (lane, digest, elapsed, reads) in receipts {
         println!(
@@ -463,14 +451,9 @@ async fn measure(
         f64::from(trial.payload_mib) / seconds
     );
     #[cfg(feature = "quic")]
-    if let (Some(udp), Some(stats)) = (udp, peer.quic_stats()) {
+    if let Some(stats) = peer.quic_stats() {
         println!(
-            "QUIC udp={:?} fallback_errno={:?} fd_inode={:?} receive_buffer={:?} send_buffer={:?} rtt_us={} cwnd={} mtu={} sent={} lost={} rx_ios={} tx_ios={} ios_scope=quinn_connection",
-            udp.backend,
-            udp.fallback_errno,
-            udp.inode,
-            udp.receive,
-            udp.send,
+            "QUIC rtt_us={} cwnd={} mtu={} sent={} lost={} rx_ios={} tx_ios={} ios_scope=quinn_connection",
             stats.path.rtt.as_micros(),
             stats.path.cwnd,
             stats.path.current_mtu,
@@ -479,7 +462,6 @@ async fn measure(
             stats.udp_rx.ios,
             stats.udp_tx.ios
         );
-        udp_queue::report(queue_before, queue_after, receive_before, receive_after);
     }
     Ok(())
 }

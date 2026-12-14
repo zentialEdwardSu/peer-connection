@@ -528,9 +528,8 @@ impl PeerRuntime {
             None
         };
         #[cfg(feature = "quic")]
-        let (quic_addr, quic_udp) = if let Some(endpoint) = quic {
+        let quic_addr = if let Some(endpoint) = quic {
             let address = endpoint.local_addr()?;
-            let udp = endpoint.udp_report();
             let mut ready = ready.clone();
             let runtime = self.clone();
             let incoming = incoming.clone();
@@ -540,9 +539,9 @@ impl PeerRuntime {
                     multipath::serve(runtime, endpoint, incoming, expected, stop).await;
                 }
             }));
-            (Some(address), Some(udp))
+            Some(address)
         } else {
-            (None, None)
+            None
         };
         listeners.push(tokio::spawn(async move {
             if ready.wait_for(|active| *active).await.is_ok() {
@@ -555,8 +554,6 @@ impl PeerRuntime {
             address,
             #[cfg(feature = "quic")]
             quic_addr,
-            #[cfg(feature = "quic")]
-            quic_udp,
             pairing,
             accepted,
             shutdown,
@@ -762,8 +759,6 @@ pub struct Host {
     address: SocketAddr,
     #[cfg(feature = "quic")]
     quic_addr: Option<SocketAddr>,
-    #[cfg(feature = "quic")]
-    quic_udp: Option<peer_quic::UdpReport>,
     pairing: Arc<Mutex<Invitations>>,
     accepted: mpsc::Receiver<ConnectedPeer>,
     shutdown: watch::Sender<bool>,
@@ -810,13 +805,6 @@ impl Host {
     #[must_use]
     pub fn quic_addr(&self) -> Option<SocketAddr> {
         self.quic_addr
-    }
-
-    /// Returns the selected UDP backend and applied socket settings for QUIC.
-    #[cfg(feature = "quic")]
-    #[must_use]
-    pub fn quic_udp_report(&self) -> Option<peer_quic::UdpReport> {
-        self.quic_udp
     }
 
     /// Kind of local interface on which this host listens.

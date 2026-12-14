@@ -18,9 +18,7 @@ pub use nearby::{Connection, Device, Discovery, PeerSdk};
 pub use peer_core::{Carrier, StreamCheckpoint, TransferId};
 pub use peer_platform::{LocalInterfaceLease, PathKind};
 #[cfg(feature = "quic")]
-pub use peer_quic::{
-    Config as QuicConfig, ConnectionStats, UdpBackend, UdpBufferConfig, UdpBufferReport, UdpReport,
-};
+pub use peer_quic::{Config as QuicConfig, ConnectionStats, UdpBackend, UdpBufferConfig};
 pub use peer_security::{PeerId, SuiteOrder, TlsPolicy};
 pub use session::{
     CloseReason, ConnectedPeer, Event, IncomingCall, IncomingPipe, Pipe, PipeReader, PipeWriter,

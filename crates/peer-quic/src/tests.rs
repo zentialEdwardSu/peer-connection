@@ -457,11 +457,6 @@ async fn plain_udp_retains_independent_profile_and_window_settings() {
     };
     let peers = setup(config, false);
     for endpoint in [&peers.client, &peers.server] {
-        let udp = endpoint.udp_report();
-        assert_eq!(udp.backend, UdpBackend::Plain);
-        assert_eq!(udp.receive.target, config.udp_buffers.receive);
-        assert!(udp.receive.effective.is_some());
-        assert_eq!(udp.send.before, udp.send.effective);
         let applied = endpoint.config();
         assert_eq!(applied.max_pipes, 4);
         assert!(applied.compact_admission);
@@ -555,8 +550,7 @@ async fn auto_only_rebinds_on_known_socket_capability_errors() {
         );
         assert_eq!(calls, if retried { 2 } else { 1 });
         if retried {
-            let (socket, report) = result.unwrap();
-            assert_eq!(report.backend, UdpBackend::Plain);
+            let socket = result.unwrap();
             assert_eq!(Some(socket.local_addr().unwrap()), bound);
         } else {
             assert!(matches!(result, Err(Error::Io(error)) if error.kind() == kind));

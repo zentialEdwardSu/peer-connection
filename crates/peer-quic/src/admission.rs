@@ -11,8 +11,8 @@ use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
 
 use super::{
     Config, Connection, Error, Instant, MessageType, OPEN_LEN, PeerId, PendingPipe, QuicStream,
-    REJECT_BASE, SIMULTANEOUS, Stream, UdpDiagnostics, Unadmitted, read_frame, read_preface,
-    timeout_at, write_frame,
+    REJECT_BASE, SIMULTANEOUS, Stream, Unadmitted, read_frame, read_preface, timeout_at,
+    write_frame,
 };
 
 type Completion<T> = oneshot::Sender<Result<T, Error>>;
@@ -138,7 +138,6 @@ pub(super) async fn run_inbound(
     peer: PeerId,
     mut stream: Stream,
     config: Config,
-    udp: Arc<UdpDiagnostics>,
     deadline: Instant,
     offer: Arc<SharedOffer<ControlDecision, Connection>>,
 ) {
@@ -156,7 +155,7 @@ pub(super) async fn run_inbound(
         let _ = complete.send(Err(error));
         return;
     }
-    let (connection, manager) = Connection::new(inner, peer, stream, config, udp, true);
+    let (connection, manager) = Connection::new(inner, peer, stream, config, true);
     if complete.send(Ok(connection)).is_ok() {
         manager.run().await;
     }

@@ -28,8 +28,7 @@ use tokio::{
 use admission::{ControlDecision, PipeDecision, PipeManager, SharedOffer};
 pub use quinn::ConnectionStats;
 pub use stream::{RecvStream, SendStream, Stream};
-use udp::{MeasuredUdp, UdpDiagnostics};
-pub use udp::{UdpBackend, UdpBufferConfig, UdpBufferReport, UdpReceiveStats, UdpReport};
+pub use udp::{UdpBackend, UdpBufferConfig};
 
 const CLOSE: quinn::VarInt = quinn::VarInt::from_u32(1);
 const SIMULTANEOUS: quinn::VarInt = quinn::VarInt::from_u32(2);
@@ -317,7 +316,6 @@ impl ServerTls {
 pub struct Endpoint {
     inner: quinn::Endpoint,
     config: Config,
-    udp: Arc<UdpDiagnostics>,
 }
 
 impl Endpoint {
@@ -437,28 +435,11 @@ impl Endpoint {
         tokio::runtime::Handle::try_current().map_err(io::Error::other)?;
         let runtime = Arc::new(quinn::TokioRuntime);
         let mut endpoint = quinn::EndpointConfig::default();
-        let (socket, udp) = prepare_udp(&mut factory, config, &mut endpoint, |socket| {
+        let socket = prepare_udp(&mut factory, config, &mut endpoint, |socket| {
             runtime.wrap_udp_socket(socket)
         })?;
-        let udp = Arc::new(UdpDiagnostics::new(udp));
-        let socket = Arc::new(MeasuredUdp {
-            inner: socket,
-            diagnostics: udp.clone(),
-        });
         let inner = quinn::Endpoint::new_with_abstract_socket(endpoint, server, socket, runtime)?;
-        Ok(Self { inner, config, udp })
-    }
-
-    /// Returns applied UDP socket settings and the selected backend.
-    #[must_use]
-    pub fn udp_report(&self) -> UdpReport {
-        self.udp.report
-    }
-
-    /// Returns cumulative UDP receive observations for this endpoint.
-    #[must_use]
-    pub fn udp_receive_stats(&self) -> UdpReceiveStats {
-        self.udp.stats()
+        Ok(Self { inner, config })
     }
 
     /// Returns the configured resource limits and window settings.
@@ -548,14 +529,8 @@ impl Endpoint {
             {
                 return Err(Error::Protocol);
             }
-            let (connection, manager) = Connection::new(
-                inner,
-                tls.expected,
-                control,
-                self.config,
-                self.udp.clone(),
-                false,
-            );
+            let (connection, manager) =
+                Connection::new(inner, tls.expected, control, self.config, false);
             tokio::spawn(manager.run());
             Ok(connection)
         })
@@ -594,7 +569,6 @@ impl Endpoint {
             peer,
             control,
             self.config,
-            self.udp.clone(),
             deadline,
             offer.clone(),
         ));
@@ -607,12 +581,12 @@ fn prepare_udp(
     config: Config,
     endpoint: &mut quinn::EndpointConfig,
     wrap_native: impl FnOnce(UdpSocket) -> io::Result<Arc<dyn quinn::AsyncUdpSocket>>,
-) -> Result<(Arc<dyn quinn::AsyncUdpSocket>, UdpReport), Error> {
+) -> Result<Arc<dyn quinn::AsyncUdpSocket>, Error> {
     let socket = factory(None)?;
     let addr = socket.local_addr()?;
-    let mut udp = udp::tune(&socket, config.udp_buffers);
+    udp::tune(&socket, config.udp_buffers);
     let socket = match config.udp_backend {
-        UdpBackend::Plain => plain_socket(socket, endpoint, &mut udp)?,
+        UdpBackend::Plain => plain_socket(socket, endpoint)?,
         backend => match wrap_native(socket) {
             Ok(socket) => socket,
             Err(error) if backend == UdpBackend::Auto && udp::native_unsupported(&error) => {
@@ -624,26 +598,23 @@ fn prepare_udp(
                     )
                     .into());
                 }
-                udp = udp::tune(&fresh, config.udp_buffers);
-                udp.fallback_errno = error.raw_os_error();
-                plain_socket(fresh, endpoint, &mut udp)?
+                udp::tune(&fresh, config.udp_buffers);
+                plain_socket(fresh, endpoint)?
             }
             Err(error) => return Err(error.into()),
         },
     };
-    Ok((socket, udp))
+    Ok(socket)
 }
 
 fn plain_socket(
     socket: UdpSocket,
     config: &mut quinn::EndpointConfig,
-    report: &mut UdpReport,
 ) -> Result<Arc<dyn quinn::AsyncUdpSocket>, Error> {
     config
         .max_udp_payload_size(1232)
         .map_err(|_| Error::Config)?;
     socket.set_nonblocking(true)?;
-    report.backend = UdpBackend::Plain;
     Ok(Arc::new(plain_udp::PlainUdp(
         tokio::net::UdpSocket::from_std(socket)?,
     )))
@@ -784,7 +755,6 @@ pub struct Connection {
     pipes: Arc<Semaphore>,
     config: Config,
     offers: Mutex<mpsc::Receiver<Result<PendingPipe, Error>>>,
-    udp: Arc<UdpDiagnostics>,
 }
 
 impl Connection {
@@ -793,7 +763,6 @@ impl Connection {
         peer: PeerId,
         control: Stream,
         config: Config,
-        udp: Arc<UdpDiagnostics>,
         inbound: bool,
     ) -> (Self, PipeManager) {
         pending.1 = true;
@@ -809,7 +778,6 @@ impl Connection {
                 pipes,
                 config,
                 offers: Mutex::new(offers),
-                udp,
             },
             manager,
         )
@@ -819,18 +787,6 @@ impl Connection {
     #[must_use]
     pub fn stats(&self) -> ConnectionStats {
         self.inner.stats()
-    }
-
-    /// Returns the UDP settings applied to the carrier's endpoint socket.
-    #[must_use]
-    pub fn udp_report(&self) -> UdpReport {
-        self.udp.report
-    }
-
-    /// Returns cumulative UDP receive observations for the shared endpoint.
-    #[must_use]
-    pub fn udp_receive_stats(&self) -> UdpReceiveStats {
-        self.udp.stats()
     }
 
     /// Returns the identity proven by the QUIC handshake.
