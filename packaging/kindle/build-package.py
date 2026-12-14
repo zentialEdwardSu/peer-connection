@@ -59,7 +59,7 @@ def build(bin_dir, output_dir):
     contents = {"manifest.json": (manifest, 0o644)}
     for name in ("peer-connectiond", "peerctl"):
         contents[name] = (kindle_binary(bin_dir / name), 0o755)
-    for name in ("install.sh", "launch.sh", "uninstall.sh", "peer-service.sh", "verify.sh"):
+    for name in ("install.sh", "launch.sh", "uninstall.sh", "peer-service.sh"):
         script = (source / name).read_bytes()
         if b"\r" in script or not script.startswith(b"#!/bin/sh\n"):
             raise ValueError(f"{source / name} must be a /bin/sh script with LF newlines")

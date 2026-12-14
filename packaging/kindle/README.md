@@ -12,7 +12,7 @@ From the repository root, follow [the Kindle build instructions](../../docs/kind
 python3 packaging/kindle/build-package.py
 ```
 
-The builder verifies the ELF ABI and static linkage, prints a SHA-256, and writes `target/kindle-package/peer-connection_0.1.0_kindlehf.kpkg`. The flat gzip tar contains the v2 manifest, install/launch/uninstall hooks, controller, smoke test, and both ELF executables. Identical inputs produce identical output with the same gzip implementation. [KPM package format and hooks](https://kindlemodding.org/kindle-dev/kpm/creating-a-package.html)
+The builder verifies the ELF ABI and static linkage, prints a SHA-256, and writes `target/kindle-package/peer-connection_0.1.0_kindlehf.kpkg`. The flat gzip tar contains the v2 manifest, install/launch/uninstall hooks, controller, and both ELF executables. Identical inputs produce identical output with the same gzip implementation. [KPM package format and hooks](https://kindlemodding.org/kindle-dev/kpm/creating-a-package.html)
 
 To package the separate TCP-only build, use another output directory. The two variants share a package ID and version, so choose one per installation and repository.
 
@@ -31,7 +31,7 @@ kpm install peer-connection
 kpm launch peer-connection
 ```
 
-For a manual release check, transfer the known-good `.kpkg` to `/tmp` and verify its SHA-256. Run from a root shell on the device.
+For a manual installation, transfer the known-good `.kpkg` to `/tmp` and verify its SHA-256. Run from a root shell on the device.
 
 ```sh
 (
@@ -39,15 +39,15 @@ For a manual release check, transfer the known-good `.kpkg` to `/tmp` and verify
     umask 077
     extract=$(mktemp -d /tmp/peer-kindle-install.XXXXXX)
     tar -xzf /tmp/peer-connection_0.1.0_kindlehf.kpkg -C "$extract"
-    sh "$extract/verify.sh"
+    sh "$extract/install.sh"
+    sh "$extract/launch.sh"
+    sh /pdata/.peer-connection-package/peer-service.sh status
     rm -f "$extract/manifest.json" "$extract/install.sh" "$extract/launch.sh" \
-        "$extract/uninstall.sh" "$extract/peer-service.sh" "$extract/verify.sh" \
+        "$extract/uninstall.sh" "$extract/peer-service.sh" \
         "$extract/peer-connectiond" "$extract/peerctl"
     rmdir "$extract"
 )
 ```
-
-Run `sh verify.sh` from any unpacked release to repeat the smoke test. It installs idempotently, starts the daemon, checks status and probe, and stops the daemon if it started it. Both the service and CLI use the Kindle profile's default state path. Its output includes the device's peer ID and local addresses.
 
 By default the daemon listens on loopback. For a WLAN test, select the Kindle's current unicast address and desired TCP port. Stop the managed instance before changing the listener.
 

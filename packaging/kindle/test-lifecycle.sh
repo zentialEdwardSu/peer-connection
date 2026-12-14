@@ -91,14 +91,14 @@ rm "$state"
 inside /bin/sh /package/install.sh
 inside /bin/sh /package/install.sh
 must_fail inside /bin/sh "/pdata$control" start --tcp-listen invalid
-inside /bin/sh /package/verify.sh > "$work/verify.out"
-grep -q '"profile":"kindle"' "$work/verify.out"
+inside /bin/sh /package/launch.sh
+inside "$client" --profile kindle probe | grep -q '"profile":"kindle"'
+inside /bin/sh "/pdata$control" stop
 [ ! -e "$work/pdata/.peer-connection-package/process" ]
 (umask 077; printf 'PC-PINS\001%s' '12345678901234567890123456789012' > "$state/runtime/pins")
 cp "$state/runtime/pins" "$work/pins"
 inside /bin/sh /package/launch.sh
-inside /bin/sh /package/verify.sh > "$work/verify.out"
-grep -q 'Peer Connection is already running.' "$work/verify.out"
+inside /bin/sh /package/launch.sh | grep -q 'Peer Connection is already running.'
 [ -f "$work/pdata/.peer-connection-package/process" ]
 inside /bin/sh "/pdata$control" start
 inside /bin/sh "/pdata$control" status > /dev/null
