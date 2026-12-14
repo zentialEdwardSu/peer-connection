@@ -50,7 +50,7 @@ The raw callback queue holds up to 64 events and 8 KiB of data. Scan callback st
 
 ## Offline build and verification
 
-From the repository root on Linux or WSL, run the host tests with a C11 compiler, Bash, and Python 3. The IPC tests use synthetic ACE libraries with test-specific hashes. Run the tests with an output directory on a Linux filesystem if the workspace is on a WSL Windows mount. Build the Kindle executable with Zig 0.15.2. Set `ZIG` to the path of your Zig executable if it is outside `PATH`.
+Use Zig 0.15.2 for the Kindle build and host tests. The build links Zig’s standard-library SHA-256 implementation into the helper. The host tests also use a C11 compiler, Bash, Python 3, and synthetic ACE libraries with test-specific hashes. Set `ZIG` if the compiler is outside `PATH` and use an output directory on a Linux filesystem when the workspace is on a WSL Windows mount.
 
 ```sh
 mkdir -p target/ble-m2ax

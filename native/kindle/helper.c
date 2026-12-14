@@ -3,7 +3,6 @@
 
 #include "ace_bt_abi.h"
 #include "ipc.h"
-#include "sha256.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -27,6 +26,7 @@ static const char allowed_sha256[] =
     "65e75206d9dc9e062ab7abba686df4851f1d86155bee47a9c7b86f040e8e43ca";
 #endif
 _Static_assert(sizeof allowed_sha256 == 65, "expected a hexadecimal SHA-256");
+extern int peer_verify_sha256(int fd, const char expected[64]);
 
 #define ACE_SYMBOLS(X) \
     X(get_radio_state, aceBT_getRadioState, ace_bt_get_radio_state_fn) \
@@ -54,7 +54,6 @@ _Static_assert(sizeof allowed_sha256 == 65, "expected a hexadecimal SHA-256");
 
 struct result {
     char *canonical_path;
-    char sha256[65];
     char error[512];
 };
 
@@ -196,33 +195,6 @@ static int open_library(const char *canonical_path, struct stat *metadata)
     return fd;
 }
 
-static int hash_library(int fd, char hex_digest[65])
-{
-    struct sha256 hash;
-    unsigned char digest[32];
-    unsigned char buffer[16384];
-    sha256_init(&hash);
-    for (;;) {
-        ssize_t count = read(fd, buffer, sizeof buffer);
-        if (count == 0)
-            break;
-        if (count < 0) {
-            if (errno == EINTR)
-                continue;
-            return -1;
-        }
-        sha256_update(&hash, buffer, (size_t)count);
-    }
-    sha256_final(&hash, digest);
-    for (size_t i = 0; i < sizeof digest; ++i) {
-        static const char hex[] = "0123456789abcdef";
-        hex_digest[2 * i] = hex[digest[i] >> 4];
-        hex_digest[2 * i + 1] = hex[digest[i] & 15];
-    }
-    hex_digest[64] = '\0';
-    return 0;
-}
-
 static bool same_file(const struct stat *a, const struct stat *b)
 {
     return a->st_dev == b->st_dev && a->st_ino == b->st_ino &&
@@ -315,9 +287,10 @@ static int open_approved_library(const char *path, struct stat *before, struct r
                  "cannot open trusted regular library: %s", strerror(errno));
         return -1;
     }
-    if (hash_library(fd, result->sha256) != 0) {
+    int verified = peer_verify_sha256(fd, allowed_sha256);
+    if (verified < 0) {
         snprintf(result->error, sizeof result->error, "read library: %s", strerror(errno));
-    } else if (strcmp(result->sha256, allowed_sha256) != 0) {
+    } else if (verified == 0) {
         snprintf(result->error, sizeof result->error, "SHA-256 is outside whitelist");
     } else {
         return fd;

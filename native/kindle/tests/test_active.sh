@@ -8,8 +8,11 @@ test_dir=$(mktemp -d -- "$build_dir/run.XXXXXXXX")
 trap 'rm -rf -- "$test_dir"' EXIT
 
 cc=${CC:-cc}
+zig=${ZIG:-zig}
 flags=(-std=c11 -Wall -Wextra -Werror)
-sources=("$source_dir/helper.c" "$source_dir/sha256.c" "$source_dir/beacon.c"
+"$zig" build-obj "$source_dir/library_hash.zig" -lc -O ReleaseSmall -fPIC \
+    -femit-bin="$test_dir/library_hash.o"
+sources=("$source_dir/helper.c" "$test_dir/library_hash.o" "$source_dir/beacon.c"
          "$source_dir/ace_runtime.c" "$source_dir/gatt.c" "$source_dir/ipc.c")
 build_variant() {
     local name=$1 digest
