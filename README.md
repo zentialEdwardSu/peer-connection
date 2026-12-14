@@ -118,8 +118,9 @@ inspect `close_reason()` for the terminal condition. Awaiting `Connection::close
 also waits for owned listener and Wi-Fi cleanup.
 
 Apps with their own picker can pass a validated selection to
-`PeerRuntime::connect_selected` on a blocking thread, as the Windows and Kindle
-clients do. For direct IP connections, the lower-level APIs remain available.
+`PeerRuntime::connect_selected` on a blocking thread, as the Windows, Android and
+Kindle clients do. Use `ConnectOptions` with a LAN or Wi-Fi Direct route in
+place of the former `establish_lan` and `establish_p2p` entry points. For direct IP connections, the lower-level APIs remain available.
 
 Open a `PeerRuntime` per device identity directory. The host opens a TCP listener with `host` or a TCP and UDP listener on the same port with `host_quic`. Share the host's single-use invitation code out of band. Use `client().pair` for the first connection and `client().connect` with the expected peer ID for subsequent connections. The host receives sessions through `accept`. Both peers can call, notify, and open or accept duplex pipes. QUIC is a default feature of `peer-runtime`.
 

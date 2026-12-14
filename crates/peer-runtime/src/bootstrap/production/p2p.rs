@@ -21,9 +21,8 @@ use peer_security::bootstrap::PendingBootstrap;
 
 use super::{
     super::{ble::RecordLink, handoff::VerificationEvidence},
-    AssociatedTransport, BleAttempt, BleExchange, BleSetup, HandoffStage, Listener,
-    PAIR_REQUEST_SEQUENCE, Promotion, SecureBootstrap, associate_transport, auth, cancellable,
-    invalid,
+    AssociatedTransport, BleAttempt, BleExchange, HandoffStage, Listener, PAIR_REQUEST_SEQUENCE,
+    Promotion, SecureBootstrap, associate_transport, auth, cancellable, invalid,
     live::{Authenticated, Handshake},
     new_handoff_id,
 };
@@ -140,7 +139,6 @@ pub(super) fn establish(
     runtime: &PeerRuntime,
     p2p: &P2p,
     attempt: &BleAttempt<'_>,
-    selected: bool,
     handshake: Handshake<'_>,
     on_stage: &mut dyn FnMut(HandoffStage) -> io::Result<()>,
 ) -> Result<(PeerRuntime, AssociatedTransport), Error> {
@@ -165,12 +163,9 @@ pub(super) fn establish(
         ..*attempt
     };
     let exchange = ble.exchange(
-        BleSetup {
-            responder: p2p.port.is_some(),
-            network: P2P_REQUEST.mode,
-            selected,
-        },
-        || on_stage(HandoffStage::AdvertisingReady),
+        ble.activity(),
+        p2p.port.is_some(),
+        P2P_REQUEST.mode,
         |link, deadline| {
             let Authenticated {
                 promotion,

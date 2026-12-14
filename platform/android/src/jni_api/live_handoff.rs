@@ -17,11 +17,8 @@ use peer_platform::{BleRole, LeaseLoss, LocalInterfaceLease, PathKind, Socket};
 use peer_runtime::{
     Carrier, ConnectedPeer,
     bootstrap::{
-        handoff::LanScope,
-        production::{
-            self, HandoffAuthentication, HandoffBle, HandoffRequest, HandoffSession, HandoffStage,
-            Invitation, P2p, SpakeInvitation,
-        },
+        ConnectOptions, ConnectionRoute, HandoffSession, HandoffStage, PairingInvitation,
+        SpakeInvitation, WifiDirectOptions,
     },
 };
 use zeroize::Zeroizing;
@@ -252,7 +249,6 @@ impl Callbacks {
 
     fn stage(&self, stage: HandoffStage) -> io::Result<()> {
         let stage = match stage {
-            HandoffStage::AdvertisingReady => 0,
             HandoffStage::BleStopped => 1,
             HandoffStage::WirelessReady => 2,
             HandoffStage::SessionReady => 3,
@@ -451,63 +447,15 @@ jni!(
         } = lock(&pending.selection)
             .take()
             .ok_or_else(|| invalid("handoff request was consumed"))?;
-        let p2p = selected.hint().is_p2p();
         let peripheral = selected.role() == BleRole::Peripheral;
-        let flags = selected.hint().bytes()[1];
-        let port = if peripheral {
-            Some(u16::try_from(port)?)
-        } else if port == -1 {
-            None
-        } else {
-            return Err(invalid("only a peripheral may choose a listener port").into());
-        };
-        let callbacks = Arc::new(Callbacks {
-            vm: env.get_java_vm()?,
-            java: env.new_global_ref(callback)?,
-        });
-        let invitation = {
-            let callbacks = callbacks.clone();
-            let pending = pending.clone();
-            Invitation::Deferred(Box::new(move |deadline, cancelled| {
-                pending.invitation(&callbacks, peripheral, deadline, cancelled)
-            }))
-        };
-        let authentication = match mode {
-            0 if !peripheral && flags & 4 != 0 => HandoffAuthentication::Pair(invitation),
-            1 if flags & 8 != 0 => {
-                let peer = bytes(env, &expected, 32)?
-                    .try_into()
-                    .map_err(|_| invalid("invalid paired peer ID"))?;
-                HandoffAuthentication::Resume(peer)
-            }
-            2 if peripheral && flags & 8 != 0 => {
-                HandoffAuthentication::Incoming { invitation: None }
-            }
-            3 if peripheral && flags & 4 != 0 => HandoffAuthentication::Incoming {
-                invitation: Some(invitation),
-            },
-            _ => return Err(invalid("authentication does not match the selected link").into()),
-        };
-        let state = pending.clone();
-        let request = HandoffRequest {
-            ble: HandoffBle::Selected(selected),
-            authentication,
-            deadline: pending.deadline,
-            cancelled: Arc::new(move || state.cancelled()),
-        };
-        let executor = executor()?;
-        let mut on_stage = |stage| callbacks.stage(stage);
-        let session = if p2p {
+        let hint = selected.hint();
+        let route = if hint.is_p2p() {
             if !source.is_null() {
                 return Err(invalid("P2P handoff has no LAN source").into());
             }
-            let p2p = P2p {
-                driver: Arc::new(scope.app.platform.wireless()),
-                port,
-                client_mode: None,
-                preferred_frequency_mhz: None,
-            };
-            production::establish_p2p(executor, &scope.runtime, request, &p2p, &mut on_stage)?
+            ConnectionRoute::WifiDirect(WifiDirectOptions::new(Arc::new(
+                scope.app.platform.wireless(),
+            )))
         } else {
             let ip: [u8; 4] = bytes(env, &source, 4)?
                 .try_into()
@@ -515,15 +463,50 @@ jni!(
             if index <= 0 || network == 0 {
                 return Err(invalid("invalid Android LAN scope").into());
             }
-            let runtime = scope.runtime.on_local_interface(Arc::new(LanLease {
-                source: ip.into(),
-                index: u32::try_from(index)?,
-                network: as_u64(network),
-                loss: pending.loss.clone(),
-            }))?;
-            let lan = LanScope::new(runtime, u8::try_from(prefix)?)?;
-            production::establish_lan(executor, &lan, request, port, &mut on_stage)?
+            ConnectionRoute::Lan {
+                interface: Arc::new(LanLease {
+                    source: ip.into(),
+                    index: u32::try_from(index)?,
+                    network: as_u64(network),
+                    loss: pending.loss.clone(),
+                }),
+                prefix: u8::try_from(prefix)?,
+            }
         };
+        let callbacks = Callbacks {
+            vm: env.get_java_vm()?,
+            java: env.new_global_ref(callback)?,
+        };
+        let mut options = ConnectOptions::new(route, pending.deadline);
+        if peripheral {
+            options.listen_port = u16::try_from(port)?;
+        } else if port != -1 {
+            return Err(invalid("only a peripheral may choose a listener port").into());
+        }
+        match (mode, peripheral) {
+            (0, false) | (3, true) if hint.can_pair() => {
+                options.invitation = Some(PairingInvitation::Deferred(Box::new(
+                    |deadline, cancelled| {
+                        pending.invitation(&callbacks, peripheral, deadline, cancelled)
+                    },
+                )));
+            }
+            (1, _) => {
+                options.peer = Some(
+                    bytes(env, &expected, 32)?
+                        .try_into()
+                        .map_err(|_| invalid("invalid paired peer ID"))?,
+                );
+            }
+            (2, true) if hint.bytes()[1] & 8 != 0 => {}
+            _ => return Err(invalid("authentication does not match the selected link").into()),
+        }
+        let state = pending.clone();
+        options.cancelled = Arc::new(move || state.cancelled());
+        options.on_stage = Some(Box::new(|stage| callbacks.stage(stage)));
+        let session = scope
+            .runtime
+            .connect_selected(executor()?, selected, options)?;
         register_session(env, owner, &pending, session, admission)
     }
 );

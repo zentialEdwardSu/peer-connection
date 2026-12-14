@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use peer_platform::{BleDriver, BleGeneration, BleRole};
+use peer_platform::{BleDriver, BleGeneration};
 use peer_proto::bootstrap::{
     BootstrapAccept, BootstrapCapabilities, BootstrapMessage, BootstrapMode, BootstrapOffer,
     BootstrapRequest, BootstrapRole, RecordKind, WifiBand,
@@ -28,7 +28,6 @@ use super::{
     new_handoff_id,
 };
 
-pub use super::ble::Mtu;
 pub use peer_security::bootstrap::SpakeInvitation;
 
 #[cfg(test)]
@@ -67,10 +66,7 @@ mod attempts;
 use attempts::{Pair, Resume, noise, spake};
 
 pub(super) mod live;
-pub use live::{
-    HandoffAuthentication, HandoffBle, HandoffInfo, HandoffRequest, HandoffSession, HandoffStage,
-    Invitation, InvitationProvider, establish_lan, establish_p2p,
-};
+pub use live::{HandoffInfo, HandoffSession, HandoffStage, Invitation, InvitationProvider};
 
 /// Checks whether a requested frequency has an exact protocol representation.
 #[must_use]
@@ -87,16 +83,8 @@ const REQUEST: BootstrapRequest = BootstrapRequest {
 struct BleAttempt<'a> {
     ble: &'a dyn BleDriver,
     generation: BleGeneration,
-    mtu: Mtu,
     deadline: Instant,
     cancelled: &'a dyn Fn() -> bool,
-}
-
-#[derive(Clone, Copy)]
-struct BleSetup {
-    responder: bool,
-    network: BootstrapMode,
-    selected: bool,
 }
 
 struct BleExchange<T> {
@@ -209,9 +197,9 @@ async fn associate_transport(
             match listener.as_mut() {
                 Some(Listener::Pinned(host)) => {
                     host.activate();
-                    accepted.associate_accept(host, None).await
+                    accepted.associate(Some(host), None).await
                 }
-                None => accepted.associate_dial(None).await,
+                None => accepted.associate(None, None).await,
                 _ => Err(Error::Protocol("unexpected pinned handoff listener")),
             }
         }
@@ -219,32 +207,19 @@ async fn associate_transport(
 }
 
 impl BleAttempt<'_> {
+    fn activity(&self) -> Activity<'_> {
+        Activity::new(self.ble, self.generation, self.cancelled)
+    }
+
     fn exchange<T>(
         &self,
-        setup: BleSetup,
-        ready: impl FnOnce() -> io::Result<()>,
+        mut activity: Activity<'_>,
+        responder: bool,
+        network: BootstrapMode,
         exchange: impl FnOnce(&mut RecordLink<'_, '_>, Instant) -> io::Result<BleExchange<T>>,
     ) -> io::Result<(PendingBootstrap, VerificationEvidence, T)> {
-        let BleSetup {
-            responder,
-            network,
-            selected,
-        } = setup;
-        require_ble_role(self.ble, responder)?;
-        let mut activity = Activity::new(self.ble, self.generation, self.cancelled);
         let exchange = (|| {
-            if selected {
-                activity.take_started();
-            } else {
-                activity.start(responder, self.deadline)?;
-                if responder {
-                    ready()?;
-                } else {
-                    let candidate = activity.candidate(self.deadline)?;
-                    activity.connect(candidate, self.deadline)?;
-                }
-            }
-            let mut link = activity.link(!responder, self.mtu, self.deadline)?;
+            let mut link = activity.link(!responder, self.deadline)?;
             let deadline = if network == BootstrapMode::Lan {
                 self.deadline.min(Instant::now() + Duration::from_secs(15))
             } else {
@@ -281,27 +256,6 @@ impl BleAttempt<'_> {
         }
         Ok(accepted)
     }
-}
-
-fn require_ble_role(ble: &dyn BleDriver, responder: bool) -> io::Result<()> {
-    if !ble.supports_confirmed_stop() {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "production BLE handoff requires confirmed stop",
-        ));
-    }
-    let role = if responder {
-        BleRole::Peripheral
-    } else {
-        BleRole::Central
-    };
-    if !ble.roles().contains(&role) {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "selected BLE role is unsupported",
-        ));
-    }
-    Ok(())
 }
 
 fn pair_request(

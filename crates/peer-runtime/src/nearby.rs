@@ -2,7 +2,6 @@
 use std::{
     collections::HashMap,
     io,
-    ops::Deref,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -11,10 +10,9 @@ use std::{
 };
 
 use crate::{
-    ConnectedPeer, Error, PeerId, PeerRuntime,
+    Error, PeerId, PeerRuntime,
     bootstrap::{
-        ConnectOptions, ConnectionRoute, HandoffInfo, HandoffSession, PairingInvitation,
-        SpakeInvitation, WifiDirectOptions,
+        ConnectOptions, ConnectionRoute, PairingInvitation, SpakeInvitation, WifiDirectOptions,
     },
 };
 use peer_platform::{
@@ -82,29 +80,7 @@ impl Device {
     }
 }
 
-/// An authenticated session. Keep it alive until transfers finish and await
-/// [`Self::close`] to confirm the listener and owned wireless lease were released.
-pub struct Connection(HandoffSession);
-impl Deref for Connection {
-    type Target = ConnectedPeer;
-    fn deref(&self) -> &Self::Target {
-        self.0.peer()
-    }
-}
-impl Connection {
-    /// Authenticated identity and negotiated route.
-    #[must_use]
-    pub const fn info(&self) -> &HandoffInfo {
-        self.0.info()
-    }
-    /// End this session, including cloned peers.
-    ///
-    /// # Errors
-    /// Reports an unconfirmed listener or wireless release.
-    pub async fn close(self) -> Result<(), Error> {
-        self.0.shutdown().await
-    }
-}
+pub use crate::bootstrap::HandoffSession as Connection;
 
 /// Nearby connections on explicitly authorized platform routes.
 /// On dual-role radios discovery also advertises. No network switch is
@@ -318,9 +294,7 @@ impl PeerSdk {
                         prompt(role, until, stop)
                     })));
             }
-            runtime
-                .selected_async_worker(&handle, selected, options)
-                .map(Connection)
+            runtime.selected_async_worker(&handle, selected, options)
         })
         .await
     }

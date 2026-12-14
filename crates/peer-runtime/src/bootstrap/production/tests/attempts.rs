@@ -1,11 +1,11 @@
 use super::*;
 use crate::bootstrap::handoff::{Report, VerificationSession};
+use peer_platform::BleRole;
 use peer_security::bootstrap::SpakeExchange;
 use std::sync::Arc;
 pub(super) struct Resume<'a> {
     pub ble: &'a dyn BleDriver,
     pub generation: BleGeneration,
-    pub mtu: Mtu,
     pub peer: PeerId,
     pub deadline: Instant,
     pub cancelled: &'a dyn Fn() -> bool,
@@ -46,7 +46,6 @@ impl Resume<'_> {
         let (pending, evidence, ()) = BleAttempt {
             ble: self.ble,
             generation: self.generation,
-            mtu: self.mtu,
             deadline: self.deadline,
             cancelled: &cancelled,
         }
@@ -68,10 +67,30 @@ impl Resume<'_> {
 pub(super) struct Pair<'a> {
     pub ble: &'a dyn BleDriver,
     pub generation: BleGeneration,
-    pub mtu: Mtu,
     pub invitation: SpakeInvitation,
     pub deadline: Instant,
     pub cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+fn require_ble_role(ble: &dyn BleDriver, responder: bool) -> io::Result<()> {
+    if !ble.supports_confirmed_stop() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "production BLE handoff requires confirmed stop",
+        ));
+    }
+    let role = if responder {
+        BleRole::Peripheral
+    } else {
+        BleRole::Central
+    };
+    if !ble.roles().contains(&role) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "selected BLE role is unsupported",
+        ));
+    }
+    Ok(())
 }
 
 impl BleAttempt<'_> {
@@ -92,24 +111,25 @@ impl BleAttempt<'_> {
             Instant,
         ) -> io::Result<(PendingBootstrap, SocketAddrV4, T)>,
     ) -> io::Result<(PendingBootstrap, VerificationEvidence, T)> {
-        self.exchange(
-            BleSetup {
-                responder,
-                network,
-                selected: false,
-            },
-            || ready("advertising=ready"),
-            |link, deadline| {
-                let (channel, request) = handshake(link, responder, deadline)?;
-                let (pending, endpoint, state) = handoff(link, channel, request, deadline)?;
-                Ok(BleExchange {
-                    pending,
-                    endpoint,
-                    state,
-                    deadline,
-                })
-            },
-        )
+        require_ble_role(self.ble, responder)?;
+        let mut activity = self.activity();
+        activity.start(responder, self.deadline)?;
+        if responder {
+            ready("advertising=ready")?;
+        } else {
+            let candidate = activity.candidate(self.deadline)?;
+            activity.connect(candidate, self.deadline)?;
+        }
+        self.exchange(activity, responder, network, |link, deadline| {
+            let (channel, request) = handshake(link, responder, deadline)?;
+            let (pending, endpoint, state) = handoff(link, channel, request, deadline)?;
+            Ok(BleExchange {
+                pending,
+                endpoint,
+                state,
+                deadline,
+            })
+        })
     }
 }
 pub(super) fn spake(
@@ -306,7 +326,6 @@ pub(super) fn verify_pair(
     let (pending, evidence, ()) = BleAttempt {
         ble: pair.ble,
         generation: pair.generation,
-        mtu: pair.mtu,
         deadline: pair.deadline,
         cancelled: &cancelled,
     }

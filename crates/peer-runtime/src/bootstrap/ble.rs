@@ -4,7 +4,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use peer_platform::{BleDriver, BleEvent, BleFailure, BleGeneration, BleLinkId, CandidateId};
+#[cfg(test)]
+use peer_platform::CandidateId;
+use peer_platform::{BleDriver, BleEvent, BleFailure, BleGeneration, BleLinkId};
 use peer_proto::bootstrap::{self, Reassembler, Record};
 
 use super::{decode_handshake, encode_handshake};
@@ -12,27 +14,6 @@ use super::{decode_handshake, encode_handshake};
 const POLL: Duration = Duration::from_millis(50);
 const FRAGMENT_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_SEEN_LINKS: usize = 64;
-
-/// Software ATT MTU used for secure records.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Mtu {
-    /// Limit both directions to the minimum ATT MTU.
-    Force23,
-    /// Limit both directions to 247 or the actual ATT MTU, whichever is smaller.
-    Cap247,
-    /// Use the actual ATT MTU.
-    Negotiated,
-}
-
-impl Mtu {
-    pub(super) fn effective(self, negotiated: u16) -> u16 {
-        match self {
-            Self::Force23 => 23,
-            Self::Cap247 => negotiated.min(247),
-            Self::Negotiated => negotiated,
-        }
-    }
-}
 
 pub(super) struct Activity<'a> {
     ble: &'a dyn BleDriver,
@@ -54,17 +35,16 @@ impl<'a> Activity<'a> {
             ble,
             generation,
             cancelled,
-            started: false,
+            started: true,
             active_link: None,
             closing: false,
             seen_links: HashSet::new(),
         }
     }
 
+    #[cfg(test)]
     pub(super) fn start(&mut self, advertise: bool, deadline: Instant) -> io::Result<()> {
         self.remaining(deadline, "BLE start timed out")?;
-        // Stop even if the driver's start call reports a partial failure.
-        self.started = true;
         platform(
             if advertise {
                 self.ble.start_advertising(self.generation, None)
@@ -82,10 +62,7 @@ impl<'a> Activity<'a> {
         }
     }
 
-    pub(super) fn take_started(&mut self) {
-        self.started = true;
-    }
-
+    #[cfg(test)]
     pub(super) fn candidate(&mut self, deadline: Instant) -> io::Result<CandidateId> {
         loop {
             match self.next(deadline, "BLE scan timed out")? {
@@ -100,6 +77,7 @@ impl<'a> Activity<'a> {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn connect(&self, candidate: CandidateId, deadline: Instant) -> io::Result<()> {
         self.remaining(deadline, "BLE connect timed out")?;
         platform(
@@ -113,7 +91,6 @@ impl<'a> Activity<'a> {
     pub(super) fn link(
         &mut self,
         outgoing: bool,
-        mtu: Mtu,
         deadline: Instant,
     ) -> io::Result<RecordLink<'_, 'a>> {
         let receiver = Reassembler::new_secure(FRAGMENT_TIMEOUT);
@@ -133,7 +110,6 @@ impl<'a> Activity<'a> {
                     return Ok(RecordLink {
                         activity: self,
                         link,
-                        mtu,
                         negotiated,
                         receiver,
                     });
@@ -259,7 +235,6 @@ impl Drop for Activity<'_> {
 pub(super) struct RecordLink<'a, 'b> {
     activity: &'a mut Activity<'b>,
     link: BleLinkId,
-    mtu: Mtu,
     negotiated: u16,
     receiver: Reassembler,
 }
@@ -299,7 +274,7 @@ impl RecordLink<'_, '_> {
         while let Some(event) = self.activity.poll(deadline, Duration::ZERO, TIMEOUT)? {
             self.expect_idle(event)?;
         }
-        let mtu = self.mtu.effective(self.negotiated);
+        let mtu = self.negotiated;
         let fragments =
             bootstrap::encode(record, mtu).map_err(|_| invalid("invalid BLE record"))?;
         for fragment in fragments {
@@ -331,9 +306,8 @@ impl RecordLink<'_, '_> {
             match self.link_event(event)? {
                 LinkEvent::Data(bytes) => {
                     let now = Instant::now();
-                    let &mut (_, mtu) = first_fragment.get_or_insert_with(|| {
-                        (now + FRAGMENT_TIMEOUT, self.mtu.effective(self.negotiated))
-                    });
+                    let &mut (_, mtu) = first_fragment
+                        .get_or_insert_with(|| (now + FRAGMENT_TIMEOUT, self.negotiated));
                     let record = self
                         .receiver
                         .push(now, mtu, &bytes)

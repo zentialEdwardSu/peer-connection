@@ -192,120 +192,54 @@ impl AcceptedHandoff {
             .can_reuse(peer, self.pending.peer_id(), TransportPolicy::Auto)
     }
 
-    pub(super) async fn associate_dial(
+    pub(super) async fn associate(
         self,
+        host: Option<&mut Host>,
         warm: Option<ConnectedPeer>,
     ) -> Result<AssociatedHandoff, Error> {
         self.check()?;
-        #[cfg(test)]
-        let start = Instant::now();
-        let deadline = self.evidence.deadline.into();
-        let reused = warm.as_ref().is_some_and(|peer| self.matches(peer));
-        let peer = if let Some(peer) = warm.filter(|_| reused) {
-            peer
-        } else {
-            timeout_at(
-                deadline,
-                self.runtime.client().connect_with_policy(
-                    self.evidence.endpoint.into(),
-                    self.pending.peer_id(),
-                    TransportPolicy::Auto,
-                ),
-            )
-            .await
-            .map_err(|_| Error::Timeout)??
-        };
-        let session = VerificationSession(peer);
-        let peer = &session.0;
-        let probe = timeout_at(deadline, async {
-            self.runtime
-                .with_bootstrap_admission(|| self.check())
-                .await?;
-            let ack = peer.call(self.evidence.request()).await?;
-            self.runtime
-                .with_bootstrap_admission(|| self.check())
-                .await?;
-            if ack != ACK {
-                return Err(Error::Protocol("LAN handoff acknowledgement mismatch"));
-            }
-            let Some(Event::Call(reverse)) = peer.next_event().await else {
-                return Err(Error::Protocol("expected reverse verification RPC"));
-            };
-            if reverse.payload() != REVERSE {
-                return Err(Error::Protocol("unexpected verification RPC"));
-            }
-            reverse.reply(REVERSE.to_vec()).await
-        })
-        .await
-        .map_err(|_| Error::Timeout)?;
-        probe?;
-        Ok(AssociatedHandoff {
-            session,
-            evidence: self.evidence,
-            #[cfg(test)]
-            initiator: true,
-            #[cfg(test)]
-            reused,
-            #[cfg(test)]
-            connect: start.elapsed(),
-        })
-    }
-
-    pub(super) async fn associate_accept(
-        self,
-        host: &mut Host,
-        warm: Option<ConnectedPeer>,
-    ) -> Result<AssociatedHandoff, Error> {
-        self.check()?;
-        if !host.matches_runtime(&self.runtime)
-            || host.local_addr() != self.evidence.endpoint.into()
+        if let Some(host) = &host
+            && (!host.matches_runtime(&self.runtime)
+                || host.local_addr() != self.evidence.endpoint.into())
         {
             return Err(Error::Protocol("listener changed after BLE offer"));
         }
         #[cfg(test)]
         let start = Instant::now();
-        let reused = warm.as_ref().is_some_and(|peer| self.matches(peer));
-        let deadline = self.evidence.deadline.into();
-        let peer = timeout_at(deadline, async {
-            let peer = if let Some(peer) = warm.filter(|_| reused) {
-                peer
-            } else {
-                loop {
+        let initiator = host.is_none();
+        let warm = warm.filter(|peer| self.matches(peer));
+        #[cfg(test)]
+        let reused = warm.is_some();
+        let session = timeout_at(self.evidence.deadline.into(), async {
+            let peer = match (warm, host) {
+                (Some(peer), _) => peer,
+                (None, Some(host)) => loop {
                     let peer = host.accept().await.ok_or(Error::Disconnected)?;
                     if self.matches(&peer) {
                         break peer;
                     }
                     peer.close();
+                },
+                (None, None) => {
+                    self.runtime
+                        .client()
+                        .connect_with_policy(
+                            self.evidence.endpoint.into(),
+                            self.pending.peer_id(),
+                            TransportPolicy::Auto,
+                        )
+                        .await?
                 }
             };
-            let session = VerificationSession(peer);
-            let peer = &session.0;
-            let Some(Event::Call(call)) = peer.next_event().await else {
-                return Err(Error::Protocol("missing V5 handoff RPC"));
-            };
-            self.runtime
-                .with_bootstrap_admission(|| {
-                    self.check()?;
-                    if call.payload() != self.evidence.request() || !self.matches(peer) {
-                        return Err(Error::Protocol("V5 handoff association rejected"));
-                    }
-                    Ok(())
-                })
-                .await?;
-            // This operation owns the pending value and handles exactly one association.
-            call.reply(ACK.to_vec()).await?;
-            if peer.call(REVERSE.to_vec()).await? != REVERSE {
-                return Err(Error::Protocol("reverse verification RPC mismatch"));
-            }
-            Ok(session)
+            self.evidence.confirm(peer, initiator, Some(&self)).await
         })
         .await
         .map_err(|_| Error::Timeout)??;
         Ok(AssociatedHandoff {
-            session: peer,
+            session,
             evidence: self.evidence,
             #[cfg(test)]
-            initiator: false,
+            initiator,
             #[cfg(test)]
             reused,
             #[cfg(test)]
@@ -371,6 +305,60 @@ impl VerificationEvidence {
         [SERVICE, &self.id, &self.plan].concat()
     }
 
+    // Pair and resume confirm the same handoff ID and plan in both directions.
+    // Resumption also rechecks the pin under the runtime admission lock.
+    async fn confirm(
+        &self,
+        peer: ConnectedPeer,
+        initiator: bool,
+        resume: Option<&AcceptedHandoff>,
+    ) -> Result<VerificationSession, Error> {
+        let session = VerificationSession(peer);
+        let peer = &session.0;
+        let admit = || async {
+            if let Some(resume) = resume {
+                resume
+                    .runtime
+                    .with_bootstrap_admission(|| {
+                        resume.check()?;
+                        if !resume.matches(peer) {
+                            return Err(Error::UntrustedPeer);
+                        }
+                        Ok(())
+                    })
+                    .await?;
+            }
+            Ok::<_, Error>(())
+        };
+        if initiator {
+            admit().await?;
+            let ack = peer.call(self.request()).await?;
+            admit().await?;
+            if ack != ACK {
+                return Err(Error::Protocol("handoff acknowledgement mismatch"));
+            }
+        }
+        let Some(Event::Call(call)) = peer.next_event().await else {
+            return Err(Error::Protocol("missing handoff RPC"));
+        };
+        if initiator {
+            if call.payload() != REVERSE {
+                return Err(Error::Protocol("invalid reverse handoff RPC"));
+            }
+            call.reply(REVERSE.to_vec()).await?;
+        } else {
+            if call.payload() != self.request() {
+                return Err(Error::Protocol("handoff association rejected"));
+            }
+            admit().await?;
+            call.reply(ACK.to_vec()).await?;
+            if peer.call(REVERSE.to_vec()).await? != REVERSE {
+                return Err(Error::Protocol("reverse handoff acknowledgement mismatch"));
+            }
+        }
+        Ok(session)
+    }
+
     pub(super) async fn associate_first(
         self,
         peer: ConnectedPeer,
@@ -378,38 +366,9 @@ impl VerificationEvidence {
     ) -> Result<AssociatedHandoff, Error> {
         #[cfg(test)]
         let start = Instant::now();
-        let session = VerificationSession(peer);
-        let peer = &session.0;
-        timeout_at(self.deadline.into(), async {
-            if initiator {
-                if peer.call(self.request()).await? != ACK {
-                    return Err(Error::Protocol("first pairing acknowledgement mismatch"));
-                }
-                let Some(Event::Call(call)) = peer.next_event().await else {
-                    return Err(Error::Protocol("missing first pairing reverse RPC"));
-                };
-                if call.payload() != REVERSE {
-                    return Err(Error::Protocol("invalid first pairing reverse RPC"));
-                }
-                call.reply(REVERSE.to_vec()).await?;
-            } else {
-                let Some(Event::Call(call)) = peer.next_event().await else {
-                    return Err(Error::Protocol("missing first pairing RPC"));
-                };
-                if call.payload() != self.request() {
-                    return Err(Error::Protocol("first pairing association rejected"));
-                }
-                call.reply(ACK.to_vec()).await?;
-                if peer.call(REVERSE.to_vec()).await? != REVERSE {
-                    return Err(Error::Protocol(
-                        "first pairing reverse acknowledgement mismatch",
-                    ));
-                }
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|_| Error::Timeout)??;
+        let session = timeout_at(self.deadline.into(), self.confirm(peer, initiator, None))
+            .await
+            .map_err(|_| Error::Timeout)??;
         Ok(AssociatedHandoff {
             session,
             evidence: self,

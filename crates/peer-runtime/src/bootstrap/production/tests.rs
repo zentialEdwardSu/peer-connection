@@ -9,7 +9,8 @@ use std::{
 };
 
 use peer_platform::{
-    BleDiscovery, BleEvent, D1Hint, LeaseLoss, LocalInterfaceLease, PathKind, SelectedBle, Socket,
+    BleDiscovery, BleEvent, BleRole, D1Hint, LeaseLoss, LocalInterfaceLease, PathKind, SelectedBle,
+    Socket,
 };
 use socket2::{Domain, Protocol, Type};
 
@@ -231,28 +232,41 @@ fn first_attempt(driver: &dyn BleDriver) -> super::Pair<'_> {
     super::Pair {
         ble: driver,
         generation: BleGeneration(901),
-        mtu: Mtu::Cap247,
         invitation: SpakeInvitation::new("023571", Duration::from_secs(12)).unwrap(),
         deadline: Instant::now() + Duration::from_secs(12),
         cancelled: Arc::new(|| false),
     }
 }
 
-fn live_request<'a>(
-    ble: &'a dyn BleDriver,
-    authentication: HandoffAuthentication<'a>,
+fn live_lan(
+    executor: &tokio::runtime::Runtime,
+    lan: &LanScope,
+    ble: &SelectedBle,
+    peer: Option<PeerId>,
+    invitation: Option<Invitation<'_>>,
     deadline: Instant,
-) -> HandoffRequest<'a> {
-    HandoffRequest {
-        ble: HandoffBle::Direct {
-            ble,
-            generation: BleGeneration(901),
-            mtu: Mtu::Negotiated,
+) -> Result<HandoffSession, Error> {
+    let mut stages = Vec::new();
+    let session = live::establish(
+        Executor::OwnedByCaller(executor),
+        ble,
+        live::LiveAttempt {
+            peer,
+            invitation,
+            deadline,
+            cancelled: Arc::new(|| false),
         },
-        authentication,
-        deadline,
-        cancelled: Arc::new(|| false),
-    }
+        live::Route::Lan(lan, (ble.role() == BleRole::Peripheral).then_some(0)),
+        &mut |stage| {
+            stages.push(stage);
+            Ok(())
+        },
+    )?;
+    assert_eq!(
+        stages,
+        [HandoffStage::BleStopped, HandoffStage::SessionReady]
+    );
+    Ok(session)
 }
 
 async fn live_call(client: &HandoffSession, server: &HandoffSession) {
@@ -284,53 +298,44 @@ fn live_lan_defers_pairing_and_routes_incoming_noise_to_the_confirmed_pin() {
     let devices = Pair::devices(false);
     let server_peer = devices.peripheral.runtime().peer_id();
     for pairing in [true, false] {
-        let radio = devices.tested_radio();
-        let (advertising, ready) = mpsc::channel();
+        let radio = Arc::new(devices.tested_radio());
+        let hint = devices
+            .peripheral
+            .runtime()
+            .discovery_hint(
+                D1Hint::connectable_flags(false, false),
+                [1, 2, 3, 4],
+                0,
+                None,
+            )
+            .unwrap();
+        let (outgoing, incoming) = selected_pair(&radio, hint);
         let (display, input) = mpsc::channel();
         let deadline = Instant::now() + Duration::from_secs(4);
         let (client, server) = thread::scope(|scope| {
             let server = scope.spawn(|| {
-                let driver = Driver {
-                    duplex: &radio,
-                    side: 1,
-                };
                 let invitation = Invitation::Deferred(Box::new(move |_, _| {
                     assert!(pairing, "resumption requested a pairing code");
                     let invitation = SpakeInvitation::generate(Duration::from_secs(4)).unwrap();
                     display.send(invitation.code().unwrap().to_owned()).unwrap();
                     Ok(invitation)
                 }));
-                establish_lan(
+                live_lan(
                     &devices.executor,
                     &devices.peripheral,
-                    live_request(
-                        &driver,
-                        HandoffAuthentication::Incoming {
-                            invitation: Some(invitation),
-                        },
-                        deadline,
-                    ),
-                    Some(0),
-                    &mut |stage| {
-                        if stage == HandoffStage::AdvertisingReady {
-                            advertising.send(()).unwrap();
-                        }
-                        Ok(())
-                    },
+                    &incoming,
+                    None,
+                    Some(invitation),
+                    deadline,
                 )
             });
-            ready.recv_timeout(Duration::from_secs(2)).unwrap();
             devices
                 .central_lease
                 .observations
                 .stop_required
                 .store(true, Ordering::Release);
-            let driver = Driver {
-                duplex: &radio,
-                side: 0,
-            };
-            let authentication = if pairing {
-                HandoffAuthentication::Pair(Invitation::Deferred(Box::new(move |until, _| {
+            let invitation = if pairing {
+                Some(Invitation::Deferred(Box::new(move |until, _| {
                     let code = input
                         .recv_timeout(until.saturating_duration_since(Instant::now()))
                         .unwrap();
@@ -341,22 +346,15 @@ fn live_lan_defers_pairing_and_routes_incoming_noise_to_the_confirmed_pin() {
                     .unwrap())
                 })))
             } else {
-                HandoffAuthentication::Resume(server_peer)
+                None
             };
-            let mut stages = Vec::new();
-            let client = establish_lan(
+            let client = live_lan(
                 &devices.executor,
                 &devices.central,
-                live_request(&driver, authentication, deadline),
-                None,
-                &mut |stage| {
-                    stages.push(stage);
-                    Ok(())
-                },
-            );
-            assert_eq!(
-                stages,
-                [HandoffStage::BleStopped, HandoffStage::SessionReady]
+                &outgoing,
+                (!pairing).then_some(server_peer),
+                invitation,
+                deadline,
             );
             (client.unwrap(), server.join().unwrap().unwrap())
         });
@@ -440,37 +438,24 @@ fn live_lan_consumes_discovery_selection_and_uses_the_existing_link() {
         .stop_required
         .store(true, Ordering::Release);
     let deadline = Instant::now() + Duration::from_secs(4);
-    let establish = |lan, ble, authentication, port| {
-        establish_lan(
-            &devices.executor,
-            lan,
-            HandoffRequest {
-                ble: HandoffBle::Selected(ble),
-                authentication,
-                deadline,
-                cancelled: Arc::new(|| false),
-            },
-            port,
-            &mut |stage| {
-                assert_ne!(stage, HandoffStage::AdvertisingReady);
-                Ok(())
-            },
-        )
-    };
     let (client, server) = thread::scope(|scope| {
         let server = scope.spawn(|| {
-            establish(
+            live_lan(
+                &devices.executor,
                 &devices.peripheral,
-                server,
-                HandoffAuthentication::Incoming { invitation: None },
-                Some(0),
+                &server,
+                None,
+                None,
+                deadline,
             )
         });
-        let client = establish(
+        let client = live_lan(
+            &devices.executor,
             &devices.central,
-            client,
-            HandoffAuthentication::Resume(devices.peripheral.runtime().peer_id()),
+            &client,
+            Some(devices.peripheral.runtime().peer_id()),
             None,
+            deadline,
         );
         (client.unwrap(), server.join().unwrap().unwrap())
     });
@@ -627,7 +612,6 @@ fn attempt(ble: &dyn BleDriver, peer: PeerId) -> Resume<'_> {
         ble,
         peer,
         generation: BleGeneration(901),
-        mtu: Mtu::Cap247,
         deadline: Instant::now() + Duration::from_secs(12),
         cancelled: &|| false,
     }
@@ -1192,7 +1176,6 @@ impl P2pFixture {
                     &Resume {
                         ble: &driver,
                         generation: BleGeneration(901),
-                        mtu: Mtu::Cap247,
                         peer: remote.peer_id(),
                         deadline,
                         cancelled: &|| false,
@@ -1213,7 +1196,6 @@ impl P2pFixture {
                     super::Pair {
                         ble: &driver,
                         generation: BleGeneration(901),
-                        mtu: Mtu::Cap247,
                         invitation: SpakeInvitation::new(code, timeout).unwrap(),
                         deadline,
                         cancelled: Arc::new(|| false),

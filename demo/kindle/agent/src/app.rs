@@ -285,9 +285,11 @@ impl App {
         let ble = self.ble.clone();
         let scan = async {
             self.close_scan().await?;
-            tokio::task::spawn_blocking(move || Scan::start(ble, generation, network, previous_scan))
-                .await
-                .map_err(io::Error::other)?
+            tokio::task::spawn_blocking(move || {
+                Scan::start(ble, generation, network, previous_scan)
+            })
+            .await
+            .map_err(io::Error::other)?
         }
         .await;
         let scan = match scan {
@@ -350,7 +352,6 @@ impl App {
             Some(ConnectEvent::Stage(stage)) => {
                 use peer_runtime::bootstrap::production::HandoffStage;
                 let stage = match stage {
-                    HandoffStage::AdvertisingReady => "advertising_ready",
                     HandoffStage::BleStopped => "ble_stopped",
                     HandoffStage::WirelessReady => "wireless_ready",
                     HandoffStage::SessionReady => "associating",

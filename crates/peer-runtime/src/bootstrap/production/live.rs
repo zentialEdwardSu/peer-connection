@@ -6,9 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use peer_platform::{
-    BleDriver, BleGeneration, BleRole, LocalInterfaceLease, SelectedBle, WirelessDriver,
-};
+use peer_platform::{BleDriver, BleRole, LocalInterfaceLease, SelectedBle, WirelessDriver};
 use peer_proto::bootstrap::{BootstrapRequest, Record, RecordKind};
 use peer_security::bootstrap::SpakeExchange;
 
@@ -20,10 +18,9 @@ use super::{
         handoff::{LanScope, TrustSnapshot, VerificationSession},
         pair,
     },
-    AssociatedTransport, BleAttempt, BleExchange, BleSetup, FirstPair, HandshakeRole, Listener,
-    Mtu, P2p, P2pClientMode, Promotion, REQUEST, SecureBootstrap, SpakeInvitation,
-    associate_transport, auth, cancellable, check_lan_request, invalid, lan_exchange,
-    noise_with_peer, p2p, pair_request,
+    AssociatedTransport, BleAttempt, BleExchange, FirstPair, HandshakeRole, Listener, P2p,
+    P2pClientMode, Promotion, REQUEST, SecureBootstrap, SpakeInvitation, associate_transport, auth,
+    cancellable, check_lan_request, invalid, lan_exchange, noise_with_peer, p2p, pair_request,
 };
 
 const FIRST_RECORD_BUDGET: Duration = Duration::from_secs(5);
@@ -70,97 +67,6 @@ impl Invitation<'_> {
         check()?;
         Ok(invitation)
     }
-}
-
-/// Authentication authorized for the selected link.
-pub enum HandoffAuthentication<'a> {
-    /// First pair using this private invitation.
-    Pair(Invitation<'a>),
-    /// Resume with one explicitly selected pin.
-    Resume(PeerId),
-    /// Accept an inbound handshake and authenticate its actual remote identity.
-    Incoming {
-        /// Enable first pairing only when an invitation is available. Resumption never invokes it.
-        invitation: Option<Invitation<'a>>,
-    },
-}
-
-/// Radio ownership for a live handoff attempt.
-pub enum HandoffBle<'a> {
-    /// Take over one candidate or incoming link from discovery.
-    Selected(SelectedBle),
-    /// Start one confirmed-stop legacy radio activity on a fresh generation.
-    Direct {
-        /// Selected platform radio driver.
-        ble: &'a dyn BleDriver,
-        /// Fresh generation on this driver.
-        generation: BleGeneration,
-        /// Maximum record framing MTU to use during the secure exchange.
-        mtu: Mtu,
-    },
-}
-
-struct BleSelection<'a> {
-    ble: &'a dyn BleDriver,
-    generation: BleGeneration,
-    mtu: Mtu,
-    capabilities: u8,
-    selected: bool,
-}
-
-impl HandoffBle<'_> {
-    fn for_route(
-        &self,
-        runtime: &PeerRuntime,
-        role: BleRole,
-        is_p2p: bool,
-        authentication: &HandoffAuthentication<'_>,
-    ) -> Result<BleSelection<'_>, Error> {
-        match self {
-            Self::Selected(ble) => {
-                let hint = ble.hint();
-                if ble.role() != role || hint.is_p2p() != is_p2p {
-                    return Err(Error::Protocol("selected BLE role or route changed"));
-                }
-                if role == BleRole::Central
-                    && let HandoffAuthentication::Resume(peer) = authentication
-                    && runtime.discovery_matches(hint)?.as_slice() != [*peer]
-                {
-                    return Err(Error::UntrustedPeer);
-                }
-                Ok(BleSelection {
-                    ble,
-                    generation: ble.generation(),
-                    mtu: Mtu::Negotiated,
-                    capabilities: hint.bytes()[1],
-                    selected: true,
-                })
-            }
-            Self::Direct {
-                ble,
-                generation,
-                mtu,
-            } => Ok(BleSelection {
-                ble: *ble,
-                generation: *generation,
-                mtu: *mtu,
-                capabilities: ADVERTISES_PAIR | ADVERTISES_RESUME,
-                selected: false,
-            }),
-        }
-    }
-}
-
-/// One live LAN or Wi-Fi Direct establishment request.
-pub struct HandoffRequest<'a> {
-    /// The radio activity and cleanup ownership to use.
-    pub ble: HandoffBle<'a>,
-    /// Authentication permitted by the caller for this connection.
-    pub authentication: HandoffAuthentication<'a>,
-    /// Overall establishment deadline, including discovery and invitation entry.
-    pub deadline: Instant,
-    /// An inexpensive cancellation check used during establishment.
-    pub cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 /// The local network authorized for this connection.
@@ -287,72 +193,48 @@ impl PeerRuntime {
             cancelled,
             mut on_stage,
         } = options;
-        let role = selected.role();
-        let hint = selected.hint();
-        let port = (role == BleRole::Peripheral).then_some(listen_port);
-        let ble = HandoffBle::Selected(selected);
+        let port = (selected.role() == BleRole::Peripheral).then_some(listen_port);
         let result = (|| {
-            if cancelled() {
-                return Err(Error::Disconnected);
-            }
-            if Instant::now() >= deadline {
-                return Err(Error::Timeout);
-            }
-            let trust_epoch = self.trust_epoch();
-            let authentication = match (peer, role) {
-                (Some(peer), _) => HandoffAuthentication::Resume(peer),
-                (None, BleRole::Peripheral) => HandoffAuthentication::Incoming { invitation },
-                (None, BleRole::Central) => {
-                    if !self.discovery_matches(hint)?.is_empty() {
-                        return Err(Error::UntrustedPeer);
-                    }
-                    HandoffAuthentication::Pair(invitation.ok_or(Error::InvitationUnavailable)?)
-                }
-            };
-            let attempt = LiveAttempt {
-                authentication,
-                deadline,
-                cancelled,
-                trust_epoch,
-            };
-            let mut stage = |stage| on_stage.as_mut().map_or(Ok(()), |observe| observe(stage));
-            match route {
+            let lan;
+            let p2p;
+            let route = match route {
                 ConnectionRoute::Lan { interface, prefix } => {
-                    let scope = LanScope::new(self.on_local_interface(interface)?, prefix)?;
-                    establish(
-                        executor,
-                        &ble,
-                        attempt,
-                        Route::Lan(&scope, port),
-                        &mut stage,
-                    )
+                    lan = LanScope::new(self.on_local_interface(interface)?, prefix)?;
+                    Route::Lan(&lan, port)
                 }
                 ConnectionRoute::WifiDirect(options) => {
-                    let p2p = P2p {
+                    p2p = P2p {
                         driver: options.driver,
                         port,
-                        client_mode: if port.is_none() {
-                            options.client_mode
-                        } else {
-                            None
-                        },
+                        client_mode: options.client_mode.filter(|_| port.is_none()),
                         preferred_frequency_mhz: options.preferred_frequency_mhz,
                         #[cfg(test)]
                         udp_unavailable: false,
                         #[cfg(test)]
                         wrong_credentials: false,
                     };
-                    establish(executor, &ble, attempt, Route::P2p(self, &p2p), &mut stage)
+                    Route::P2p(self, &p2p)
                 }
-            }
+            };
+            establish(
+                executor,
+                &selected,
+                LiveAttempt {
+                    peer,
+                    invitation,
+                    deadline,
+                    cancelled,
+                },
+                route,
+                &mut |stage| on_stage.as_mut().map_or(Ok(()), |observe| observe(stage)),
+            )
         })();
-        if result.is_err()
-            && let HandoffBle::Selected(selected) = &ble
-        {
+        if result.is_err() {
             selected
                 .stop(selected.generation())
                 .map_err(|error| io::Error::new(error.kind(), "BLE stop could not be confirmed"))?;
         }
+        drop(selected);
         result
     }
 }
@@ -360,8 +242,6 @@ impl PeerRuntime {
 /// A milestone during live handoff establishment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HandoffStage {
-    /// This attempt started peripheral advertising. Selected links are already past this stage.
-    AdvertisingReady,
     /// The local driver confirmed release of the link and all participating BLE activities.
     BleStopped,
     /// The supervised Wi-Fi Direct route and its observed frequency were verified.
@@ -395,7 +275,22 @@ pub struct HandoffSession {
     cleanup: tokio::task::JoinHandle<Result<(), Error>>,
 }
 
+impl std::ops::Deref for HandoffSession {
+    type Target = ConnectedPeer;
+    fn deref(&self) -> &Self::Target {
+        self.peer()
+    }
+}
+
 impl HandoffSession {
+    /// Close this connection and wait for listener and radio cleanup.
+    ///
+    /// # Errors
+    /// Reports an unconfirmed release.
+    pub async fn close(self) -> Result<(), Error> {
+        self.shutdown().await
+    }
+
     fn new(
         executor: super::Executor<'_>,
         runtime: PeerRuntime,
@@ -481,134 +376,70 @@ impl HandoffSession {
     }
 }
 
-/// Establishes a live session on the supplied IPv4 LAN. A port selects the BLE peripheral role.
-/// Call on a dedicated thread outside the async executor.
-///
-/// # Errors
-/// Returns an error if authentication, route selection, BLE cleanup, or V5 association fails.
-pub fn establish_lan(
-    executor: &tokio::runtime::Runtime,
-    lan: &LanScope,
-    request: HandoffRequest<'_>,
-    port: Option<u16>,
-    on_stage: &mut dyn FnMut(HandoffStage) -> io::Result<()>,
-) -> Result<HandoffSession, Error> {
-    establish_request(executor, request, Route::Lan(lan, port), on_stage)
-}
-
-/// Establishes a live session on a supervised Wi-Fi Direct lease. A port selects the group owner.
-/// Call on a dedicated thread outside the async executor.
-///
-/// # Errors
-/// Returns an error if authentication, confirmed BLE stop, Wi-Fi Direct setup or V5 association fails.
-pub fn establish_p2p(
-    executor: &tokio::runtime::Runtime,
-    runtime: &PeerRuntime,
-    request: HandoffRequest<'_>,
-    p2p: &P2p,
-    on_stage: &mut dyn FnMut(HandoffStage) -> io::Result<()>,
-) -> Result<HandoffSession, Error> {
-    if p2p.port.is_some() && p2p.client_mode.is_some() {
-        return Err(Error::Protocol("client options require BLE central"));
-    }
-    establish_request(executor, request, Route::P2p(runtime, p2p), on_stage)
-}
-
 #[derive(Clone, Copy)]
-enum Route<'a> {
+pub(super) enum Route<'a> {
     Lan(&'a LanScope, Option<u16>),
     P2p(&'a PeerRuntime, &'a P2p),
 }
 
-struct LiveAttempt<'a> {
-    authentication: HandoffAuthentication<'a>,
-    deadline: Instant,
-    cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
-    trust_epoch: u64,
+pub(super) struct LiveAttempt<'a> {
+    pub(super) peer: Option<PeerId>,
+    pub(super) invitation: Option<Invitation<'a>>,
+    pub(super) deadline: Instant,
+    pub(super) cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
-fn establish_request(
-    executor: &tokio::runtime::Runtime,
-    request: HandoffRequest<'_>,
-    route: Route<'_>,
-    on_stage: &mut dyn FnMut(HandoffStage) -> io::Result<()>,
-) -> Result<HandoffSession, Error> {
-    let HandoffRequest {
-        ble,
-        authentication,
-        deadline,
-        cancelled,
-    } = request;
-    let runtime = match route {
-        Route::Lan(lan, _) => lan.runtime(),
-        Route::P2p(runtime, _) => runtime,
-    };
-    let attempt = LiveAttempt {
-        authentication,
-        deadline,
-        cancelled,
-        trust_epoch: runtime.trust_epoch(),
-    };
-    establish(
-        super::Executor::OwnedByCaller(executor),
-        &ble,
-        attempt,
-        route,
-        on_stage,
-    )
-}
-
-fn establish(
+pub(super) fn establish(
     executor: super::Executor<'_>,
-    ble: &HandoffBle<'_>,
+    ble: &SelectedBle,
     attempt: LiveAttempt<'_>,
     route: Route<'_>,
     on_stage: &mut dyn FnMut(HandoffStage) -> io::Result<()>,
 ) -> Result<HandoffSession, Error> {
+    let LiveAttempt {
+        peer,
+        invitation,
+        deadline,
+        cancelled,
+    } = attempt;
+    if cancelled() {
+        return Err(Error::Disconnected);
+    }
+    if Instant::now() >= deadline {
+        return Err(Error::Timeout);
+    }
     let (runtime, port, is_p2p) = match route {
         Route::Lan(lan, port) => (lan.runtime(), port, false),
         Route::P2p(runtime, p2p) => (runtime, p2p.port, true),
     };
-    let responder = port.is_some();
-    let role = if responder {
-        BleRole::Peripheral
-    } else {
-        BleRole::Central
-    };
-    let LiveAttempt {
-        authentication,
-        deadline,
-        cancelled,
-        trust_epoch,
-    } = attempt;
+    let hint = ble.hint();
+    let role = ble.role();
+    let responder = role == BleRole::Peripheral;
+    if responder != port.is_some() || hint.is_p2p() != is_p2p {
+        return Err(Error::Protocol("selected BLE role or route changed"));
+    }
     runtime.check_route()?;
-    let BleSelection {
-        ble,
-        generation,
-        mtu,
-        capabilities,
-        selected,
-    } = ble.for_route(runtime, role, is_p2p, &authentication)?;
-    let expected = match &authentication {
-        HandoffAuthentication::Pair(_) if capabilities & ADVERTISES_PAIR == 0 => {
+    let trust_epoch = runtime.trust_epoch();
+    let capabilities = hint.bytes()[1];
+    if !responder && runtime.discovery_matches(hint)?.as_slice() != peer.as_slice() {
+        return Err(Error::UntrustedPeer);
+    }
+    if peer.is_some() && capabilities & ADVERTISES_RESUME == 0 {
+        return Err(Error::Protocol(
+            "selected BLE service has resumption disabled",
+        ));
+    }
+    if peer.is_none() && !responder {
+        if !hint.can_pair() {
             return Err(Error::Protocol("selected BLE service has pairing disabled"));
         }
-        HandoffAuthentication::Resume(_) if capabilities & ADVERTISES_RESUME == 0 => {
-            return Err(Error::Protocol(
-                "selected BLE service has resumption disabled",
-            ));
+        if invitation.is_none() {
+            return Err(Error::InvitationUnavailable);
         }
-        HandoffAuthentication::Resume(peer) => Some((
-            TrustSnapshot::capture_at(runtime, *peer, trust_epoch)?,
-            *peer,
-        )),
-        HandoffAuthentication::Incoming { .. } if !responder => {
-            return Err(Error::Protocol(
-                "incoming authentication requires BLE peripheral",
-            ));
-        }
-        _ => None,
-    };
+    }
+    let expected = peer
+        .map(|id| TrustSnapshot::capture_at(runtime, id, trust_epoch).map(|trust| (trust, id)))
+        .transpose()?;
     let expected = Cell::new(expected);
     let cancelled_during_ble = || {
         cancelled()
@@ -620,13 +451,12 @@ fn establish(
     };
     let attempt = BleAttempt {
         ble,
-        generation,
-        mtu,
+        generation: ble.generation(),
         deadline,
         cancelled: &cancelled_during_ble,
     };
     let handshake = Handshake {
-        authentication,
+        invitation,
         capabilities,
         expected: &expected,
         context: HandshakeContext {
@@ -642,11 +472,11 @@ fn establish(
     let (runtime, transport) = match route {
         Route::Lan(lan, port) => (
             runtime.clone(),
-            lan_handoff(executor, lan, port, &attempt, selected, handshake, on_stage)?,
+            lan_handoff(executor, lan, port, &attempt, handshake, on_stage)?,
         ),
-        Route::P2p(runtime, p2p) => p2p::establish(
-            executor, runtime, p2p, &attempt, selected, handshake, on_stage,
-        )?,
+        Route::P2p(runtime, p2p) => {
+            p2p::establish(executor, runtime, p2p, &attempt, handshake, on_stage)?
+        }
     };
     HandoffSession::new(executor, runtime, role, transport).publish(
         executor,
@@ -657,7 +487,7 @@ fn establish(
 }
 
 pub(super) struct Handshake<'a> {
-    authentication: HandoffAuthentication<'a>,
+    invitation: Option<Invitation<'a>>,
     capabilities: u8,
     expected: &'a Cell<Option<(TrustSnapshot, PeerId)>>,
     context: HandshakeContext<'a>,
@@ -683,24 +513,16 @@ impl Handshake<'_> {
         } else {
             None
         };
-        let (invitation, expected) = match self.authentication {
-            HandoffAuthentication::Pair(invitation) => (Some(invitation), None),
-            HandoffAuthentication::Resume(peer) => (None, Some(peer)),
-            HandoffAuthentication::Incoming { invitation } => {
-                match first.as_ref().map(|record| record.kind) {
-                    Some(RecordKind::PairHelloA) if self.capabilities & ADVERTISES_PAIR != 0 => (
-                        Some(invitation.ok_or_else(|| auth("pairing is disabled"))?),
-                        None,
-                    ),
-                    Some(RecordKind::ResumeInit) if self.capabilities & ADVERTISES_RESUME != 0 => {
-                        (None, None)
-                    }
-                    _ => return Err(invalid("unexpected first secure BLE record")),
+        let expected = self.expected.get().map(|(_, peer)| peer);
+        if expected.is_none() {
+            match first.as_ref().map(|record| record.kind) {
+                Some(RecordKind::ResumeInit) if self.capabilities & ADVERTISES_RESUME != 0 => {}
+                None | Some(RecordKind::PairHelloA) if self.capabilities & ADVERTISES_PAIR != 0 => {
+                    let invitation = self.invitation.ok_or_else(|| auth("pairing is disabled"))?;
+                    return context.pair(link, request, deadline, invitation, first);
                 }
+                _ => return Err(invalid("unexpected first secure BLE record")),
             }
-        };
-        if let Some(invitation) = invitation {
-            return context.pair(link, request, deadline, invitation, first);
         }
         let (channel, request, peer) = noise_with_peer(
             link,
@@ -821,19 +643,15 @@ fn lan_handoff(
     lan: &LanScope,
     port: Option<u16>,
     attempt: &BleAttempt<'_>,
-    selected: bool,
     handshake: Handshake<'_>,
     on_stage: &mut dyn FnMut(HandoffStage) -> io::Result<()>,
 ) -> Result<AssociatedTransport, Error> {
     let runtime = lan.runtime();
     let mut listener = None;
     let exchange = attempt.exchange(
-        BleSetup {
-            responder: port.is_some(),
-            network: REQUEST.mode,
-            selected,
-        },
-        || on_stage(HandoffStage::AdvertisingReady),
+        attempt.activity(),
+        port.is_some(),
+        REQUEST.mode,
         |link, deadline| {
             let Authenticated {
                 promotion,

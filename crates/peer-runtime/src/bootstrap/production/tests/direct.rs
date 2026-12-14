@@ -26,7 +26,6 @@ pub(in crate::bootstrap::production) fn verify_p2p_pair(
     let attempt = BleAttempt {
         ble: pair.ble,
         generation: pair.generation,
-        mtu: pair.mtu,
         deadline: pair.deadline,
         cancelled: &cancelled,
     };
@@ -68,7 +67,6 @@ pub(in crate::bootstrap::production) fn verify_p2p_resume(
     let attempt = BleAttempt {
         ble: resume.ble,
         generation: resume.generation,
-        mtu: resume.mtu,
         deadline: resume.deadline,
         cancelled: &cancelled,
     };

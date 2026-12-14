@@ -15,7 +15,7 @@ impl AcceptedHandoff {
         bytes: u64,
     ) -> Result<Report, Error> {
         validate_bytes(bytes)?;
-        self.associate_dial(warm).await?.verify(bytes).await
+        self.associate(None, warm).await?.verify(bytes).await
     }
 
     pub(in crate::bootstrap) async fn accept(
@@ -25,7 +25,7 @@ impl AcceptedHandoff {
         bytes: u64,
     ) -> Result<Report, Error> {
         validate_bytes(bytes)?;
-        self.associate_accept(host, warm).await?.verify(bytes).await
+        self.associate(Some(host), warm).await?.verify(bytes).await
     }
 }
 impl AssociatedHandoff {
