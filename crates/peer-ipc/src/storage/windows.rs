@@ -137,25 +137,29 @@ fn reject_reparse(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+// An elevated process may default to a group owner even inside a private
+// directory. Set the user SID and protected DACL at creation for both files.
+pub(super) fn private_tempfile(
+    parent: &Path,
+    data: &[u8],
+) -> io::Result<tempfile::NamedTempFile<()>> {
+    tempfile::Builder::new().make_in(parent, |path| acl("write-new", path, Some(data)))
+}
+
 pub(super) fn open_lock(path: &Path) -> io::Result<File> {
-    match OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(path)
-    {
-        Ok(file) => Ok(file),
+    match acl("write-new", path, Some(&[])) {
+        Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             reject_reparse(path)?;
             acl("verify-file", path, None)?;
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .custom_flags(OPEN_REPARSE_POINT)
-                .open(path)
         }
-        Err(error) => Err(error),
+        Err(error) => return Err(error),
     }
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(OPEN_REPARSE_POINT)
+        .open(path)
 }
 
 pub(super) fn open_credential(path: &Path) -> io::Result<File> {

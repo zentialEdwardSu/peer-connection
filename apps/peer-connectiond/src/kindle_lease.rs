@@ -129,7 +129,7 @@ async fn acquire(options: GroupOptions) -> io::Result<Arc<dyn WirelessLease>> {
     std::thread::Builder::new()
         .name("kindle-group-prepare".into())
         .spawn(move || {
-            let _ = result.send(prepare(options, &preparing));
+            let _ = result.send(prepare(&options, &preparing));
         })?;
     tokio::select! {
         biased;
@@ -150,7 +150,10 @@ async fn acquire(options: GroupOptions) -> io::Result<Arc<dyn WirelessLease>> {
     }
 }
 
-fn prepare(options: GroupOptions, attempt: &WirelessAttempt) -> io::Result<Arc<dyn WirelessLease>> {
+fn prepare(
+    options: &GroupOptions,
+    attempt: &WirelessAttempt,
+) -> io::Result<Arc<dyn WirelessLease>> {
     let input = io::stdin();
     let mut reader = input.lock();
     let ssid = read_line(&mut reader, 32)?;

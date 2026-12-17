@@ -68,12 +68,16 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
       - name: Install SDK and NDK
         run: sdkmanager 'platforms;android-37.0' 'build-tools;36.0.0' 'ndk;30.0.16248370'
       - name: Install Android Rust tools
         run: |
           rustup target add aarch64-linux-android x86_64-linux-android
           cargo install cargo-ndk --version 4.1.2 --locked
+      - name: Fetch locked dependencies for offline JNI builds
+        run: cargo fetch --locked
       - name: Test Kotlin and build the Android archive
         working-directory: bindings/android
         run: |

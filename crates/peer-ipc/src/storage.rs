@@ -1,6 +1,6 @@
 use std::{
     fs::File,
-    io::{self, Read, Write},
+    io::{self, Read},
     path::{Path, PathBuf},
 };
 
@@ -83,9 +83,7 @@ impl ServerStorage {
         #[cfg(windows)]
         credential[..offset].copy_from_slice(&port.to_be_bytes());
         getrandom::fill(&mut credential[offset..]).map_err(io::Error::other)?;
-        let mut file = tempfile::NamedTempFile::new_in(&self.root)?;
-        file.write_all(&credential[..])?;
-        file.as_file().sync_all()?;
+        let file = platform::private_tempfile(&self.root, &credential[..])?;
         file.persist(self.root.join(role.filename()))?;
         Ok(hmac::Key::new(hmac::HMAC_SHA256, &credential[offset..]))
     }

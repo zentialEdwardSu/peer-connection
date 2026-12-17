@@ -111,14 +111,18 @@ pub(super) fn verify_socket(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+pub(super) fn private_tempfile(parent: &Path, data: &[u8]) -> io::Result<tempfile::NamedTempFile> {
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(data)?;
+    file.as_file().sync_all()?;
+    Ok(file)
+}
+
 pub(super) fn write_private_new(path: &Path, data: &[u8]) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| wire::invalid("IPC file has no parent"))?;
     validate_ancestors(parent)?;
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    file.write_all(data)?;
-    file.as_file().sync_all()?;
-    file.persist_noclobber(path)?;
+    private_tempfile(parent, data)?.persist_noclobber(path)?;
     Ok(())
 }

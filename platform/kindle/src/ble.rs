@@ -666,10 +666,9 @@ impl Run {
 }
 
 fn failure(body: &[u8]) -> io::Result<BleFailure> {
-    let reason = match body {
-        // Older helpers append a stage, raw status, link state, and attempt count.
-        [reason] | [reason, 1..=5, _, _, _, _, _, _, _, _, 0..=3] => reason,
-        _ => return Err(invalid()),
+    // Older helpers append a stage, raw status, link state, and attempt count.
+    let ([reason] | [reason, 1..=5, _, _, _, _, _, _, _, _, 0..=3]) = body else {
+        return Err(invalid());
     };
     match reason {
         1 => Ok(BleFailure::Unsupported),

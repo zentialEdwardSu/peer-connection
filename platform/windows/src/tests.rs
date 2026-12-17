@@ -28,6 +28,16 @@ const LOCAL: Ipv4Addr = Ipv4Addr::new(192, 168, 49, 42);
 const REMOTE: Ipv4Addr = Ipv4Addr::new(192, 168, 49, 1);
 const FREQUENCY: u32 = 5745;
 
+#[test]
+fn native_error_preserves_operation_and_detail_when_converted_to_io() {
+    let error = io::Error::from(Error::Native {
+        operation: "load WFD DLL",
+        detail: "missing export".into(),
+    });
+    assert_eq!(error.kind(), io::ErrorKind::Other);
+    assert_eq!(error.to_string(), "load WFD DLL: missing export");
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Call {
     Capabilities,

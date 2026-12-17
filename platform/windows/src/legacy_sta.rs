@@ -138,6 +138,16 @@ mod tests {
     use super::{LegacyStaOutcome, LegacyStaRecovery, LegacyStaStatus};
 
     #[test]
+    fn only_confirmed_cleanup_without_user_override_is_clean() {
+        use LegacyStaOutcome::*;
+        assert!(Restored.is_clean());
+        assert!(PreviouslyDisconnected.is_clean());
+        assert!(JournalAbsent.is_clean());
+        assert!(!UserOverride.is_clean());
+        assert!(!Unconfirmed.is_clean());
+    }
+
+    #[test]
     fn station_cleanup_requires_consistent_evidence_and_preserves_user_override() {
         use LegacyStaRecovery::{
             Pending, PreviouslyDisconnected, RestoreFailed, Restored, UserOverride,
