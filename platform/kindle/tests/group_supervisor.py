@@ -111,9 +111,10 @@ ip=192.168.49.25 interface=p2p0 /bin/sh "$GROUP_DIR/dhcp.sh" bound
         return self.launch(str(self.root / "bin/daemon"), mhz, heartbeat)
 
     def launch(self, mode, mhz, heartbeat, *, start_new_session=False):
-        shell = [shutil.which("busybox"), "sh"] if shutil.which("busybox") else ["bash"]
+        # Standalone BusyBox shells can run built-in applets (including ip)
+        # instead of the test doubles at the front of PATH.
         return subprocess.Popen(
-            [*shell, self.script, mode, "192.168.49.1", mhz, heartbeat, "57"],
+            ["bash", self.script, mode, "192.168.49.1", mhz, heartbeat, "57"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             start_new_session=start_new_session,
             env=dict(os.environ, MOCK=str(self.root), PATH=f"{self.root}/bin:{os.environ['PATH']}"),
