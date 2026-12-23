@@ -2,6 +2,8 @@
 
 > Historical procedure for `e8135d6`. The diagnostic tools used here have been retired. See the [transfer demo](../demo/README.md) for the current workflow.
 
+> Set the [archived diagnostic names](ble-m11.md#archived-diagnostic-names) in PowerShell before running these commands.
+
 Use devices on the same IPv4 LAN for first BLE pairing. Windows advertises as Peripheral. Kindle scans as Central. Android supports either role through its debug Activity. Use a separate acceptance state on desktop or Kindle, or stop the ordinary daemon before opening its existing state. On Android stop any demo host using the same app-private state.
 
 Pair accepts one six-digit invitation on each endpoint. Enter the same fresh invitation privately on the intended devices. Start the Peripheral first and wait for `advertising=Ready mode=pair network=lan`. The Central gets the TCP endpoint and remote identity from the encrypted BLE offer. Both endpoints should report `pair=complete exporter_proof=true pins_confirmed=true` and `result=pass`. Check the TCP carrier, confirmed BLE stop, bidirectional RPC, Pipe SHA-256 and FIN, and matching handoff and transcript prefixes. Use the public PeerIds from the result for the subsequent `resume` run. Resume uses the new stored PSK and takes no invitation or provisioning step.
@@ -13,12 +15,12 @@ Run these commands in PowerShell 7 and set the public paths and addresses for yo
 ```powershell
 $root = (Resolve-Path '.\target\ble-c4a').Path
 $win = Join-Path $root 'peer-connectiond.exe'
-$dll = Join-Path $root 'notelink_windows.dll'
+$dll = Join-Path $root $diagnosticDll
 $state = 'C:\path\to\acceptance-state'
 $winIp = '192.168.1.10'
 $androidIp = '192.168.1.20'
 $serial = '<Android ADB serial>'
-$pkg = 'com.betterhv.peer.android.demo'
+$pkg = $diagnosticId
 $activity = "$pkg/.BleEchoDiagnosticActivity"
 $common = @('--network','lan','--role','peripheral','--state-dir',$state,'--interface',$winIp,'--prefix','24','--port','18080','--dll',$dll,'--mib','8')
 

@@ -1,0 +1,29 @@
+time,stage,interface,frequency_MHz,transport,direction,bytes,s,Mbit_s,gateway_or_GO_ping_median_ms,tcp_win_median_or_sender_final_RTT_ms,quic_sender_packets,quic_sender_cwnd_bytes,retrans_bytes_or_packets_lost,unit,MCS0,samples,RX_RSSI_range_dBm,last_rx_if_down_tx_if_up,sha256
+20:31:36,original,wlan0,5220,tcp,Win-to-Kindle,3112960,5.2227,4.77,174.0,190.47,,,0,bytes,16,16,-31..-28,"NSS1_MCS0, BW20, SGI*16",
+20:31:42,original,wlan0,5220,tcp,Kindle-to-Win,95027200,5.0693,149.96,16.65,25.88,,,0,segments,0,15,-33..-29,"NSS1_MCS8, BW20, LGI*1; 6M, BW20, OFDM, BCC*2; NSS1_MCS9, BW80, LGI*4; NSS1_MCS7, BW80, LGI*1; NSS1_MCS9, BW40, SGI*2; 24M, BW80, OFDM, BCC*1; NSS1_MCS7, BW40, LGI*1; NSS1_MCS9, BW80, SGI*3",
+20:31:46,original,wlan0,5220,quic,Win-to-Kindle,2097152,3.557801,4.72,,1326.55,1507,1128588,0,QUIC_packets,,,,,1e06c991e046eed3ec47646ccc04741638ef5a135a68d26dccb1ac23b2696082
+20:31:47,original,wlan0,5220,quic,Kindle-to-Win,2097152,0.19804,84.72,,14.75,1496,1707032,0,QUIC_packets,,,,,1e06c991e046eed3ec47646ccc04741638ef5a135a68d26dccb1ac23b2696082
+20:32:53,target,p2p0,5745,quic,Win-to-Kindle,2097152,2.026248,8.28,,36.26,1520,471326,24,QUIC_packets,,,,,1e06c991e046eed3ec47646ccc04741638ef5a135a68d26dccb1ac23b2696082
+20:32:55,target,p2p0,5745,quic,Kindle-to-Win,2097152,0.742177,22.61,,213.44,1507,1168740,0,QUIC_packets,,,,,1e06c991e046eed3ec47646ccc04741638ef5a135a68d26dccb1ac23b2696082
+20:33:02,target,p2p0,5745,tcp,Win-to-Kindle,10289152,5.1547,15.97,43.35,25.03,,,48180,bytes,16,16,-33..-32,"not interface-verified: NSS1_MCS0, BW20, SGI*16",
+20:33:10,target,p2p0,5745,tcp,Kindle-to-Win,14385152,6.2579,18.39,94.55,209.42,,,0,segments,0,18,-33..-30,"not interface-verified: NSS1_MCS8, BW20, SGI*7; 6M, BW20, OFDM, BCC*4; NSS1_MCS9, BW80, LGI*1; 24M, BW20, OFDM, BCC*2; 6M, BW80, OFDM, BCC*2; 6M, BW40, OFDM, BCC*1; NSS1_MCS7, BW20, LGI*1",
+20:33:54,released,wlan0,5220,tcp,Kindle-to-Win,102531072,5.0501,162.42,13.6,31.81,,,0,segments,0,15,-36..-28,"6M, BW20, OFDM, BCC*3; NSS1_MCS9, BW80, SGI*7; NSS1_MCS7, BW20, LGI*1; NSS1_MCS9, BW40, SGI*1; NSS1_MCS8, BW20, SGI*3",
+20:34:00,released,wlan0,5220,tcp,Win-to-Kindle,3080192,5.2383,4.7,171.5,195.41,,,0,bytes,16,16,-31..-26,"NSS1_MCS0, BW20, SGI*16",
+20:34:00,released,wlan0,5220,quic,Kindle-to-Win,2097152,0.189897,88.35,,14.29,1497,1365040,0,QUIC_packets,,,,,1e06c991e046eed3ec47646ccc04741638ef5a135a68d26dccb1ac23b2696082
+20:34:04,released,wlan0,5220,quic,Win-to-Kindle,2097152,3.573122,4.7,,1404.93,1507,1052905,0,QUIC_packets,,,,,1e06c991e046eed3ec47646ccc04741638ef5a135a68d26dccb1ac23b2696082
+20:34:37,auto,p2p0,5745,quic,Win-to-Kindle,2097152,3.178082,5.28,,6.95,1498,207748,1,QUIC_packets,,,,,1e06c991e046eed3ec47646ccc04741638ef5a135a68d26dccb1ac23b2696082
+20:34:39,auto,p2p0,5745,quic,Kindle-to-Win,2097152,0.741031,22.64,,210.98,1504,1044372,0,QUIC_packets,,,,,1e06c991e046eed3ec47646ccc04741638ef5a135a68d26dccb1ac23b2696082
+20:34:46,auto,p2p0,5745,tcp,Win-to-Kindle,9535488,5.0619,15.07,24.2,15.37,,,46720,bytes,14,16,-48..-28,"not interface-verified: NSS1_MCS0, BW20, SGI*14; 6M, BW20, OFDM, BCC*2",
+20:34:55,auto,p2p0,5745,tcp,Kindle-to-Win,16187392,5.4254,23.87,100.55,190.53,,,0,segments,0,17,-29..-28,"not interface-verified: NSS1_MCS9, BW80, LGI*2; NSS1_MCS8, BW20, SGI*9; 6M, BW80, OFDM, BCC*3; 24M, BW20, OFDM, BCC*3",
+20:35:07,target,p2p0,5745,quic,Win-to-Kindle,2097152,1.385077,12.11,,227.42,1499,1744281,0,QUIC_packets,,,,,1e06c991e046eed3ec47646ccc04741638ef5a135a68d26dccb1ac23b2696082
+20:35:09,target,p2p0,5745,quic,Kindle-to-Win,2097152,0.911505,18.41,,215.77,1501,1288248,0,QUIC_packets,,,,,1e06c991e046eed3ec47646ccc04741638ef5a135a68d26dccb1ac23b2696082
+20:35:16,target,p2p0,5745,tcp,Win-to-Kindle,9895936,5.1271,15.44,68.6,56.01,,,43800,bytes,0,16,-31..-27,"not interface-verified: 6M, BW20, OFDM, BCC*16",
+20:35:24,target,p2p0,5745,tcp,Kindle-to-Win,15663104,5.4528,22.98,100.05,189.36,,,0,segments,0,17,-31..-27,"not interface-verified: NSS1_MCS8, BW20, SGI*9; 24M, BW20, OFDM, BCC*2; 6M, BW20, OFDM, BCC*2; 6M, BW80, OFDM, BCC*2; NSS1_MCS9, BW80, LGI*2",
+20:35:42,target,p2p0,5745,quic,Win-to-Kindle,2097152,1.171013,14.33,,166.05,1500,1429641,0,QUIC_packets,,,,,1e06c991e046eed3ec47646ccc04741638ef5a135a68d26dccb1ac23b2696082
+20:35:45,target,p2p0,5745,quic,Kindle-to-Win,2097152,1.036129,16.19,,246.96,1499,1319492,0,QUIC_packets,,,,,1e06c991e046eed3ec47646ccc04741638ef5a135a68d26dccb1ac23b2696082
+20:35:55,auto,p2p0,5745,quic,Win-to-Kindle,2097152,1.380376,12.15,,80.61,1497,1877316,0,QUIC_packets,,,,,1e06c991e046eed3ec47646ccc04741638ef5a135a68d26dccb1ac23b2696082
+20:35:57,auto,p2p0,5745,quic,Kindle-to-Win,2097152,0.762099,22.01,,201.23,1507,1036104,0,QUIC_packets,,,,,1e06c991e046eed3ec47646ccc04741638ef5a135a68d26dccb1ac23b2696082
+20:36:05,final,wlan0,5220,tcp,Kindle-to-Win,97648640,5.0741,153.96,27.7,26.97,,,0,segments,0,15,-32..-27,"6M, BW20, OFDM, BCC*3; NSS1_MCS9, BW80, SGI*7; NSS1_MCS8, BW20, SGI*3; NSS1_MCS9, BW40, SGI*1; 6M, BW40, OFDM, BCC*1",
+20:36:11,final,wlan0,5220,tcp,Win-to-Kindle,4227072,5.2237,6.47,88.65,128.42,,,0,bytes,16,16,-31..-27,"NSS1_MCS0, BW40, SGI*11; NSS1_MCS0, BW20, SGI*5",
+20:36:11,final,wlan0,5220,quic,Kindle-to-Win,2097152,0.198566,84.49,,39.23,1500,1122556,0,QUIC_packets,,,,,1e06c991e046eed3ec47646ccc04741638ef5a135a68d26dccb1ac23b2696082
+20:36:15,final,wlan0,5220,quic,Win-to-Kindle,2097152,3.548325,4.73,,1197.95,1506,1155952,0,QUIC_packets,,,,,1e06c991e046eed3ec47646ccc04741638ef5a135a68d26dccb1ac23b2696082

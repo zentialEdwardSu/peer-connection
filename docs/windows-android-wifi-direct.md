@@ -19,7 +19,7 @@ From the repository root on Windows, build and start a separate interactive daem
 cargo build --locked -p peerctl -p peer-connectiond
 Get-NetAdapter -Physical | Format-Table Name, PhysicalMediaType, Status, InterfaceGuid
 $env:PEER_WFD_ADAPTER = (Get-NetAdapter -Name 'WLAN').InterfaceGuid.ToString().Trim('{}')
-$env:PEER_WFD_DLL = (Resolve-Path './target/native/win32-x86-64/notelink_windows.dll').Path
+$env:PEER_WFD_DLL = (Resolve-Path './target/native/win32-x86-64/peer_connection_windows.dll').Path
 $env:PEER_WFD_VERIFIED_ROLE = 'gc'
 $state = Join-Path $env:LOCALAPPDATA 'peer-wifi-direct-test'
 ./target/debug/peer-connectiond --state-dir $state

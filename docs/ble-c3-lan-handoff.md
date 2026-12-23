@@ -2,13 +2,15 @@
 
 > Historical procedure for `e8135d6`. The diagnostic tools used here have been retired. See the [transfer demo](../demo/README.md) for the current workflow.
 
+> Set the [archived diagnostic names](ble-m11.md#archived-diagnostic-names) in PowerShell before running these commands.
+
 Use two devices with existing reciprocal V5 pins and IPv4 addresses on the same LAN. Stop the ordinary daemon or demo host before opening its state with C3. Use each device's existing paired store. Android uses the Wi-Fi Direct demo's app-private `no_backup/peer-v5-wifi-direct-demo` store and the SDK's Android Keystore alias.
 
 `provision` arms a one-shot pinned TCP TLS exchange that derives the BLE PSK from the TLS exporter. Start the Peripheral first, wait for `provision=armed listening=…`, then start the Central against that address. Both ends should print `provision=complete`. On `provision=incomplete`, repeat provisioning on both ends.
 
 `resume` uses the BLE PSK to authenticate the existing LAN listener. Start the Peripheral first. In the cold case wait for `advertising=Ready mode=resume` before starting the Central. For prewarm, start the Central as soon as the Peripheral prints `listening=…` so the two ends can establish the live session. Each endpoint finishes its local BLE stop before dialing or taking the V5 session into the handoff exchange. C3 arguments carry only public PeerIds and operational settings.
 
-The debug Activity requires Android's `DUMP` permission. Launch it as the authorized ADB shell with `adb -s SERIAL shell am start -n com.betterhv.peer.android.demo/.BleEchoDiagnosticActivity …`.
+The debug Activity requires Android's `DUMP` permission. Launch it as the authorized ADB shell with `adb -s SERIAL shell am start -n "$diagnosticId/.BleEchoDiagnosticActivity" …`.
 
 ## Windows Peripheral and Android Central
 
@@ -16,14 +18,14 @@ Run from the repository in PowerShell. Replace the addresses, subnet prefix, pai
 
 ```powershell
 $win = '.\target\debug\peer-connectiond.exe'
-$dll = (Resolve-Path '.\target\ble-c3\native\win32-x86-64\notelink_windows.dll').Path
+$dll = (Resolve-Path ".\target\ble-c3\native\win32-x86-64\$diagnosticDll").Path
 $state = 'C:\path\to\paired-state'
 $winIp = '192.168.1.10'
 $androidIp = '192.168.1.20'
 $winId = '<Windows public PeerId, 64 hex digits>'
 $androidId = '<Android public PeerId, 64 hex digits>'
 $androidSerial = '<adb serial>'
-$activity = 'com.betterhv.peer.android.demo/.BleEchoDiagnosticActivity'
+$activity = "$diagnosticId/.BleEchoDiagnosticActivity"
 $common = @('--network','lan','--role','peripheral','--state-dir',$state,'--interface',$winIp,'--prefix','24','--peer',$androidId,'--port','18080')
 
 adb -s $androidSerial install -r .\bindings\android\wifi-direct-demo\build\outputs\apk\debug\wifi-direct-demo-debug.apk

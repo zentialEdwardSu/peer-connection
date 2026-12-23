@@ -1,10 +1,14 @@
 # Peer Connection V5
 
-Peer Connection is a Rust 2024 SDK for authenticated calls, notifications, and duplex byte streams between two devices. Use the existing IPv4 LAN when both devices can reach each other. Otherwise, use BLE to exchange a short-lived offer for a direct Wi-Fi group. Application data travels over TCP or QUIC.
+Peer Connection is a Rust 2024 SDK for authenticated calls, notifications, and duplex byte streams between two devices. The nearby picker starts LAN and BLE discovery together. [Multi-medium sessions](docs/multi-medium.md) can keep the same calls and streams open across TCP, QUIC and authorized Bluetooth Classic RFCOMM paths.
 
 [Compatibility](#compatibility) · [Connection methods](#connection-methods) · [Measurements](#hardware-measurements) · [Rust SDK](#rust-sdk) · [Build and test](#build-and-test) · [Wire protocol](docs/protocol-v5.md)
 
+[SDK 审查整改记录与升级说明](docs/sdk-review-fixes.zh-CN.md)
+
 ## Compatibility
+
+The hardware results below predate parallel discovery, RFCOMM and session migration. Those features have loopback and simulated-path coverage. Hardware interoperability and Bluetooth throughput still need measurement.
 
 The M1.2-C4 hardware run at `8822295` passed **36 of 36 applicable cases**. The devices were Windows 11 with one Realtek 8922AE Wi-Fi adapter, a Xiaomi 2407FRK8EC running Android 16 with HyperOS, and a Kindle Scribe 2024 running firmware 5.20.3. The optional Android group label was added after this run.
 
@@ -32,7 +36,7 @@ Keep both devices on their current network. Bind the V5 listeners and outbound s
 
 ### Direct Wi-Fi
 
-The Peripheral hosts the group and provides fresh credentials inside the authenticated BLE offer. Once BLE shutdown is confirmed, the Central joins using the offered channel and address. TCP and UDP stay on the verified interface. Loss of the lease ends the transfer.
+The Peripheral hosts the group and provides fresh credentials inside the authenticated BLE offer. Once BLE shutdown is confirmed, the Central joins using the offered channel and address. TCP and UDP stay on the verified interface. Lease loss ends that path. A logical session can recover on another negotiated path.
 
 On Windows and Android, Android hosts and Windows joins as a temporary station. The Windows demo asks for confirmation before switching an active adapter. Wait for the original WLAN to be restored. If cleanup fails, use `peer-demo.exe recover --adapter <GUID>` with the original user and adapter. See the [CLI instructions](demo/README.md#windows-cli).
 
@@ -45,17 +49,20 @@ A group label is public and accepts 1–13 ASCII letters, digits, underscores, o
 In Kotlin, set the label when opening the SDK. Supply the group owner role only on verified hardware and pass your application's approval handler. Opening the SDK alone does not create a group.
 
 ```kotlin
+import io.peerconnection.android.AndroidPeerSdk
+import io.peerconnection.android.AndroidWifiRole
+
 val sdk = AndroidPeerSdk.open(
     context,
     verifiedWifiRoles = setOf(AndroidWifiRole.GROUP_OWNER),
-    goNetworkNameLabel = "NoteLink",
+    goNetworkNameLabel = "PeerConnect",
     consent = ::approveWirelessRequest,
 )
 ```
 
 | Setting | Generated SSID |
 | --- | --- |
-| Omitted | `DIRECT-BH-<16hex>` |
+| Omitted | `DIRECT-PC-<16hex>` |
 | Label supplied | `DIRECT-<2hex>-<label>-<8hex>` |
 
 The label leaves room for fresh random characters within 32 bytes. Both formats use an independently generated passphrase. The Android BLE handoff supplies the authenticated frequency, owner address, and uplink policy for `GROUP_CLIENT`. The general `AndroidPeerSdk.prepareWireless` API cannot currently prepare that role.
@@ -82,18 +89,35 @@ The [V5 performance audit](docs/v5-protocol-performance-audit.zh-CN.md#4-分平�
 
 ## Rust SDK
 
-For nearby devices, configure the radio and authorized network once. `PeerSdk::new`
-uses one LAN or Wi-Fi Direct route. `PeerSdk::automatic` can join either offered
-route when both are configured. It advertises LAN while that lease is live.
-The D1 advertisement identifies a single route. A failed pairing never silently
+For nearby devices, configure the authorized network and available radio once.
+`PeerSdk::lan` works on a PC without Bluetooth. Add `with_ble_factory` for lazy
+radio startup or use `PeerSdk::automatic` with a driver, LAN and Wi-Fi Direct.
+`discover()` starts both sources independently by default. Use
+`discover_with_options(DiscoveryOptions { udp: true, ble: false })` for a LAN-only
+round. D2 BLE and PCD6 UDP share a per-round identifier. A failed pairing never silently
 changes the network or retries under a different identity.
+
+A connection is bidirectional. To let a device host a Wi-Fi Direct group even
+when it initiates GATT, use `prefer_wifi_direct_owner()` with a capable static
+driver. The other device opts in through `with_wifi_direct_role_authorizer`
+and receives `DirectRole::GroupOwner` or `DirectRole::Client` for local consent.
+Android's nearby adapter already enables the preference. See
+[caller-hosted groups](docs/multi-medium.md#caller-hosted-wi-fi-direct)
+for compatibility and cleanup. No file metadata or transfer direction enters
+this decision.
 
 With a configured SDK, a picker can pass its selection directly to the connection call.
 
 ```rust
 let device = sdk.discover().await?.next().await?;
 let connection = sdk.connect(device).await?;
-let response = connection.call(b"hello".to_vec()).await?;
+// Keep consuming inbound events while waiting for a reply.
+let response = tokio::select! {
+    reply = connection.call(b"hello".to_vec()) => reply?,
+    _ = async { while let Some(event) = connection.next_event().await { handle(event).await; } } => {
+        return Err(peer_runtime::Error::Disconnected);
+    }
+};
 connection.close().await?;
 ```
 
@@ -101,23 +125,36 @@ On a listening device, use `sdk.accept().await?`. Install a `with_pairing`
 callback to enable new pairings. Without it, only existing pins can resume.
 Check the device and obtain permission in the UI before connecting. An observed
 hint never authenticates a device. Keep polling discovery while displaying the
-picker, or release it with `stop_discovery().await`.
+picker, or release it with `stop_discovery().await`. `next()` returns each visible
+device once. For a live picker, apply `next_event()` updates by `Device::id()`.
+A discovery handle owns its stream and can move into a task. Multiple readers
+compete for updates. Stop explicitly on leaving the foreground. Anyone who
+knows the public peer ID can correlate D2 and PCD6 broadcasts across networks,
+including after revocation. A discovery round expires after 120 seconds.
+See [discovery and recovery](docs/multi-medium.md) for the threat model.
 
-Use [the compiled nearby example](crates/peer-runtime/src/nearby.rs) for the
+Nearby connections and BLE handoffs negotiate logical sessions and recover
+automatically. Available platform drivers supply secure Classic fallback for
+bonded peers. Use `SessionPaths` to override defaults or add authorized interfaces.
+
+See the [session migration tests](crates/peer-runtime/tests/mobile.rs) for the
 complete stream pattern. A `Pipe` implements Tokio `AsyncRead` and `AsyncWrite`.
 Use `tokio::io::copy` to transfer bytes and `finish()` to half-close. A saved
 file receipt, a file name, and a decision to accept belong to the application.
 Explicit `abort()` stops both directions. Dropping an unfinished writer can
 reset a stream. Flush buffered writes or finish before expecting the peer to read them.
 
-Drain `next_event()` concurrently with other work. A burst of unread notifications
+Drain `next_event()` concurrently with other work. A backlog of calls, pipe offers or notifications
 backpressures subsequent control frames. `call_with_timeout` includes admission
 and reply time. Dropping a call cannot retract a request already on the wire.
 Its slot remains reserved until a reply or disconnection. After `wait_closed()`,
 inspect `close_reason()` for the terminal condition. Awaiting `Connection::close`
 also waits for owned listener and Wi-Fi cleanup.
 
-Apps with their own picker can pass a validated selection to
+Use `ConnectedPeer::request_close()` to initiate direct-session closure and
+`wait_closed().await` to observe completion. On a handoff use `shutdown().await`.
+From Tokio, pass an owned selection and options to `PeerRuntime::connect_selected_async`.
+Apps with their own picker can also pass a validated selection to
 `PeerRuntime::connect_selected` on a blocking thread, as the Windows, Android and
 Kindle clients do. Use `ConnectOptions` with a LAN or Wi-Fi Direct route in
 place of the former `establish_lan` and `establish_p2p` entry points. For direct IP connections, the lower-level APIs remain available.
@@ -189,7 +226,14 @@ Build the Windows x64 DLL and run its CTest suite in PowerShell with MSVC and CM
 ./native/windows/build-native.ps1 -RunTests
 ```
 
-Build the Windows clients and `notelink_windows.dll` from the same revision.
+Build the Windows clients and `peer_connection_windows.dll` from the same revision.
+Before upgrading, close older clients and use their matching recovery command
+to finish any pending Wi-Fi restoration. The new adapter mutex and recovery
+directory (`%LOCALAPPDATA%\peer-connection-wireless`) are separate from earlier
+builds. Do not run both versions on the same adapter at once. The new bridge
+uses `peer-connection-` for temporary station profiles. Windows and Android
+use `DIRECT-PC-` for the default group name.
+
 The internal [Wi-Fi Direct ABI v3](native/windows/pt_wfd.h) exposes direct calls
 for discovery, joining a group, starting an access point and restoring Wi-Fi.
 Windows requires the same thread to acquire and release the adapter mutex.
@@ -205,6 +249,8 @@ cmake -S bindings/c/tests -B target/c-consumer -DPEER_CARGO_OUTPUT="$PWD/target/
 cmake --build target/c-consumer --config Debug
 ctest --test-dir target/c-consumer -C Debug --output-on-failure
 ```
+
+The Android SDK uses the `io.peerconnection.android` package. When updating an existing integration, update Kotlin and Java imports and replace the entire AAR so the bundled JNI exports match the classes. The consuming app can keep its own application ID.
 
 The Android build starts in `bindings/android`. Install the configured Android SDK platform, an Android NDK, Cargo NDK, and the Rust targets `aarch64-linux-android` and `x86_64-linux-android`. Run `bash gradlew assembleRelease` or `.\gradlew.bat assembleRelease` in PowerShell. The AAR packages the Rust libraries for arm64-v8a and x86_64.
 The GATT Central uses Nordic BLE. Apps consuming a local AAR must declare

@@ -1,5 +1,10 @@
 # V5 wire protocol
 
+The [nearby protocol](multi-medium.md) uses parallel PCD6 and D2 discovery,
+secure RFCOMM sockets and a logical session inside authenticated V5 pipes.
+Nearby connections negotiate migration by default. The direct transport
+primitives described below also supply the individual paths for that session.
+
 V5 peers discover candidate TCP addresses over UDP and authenticate over TCP
 or QUIC. A TCP client writes the five bytes `50 43 56 35 mode`. A listener
 accepts only the modes enabled for its purpose. Unknown modes close the connection.
@@ -7,7 +12,7 @@ accepts only the modes enabled for its purpose. Unknown modes close the connecti
 | Mode | Listener | Operation |
 |---|---|---|
 | 0 | Ordinary | Start TLS immediately with existing pins. |
-| 1 | Ordinary, invitation enabled | Consume one invitation and start the pairing exchange below. |
+| 1 | Ordinary, invitation enabled | Validate PairHelloA, then consume one invitation and continue pairing. |
 | 2 | Dedicated first-pair handoff | After BLE SPAKE2, use mutual TLS and the exporter proof bound to that handoff before committing trust. |
 | 3 | Explicitly armed BLE provisioning | Use pinned mutual TLS to provision a BLE resumption key for one previously pinned peer. |
 
@@ -37,7 +42,7 @@ checks the version, reserved bits, and message type as soon as the fixed header
 arrives, before consuming any payload bytes. Every type is mandatory to
 understand. An unknown type, unsupported version, nonzero reserved bits,
 or out-of-range length is a terminal error for the stream. The decoder accepts
-arbitrary input fragmentation and uses a fixed-capacity staging buffer. It
+arbitrary input fragmentation and grows its bounded staging buffer as bytes arrive. It
 allocates the returned payload only after receiving a complete valid frame.
 EOF with any partial prefix, header, or payload is a terminal truncation error.
 EOF between frames is valid.
@@ -65,7 +70,11 @@ Userspace delivery of pipe bytes begins after local admission. Returning credit
 on application consumption, bounding open pipes and pending calls, and reserving
 outbound capacity for control make progress possible when one reader stalls.
 The TCP implementation admits 32 outstanding calls per direction and 16 pipes
-per connection (including pending opens). Its core queues up to 64 controls.
+per connection (including pending opens). The compact profile admits four
+pipes on either carrier. The core queues up to 64 controls. Automatic quota
+rejections (code 2) bypass this queue and use the bounded reply path. Code 1
+denotes an abandoned offer. A full application event queue pauses delivery of
+subsequent frames until the consumer drains it.
 When both controls and pipe output are eligible, it emits up to eight queued
 controls before selecting a ready pipe in round-robin order. Accept precedes
 the first data frame. Credit is counted in payload bytes, independently in
@@ -102,8 +111,9 @@ manifest and resume messages are application payloads.
 ## Pairing and transport authentication
 
 The host explicitly opens a two-minute invitation for one attempt. Its six ASCII
-decimal digits reach the client out of band. A failed attempt consumes the
-invitation. A connection using mode 1 sends these
+decimal digits reach the client out of band. A mode preamble alone does not
+consume the invitation. Once a complete valid client hello is admitted,
+even a failed attempt consumes it. A connection using mode 1 sends these
 Pair frames, in order, over the same TCP socket:
 
 | Phase | Sender | Body after phase byte |
@@ -161,7 +171,12 @@ A native pipe occupies one bidirectional QUIC stream. Following the Pipe
 preface, the opener sends one V5 PipeOpen frame. Its name is 1 through 128
 UTF-8 bytes, so the entire request frame fits in 144 bytes. The other endpoint
 admits the pipe with a PipeAccept frame (16 bytes total), echoing the opener's
-nonzero ID. A native rejection sends RESET_STREAM and STOP_SENDING with
+nonzero ID. As on TCP, client-opened pipe IDs are odd and server-opened IDs
+are even. A receiver that stops reading uses application code `0x020000`.
+A dropped unfinished writer uses `0x020001`. After admission the runtime
+reports writer abandonment as code 1. An unopened offer dropped by the receiver
+uses `0x010001` and a full admission table uses `0x010002`.
+A native rejection sends RESET_STREAM and STOP_SENDING with
 application error code `0x010000 + code`, where `code` is a nonzero u16. The
 native rejection carries the numeric code. The diagnostic string stays local.
 A receiver can also understand a V5 PipeReject frame (18 through 274 bytes

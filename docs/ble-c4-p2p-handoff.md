@@ -2,6 +2,8 @@
 
 > Historical procedure for `e8135d6`. The diagnostic tools used here have been retired. See the [transfer demo](../demo/README.md) for the current workflow.
 
+> Set the [archived diagnostic names](ble-m11.md#archived-diagnostic-names) in PowerShell before running these commands.
+
 先用本轮构建的 Windows EXE/DLL、Kindle ARMv7 daemon/helper 和 Android Debug APK。Android Release APK 用于检查分发包。停掉占用同一份状态目录或无线角色的旧 daemon、demo host 或手工 GO。三条链路均由 Peripheral 创建 GO，Central 加入 GO。链路 1、3 保留每端的原始上联。链路 2 使用文末 Candidate B，单网卡切换必须显式授权。确认 Windows 防火墙允许所选端口在 GO 接口入站。Kindle 使用已支持的 Scribe 2024 / 5.20.3、原有 WLAN 和现有的受信 SSH 连接。
 
 运行 Pair 时，在两个端点私下输入同一个新六位邀请码。先启动 Peripheral，等到 `advertising=Ready mode=pair network=p2p`，再启动 Central。双方出现 `pair=complete exporter_proof=true pins_confirmed=true` 后，记录各端公开的 PeerId。之后 Resume 仅传对端的公开 PeerId。邀请码、PSK 和组密码均通过私有输入或加密通道传递。
@@ -13,7 +15,7 @@
 ```powershell
 $Artifacts = (Resolve-Path '.\target\ble-c4').Path
 $Daemon = Join-Path $Artifacts 'peer-connectiond.exe'
-$Dll = Join-Path $Artifacts 'notelink_windows.dll'
+$Dll = Join-Path $Artifacts $diagnosticDll
 $WinState = 'C:\peer-connection-acceptance\c4'
 $Adapter = '<Wi-Fi interface GUID>'
 
@@ -134,7 +136,7 @@ PY
 ```powershell
 $Artifacts = (Resolve-Path '.\target\ble-c4').Path
 $Serial = '<Android ADB serial>'
-$Package = 'com.betterhv.peer.android.demo'
+$Package = $diagnosticId
 $Activity = "$Package/.BleEchoDiagnosticActivity"
 adb -s $Serial install -r "$Artifacts\wifi-direct-demo-debug.apk"
 
@@ -167,7 +169,7 @@ adb -s $Serial logcat -s PeerBleEcho:I
 
 Android 在使用后删除应用私有的邀请码文件。Android GO 和原生 Group Client 通过 `WifiP2pGroup.getFrequency()` 取得频率。Specifier 使用回调中的 `WifiInfo`。Android 端在确认无线租约释放以及原 Wi-Fi STA 和默认网络保持后输出 `sta_preserved=true`。 [Android WifiP2pGroup 文档](https://developer.android.com/reference/android/net/wifi/p2p/WifiP2pGroup)
 
-从包含此选项的当前源码构建的 Debug APK，可以在 P2P Peripheral Pair 或 Resume 的 Activity 启动参数中加 `--es network_name NoteLink`。既有 APK 可能不识别该参数。标签接受 1 至 13 个 ASCII 字母、数字、下划线或连字符。标签会出现在附近设备可见的 SSID 中，请勿放入身份信息或其他隐私内容。省略参数时使用默认随机组名。
+从包含此选项的当前源码构建的 Debug APK，可以在 P2P Peripheral Pair 或 Resume 的 Activity 启动参数中加 `--es network_name PeerConnect`。既有 APK 可能不识别该参数。标签接受 1 至 13 个 ASCII 字母、数字、下划线或连字符。标签会出现在附近设备可见的 SSID 中，请勿放入身份信息或其他隐私内容。省略参数时使用默认随机组名。
 
 如果 Pair 在调试应用读取邀请码前退出，请先核对 [C4-A 的清理条件](ble-c4a-acceptance.md#cleaning-up-a-staged-android-invitation)。在本节的 PowerShell 窗口中执行该步骤时，用 `$Package` 替换命令中的 `$pkg`。确认清理成功后再暂存新邀请码。
 

@@ -2,6 +2,8 @@
 
 > Historical procedure for `e8135d6`. The diagnostic tools used here have been retired. See the [transfer demo](../demo/README.md) for the current workflow.
 
+Set the [archived diagnostic names](#archived-diagnostic-names) in PowerShell before running these commands.
+
 The Android central scans for bootstrap service `b6e4f100-77b7-4d35-9f52-3b4be45c3010`. Windows advertises that service and exposes Control characteristic `b6e4f110-77b7-4d35-9f52-3b4be45c3010` for writes and notifications. The link becomes ready after the central subscribes to Control via its CCCD. Each start uses a strictly increasing generation on its driver. Candidate and link handles belong to one generation. Each round opens a fresh link, and each receiver discards its reassembly state when that link closes.
 
 Android sends a 196-byte random challenge. Windows returns the same sequence and bytes as an echo. Android compares the bytes and sends an empty acknowledgement before disconnecting. Windows counts the round after the acknowledgement and link closure. The command and debug activity report round counts and timing without logging the challenge.
@@ -29,7 +31,7 @@ Build the native Windows DLL and daemon from the workspace root.
 ```powershell
 ./native/windows/build-native.ps1 -OutputDirectory "$PWD/target/ble-m11/native" -BuildDirectory "$PWD/target/ble-m11/native-build"
 cargo build --offline --locked -p peer-connectiond
-$dll = (Resolve-Path target/ble-m11/native/win32-x86-64/notelink_windows.dll).Path
+$dll = (Resolve-Path "target/ble-m11/native/win32-x86-64/$diagnosticDll").Path
 ./target/debug/peer-connectiond.exe ble-echo --dll $dll --mtu 23 --rounds 30
 ```
 
@@ -38,7 +40,7 @@ With JDK 17, Android SDK 37 and NDK r30 configured in `JAVA_HOME`, `ANDROID_HOME
 ```powershell
 ./bindings/android/gradlew.bat --offline -p bindings/android :wifi-direct-demo:assembleDebug '-Ppeer.android.abis=arm64-v8a'
 adb install -r bindings/android/wifi-direct-demo/build/outputs/apk/debug/wifi-direct-demo-debug.apk
-adb shell am start -n com.betterhv.peer.android.demo/.BleEchoDiagnosticActivity --ei rounds 30 --ez force_mtu_23 true
+adb shell am start -n "$diagnosticId/.BleEchoDiagnosticActivity" --ei rounds 30 --ez force_mtu_23 true
 adb logcat -s PeerBleEcho
 ```
 
@@ -63,3 +65,12 @@ The Kindle probe opens the first readable stock library at `/usr/lib/libace_bt.s
 | Beacon | `initBeaconData`, `appendServiceUUIDs`, `startBeacon` or `startBeaconWithScanResponse`, `stopBeacon` |
 
 An unreadable or uninspectable dynamic export table leaves these observations unknown. Kindle's operational BLE role list stays empty until runtime support is verified.
+
+## Archived diagnostic names
+
+To reproduce the archived run, set these variables in PowerShell at the repository root. The original diagnostic APK and DLL have different names from the current demo.
+
+~~~powershell
+$diagnosticDll = ((git show e8135d6:native/windows/CMakeLists.txt | Select-String 'OUTPUT_NAME').Line -split '"')[1] + '.dll'
+$diagnosticId = ((git show e8135d6:bindings/android/wifi-direct-demo/build.gradle.kts | Select-String '^\s*applicationId\s*=').Line -split '"')[1]
+~~~
