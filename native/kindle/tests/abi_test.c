@@ -92,6 +92,70 @@ static void test_layout_and_uuid(void)
     CHECK(result.rssi == INT32_MIN);
 }
 
+static void test_dynamic_uuid(void)
+{
+    const uint8_t d2_uuid[] = {
+        0xd3, 0x6f, 0x7a, 0x91, 0x94, 0x52, 0xd2, 0x1f,
+        0x81, 0x73, 0x4a, 0xb2, 0x10, 0x7c, 0x55, 0xe9
+    };
+    kindle_beacon_result_t result = {.payload_len = 18, .payload = {17, 7}};
+    struct kindle_beacon_ad ad;
+    for (size_t i = 0; i < sizeof d2_uuid; ++i)
+        result.payload[2 + i] = d2_uuid[sizeof d2_uuid - 1 - i];
+    kindle_beacon_describe(&result, d2_uuid, &ad);
+    CHECK(ad.has_dynamic_hint && !ad.ambiguous_dynamic_hint && ad.matched_target);
+    CHECK(memcmp(ad.dynamic_uuid, d2_uuid, sizeof d2_uuid) == 0);
+
+    result.payload[11] = 0xd3;
+    result.payload[10] = 0x9e;
+    kindle_beacon_describe(&result, NULL, &ad);
+    CHECK(ad.has_dynamic_hint && ad.dynamic_uuid[6] == 0xd3 && ad.dynamic_uuid[7] == 0x9e);
+    const uint8_t bad_d3[] = {0x1e, 0x9c, 0x8e, 0x92};
+    for (size_t i = 0; i < sizeof bad_d3; ++i) {
+        result.payload[10] = bad_d3[i];
+        kindle_beacon_describe(&result, NULL, &ad);
+        CHECK(!ad.has_dynamic_hint);
+    }
+    result.payload[11] = 0xd2;
+    result.payload[10] = 0x1f;
+
+    result.payload[1] = 0x21;
+    kindle_beacon_describe(&result, NULL, &ad);
+    CHECK(!ad.has_dynamic_hint);
+    result.payload_len = 21;
+    result.payload[0] = 20;
+    memcpy(result.payload + 18, "PC1", 3);
+    kindle_beacon_describe(&result, NULL, &ad);
+    CHECK(ad.has_dynamic_hint && !ad.ambiguous_dynamic_hint);
+    CHECK(memcmp(ad.dynamic_uuid, d2_uuid, sizeof d2_uuid) == 0);
+    CHECK(ad.dynamic_name_len == 3 && memcmp(ad.dynamic_name, "PC1", 3) == 0);
+    result.payload_len = 18;
+    result.payload[0] = 17;
+    result.payload[1] = 7;
+    result.payload[10] = 0x3e;
+    kindle_beacon_describe(&result, NULL, &ad);
+    CHECK(ad.has_dynamic_hint && ad.dynamic_uuid[7] == 0x3e);
+    const uint8_t invalid_flags[] = {0x13, 0x3c, 0x2e, 0x5f, 0x9f};
+    for (size_t i = 0; i < sizeof invalid_flags; ++i) {
+        result.payload[10] = invalid_flags[i];
+        kindle_beacon_describe(&result, NULL, &ad);
+        CHECK(!ad.has_dynamic_hint);
+    }
+    result.payload[10] = 0x1f;
+    memset(result.payload + 6, 0, 4);
+    kindle_beacon_describe(&result, NULL, &ad);
+    CHECK(!ad.has_dynamic_hint);
+    for (size_t i = 0; i < sizeof d2_uuid; ++i)
+        result.payload[2 + i] = d2_uuid[sizeof d2_uuid - 1 - i];
+
+    result.payload_len = 34;
+    result.payload[0] = 33;
+    memcpy(result.payload + 18, result.payload + 2, 16);
+    result.payload[27] = 0xd1;
+    kindle_beacon_describe(&result, NULL, &ad);
+    CHECK(ad.has_dynamic_hint && ad.ambiguous_dynamic_hint);
+}
+
 static void test_rejections(void)
 {
     uint8_t record[KINDLE_BEACON_RECORD_MIN_SIZE];
@@ -351,6 +415,7 @@ static void test_mock_gatt_table_lifetime(void)
 int main(void)
 {
     test_layout_and_uuid();
+    test_dynamic_uuid();
     test_rejections();
     test_mock_callback_queue();
     test_mock_gatt_table_lifetime();

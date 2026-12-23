@@ -111,6 +111,32 @@ bool dynamic_candidates() {
     std::fill_n(malformed.begin() + 2, 4, 0);
     if (decode_discovery_hint(malformed)) return false;
 
+    auto current = android;
+    current[0] = 0xd2;
+    const winrt::guid current_uuid{L"d36f7a91-9452-d21f-8173-4ab2107c55e9"};
+    auto current_air = air;
+    current_air[9] = 0xd2;
+    if (discovery_uuid(current) != current_uuid || discovery_from_uuid(current_uuid) != current ||
+        discovery_from_ad_uuid(current_air) != current) return false;
+    auto joinable = current;
+    joinable[1] = 0x3e;
+    if (discovery_from_uuid(discovery_uuid(joinable)) != joinable) return false;
+    for (const uint8_t flags : std::array<uint8_t, 5>{0x13, 0x3c, 0x2e, 0x5f, 0x9f}) {
+        malformed = current;
+        malformed[1] = flags;
+        if (decode_discovery_hint(malformed)) return false;
+    }
+    malformed = current;
+    std::fill_n(malformed.begin() + 2, 4, 0);
+    if (decode_discovery_hint(malformed)) return false;
+
+    auto planned = current;
+    planned[0] = 0xd3;
+    if (decode_discovery_hint(planned)) return false;
+    planned[1] = 0xfe;
+    if (discovery_from_uuid(discovery_uuid(planned)) != planned) return false;
+    planned[1] = 0xfc;
+    if (decode_discovery_hint(planned)) return false;
     discovery_candidates<int> table;
     uint64_t next = 0;
     const auto allocate = [&] { return ++next; };
@@ -121,7 +147,7 @@ bool dynamic_candidates() {
     if (!first || response || !refresh || refresh->first != first->first ||
         refresh->second.connectable != connectability::yes || refresh->second.rssi != -72) return false;
 
-    auto newer = android;
+    auto newer = current;
     newer[5] = 0xb3;
     const auto updated = table.observe(8, {newer, -65, connectability::yes}, now + 3s, allocate);
     if (!updated || updated->first != first->first || table.select(first->first, android, now + 3s) ||

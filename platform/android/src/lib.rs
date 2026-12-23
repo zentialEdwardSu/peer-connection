@@ -3,6 +3,8 @@
 
 mod android;
 mod jni_api;
+mod rfcomm;
 mod sockets;
 
 pub use android::{AndroidPlatform, AndroidWirelessDriver};
+pub use rfcomm::AndroidRfcomm;

@@ -381,7 +381,7 @@ impl Reassembler {
         {
             return Err(Error::InProgress);
         }
-        if fragment.sequence != self.completed + 1 {
+        if self.completed.checked_add(1) != Some(fragment.sequence) {
             return Err(Error::Malformed);
         }
         let pending = self

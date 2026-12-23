@@ -76,6 +76,94 @@ no_secondary() {
     test ! -e /sys/class/net/p2p0 &&
         test "$(timeout 2 iw dev | awk '$1=="Interface"{print $2}')" = wlan0
 }
+private_run_directory=/var/run/peer-connection-kindle-group
+# Check recovery prerequisites even on the first preflight with no directory.
+command -v flock >/dev/null || fail "flock unavailable"
+stat -Lc '%d:%i' "/proc/$$/cwd" >/dev/null || fail "stat -Lc unavailable"
+# Parse data only. A live owner or a different interface always wins.
+start_tick() { sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null | awk '{print $20}'; }
+record_child() {
+    stamp=$(start_tick "$1")
+    if test -n "$stamp"; then printf '%s %s\n' "$1" "$stamp" >> "$private_run_directory/children"; fi
+}
+owner_tick=$(start_tick "$$")
+test -n "$owner_tick" || fail "cannot identify supervisor"
+lease_phase=reserved
+save_lease() {
+    printf '%s %s %s %s %s %s %s %s\n' "$$" "$original_wlan_ifindex" "$phy" "$owner" \
+        "${created_p2p_ifindex:-0}" "${assigned_ipv4:--}" "$owner_tick" "$lease_phase" > "$private_run_directory/lease.tmp"
+    mv "$private_run_directory/lease.tmp" "$private_run_directory/lease"
+}
+lock_group() {
+    dir=$private_run_directory
+    flock -n 9 || fail "group recovery in progress"
+    test ! -L "$dir" && test "$(stat -c '%u:%a' "$dir")" = "$(id -u):700" || fail "unsafe group directory"
+    held=$(stat -Lc '%d:%i' "/proc/$$/fd/9") || fail "group descriptor unavailable"
+    test "$held" = "$(stat -c '%d:%i' "$dir")" || fail "group directory changed"
+}
+initialize_group() {
+    lock_group
+    test ! -e "$dir/lease" || fail "group already initialized"
+    save_lease
+}
+recover_group() {
+    lock_group
+    # An interrupted initial write cannot have touched the radio yet.
+    if test ! -e "$dir/lease" && test ! -L "$dir/lease"; then
+        test ! -e /sys/class/net/p2p0 || fail "group ownership unknown"
+        rm -f "$dir/lease.tmp"
+        rmdir "$dir" || fail "unknown group resources"
+        return
+    fi
+    test -f "$dir/lease" && test ! -L "$dir/lease" || fail "group ownership unknown"
+    read -r pid primary saved_phy saved_owner secondary lease stamp phase < "$dir/lease" || fail "invalid lease"
+    case "$pid" in ''|0|*[!0-9]*) fail "invalid owner";; esac
+    if test -d "/proc/$pid"; then
+        live_tick=$(start_tick "$pid")
+        # Old six-field ledgers have no start tick. Never retire a possibly live owner.
+        test -n "$stamp" && test -n "$live_tick" && test "$stamp" != "$live_tick" || fail "another group owns the radio"
+    fi
+    if test -e /sys/class/net/p2p0; then
+        test "$primary" = "$original_wlan_ifindex" && test "$saved_phy" = "$phy" ||
+            fail "primary interface ownership changed"
+        observed=$(cat /sys/class/net/p2p0/ifindex) || fail "secondary index unavailable"
+        if test "$phase" = creating && test "$secondary" = 0 && test "$lease" = -; then
+            test "$observed" != "$primary" && test "$(cat /sys/class/net/p2p0/phy80211/index)" = "$saved_phy" ||
+                fail "foreign secondary radio"
+            secondary=$observed
+        fi
+        test "$secondary" != 0 && test "$secondary" = "$observed" || fail "secondary interface ownership changed"
+    fi
+    if test -f "$dir/children"; then
+        while read -r child stamp; do
+            case "$child" in ''|0|1|*[!0-9]*) fail "invalid lease child";; esac
+            if test -n "$stamp" && test "$(start_tick "$child")" = "$stamp"; then
+                kill "$child" 2>/dev/null || :
+                usleep 50000
+                if test "$(start_tick "$child")" = "$stamp"; then kill -KILL "$child" 2>/dev/null || :; fi
+            fi
+        done < "$dir/children"
+    fi
+    if test -e /sys/class/net/p2p0; then
+        if test "$lease" != -; then
+            timeout 2 ip route del "$saved_owner/32" dev p2p0 src "$lease" >/dev/null 2>&1 || :
+            timeout 2 ip addr del "$lease/32" dev p2p0 >/dev/null 2>&1 || :
+        fi
+        addresses=$(timeout 2 ip -4 addr show dev p2p0) || fail "cannot check group addresses"
+        routes=$(timeout 2 ip -4 route show dev p2p0) || fail "cannot check group routes"
+        test -z "$routes" && test -z "$(printf '%s\n' "$addresses" | awk '/inet /')" &&
+            test "$secondary" = "$(cat /sys/class/net/p2p0/ifindex)" || fail "secondary interface in use"
+        timeout 3 iwpriv wlan0 set_p2p_mode 0 0 >/dev/null || fail "cannot retire stale group"
+        test ! -e /sys/class/net/p2p0 || fail "secondary interface remains"
+    fi
+    for item in ctrl/p2p0 conf offer offer.tmp dhcp.sh events changed stop-radio control children lease.tmp; do
+        rm -f "$dir/$item"
+    done
+    if test -d "$dir/ctrl"; then rmdir "$dir/ctrl"; fi
+    rm -f "$dir/lease"
+    rmdir "$dir"
+}
+if test -d "$private_run_directory"; then recover_group 9< "$private_run_directory"; fi
 available_ip "$owner" || fail "group owner address overlaps an existing local route"
 no_secondary || fail "secondary radio already in use"
 if test "$mode" = preflight; then exit 0; fi
@@ -96,8 +184,8 @@ else
 fi
 unset password
 ssid_hex=$(printf '%s' "$ssid" | od -An -tx1 | tr -d ' \n')
-private_run_directory=/var/run/peer-connection-kindle-group
 mkdir -m 700 "$private_run_directory" || fail "another group owns the radio or its recovery directory"
+initialize_group 9< "$private_run_directory"
 # The lease ledger holds this generation's interface indices, assigned address,
 # host route, child shell jobs, and exclusively created private run directory.
 # The dedicated ioctl creates a secondary role through the stock driver.
@@ -159,7 +247,10 @@ cleanup() {
     rm -f "$private_run_directory/ctrl/p2p0" "$private_run_directory/conf" "$private_run_directory/offer" "$private_run_directory/offer.tmp" "$private_run_directory/dhcp.sh" "$private_run_directory/events" \
         "$private_run_directory/changed" "$private_run_directory/stop-radio" "$private_run_directory/control"
     if test -d "$private_run_directory/ctrl"; then rmdir "$private_run_directory/ctrl" || failed=1; fi
-    rmdir "$private_run_directory" || failed=1
+    if ! same_role; then
+        rm -f "$private_run_directory/lease" "$private_run_directory/lease.tmp" "$private_run_directory/children"
+        rmdir "$private_run_directory" || failed=1
+    fi
     test "$failed" = 0
 }
 finish() {
@@ -173,6 +264,7 @@ trap finish EXIT
 trap 'stopping=1' HUP INT TERM PIPE
 mkfifo "$private_run_directory/events"
 iw event > "$private_run_directory/events" 2>/dev/null & events=$!
+record_child "$events"
 (
     while IFS= read -r event; do
         case "$event" in
@@ -181,6 +273,7 @@ iw event > "$private_run_directory/events" 2>/dev/null & events=$!
         esac
     done
 ) < "$private_run_directory/events" >/dev/null 2>&1 & reader=$!
+record_child "$reader"
 if test "$control" = heartbeat || test "$mode" = lease; then
     # A private startup and control pipe is also the parent-death detector.
     # Lease-only does not acknowledge internal pulses on stdout.
@@ -200,6 +293,7 @@ if test "$control" = heartbeat || test "$mode" = lease; then
         echo lost > "$private_run_directory/control"
     ) <&3 >/dev/null &
     watchdog=$!
+    record_child "$watchdog"
     exec 3<&-
     exec 4>&-
 fi
@@ -222,6 +316,8 @@ guard() {
 }
 guard
 no_secondary || fail "secondary radio already in use"
+lease_phase=creating
+save_lease
 timeout 3 iwpriv wlan0 set_p2p_mode 1 0 >/dev/null || fail "mode 0 unavailable"
 for step in 1 2 3; do
     if test -r /sys/class/net/p2p0/ifindex; then break; fi
@@ -230,6 +326,8 @@ done
 created=$(cat /sys/class/net/p2p0/ifindex) || fail "no separate group interface"
 test "$created" != "$original_wlan_ifindex" || fail "no separate group interface"
 created_p2p_ifindex=$created
+lease_phase=owned
+save_lease
 guard
 mkdir "$private_run_directory/ctrl"
 {
@@ -238,6 +336,7 @@ mkdir "$private_run_directory/ctrl"
 } > "$private_run_directory/conf"
 unset psk
 wpa_supplicant -D nl80211 -i p2p0 -c "$private_run_directory/conf" </dev/null >/dev/null 2>&1 & supp=$!
+record_child "$supp"
 associated() {
     test -S "$private_run_directory/ctrl/p2p0" || return 1
     # The control socket appears after the dedicated supplicant loads its file.
@@ -275,6 +374,7 @@ if test "$mhz" != "$uplink_mhz"; then
             usleep 250000
         done
     ) </dev/null >/dev/null 2>&1 & radio=$!
+    record_child "$radio"
 fi
 cat > "$private_run_directory/dhcp.sh" <<'HOOK'
 #!/bin/sh
@@ -284,6 +384,7 @@ printf '%s\n' "$ip" > "$GROUP_DIR/offer.tmp" && mv "$GROUP_DIR/offer.tmp" "$GROU
 HOOK
 chmod 700 "$private_run_directory/dhcp.sh"
 GROUP_DIR="$private_run_directory" udhcpc -f -q -n -i p2p0 -t 3 -T 2 -s "$private_run_directory/dhcp.sh" </dev/null >/dev/null 2>&1 & dhcp=$!
+record_child "$dhcp"
 remaining=60
 while test ! -f "$private_run_directory/offer"; do
     guard; associated && test "$remaining" -gt 0 || fail "group DHCP unavailable"
@@ -298,8 +399,9 @@ lease=$(cat "$private_run_directory/offer")
 guard; associated || fail "group lost before binding"
 test "$lease" != "$owner" || fail "DHCP returned the owner address"
 available_ip "$lease" && available_ip "$owner" || fail "group address overlaps an existing local route"
-timeout 2 ip addr add "$lease/32" dev p2p0
 assigned_ipv4=$lease
+save_lease
+timeout 2 ip addr add "$lease/32" dev p2p0
 timeout 2 ip route add "$owner/32" dev p2p0 src "$assigned_ipv4"
 installed_host_route=1
 guard
@@ -320,6 +422,7 @@ if test "$mode" = lease; then
 fi
 echo "kindle-group: p2p0 ifindex=$created_p2p_ifindex source=$assigned_ipv4 owner=$owner frequency=$mhz" >&2
 "$daemon" --profile kindle --interface "$assigned_ipv4" </dev/null & service=$!
+record_child "$service"
 while kill -0 "$service" 2>/dev/null; do
     guard; same_role && associated || fail "group interface or association changed"
     sleep 1

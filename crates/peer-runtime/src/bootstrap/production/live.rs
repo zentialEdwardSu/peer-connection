@@ -88,7 +88,7 @@ pub enum ConnectionRoute {
 pub struct WifiDirectOptions {
     /// Driver for the selected adapter and authorized operation.
     pub driver: Arc<dyn WirelessDriver>,
-    /// Join operation when selected as central. The default uses platform role selection.
+    /// Join operation when selected as a client. The default uses platform role selection.
     pub client_mode: Option<P2pClientMode>,
     /// Optional group owner frequency preference. The transmitted offer uses the actual frequency.
     pub preferred_frequency_mhz: Option<u32>,
@@ -120,7 +120,7 @@ pub struct ConnectOptions<'a> {
     /// As central, supply this only after discovery authorizes first pairing for the selected
     /// device. As peripheral, the invitation is used only if the remote attempts first pairing.
     pub invitation: Option<Invitation<'a>>,
-    /// Listener port when selected as peripheral. Zero lets the OS select a port.
+    /// Listener port when selected as host. Zero lets the OS select a port.
     pub listen_port: u16,
     /// Overall establishment deadline, including invitation entry.
     pub deadline: Instant,
@@ -166,7 +166,33 @@ impl PeerRuntime {
         selected: SelectedBle,
         options: ConnectOptions<'_>,
     ) -> Result<HandoffSession, Error> {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return Err(Error::Protocol("use connect_selected_async inside Tokio"));
+        }
         self.selected_on(super::Executor::OwnedByCaller(executor), selected, options)
+    }
+
+    /// Authenticate a selected link without blocking the async executor.
+    /// Dropping the future signals cooperative cancellation to the worker.
+    ///
+    /// # Errors
+    /// Returns an error if the worker or authenticated handoff fails.
+    pub async fn connect_selected_async(
+        &self,
+        selected: SelectedBle,
+        mut options: ConnectOptions<'static>,
+    ) -> Result<HandoffSession, Error> {
+        let handle = tokio::runtime::Handle::current();
+        let runtime = self.clone();
+        let (signal, mut cancelled) = tokio::sync::oneshot::channel::<()>();
+        let prior = options.cancelled;
+        options.cancelled = Arc::new(move || signal.is_closed() || prior());
+        let worker = tokio::task::spawn_blocking(move || {
+            runtime.selected_async_worker(&handle, selected, options)
+        });
+        let result = worker.await.map_err(io::Error::other)?;
+        cancelled.close();
+        result
     }
 
     pub(crate) fn selected_async_worker(
@@ -193,7 +219,8 @@ impl PeerRuntime {
             cancelled,
             mut on_stage,
         } = options;
-        let port = (selected.role() == BleRole::Peripheral).then_some(listen_port);
+        let port = ((selected.role() == BleRole::Peripheral) != selected.caller_group())
+            .then_some(listen_port);
         let result = (|| {
             let lan;
             let p2p;
@@ -263,6 +290,9 @@ pub struct HandoffInfo {
     pub carrier: Carrier,
     /// Observed Wi-Fi Direct operating frequency, when applicable.
     pub frequency_mhz: Option<u32>,
+    /// Unverified D3 peer station frequency for future channel planning only.
+    /// The actual group frequency is always taken from the authenticated offer.
+    pub peer_uplink_mhz: Option<u32>,
 }
 
 /// Owns an authenticated connection, its scoped runtime, and transport cleanup.
@@ -283,47 +313,32 @@ impl std::ops::Deref for HandoffSession {
 }
 
 impl HandoffSession {
+    pub(crate) fn managed(
+        peer: ConnectedPeer,
+        role: BleRole,
+        cleanup: tokio::task::JoinHandle<Result<(), Error>>,
+    ) -> Self {
+        let info = HandoffInfo {
+            peer_id: peer.peer_id(),
+            role,
+            path: peer.path_kind(),
+            carrier: peer.control_route().carrier,
+            frequency_mhz: None,
+            peer_uplink_mhz: None,
+        };
+        Self {
+            session: VerificationSession::new(peer),
+            info,
+            cleanup,
+        }
+    }
+
     /// Close this connection and wait for listener and radio cleanup.
     ///
     /// # Errors
     /// Reports an unconfirmed release.
     pub async fn close(self) -> Result<(), Error> {
         self.shutdown().await
-    }
-
-    fn new(
-        executor: super::Executor<'_>,
-        runtime: PeerRuntime,
-        role: BleRole,
-        transport: AssociatedTransport,
-    ) -> Self {
-        let AssociatedTransport { handoff, host } = transport;
-        let peer = &handoff.session.0;
-        let info = HandoffInfo {
-            peer_id: peer.peer_id(),
-            role,
-            path: peer.path_kind(),
-            carrier: peer.control_route().carrier,
-            frequency_mhz: handoff.frequency_mhz(),
-        };
-        let peer = peer.clone();
-        let cleanup = executor.handle().spawn(async move {
-            peer.wait_closed().await;
-            let listener = if let Some(host) = host {
-                host.shutdown().await
-            } else {
-                Ok(())
-            };
-            let lease = tokio::task::spawn_blocking(move || runtime.close_owned_wireless())
-                .await
-                .map_err(io::Error::other)?;
-            listener.and(lease).map_err(Error::from)
-        });
-        Self {
-            session: handoff.session,
-            info,
-            cleanup,
-        }
     }
 
     fn publish(
@@ -357,7 +372,7 @@ impl HandoffSession {
     /// Borrows the data plane. Closing this session also closes every peer clone.
     #[must_use]
     pub const fn peer(&self) -> &ConnectedPeer {
-        &self.session.0
+        self.session.peer()
     }
 
     /// Returns public details of the route selected during establishment.
@@ -371,7 +386,7 @@ impl HandoffSession {
     /// # Errors
     /// Reports failure to confirm release of the owned wireless lease.
     pub async fn shutdown(self) -> Result<(), Error> {
-        self.session.0.close();
+        self.session.peer().close();
         self.cleanup.await.map_err(io::Error::other)?
     }
 }
@@ -403,7 +418,7 @@ pub(super) fn establish(
         cancelled,
     } = attempt;
     if cancelled() {
-        return Err(Error::Disconnected);
+        return Err(Error::Cancelled);
     }
     if Instant::now() >= deadline {
         return Err(Error::Timeout);
@@ -414,14 +429,20 @@ pub(super) fn establish(
     };
     let hint = ble.hint();
     let role = ble.role();
-    let responder = role == BleRole::Peripheral;
-    if responder != port.is_some() || hint.is_p2p() != is_p2p {
+    let incoming = role == BleRole::Peripheral;
+    // GATT and UI roles stay fixed. Only the authenticated offer, listener
+    // and reconnection roles follow the selected group owner.
+    let responder = incoming != ble.caller_group();
+    if responder != port.is_some()
+        || hint.is_p2p() != is_p2p
+        || (ble.caller_group() && (!is_p2p || !hint.accepts_caller_group()))
+    {
         return Err(Error::Protocol("selected BLE role or route changed"));
     }
     runtime.check_route()?;
     let trust_epoch = runtime.trust_epoch();
     let capabilities = hint.bytes()[1];
-    if !responder && runtime.discovery_matches(hint)?.as_slice() != peer.as_slice() {
+    if !incoming && runtime.discovery_matches(hint)?.as_slice() != peer.as_slice() {
         return Err(Error::UntrustedPeer);
     }
     if peer.is_some() && capabilities & ADVERTISES_RESUME == 0 {
@@ -429,7 +450,7 @@ pub(super) fn establish(
             "selected BLE service has resumption disabled",
         ));
     }
-    if peer.is_none() && !responder {
+    if peer.is_none() && (!incoming || ble.caller_group()) {
         if !hint.can_pair() {
             return Err(Error::Protocol("selected BLE service has pairing disabled"));
         }
@@ -458,11 +479,13 @@ pub(super) fn establish(
     let handshake = Handshake {
         invitation,
         capabilities,
+        selected_round: ble.remote_round_id(),
         expected: &expected,
         context: HandshakeContext {
             runtime,
             trust_epoch,
             responder,
+            incoming,
             deadline,
             cancelled: &cancelled_during_ble,
             caller_cancelled: cancelled.clone(),
@@ -478,17 +501,111 @@ pub(super) fn establish(
             p2p::establish(executor, runtime, p2p, &attempt, handshake, on_stage)?
         }
     };
-    HandoffSession::new(executor, runtime, role, transport).publish(
+    let runtime = runtime.with_default_rfcomm(ble.rfcomm_provider());
+    let transport_role = if responder {
+        BleRole::Peripheral
+    } else {
+        BleRole::Central
+    };
+    let mut session = promote_handoff(
         executor,
+        runtime,
+        transport_role,
+        transport,
         deadline,
         &*cancelled,
-        on_stage,
-    )
+    )?;
+    session.info.role = role;
+    session.info.peer_uplink_mhz = ble
+        .peer_uplink_mhz()
+        .map(u32::from)
+        .filter(|&mhz| peer_proto::bootstrap::WifiBand::from_frequency_mhz(mhz).is_some());
+    session.publish(executor, deadline, &*cancelled, on_stage)
+}
+
+fn promote_handoff(
+    executor: super::Executor<'_>,
+    runtime: PeerRuntime,
+    role: BleRole,
+    transport: AssociatedTransport,
+    deadline: Instant,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<HandoffSession, Error> {
+    let AssociatedTransport { handoff, host } = transport;
+    let endpoint = SocketAddr::V4(handoff.endpoint());
+    let binding = handoff.binding();
+    let frequency = handoff.frequency_mhz();
+    let peer = handoff.session.peer().clone();
+    let upgrade = async {
+        let mut host = host.map(|h| *h);
+        if role == BleRole::Peripheral && host.is_none() {
+            // A one-shot first-pair listener is gone. Try to reclaim the same
+            // endpoint for pinned redials. Other routes remain independently usable.
+            if let Ok(replacement) = runtime.host_pinned(endpoint, peer.peer_id(), true).await {
+                replacement.activate();
+                host = Some(replacement);
+            }
+        }
+        runtime
+            .promote_nearby(
+                peer,
+                host,
+                role,
+                &binding,
+                (role == BleRole::Central).then_some(endpoint),
+            )
+            .await
+    };
+    let promoted = cancellable(executor, cancelled, async {
+        tokio::time::timeout_at(deadline.into(), upgrade)
+            .await
+            .map_err(|_| Error::Timeout)?
+    });
+    let mut session = match promoted {
+        Ok(session) => session,
+        Err(error) => {
+            let original = handoff.session.into_peer();
+            original.close();
+            executor.block_on(original.wait_closed());
+            runtime.close_owned_wireless()?;
+            return Err(error);
+        }
+    };
+    session.info.frequency_mhz = frequency;
+    // The continuity tunnel now owns and closes the physical connection. Keep
+    // only a handle to await its shutdown before releasing the network.
+    let original = handoff.session.into_peer();
+    let mut cleanup = session.cleanup;
+    session.cleanup = executor.handle().spawn(async move {
+        let completed = tokio::select! {
+            result = &mut cleanup => Some(result),
+            () = runtime.route_lost() => None,
+        };
+        original.wait_closed().await;
+        drop(original);
+        let release = tokio::task::spawn_blocking(move || runtime.close_owned_wireless()).await;
+        let result = if let Some(result) = completed {
+            result
+        } else {
+            cleanup.await
+        };
+        release.map_err(io::Error::other)??;
+        result.map_err(io::Error::other)?
+    });
+    Ok(session)
+}
+
+pub(super) fn check_ble_selection(round: Option<[u8; 8]>, peer: PeerId) -> Result<(), Error> {
+    if round.is_some_and(|id| !crate::transport::nearby_id_matches(peer, id)) {
+        return Err(Error::UntrustedPeer);
+    }
+    Ok(())
 }
 
 pub(super) struct Handshake<'a> {
     invitation: Option<Invitation<'a>>,
     capabilities: u8,
+    pub(super) selected_round: Option<[u8; 8]>,
     expected: &'a Cell<Option<(TrustSnapshot, PeerId)>>,
     context: HandshakeContext<'a>,
 }
@@ -501,6 +618,10 @@ pub(super) struct Authenticated {
 }
 
 impl Handshake<'_> {
+    pub(super) fn incoming(&self) -> bool {
+        self.context.incoming
+    }
+
     pub(super) fn run(
         self,
         link: &mut RecordLink<'_, '_>,
@@ -509,7 +630,14 @@ impl Handshake<'_> {
     ) -> io::Result<Authenticated> {
         let context = self.context;
         let first = if context.responder {
-            Some(link.receive(deadline.min(Instant::now() + FIRST_RECORD_BUDGET))?)
+            // An outgoing caller hosting the group waits for the other
+            // device's local network consent before it sends its first record.
+            let until = if context.incoming {
+                deadline.min(Instant::now() + FIRST_RECORD_BUDGET)
+            } else {
+                deadline
+            };
+            Some(link.receive(until)?)
         } else {
             None
         };
@@ -557,6 +685,7 @@ struct HandshakeContext<'a> {
     runtime: &'a PeerRuntime,
     trust_epoch: u64,
     responder: bool,
+    incoming: bool,
     deadline: Instant,
     cancelled: &'a dyn Fn() -> bool,
     caller_cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -647,9 +776,11 @@ fn lan_handoff(
     on_stage: &mut dyn FnMut(HandoffStage) -> io::Result<()>,
 ) -> Result<AssociatedTransport, Error> {
     let runtime = lan.runtime();
+    let selected_round = handshake.selected_round;
     let mut listener = None;
     let exchange = attempt.exchange(
         attempt.activity(),
+        port.is_some(),
         port.is_some(),
         REQUEST.mode,
         |link, deadline| {
@@ -700,6 +831,7 @@ fn lan_handoff(
     );
     let handoff = (|| {
         let (pending, evidence, promotion) = exchange?;
+        check_ble_selection(selected_round, pending.peer_id())?;
         on_stage(HandoffStage::BleStopped)?;
         cancellable(executor, attempt.cancelled, async {
             tokio::select! {

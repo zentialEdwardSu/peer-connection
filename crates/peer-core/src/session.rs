@@ -17,6 +17,8 @@ pub enum Medium {
     WifiDirect,
     /// USB link.
     Usb,
+    /// Classic Bluetooth BR/EDR.
+    Bluetooth,
 }
 
 /// Framing or transport supplied by the owner.
@@ -28,6 +30,8 @@ pub enum Carrier {
     Tcp,
     /// QUIC streams.
     Quic,
+    /// Reliable Bluetooth serial stream.
+    Rfcomm,
 }
 
 /// Local endpoint role on the authenticated carrier.
@@ -112,7 +116,7 @@ const MAX_NAME_BYTES: usize = 128;
 const MAX_DIAGNOSTIC_BYTES: usize = 256;
 const MAX_CONTROL_BURST: usize = 8;
 const MAX_PIPE_FRAMES: usize = 16;
-const QUOTA_CODE: u16 = 1;
+const QUOTA_CODE: u16 = 2;
 
 /// Input delivered by the session owner.
 #[derive(Debug, Eq, PartialEq)]
@@ -407,6 +411,7 @@ pub struct Core {
     outgoing_calls: BTreeSet<u64>,
     incoming_calls: BTreeSet<u64>,
     pipes: BTreeMap<u64, Pipe>,
+    max_pipes: usize,
     controls: VecDeque<Frame>,
     control_burst: usize,
     last_pipe: u64,
@@ -441,7 +446,14 @@ impl Core {
     /// Creates an established session with platform route metadata and a carrier role.
     #[must_use]
     pub fn new_with_link(link: LinkRoute, role: Role) -> Self {
+        Self::with_pipe_limit(link, role, MAX_PIPES)
+    }
+
+    /// Create a session with a smaller local pipe quota, capped at the V5 maximum.
+    #[must_use]
+    pub fn with_pipe_limit(link: LinkRoute, role: Role, max_pipes: usize) -> Self {
         Self {
+            max_pipes: max_pipes.min(MAX_PIPES),
             link,
             role,
             connected: true,
@@ -598,7 +610,7 @@ impl Core {
                 if !valid_name(&name) {
                     return Err(invalid("pipe name must contain 1 to 128 UTF-8 bytes"));
                 }
-                if self.pipes.len() == MAX_PIPES {
+                if self.pipes.len() >= self.max_pipes {
                     return Err(SessionError::QuotaExceeded);
                 }
                 let id = self.start(MessageType::PipeOpen, name.into_bytes())?;
@@ -787,9 +799,10 @@ impl Core {
             MessageType::Call => {
                 self.check_remote_new_id(id)?;
                 if self.incoming_calls.len() == MAX_PENDING_CALLS {
-                    self.enqueue(MessageType::Error, id, QUOTA_CODE.to_be_bytes().to_vec())?;
+                    let rejection =
+                        Frame::new(MessageType::Error, id, QUOTA_CODE.to_be_bytes().to_vec())?;
                     self.remote_highwater = id;
-                    return Ok(None);
+                    return Ok(Some(Action::SendFrame(rejection)));
                 }
                 self.remote_highwater = id;
                 self.incoming_calls.insert(id);
@@ -822,14 +835,14 @@ impl Core {
             MessageType::PipeOpen => {
                 self.check_remote_new_id(id)?;
                 let name = std::str::from_utf8(frame.payload()).expect("validated pipe name");
-                if self.pipes.len() == MAX_PIPES {
-                    self.enqueue(
+                if self.pipes.len() >= self.max_pipes {
+                    let rejection = Frame::new(
                         MessageType::PipeReject,
                         id,
                         QUOTA_CODE.to_be_bytes().to_vec(),
                     )?;
                     self.remote_highwater = id;
-                    return Ok(None);
+                    return Ok(Some(Action::SendFrame(rejection)));
                 }
                 self.remote_highwater = id;
                 self.pipes.insert(id, Pipe::new(PipeState::Incoming));

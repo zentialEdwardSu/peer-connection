@@ -24,7 +24,15 @@ use crate::sockets;
 
 pub(crate) type Request = (u64, u64);
 pub(crate) const DUAL_DISCOVERY_FLAG: i32 = 16;
+pub(crate) const LEGACY_BLE_FLAG: i32 = 32;
 const POLL: Duration = Duration::from_millis(50);
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum BleAccess {
+    Legacy,
+    Discovery,
+    Both,
+}
 
 /// Android implementation of the V5 wireless, BLE and key-protection contracts.
 pub struct AndroidPlatform {
@@ -37,7 +45,7 @@ pub struct AndroidPlatform {
     active: Arc<Mutex<HashMap<Request, LeaseLoss>>>,
     ble: Arc<BleQueue>,
     await_radio_stop: bool,
-    dual_discovery: bool,
+    ble_access: BleAccess,
     preserve_uplink: bool,
     ble_operations: Mutex<()>,
     closed: AtomicBool,
@@ -99,6 +107,7 @@ impl Pending {
 #[derive(Default)]
 struct BleState {
     generation: Option<BleGeneration>,
+    native_generation: Option<BleGeneration>,
     active: bool,
     dynamic: bool,
     stopped: bool,
@@ -109,36 +118,59 @@ struct BleState {
 #[derive(Default)]
 struct BleActivities {
     legs: [BleState; 2],
-    last_generation: Option<BleGeneration>,
+    last_legacy_generation: Option<BleGeneration>,
+    native_generation: u64,
     next_leg: usize,
 }
 
 impl BleActivities {
-    fn begin(&mut self, generation: BleGeneration, role: BleRole, dynamic: bool) -> io::Result<()> {
+    fn begin(
+        &mut self,
+        generation: BleGeneration,
+        role: BleRole,
+        dynamic: bool,
+    ) -> io::Result<BleGeneration> {
         let index = usize::from(role == BleRole::Peripheral);
         if self.legs.iter().enumerate().any(|(other, leg)| {
             let owned = leg.active || (leg.dynamic && leg.generation.is_some() && !leg.stopped);
-            owned && (other == index || !dynamic || !leg.dynamic)
+            owned
+                && (other == index
+                    || !dynamic
+                    || !leg.dynamic
+                    || leg.generation == Some(generation))
         }) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "Android BLE already started",
             ));
         }
-        if self
-            .last_generation
-            .is_some_and(|previous| generation.0 <= previous.0)
-        {
-            return Err(invalid("BLE generations must increase"));
+        if !dynamic {
+            if self
+                .last_legacy_generation
+                .is_some_and(|previous| generation.0 <= previous.0)
+            {
+                return Err(invalid("BLE generations must increase"));
+            }
+            self.last_legacy_generation = Some(generation);
         }
-        self.last_generation = Some(generation);
+        self.native_generation = self
+            .native_generation
+            .checked_add(1)
+            .ok_or_else(|| invalid("Android BLE generation limit exceeded"))?;
+        let native_generation = BleGeneration(self.native_generation);
+        for leg in &mut self.legs {
+            if leg.generation == Some(generation) {
+                *leg = BleState::default();
+            }
+        }
         self.legs[index] = BleState {
             generation: Some(generation),
+            native_generation: Some(native_generation),
             active: true,
             dynamic,
             ..BleState::default()
         };
-        Ok(())
+        Ok(native_generation)
     }
 
     fn activity(&mut self, generation: BleGeneration) -> Option<&mut BleState> {
@@ -242,6 +274,25 @@ fn wait_for<T>(rx: &Receiver<T>, check: impl Fn() -> io::Result<()>) -> io::Resu
 }
 
 impl AndroidPlatform {
+    /// Loads the Android Classic Bluetooth adapter on demand.
+    ///
+    /// # Errors
+    /// Returns an error if Android cannot supply a Bluetooth adapter.
+    pub fn rfcomm(&self) -> io::Result<crate::AndroidRfcomm> {
+        crate::AndroidRfcomm::from_platform(&self.vm, &self.java)
+    }
+
+    pub(crate) const fn allows_legacy_ble(&self) -> bool {
+        !matches!(self.ble_access, BleAccess::Discovery)
+    }
+
+    pub(crate) fn legacy_radio_held(&self) -> bool {
+        lock(&self.ble.state).legs.iter().any(|leg| {
+            !leg.dynamic
+                && (leg.active || self.await_radio_stop && leg.generation.is_some() && !leg.stopped)
+        })
+    }
+
     pub(crate) fn new(
         vm: JavaVM,
         java: GlobalRef,
@@ -272,7 +323,13 @@ impl AndroidPlatform {
             active: Arc::default(),
             ble: Arc::default(),
             await_radio_stop,
-            dual_discovery: flags & DUAL_DISCOVERY_FLAG != 0,
+            ble_access: if flags & DUAL_DISCOVERY_FLAG == 0 {
+                BleAccess::Legacy
+            } else if flags & LEGACY_BLE_FLAG == 0 {
+                BleAccess::Discovery
+            } else {
+                BleAccess::Both
+            },
             preserve_uplink,
             ble_operations: Mutex::default(),
             closed: AtomicBool::default(),
@@ -283,12 +340,9 @@ impl AndroidPlatform {
         &self,
         operation: impl FnOnce(&mut JNIEnv<'_>, &JObject<'static>) -> jni::errors::Result<T>,
     ) -> io::Result<T> {
-        let mut env = self.vm.attach_current_thread().map_err(message)?;
-        let result = operation(&mut env, self.java.as_obj());
-        if matches!(result, Err(jni::errors::Error::JavaException)) {
-            let _ = env.exception_clear();
-        }
-        result.map_err(message)
+        crate::rfcomm::with_env(&self.vm, "invoke platform callback", |env| {
+            operation(env, self.java.as_obj())
+        })
     }
 
     pub(crate) fn close(&self) {
@@ -556,11 +610,42 @@ impl AndroidPlatform {
         self.ble.changed.notify_all();
     }
 
-    pub(crate) fn ble_event(&self, generation: BleGeneration, event: BleEvent) -> bool {
+    pub(crate) fn ble_event(&self, native: BleGeneration, mut event: BleEvent) -> bool {
         let mut state = lock(&self.ble.state);
         let active = state
-            .activity(generation)
-            .is_some_and(|leg| leg.push(generation, event));
+            .legs
+            .iter_mut()
+            .find(|leg| leg.native_generation == Some(native))
+            .is_some_and(|leg| {
+                let Some(generation) = leg.generation else {
+                    return false;
+                };
+                match &mut event {
+                    BleEvent::Started {
+                        generation: target, ..
+                    }
+                    | BleEvent::CandidateFound {
+                        generation: target, ..
+                    }
+                    | BleEvent::LinkReady {
+                        generation: target, ..
+                    }
+                    | BleEvent::MtuChanged {
+                        generation: target, ..
+                    }
+                    | BleEvent::RecordReceived {
+                        generation: target, ..
+                    }
+                    | BleEvent::LinkClosed {
+                        generation: target, ..
+                    }
+                    | BleEvent::Failed {
+                        generation: target, ..
+                    }
+                    | BleEvent::Stopped { generation: target } => *target = generation,
+                }
+                leg.push(generation, event)
+            });
         self.ble.changed.notify_all();
         active
     }
@@ -574,16 +659,16 @@ impl AndroidPlatform {
     ) -> io::Result<()> {
         let _operations = lock(&self.ble_operations);
         self.open()?;
-        {
+        let native = {
             let mut state = lock(&self.ble.state);
-            if dynamic && !self.dual_discovery {
+            if dynamic && self.ble_access == BleAccess::Legacy {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     "Android dual discovery is not configured",
                 ));
             }
-            state.begin(generation, role, dynamic)?;
-        }
+            state.begin(generation, role, dynamic)?
+        };
         let result = self.java(|env, java| {
             let hint = optional_array(env, hint)?;
             env.call_method(
@@ -596,7 +681,7 @@ impl AndroidPlatform {
                 "(JJI[B)V",
                 &[
                     JValue::Long(self.handle),
-                    JValue::Long(as_jlong(generation.0)),
+                    JValue::Long(as_jlong(native.0)),
                     JValue::Int(i32::from(role != BleRole::Central)),
                     JValue::Object(&hint),
                 ],
@@ -613,14 +698,13 @@ impl AndroidPlatform {
         result
     }
 
-    fn check_ble(&self, generation: BleGeneration) -> io::Result<()> {
+    fn check_ble(&self, generation: BleGeneration) -> io::Result<BleGeneration> {
         self.open()?;
-        let mut state = lock(&self.ble.state);
-        if state.activity(generation).is_some_and(|leg| leg.active) {
-            Ok(())
-        } else {
-            Err(invalid("BLE generation is stale"))
-        }
+        lock(&self.ble.state)
+            .activity(generation)
+            .filter(|leg| leg.active)
+            .and_then(|leg| leg.native_generation)
+            .ok_or_else(|| invalid("BLE generation is stale"))
     }
 
     fn key_operation(&self, method: &str, bytes: &[u8], clear_result: bool) -> io::Result<Vec<u8>> {
@@ -630,11 +714,30 @@ impl AndroidPlatform {
                 .call_method(java, method, "([B)[B", &[JValue::Object(array.as_ref())])?
                 .l()?;
             let output = JByteArray::from(object);
-            let bytes = env.convert_byte_array(&output)?;
-            if clear_result {
-                env.set_byte_array_region(output, 0, &vec![0; bytes.len()])?;
+            if !clear_result {
+                return env.convert_byte_array(&output);
             }
-            Ok(bytes)
+            let len = env.get_array_length(&output)?;
+            let mut result = env.convert_byte_array(&output);
+            // Clear the Java plaintext even if copying into Rust failed. JNI
+            // disallows array operations while a Java exception is pending.
+            let pending = env.exception_occurred()?;
+            if !pending.is_null() {
+                env.exception_clear()?;
+            }
+            let wipe =
+                env.set_byte_array_region(&output, 0, &vec![0; len.cast_unsigned() as usize]);
+            if (wipe.is_err() || !pending.is_null())
+                && let Ok(bytes) = &mut result
+            {
+                zeroize::Zeroize::zeroize(bytes);
+            }
+            wipe?;
+            if !pending.is_null() {
+                env.throw(pending)?;
+                return Err(jni::errors::Error::JavaException);
+            }
+            result
         })
     }
 }
@@ -917,6 +1020,12 @@ impl BleState {
 }
 
 impl BleDriver for AndroidPlatform {
+    fn rfcomm_provider(&self) -> Option<Arc<dyn peer_platform::bluetooth::RfcommProvider>> {
+        self.rfcomm()
+            .ok()
+            .map(|provider| Arc::new(provider) as Arc<dyn peer_platform::bluetooth::RfcommProvider>)
+    }
+
     fn supports_confirmed_stop(&self) -> bool {
         self.await_radio_stop
     }
@@ -926,7 +1035,7 @@ impl BleDriver for AndroidPlatform {
     }
 
     fn supports_dual_discovery(&self) -> bool {
-        self.dual_discovery && self.await_radio_stop
+        self.ble_access != BleAccess::Legacy && self.await_radio_stop
     }
 
     fn start_scan(&self, generation: BleGeneration) -> io::Result<()> {
@@ -950,8 +1059,30 @@ impl BleDriver for AndroidPlatform {
         self.start_ble(generation, BleRole::Peripheral, Some(&hint), true)
     }
 
+    fn start_named_discovery_advertising(
+        &self,
+        generation: BleGeneration,
+        hint: [u8; 10],
+        name: Option<&str>,
+    ) -> io::Result<()> {
+        D1Hint::decode(hint)?;
+        let mut data = hint.to_vec();
+        if let Some(name) = name {
+            // The legacy scan response has room for thirteen bytes after its UUID.
+            let mut end = name.len().min(13);
+            while !name.is_char_boundary(end) {
+                end -= 1;
+            }
+            data.extend_from_slice(&name.as_bytes()[..end]);
+        } else if hint[0] != 0xd1 {
+            // Explicitly clear a previous name when the rotating service is reused.
+            data.push(0);
+        }
+        self.start_ble(generation, BleRole::Peripheral, Some(&data), true)
+    }
+
     fn connect(&self, generation: BleGeneration, candidate: CandidateId) -> io::Result<()> {
-        self.check_ble(generation)?;
+        let generation = self.check_ble(generation)?;
         self.java(|env, java| {
             env.call_method(
                 java,
@@ -970,7 +1101,7 @@ impl BleDriver for AndroidPlatform {
         hint: [u8; 10],
     ) -> io::Result<()> {
         D1Hint::decode(hint)?;
-        self.check_ble(generation)?;
+        let generation = self.check_ble(generation)?;
         self.java(|env, java| {
             let hint = env.auto_local(env.byte_array_from_slice(&hint)?);
             env.call_method(
@@ -988,7 +1119,7 @@ impl BleDriver for AndroidPlatform {
     }
 
     fn send(&self, generation: BleGeneration, link: BleLinkId, bytes: &[u8]) -> io::Result<()> {
-        self.check_ble(generation)?;
+        let generation = self.check_ble(generation)?;
         if bytes.is_empty() || bytes.len() > 512 {
             return Err(invalid("invalid GATT value length"));
         }
@@ -1009,7 +1140,7 @@ impl BleDriver for AndroidPlatform {
     }
 
     fn disconnect(&self, generation: BleGeneration, link: BleLinkId) -> io::Result<()> {
-        self.check_ble(generation)?;
+        let generation = self.check_ble(generation)?;
         self.java(|env, java| {
             env.call_method(
                 java,
@@ -1023,7 +1154,7 @@ impl BleDriver for AndroidPlatform {
 
     fn stop(&self, generation: BleGeneration) -> io::Result<()> {
         let _operations = lock(&self.ble_operations);
-        {
+        let native = {
             let mut state = lock(&self.ble.state);
             let Some(leg) = state.activity(generation) else {
                 return Ok(());
@@ -1035,15 +1166,12 @@ impl BleDriver for AndroidPlatform {
             leg.events.clear();
             leg.queued_bytes = 0;
             self.ble.changed.notify_all();
-        }
+            leg.native_generation
+                .ok_or_else(|| invalid("BLE generation is stale"))?
+        };
         self.java(|env, java| {
-            env.call_method(
-                java,
-                "bleStop",
-                "(J)V",
-                &[JValue::Long(as_jlong(generation.0))],
-            )?
-            .v()
+            env.call_method(java, "bleStop", "(J)V", &[JValue::Long(as_jlong(native.0))])?
+                .v()
         })?;
         let mut state = lock(&self.ble.state);
         if let Some(leg) = state.activity(generation) {

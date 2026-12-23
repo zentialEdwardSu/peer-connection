@@ -381,6 +381,9 @@ mod os {
             let Ok(index) = u32::try_from(packet.sll_ifindex) else {
                 continue;
             };
+            if node.ifa_name.is_null() {
+                continue;
+            }
             // SAFETY: getifaddrs supplies a NUL-terminated interface name.
             let name = unsafe { CStr::from_ptr(node.ifa_name) };
             interfaces.entry(name).or_insert_with(|| Interface {
@@ -393,6 +396,9 @@ mod os {
             });
         }
         for node in nodes {
+            if node.ifa_name.is_null() {
+                continue;
+            }
             // SAFETY: the name points into the live getifaddrs list.
             let name = unsafe { CStr::from_ptr(node.ifa_name) };
             let Some(interface) = interfaces.get_mut(name) else {
@@ -523,7 +529,7 @@ impl BoundInterface {
             PathKind::Lan | PathKind::Hotspot => {}
             PathKind::Usb if is_usb_network_interface(&interface.name)? => {}
             PathKind::DirectWifi if is_group_interface(&interface.name) => {}
-            PathKind::Usb | PathKind::DirectWifi => {
+            PathKind::Usb | PathKind::DirectWifi | PathKind::Bluetooth => {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     "interface does not support the requested path",
@@ -619,6 +625,28 @@ impl LocalInterfaceLease for BoundInterface {
 
     fn udp_socket(&self, port: u16) -> io::Result<std::net::UdpSocket> {
         self.udp_socket(port)
+    }
+
+    fn discovery_socket(&self, port: u16) -> io::Result<std::net::UdpSocket> {
+        self.refresh_loss();
+        if self.loss.is_lost() || !self.binding.source.is_ipv4() {
+            return Err(io::ErrorKind::AddrNotAvailable.into());
+        }
+        // An IPv4 unicast bind on Linux excludes directed broadcast packets.
+        // Keep the unicast-only fallback when the OS denies SO_BINDTODEVICE.
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
+        if socket
+            .bind_device(Some(self.binding.name.as_bytes()))
+            .is_err()
+        {
+            return self.udp_socket(port);
+        }
+        socket.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into())?;
+        self.refresh_loss();
+        if self.loss.is_lost() {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        Ok(socket.into())
     }
 
     fn close(&self) -> io::Result<()> {

@@ -92,8 +92,9 @@ def unauthenticated(device):
     ipc = device.directory / ".peer-ipc"
     credential = (ipc / "read.credential").read_bytes()
     if os.name == "nt":
-        assert len(credential) == 34
-        client = socket.create_connection(("127.0.0.1", int.from_bytes(credential[:2], "big")), 5)
+        assert len(credential) == 48
+        name = r"\\.\pipe\PeerConnection-" + credential[:16].hex()
+        client = open(name, "r+b", buffering=0)
     else:
         assert len(credential) == 32
         assert (ipc / "socket").stat().st_mode & 0o077 == 0
@@ -101,18 +102,22 @@ def unauthenticated(device):
         client.settimeout(5)
         client.connect(str(ipc / "socket"))
     with client:
-        client.settimeout(5)
-        client.sendall(b"PCIP" + struct.pack(">HB", 1, 1) + os.urandom(32))
+        if os.name != "nt":
+            client.settimeout(5)
+        send = client.write if os.name == "nt" else client.sendall
+        receive = client.read if os.name == "nt" else client.recv
+        send(b"PCIP" + struct.pack(">HB", 1, 1) + os.urandom(32))
         challenge = b""
         while len(challenge) < 64:
-            piece = client.recv(64 - len(challenge))
+            piece = receive(64 - len(challenge))
             assert piece, "listener did not challenge a fresh client"
             challenge += piece
-        client.sendall(bytes(32))  # No credential proof.
-        client.shutdown(socket.SHUT_WR)
+        send(bytes(32))  # No credential proof.
+        if os.name != "nt":
+            client.shutdown(socket.SHUT_WR)
         try:
-            assert client.recv(1) == b"", "unauthenticated IPC returned application data"
-        except ConnectionResetError:
+            assert receive(1) == b"", "unauthenticated IPC returned application data"
+        except (ConnectionResetError, BrokenPipeError):
             pass
     return [p.read_bytes()[-32:] for p in ipc.glob("*.credential")]
 

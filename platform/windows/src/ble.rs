@@ -48,6 +48,14 @@ pub(crate) trait RadioApi: Send + Sync + 'static {
     }
     fn discovery_scan(&self, generation: BleGeneration) -> Result<(), Error>;
     fn discovery_advertise(&self, generation: BleGeneration, hint: [u8; 10]) -> Result<(), Error>;
+    fn discovery_advertise_named(
+        &self,
+        generation: BleGeneration,
+        hint: [u8; 10],
+        _name: Option<&str>,
+    ) -> Result<(), Error> {
+        self.discovery_advertise(generation, hint)
+    }
     fn discovery_connect(
         &self,
         generation: BleGeneration,
@@ -194,7 +202,10 @@ impl WindowsBle {
         action: impl FnOnce(BleRole) -> Result<T, Error>,
         discovery_action: impl FnOnce() -> Result<T, Error>,
     ) -> io::Result<T> {
-        let worker = self.worker.lock().unwrap();
+        let worker = self
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(result) = self.discovery.with_link(generation, link, discovery_action) {
             return result;
         }
@@ -203,7 +214,11 @@ impl WindowsBle {
             .filter(|reader| reader.generation == generation && !reader.thread.is_finished())
             .ok_or_else(stale)?;
         {
-            let inbox = self.events.inbox.lock().unwrap();
+            let inbox = self
+                .events
+                .inbox
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if inbox.active != Some(generation) || inbox.queue.link != Some(link) {
                 return Err(stale());
             }
@@ -211,14 +226,21 @@ impl WindowsBle {
         action(reader.role).map_err(Into::into)
     }
     fn start_role(&self, generation: BleGeneration, role: BleRole, hint: &[u8]) -> io::Result<()> {
-        let mut worker = self.worker.lock().unwrap();
+        let mut worker = self
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if worker.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "Windows BLE activity has not been stopped",
             ));
         }
-        let mut inbox = self.events.inbox.lock().unwrap();
+        let mut inbox = self
+            .events
+            .inbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if inbox.unconfirmed.is_some() {
             return Err(io::Error::other(
                 "Previous Windows BLE stop was not confirmed",
@@ -278,6 +300,7 @@ impl WindowsBle {
         &self,
         generation: BleGeneration,
         hint: Option<[u8; 10]>,
+        name: Option<&str>,
     ) -> io::Result<()> {
         let role_supported = if hint.is_some() {
             self.supported
@@ -290,8 +313,15 @@ impl WindowsBle {
         if let Some(hint) = hint {
             peer_platform::D1Hint::decode(hint)?;
         }
-        let worker = self.worker.lock().unwrap();
-        let mut inbox = self.events.inbox.lock().unwrap();
+        let worker = self
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut inbox = self
+            .events
+            .inbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if worker.is_some() || inbox.unconfirmed.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -302,11 +332,16 @@ impl WindowsBle {
             return Err(invalid("Windows BLE generations must increase"));
         }
         inbox.last_generation = generation.0;
-        self.discovery.start(&self.api, generation, hint)
+        self.discovery.start(&self.api, generation, hint, name)
     }
 }
 
 impl BleDriver for WindowsBle {
+    #[cfg(windows)]
+    fn rfcomm_provider(&self) -> Option<Arc<dyn peer_platform::bluetooth::RfcommProvider>> {
+        Some(Arc::new(crate::WindowsRfcomm::default()))
+    }
+
     fn supports_confirmed_stop(&self) -> bool {
         self.api.supports_confirmed_stop()
     }
@@ -316,7 +351,7 @@ impl BleDriver for WindowsBle {
     }
 
     fn start_discovery_scan(&self, generation: BleGeneration) -> io::Result<()> {
-        self.start_discovery_role(generation, None)
+        self.start_discovery_role(generation, None, None)
     }
 
     fn start_discovery_advertising(
@@ -324,7 +359,16 @@ impl BleDriver for WindowsBle {
         generation: BleGeneration,
         hint: [u8; 10],
     ) -> io::Result<()> {
-        self.start_discovery_role(generation, Some(hint))
+        self.start_discovery_role(generation, Some(hint), None)
+    }
+
+    fn start_named_discovery_advertising(
+        &self,
+        generation: BleGeneration,
+        hint: [u8; 10],
+        name: Option<&str>,
+    ) -> io::Result<()> {
+        self.start_discovery_role(generation, Some(hint), name)
     }
 
     fn connect_discovered(
@@ -334,7 +378,10 @@ impl BleDriver for WindowsBle {
         hint: [u8; 10],
     ) -> io::Result<()> {
         peer_platform::D1Hint::decode(hint)?;
-        let _worker = self.worker.lock().unwrap();
+        let _worker = self
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.discovery
             .connect(&*self.api, generation, candidate, hint)
     }
@@ -369,7 +416,10 @@ impl BleDriver for WindowsBle {
     }
 
     fn connect(&self, generation: BleGeneration, candidate: CandidateId) -> io::Result<()> {
-        let worker = self.worker.lock().unwrap();
+        let worker = self
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !worker.as_ref().is_some_and(|reader| {
             reader.generation == generation
                 && reader.role == BleRole::Central
@@ -405,7 +455,10 @@ impl BleDriver for WindowsBle {
     }
 
     fn stop(&self, generation: BleGeneration) -> io::Result<()> {
-        let mut worker = self.worker.lock().unwrap();
+        let mut worker = self
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.discovery.stop(&*self.api, generation)? {
             return Ok(());
         }
@@ -413,7 +466,11 @@ impl BleDriver for WindowsBle {
             .as_ref()
             .is_some_and(|reader| reader.generation == generation)
         {
-            let mut inbox = self.events.inbox.lock().unwrap();
+            let mut inbox = self
+                .events
+                .inbox
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some((owner, role)) = inbox.unconfirmed
                 && owner == generation
             {
@@ -427,7 +484,11 @@ impl BleDriver for WindowsBle {
         let reader = worker.take().unwrap();
         reader.stop.store(true, Ordering::Release);
         {
-            let mut inbox = self.events.inbox.lock().unwrap();
+            let mut inbox = self
+                .events
+                .inbox
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             inbox.closing = true;
             if inbox.active == Some(generation) {
                 inbox.active = None;
@@ -444,7 +505,11 @@ impl BleDriver for WindowsBle {
             .map_err(|_| io::Error::other("Windows BLE reader panicked"))
             .and_then(|result| result);
         let result = stopped.and(joined);
-        let mut inbox = self.events.inbox.lock().unwrap();
+        let mut inbox = self
+            .events
+            .inbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if unconfirmed {
             inbox.unconfirmed = Some((generation, reader.role));
         }
@@ -466,7 +531,11 @@ impl BleDriver for WindowsBle {
         if self.discovery.engaged() {
             return Ok(self.discovery.next_event(timeout));
         }
-        let inbox = self.events.inbox.lock().unwrap();
+        let inbox = self
+            .events
+            .inbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let generation = inbox.last_generation;
         let (mut inbox, _) = self
             .events
@@ -476,7 +545,7 @@ impl BleDriver for WindowsBle {
                     && (inbox.active.is_some() || inbox.closing)
                     && inbox.queue.events.is_empty()
             })
-            .unwrap();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if inbox.last_generation == generation {
             Ok(inbox.queue.pop())
         } else {
@@ -491,14 +560,14 @@ impl Drop for WindowsBle {
         let generation = self
             .worker
             .get_mut()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .map(|reader| reader.generation)
             .or_else(|| {
                 self.events
                     .inbox
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .unconfirmed
                     .map(|(generation, _)| generation)
             });
@@ -524,7 +593,10 @@ fn pump(
                 Err(_) => failed(generation, None, BleFailure::Platform),
             };
             let fallback = link_of(&event);
-            let mut inbox = events.inbox.lock().unwrap();
+            let mut inbox = events
+                .inbox
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if inbox.active != Some(generation) {
                 return Ok(false);
             }
@@ -537,7 +609,10 @@ fn pump(
             events.changed.notify_all();
             drop(inbox);
             let stopped = stop_role(api, role).map_err(io::Error::from);
-            let mut inbox = events.inbox.lock().unwrap();
+            let mut inbox = events
+                .inbox
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(link) = closed.or(fallback) {
                 inbox.queue.push(BleEvent::LinkClosed { generation, link });
             }

@@ -10,7 +10,10 @@ use tokio::{
     sync::OwnedSemaphorePermit,
 };
 
-const ABORT: quinn::VarInt = quinn::VarInt::from_u32(1);
+/// Transport reset on incomplete stream teardown, outside the rejection-code range.
+pub const STREAM_ABORT: u32 = 0x02_0001;
+const ABORT: quinn::VarInt = quinn::VarInt::from_u32(STREAM_ABORT);
+const STOP_READING: quinn::VarInt = quinn::VarInt::from_u32(0x02_0000);
 
 /// An admitted, ordered QUIC bidirectional stream.
 pub struct Stream {
@@ -36,6 +39,10 @@ impl Stream {
                 _permit: permit,
             },
         }
+    }
+
+    pub(crate) fn client_initiated(&self) -> bool {
+        self.send.inner.id().initiator().is_client()
     }
 
     pub(crate) fn prioritize(&self) {
@@ -160,7 +167,7 @@ impl AsyncRead for RecvStream {
 impl Drop for RecvStream {
     fn drop(&mut self) {
         if !self.finished {
-            let _ = self.inner.stop(ABORT);
+            let _ = self.inner.stop(STOP_READING);
         }
     }
 }

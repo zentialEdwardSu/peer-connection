@@ -8,6 +8,10 @@ use std::{
     thread,
 };
 
+use peer_platform::bluetooth::{
+    BluetoothAddress, BoxBluetoothStream, DEFAULT_SERVICE, RfcommEndpoint, RfcommFuture,
+    RfcommListener, RfcommProvider, RfcommService,
+};
 use peer_platform::{
     BleDiscovery, BleEvent, BleRole, D1Hint, LeaseLoss, LocalInterfaceLease, PathKind, SelectedBle,
     Socket,
@@ -294,19 +298,16 @@ async fn shutdown_live_pair(client: HandoffSession, server: HandoffSession) {
 }
 
 #[test]
-fn live_lan_defers_pairing_and_routes_incoming_noise_to_the_confirmed_pin() {
+fn live_lan_binds_d2_discovery_and_routes_incoming_noise_to_the_confirmed_pin() {
     let devices = Pair::devices(false);
     let server_peer = devices.peripheral.runtime().peer_id();
     for pairing in [true, false] {
         let radio = Arc::new(devices.tested_radio());
-        let hint = devices
-            .peripheral
-            .runtime()
-            .discovery_hint(
+        let advertiser = devices.peripheral.runtime();
+        let hint = advertiser
+            .nearby_hint(
                 D1Hint::connectable_flags(false, false),
-                [1, 2, 3, 4],
-                0,
-                None,
+                advertiser.nearby_id().unwrap(),
             )
             .unwrap();
         let (outgoing, incoming) = selected_pair(&radio, hint);
@@ -379,7 +380,137 @@ fn live_lan_defers_pairing_and_routes_incoming_noise_to_the_confirmed_pin() {
     }
 }
 
+#[test]
+fn live_lan_rejects_a_d2_token_for_a_different_authenticated_advertiser() {
+    let devices = Pair::devices(false);
+    let radio = Arc::new(devices.tested_radio());
+    let advertiser = devices.peripheral.runtime();
+    let mut mismatched = advertiser
+        .nearby_hint(
+            D1Hint::connectable_flags(false, false),
+            advertiser.nearby_id().unwrap(),
+        )
+        .unwrap()
+        .bytes();
+    mismatched[9] ^= 1;
+    let hint = D1Hint::decode(mismatched).unwrap();
+    let (outgoing, incoming) = selected_pair(&radio, hint);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let invitation = || {
+        Some(Invitation::Ready(
+            SpakeInvitation::new("023571", Duration::from_secs(3)).unwrap(),
+        ))
+    };
+    let (central, peripheral) = thread::scope(|scope| {
+        let incoming = scope.spawn(|| {
+            live_lan(
+                &devices.executor,
+                &devices.peripheral,
+                &incoming,
+                None,
+                invitation(),
+                deadline,
+            )
+        });
+        let outgoing = live_lan(
+            &devices.executor,
+            &devices.central,
+            &outgoing,
+            None,
+            invitation(),
+            deadline,
+        );
+        (outgoing, incoming.join().unwrap())
+    });
+    assert!(matches!(central, Err(Error::UntrustedPeer)));
+    assert!(peripheral.is_err());
+    for runtime in [devices.central.runtime(), devices.peripheral.runtime()] {
+        assert_eq!(runtime.paired_peers(), [] as [(PeerId, bool); 0]);
+    }
+    assert!(radio.stopped(0) && radio.stopped(1));
+}
+
+#[derive(Clone)]
+struct BondedRfcomm {
+    incoming: Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<tokio::io::DuplexStream>>>,
+    outgoing: tokio::sync::mpsc::Sender<tokio::io::DuplexStream>,
+}
+
+impl BondedRfcomm {
+    fn new() -> Self {
+        let (outgoing, incoming) = tokio::sync::mpsc::channel(1);
+        Self {
+            incoming: Arc::new(tokio::sync::Mutex::new(incoming)),
+            outgoing,
+        }
+    }
+
+    fn address() -> BluetoothAddress {
+        BluetoothAddress::new([2, 0x12, 0x34, 0x56, 0x78, 0x90]).unwrap()
+    }
+}
+
+impl RfcommProvider for BondedRfcomm {
+    fn is_bonded(&self, address: BluetoothAddress) -> RfcommFuture<'_, bool> {
+        Box::pin(async move { Ok(address == Self::address()) })
+    }
+
+    fn listen(&self, service: RfcommService) -> RfcommFuture<'_, Box<dyn RfcommListener>> {
+        Box::pin(async move {
+            assert_eq!(service, DEFAULT_SERVICE);
+            Ok(Box::new(self.clone()) as Box<dyn RfcommListener>)
+        })
+    }
+
+    fn dial(&self, endpoint: RfcommEndpoint) -> RfcommFuture<'_, BoxBluetoothStream> {
+        Box::pin(async move {
+            assert_eq!(endpoint.address, Self::address());
+            assert_eq!(endpoint.service, DEFAULT_SERVICE);
+            let (local, remote) = tokio::io::duplex(1021);
+            self.outgoing
+                .send(remote)
+                .await
+                .map_err(|_| io::ErrorKind::ConnectionAborted)?;
+            Ok(Box::new(local) as BoxBluetoothStream)
+        })
+    }
+}
+
+impl RfcommListener for BondedRfcomm {
+    fn local_address(&self) -> Option<BluetoothAddress> {
+        Some(Self::address())
+    }
+
+    fn service(&self) -> RfcommService {
+        DEFAULT_SERVICE
+    }
+
+    fn accept(&self) -> RfcommFuture<'_, BoxBluetoothStream> {
+        Box::pin(async {
+            let remote = self
+                .incoming
+                .lock()
+                .await
+                .recv()
+                .await
+                .ok_or(io::ErrorKind::ConnectionAborted)?;
+            Ok(Box::new(remote) as BoxBluetoothStream)
+        })
+    }
+}
+
 fn selected_pair(radio: &Arc<Duplex>, hint: D1Hint) -> (SelectedBle, SelectedBle) {
+    let (client, server, link) = subscribed_pair(radio, hint);
+    (
+        client,
+        server.select_incoming(BleGeneration(901), link).unwrap(),
+    )
+}
+
+fn subscribed_pair(
+    radio: &Arc<Duplex>,
+    hint: D1Hint,
+) -> (SelectedBle, BleDiscovery, peer_platform::BleLinkId) {
     let mut server = BleDiscovery::start(
         Arc::new(Driver {
             duplex: radio.clone(),
@@ -415,10 +546,79 @@ fn selected_pair(radio: &Arc<Duplex>, hint: D1Hint) -> (SelectedBle, SelectedBle
             break link;
         }
     };
-    (
-        client,
-        server.select_incoming(BleGeneration(901), link).unwrap(),
-    )
+    (client, server, link)
+}
+
+#[test]
+fn d3_manual_picker_exchanges_uplink_and_actual_group_frequency_over_ble() {
+    let mut fixture = P2pFixture::new(Some(5745));
+    // Like WinRT, the owner cannot request the client's preferred channel.
+    Arc::get_mut(&mut fixture.owner)
+        .unwrap()
+        .expected_preference = None;
+    let host = fixture.devices.peripheral.runtime();
+    let reader = fixture.devices.central.runtime();
+    for pair in [true, false] {
+        let radio = Arc::new(Duplex::new(23, Fault::None));
+        let hint = host.direct_owner_hint(false, false).unwrap();
+        let (mut client, mut server, link) = subscribed_pair(&radio, hint);
+        assert!(reader.prepare_direct_initiator(&mut client, 5221).is_err());
+        reader
+            .prepare_direct_initiator(&mut client, if pair { 5220 } else { 0 })
+            .unwrap();
+        client.request_owner_uplink();
+        assert!(reader.prepare_direct_initiator(&mut client, 5220).is_err());
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let open = |peripheral: bool, selected| {
+            let (runtime, driver) = if peripheral {
+                (host, fixture.owner.clone())
+            } else {
+                (reader, fixture.client.clone())
+            };
+            let mut wifi = WifiDirectOptions::new(driver);
+            if !peripheral {
+                wifi.client_mode = Some(P2pClientMode::LegacySta {
+                    allow_uplink_change: false,
+                });
+            }
+            let mut options = ConnectOptions::new(ConnectionRoute::WifiDirect(wifi), deadline);
+            if pair {
+                options.invitation = Some(Invitation::Ready(
+                    SpakeInvitation::new("502948", Duration::from_secs(8)).unwrap(),
+                ));
+            } else if !peripheral {
+                options.peer = Some(host.peer_id());
+            }
+            runtime
+                .connect_selected(&fixture.devices.executor, selected, options)
+                .unwrap()
+        };
+        let (client, server) = thread::scope(|scope| {
+            let caller = scope.spawn(|| open(false, client));
+            let (selected, _) = server
+                .nearby_request(Duration::from_secs(3))
+                .unwrap()
+                .unwrap();
+            assert_eq!(link, selected);
+            assert_eq!(server.incoming_uplink_mhz(), pair.then_some(5220));
+            let mut incoming = server
+                .select_incoming(BleGeneration(901), selected)
+                .unwrap();
+            incoming.set_uplink_hint(if pair { 5180 } else { 0 });
+            let server = open(true, incoming);
+            (caller.join().unwrap(), server)
+        });
+        assert_eq!(client.info().frequency_mhz, Some(5745));
+        assert_eq!(client.info().peer_uplink_mhz, pair.then_some(5180));
+        assert_eq!(server.info().peer_uplink_mhz, pair.then_some(5220));
+        assert_eq!(server.info().frequency_mhz, Some(5745));
+        fixture.devices.executor.block_on(async {
+            live_call(&client, &server).await;
+            shutdown_live_pair(client, server).await;
+        });
+        P2pFixture::assert_closed(&fixture.client);
+        P2pFixture::assert_closed(&fixture.owner);
+    }
 }
 
 #[test]
@@ -963,6 +1163,7 @@ fn accepted_handoffs_reject_revocation_lost_lease_and_expired_ttl_before_dial() 
 
 struct GroupDriver {
     role: peer_platform::WifiRole,
+    dual_role: bool,
     bind: Ipv4Addr,
     frequency: Option<u32>,
     expected_preference: Option<u32>,
@@ -982,6 +1183,7 @@ struct GroupLease {
     frequency: Option<u32>,
     path_kind: PathKind,
     close_fails: bool,
+    closes: AtomicUsize,
     udp_blocked: bool,
 }
 
@@ -1020,6 +1222,7 @@ impl peer_platform::WirelessLease for GroupLease {
         self.socket.udp_socket(port)
     }
     fn close(&self) -> io::Result<()> {
+        self.closes.fetch_add(1, Ordering::AcqRel);
         self.socket.close()?;
         if self.close_fails {
             return Err(io::Error::other("simulated restore failure"));
@@ -1038,8 +1241,15 @@ impl peer_platform::WirelessLease for GroupLease {
 impl peer_platform::WirelessDriver for GroupDriver {
     fn capabilities(&self) -> peer_platform::WifiCapabilities {
         peer_platform::WifiCapabilities {
-            roles: vec![self.role],
-            can_keep_uplink: self.role == peer_platform::WifiRole::P2pGo,
+            roles: if self.dual_role {
+                vec![
+                    peer_platform::WifiRole::P2pGo,
+                    peer_platform::WifiRole::LegacySta,
+                ]
+            } else {
+                vec![self.role]
+            },
+            can_keep_uplink: self.dual_role || self.role == peer_platform::WifiRole::P2pGo,
             ..peer_platform::WifiCapabilities::default()
         }
     }
@@ -1083,6 +1293,7 @@ impl peer_platform::WirelessDriver for GroupDriver {
             frequency: self.frequency,
             path_kind: self.path_kind,
             close_fails: self.close_fails,
+            closes: AtomicUsize::new(0),
             udp_blocked: self.udp_blocked.load(Ordering::Acquire),
         });
         *self.allocated.lock().unwrap() = Some(lease.clone());
@@ -1109,6 +1320,7 @@ impl P2pFixture {
         let driver = |role, frequency, expected_preference| {
             Arc::new(GroupDriver {
                 role,
+                dual_role: false,
                 bind,
                 frequency,
                 expected_preference,
@@ -1240,12 +1452,39 @@ impl P2pFixture {
 }
 
 #[test]
-fn selected_wifi_direct_pairs_and_resumes_then_releases_both_leases_on_loss() {
+fn selected_wifi_direct_pairs_resumes_and_recovers_over_lan_after_lease_loss() {
+    selected_wifi_direct_recovers_after_lease_loss(PathKind::Lan);
+}
+
+#[test]
+fn selected_wifi_direct_recovers_over_bonded_rfcomm_without_path_configuration() {
+    selected_wifi_direct_recovers_after_lease_loss(PathKind::Bluetooth);
+}
+
+fn selected_wifi_direct_recovers_after_lease_loss(backup: PathKind) {
     let fixture = P2pFixture::new(Some(5745));
-    let central = fixture.devices.central.runtime();
-    let peripheral = fixture.devices.peripheral.runtime();
+    let runtime = |rt: &PeerRuntime| {
+        if backup == PathKind::Lan {
+            rt.with_session_paths(
+                crate::SessionPaths::default()
+                    .with_interface(
+                        fixture.devices.central_lease.clone(),
+                        fixture.devices.peripheral.source(),
+                    )
+                    .unwrap(),
+            )
+        } else {
+            rt.clone()
+        }
+    };
+    let central = runtime(fixture.devices.central.runtime());
+    let peripheral = runtime(fixture.devices.peripheral.runtime());
     for pairing in [true, false] {
-        let radio = Arc::new(Duplex::new(247, Fault::None));
+        let mut radio = Duplex::new(247, Fault::None);
+        if backup == PathKind::Bluetooth {
+            radio.rfcomm = Some(Arc::new(BondedRfcomm::new()));
+        }
+        let radio = Arc::new(radio);
         let hint = peripheral
             .discovery_hint(D1Hint::connectable_flags(false, true), [0; 4], 0, None)
             .unwrap();
@@ -1256,9 +1495,9 @@ fn selected_wifi_direct_pairs_and_resumes_then_releases_both_leases_on_loss() {
         let establish = |ble: SelectedBle, side| {
             let responder = side == 1;
             let (runtime, driver) = if responder {
-                (peripheral, fixture.owner.clone())
+                (&peripheral, fixture.owner.clone())
             } else {
-                (central, fixture.client.clone())
+                (&central, fixture.client.clone())
             };
             let mut wireless = WifiDirectOptions::new(driver);
             wireless.client_mode = Some(P2pClientMode::LegacySta {
@@ -1306,19 +1545,40 @@ fn selected_wifi_direct_pairs_and_resumes_then_releases_both_leases_on_loss() {
         let owner = fixture.owner.allocated.lock().unwrap().clone().unwrap();
         assert!(!lease.socket.loss.is_lost());
         assert!(!owner.socket.loss.is_lost());
-        fixture.devices.executor.block_on(async {
-            live_call(&client, &server).await;
-            lease.socket.loss.mark_lost();
-            tokio::time::timeout(Duration::from_secs(2), client.peer().wait_closed())
-                .await
-                .unwrap();
-            assert!(client.peer().call(Vec::new()).await.is_err());
-            shutdown_live_pair(client, server).await;
-            assert!(owner.socket.loss.is_lost());
-        });
+        fixture.devices.executor.block_on(check_physical_lease_loss(
+            client, server, &lease, &owner, backup,
+        ));
         P2pFixture::assert_closed(&fixture.client);
         P2pFixture::assert_closed(&fixture.owner);
     }
+}
+
+async fn check_physical_lease_loss(
+    client: HandoffSession,
+    server: HandoffSession,
+    lease: &GroupLease,
+    owner: &GroupLease,
+    backup: PathKind,
+) {
+    live_call(&client, &server).await;
+    lease.socket.loss.mark_lost();
+    assert!(client.is_live() && server.is_live());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while client.path_kind() != backup
+            || server.path_kind() != backup
+            || lease.closes.load(Ordering::Acquire) == 0
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    live_call(&client, &server).await;
+    assert_eq!(lease.closes.load(Ordering::Acquire), 1);
+    shutdown_live_pair(client, server).await;
+    assert!(owner.socket.loss.is_lost());
+    assert_eq!(owner.closes.load(Ordering::Acquire), 1);
+    assert_eq!(lease.closes.load(Ordering::Acquire), 1);
 }
 
 #[test]
@@ -1536,7 +1796,20 @@ fn p2p_lease_loss_before_promotion_aborts_and_releases_owner() {
 
 #[test]
 fn nearby_connect_and_accept_pair_then_resume_with_the_same_api() {
-    let fixture = P2pFixture::new(Some(5745));
+    nearby_pair_and_resume(false);
+}
+
+#[test]
+fn nearby_channel_planning_requests_client_wlan_and_joins_observed_frequency() {
+    nearby_pair_and_resume(true);
+}
+
+fn nearby_pair_and_resume(planning: bool) {
+    // The GO driver asserts a 5220 MHz preference, but actually gets 5745.
+    // The client must receive 5745 on both first pairing and resumption.
+    let mut fixture = P2pFixture::new(Some(5745));
+    Arc::get_mut(&mut fixture.client).unwrap().dual_role = planning;
+    Arc::get_mut(&mut fixture.owner).unwrap().dual_role = planning;
     let central = fixture.devices.central.runtime();
     let peripheral = fixture.devices.peripheral.runtime();
     for pair in [true, false] {
@@ -1551,21 +1824,40 @@ fn nearby_connect_and_accept_pair_then_resume_with_the_same_api() {
             wifi.client_mode = Some(P2pClientMode::LegacySta {
                 allow_uplink_change: false,
             });
-            wifi.preferred_frequency_mhz = (side == 1).then_some(5220);
+            wifi.preferred_frequency_mhz = (!planning && side == 1).then_some(5220);
             let ble = Arc::new(Driver {
                 duplex: radio.clone(),
                 side,
             });
-            if side == 0 {
+            let runtime = runtime.clone();
+            if planning {
+                let sdk = if pair {
+                    crate::PeerSdk::new(runtime, ble, ConnectionRoute::WifiDirect(wifi))
+                } else {
+                    // Both leases are live, but self-addressed probes cannot discover a peer.
+                    let lease = fixture.devices.central_lease.clone();
+                    let socket = UdpSocket::bind((lease.address, 0)).unwrap();
+                    let target =
+                        SocketAddrV4::new(lease.address, socket.local_addr().unwrap().port());
+                    crate::PeerSdk::automatic(runtime, ble, lease, 16, wifi)
+                        .with_udp_discovery_target(target)
+                };
+                if side == 0 {
+                    sdk.with_channel_planning(Some(5220), &[]).unwrap()
+                } else {
+                    sdk.with_channel_planning(Some(5745), &[5220, 5745])
+                        .unwrap()
+                }
+            } else if side == 0 {
                 crate::PeerSdk::automatic(
-                    runtime.clone(),
+                    runtime,
                     ble,
                     fixture.devices.central_lease.clone(),
                     16,
                     wifi,
                 )
             } else {
-                crate::PeerSdk::new(runtime.clone(), ble, ConnectionRoute::WifiDirect(wifi))
+                crate::PeerSdk::new(runtime, ble, ConnectionRoute::WifiDirect(wifi))
             }
             .with_timeout(Duration::from_secs(6))
             .with_pairing(move |_, _, _| {
@@ -1595,6 +1887,10 @@ fn nearby_connect_and_accept_pair_then_resume_with_the_same_api() {
                 };
                 let (a, b) = tokio::join!(connect, host.accept());
                 let b = b.unwrap();
+                if planning {
+                    assert_eq!(a.info().peer_uplink_mhz, Some(5745));
+                    assert_eq!(b.info().peer_uplink_mhz, Some(5220));
+                }
                 assert_eq!(a.info().peer_id, peripheral.peer_id());
                 assert_eq!(b.info().peer_id, central.peer_id());
                 a.notify(vec![42]).await.unwrap();
@@ -1612,6 +1908,113 @@ fn nearby_connect_and_accept_pair_then_resume_with_the_same_api() {
         P2pFixture::assert_closed(&fixture.client);
         P2pFixture::assert_closed(&fixture.owner);
     }
+}
+
+#[test]
+fn caller_group_keeps_application_roles_and_supports_duplex_calls() {
+    // Same pair, opposite GATT initiators. Only the radio owner may listen.
+    let fixture = P2pFixture::new(Some(5745));
+    let computer = fixture.devices.central.runtime();
+    let phone = fixture.devices.peripheral.runtime();
+    for (pair, phone_calls) in [(true, true), (false, true), (false, false)] {
+        let radio = Arc::new(Duplex::new(23, Fault::None));
+        let sdk = |is_phone: bool| {
+            let caller = is_phone == phone_calls;
+            let runtime = if is_phone { phone } else { computer };
+            let driver = Arc::new(Driver {
+                duplex: radio.clone(),
+                side: usize::from(!caller),
+            });
+            let mut options = WifiDirectOptions::new(fixture.owner.clone());
+            options.preferred_frequency_mhz = Some(5220);
+            let sdk = crate::PeerSdk::new(
+                runtime.clone(),
+                driver,
+                ConnectionRoute::WifiDirect(options),
+            )
+            .with_timeout(Duration::from_secs(8))
+            .with_pairing(move |role, _, _| {
+                assert!(pair);
+                assert_eq!(role == BleRole::Central, caller);
+                Ok(SpakeInvitation::new("502948", Duration::from_secs(6)).unwrap())
+            });
+            if is_phone {
+                sdk.prefer_wifi_direct_owner()
+            } else {
+                let driver = fixture.client.clone();
+                sdk.with_wifi_direct_role_authorizer(move |_, role, _| {
+                    assert_eq!(role, crate::DirectRole::Client);
+                    let mut options = WifiDirectOptions::new(driver.clone());
+                    options.client_mode = Some(P2pClientMode::LegacySta {
+                        allow_uplink_change: false,
+                    });
+                    async move { Ok(options) }
+                })
+            }
+        };
+        let (mut caller, mut other) = (sdk(phone_calls), sdk(!phone_calls));
+        fixture.devices.executor.block_on(async {
+            tokio::time::timeout(Duration::from_secs(12), async {
+                let connect = async {
+                    let device = caller.discover().await.unwrap().next().await.unwrap();
+                    assert!(device.is_wifi_direct());
+                    caller.connect(device).await
+                };
+                let (a, b) = tokio::join!(connect, other.accept());
+                let (a, b) = (a.unwrap(), b.unwrap());
+                assert_eq!(a.info().role, BleRole::Central);
+                assert_eq!(b.info().role, BleRole::Peripheral);
+                assert_eq!(a.info().peer_id, other.peer_id());
+                assert_eq!(b.info().peer_id, caller.peer_id());
+                assert_eq!(a.info().frequency_mhz, Some(5745));
+                live_call(&a, &b).await;
+                live_call(&b, &a).await;
+                shutdown_live_pair(a, b).await;
+            })
+            .await
+            .unwrap();
+        });
+        assert!(radio.stopped(0) && radio.stopped(1));
+        P2pFixture::assert_closed(&fixture.client);
+        P2pFixture::assert_closed(&fixture.owner);
+    }
+}
+
+#[test]
+fn caller_group_refusal_never_prepares_wireless() {
+    let fixture = P2pFixture::new(Some(5745));
+    let radio = Arc::new(Duplex::new(247, Fault::None));
+    let sdk = |side, rt: &PeerRuntime| {
+        crate::PeerSdk::new(
+            rt.clone(),
+            Arc::new(Driver {
+                duplex: radio.clone(),
+                side,
+            }),
+            ConnectionRoute::WifiDirect(WifiDirectOptions::new(fixture.owner.clone())),
+        )
+        .with_timeout(Duration::from_secs(3))
+        .with_pairing(|_, _, _| panic!("no pairing after refusal"))
+    };
+    let mut caller = sdk(0, fixture.devices.central.runtime()).prefer_wifi_direct_owner();
+    let mut other = sdk(1, fixture.devices.peripheral.runtime()).with_wifi_direct_role_authorizer(
+        |_, role, _| async move {
+            assert_eq!(role, crate::DirectRole::Client);
+            Err(Error::Cancelled)
+        },
+    );
+    fixture.devices.executor.block_on(async {
+        let connect = async {
+            let device = caller.discover().await.unwrap().next().await.unwrap();
+            caller.connect(device).await
+        };
+        let (a, b) = tokio::join!(connect, other.accept());
+        assert!(matches!(b, Err(Error::Cancelled)));
+        assert!(a.is_err());
+    });
+    assert_eq!(fixture.owner.preparations.load(Ordering::Acquire), 0);
+    assert_eq!(fixture.client.preparations.load(Ordering::Acquire), 0);
+    assert!(radio.stopped(0) && radio.stopped(1));
 }
 
 #[test]

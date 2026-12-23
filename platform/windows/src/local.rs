@@ -313,6 +313,17 @@ impl LocalInterfaceLease for Bound {
     fn udp_socket(&self, port: u16) -> io::Result<UdpSocket> {
         self.socket(port, false).map(Into::into)
     }
+    fn discovery_socket(&self, port: u16) -> io::Result<UdpSocket> {
+        self.refresh_loss();
+        if self.loss.is_lost() {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        let socket = net_ffi::broadcast_listener(self.interface.native, port)?;
+        WindowsNetwork
+            .check(self.interface.native)
+            .inspect_err(|_| self.loss.mark_lost())?;
+        Ok(socket.into())
+    }
     fn close(&self) -> io::Result<()> {
         self.loss.mark_lost();
         Ok(())

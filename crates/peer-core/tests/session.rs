@@ -106,8 +106,20 @@ fn calls_notifications_failures_and_quotas() {
         vec![],
     )
     .unwrap();
-    assert_eq!(server.handle(Event::FrameReceived(overflow)), Ok(vec![]));
-    let refusal = server.poll_outbound().unwrap();
+    for _ in 0..MAX_QUEUED_CONTROLS {
+        server.submit(Command::Notify(vec![1])).unwrap();
+    }
+    let Some(Action::SendFrame(refusal)) =
+        server.handle_one(Event::FrameReceived(overflow)).unwrap()
+    else {
+        panic!("expected direct call rejection");
+    };
+    for _ in 0..MAX_QUEUED_CONTROLS {
+        assert_eq!(
+            server.poll_outbound().unwrap().message_type(),
+            MessageType::Notify
+        );
+    }
     assert_eq!(refusal.message_type(), MessageType::Error);
     assert_ne!(refusal.payload(), &[0, 0]);
 
@@ -357,11 +369,12 @@ fn pipe_admission_is_bounded_and_reset_cleans_queued_data() {
         b"extra".to_vec(),
     )
     .unwrap();
-    assert_eq!(server.handle(Event::FrameReceived(overflow)), Ok(vec![]));
-    assert_eq!(
-        server.poll_outbound().unwrap().message_type(),
-        MessageType::PipeReject
-    );
+    let Some(Action::SendFrame(refusal)) =
+        server.handle_one(Event::FrameReceived(overflow)).unwrap()
+    else {
+        panic!("expected direct pipe rejection");
+    };
+    assert_eq!(refusal.message_type(), MessageType::PipeReject);
     let id = pipe_ids[0];
     client
         .submit(Command::Data {

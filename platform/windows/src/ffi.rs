@@ -238,7 +238,10 @@ impl Dll {
     }
 
     pub(crate) fn initialize(&self) -> Result<(), Error> {
-        let _lock = self.calls.lock().unwrap();
+        let _lock = self
+            .calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !self.initialized.load(Ordering::Acquire) {
             if RADIO_OWNED.swap(true, Ordering::AcqRel) {
                 return Err(Error::Native {
@@ -259,7 +262,10 @@ impl Dll {
     }
 
     pub(crate) fn ble_supported(&self) -> bool {
-        let _lock = self.calls.lock().unwrap();
+        let _lock = self
+            .calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // SAFETY: initialize succeeded and the library is still loaded during the probe.
         self.ble
             .as_ref()
@@ -267,9 +273,18 @@ impl Dll {
     }
 
     fn last_error(&self, operation: &'static str) -> Error {
-        let mut buffer = [0u8; 4096];
-        // SAFETY: the native function only writes within the supplied capacity.
-        let n = unsafe { (self.radio.nl_last_error)(buffer.as_mut_ptr().cast(), 4096) };
+        let mut buffer = vec![0u8; 4096];
+        let mut n;
+        loop {
+            let capacity = i32::try_from(buffer.len()).unwrap_or(i32::MAX);
+            // SAFETY: the supplied capacity never exceeds the live allocation.
+            n = unsafe { (self.radio.nl_last_error)(buffer.as_mut_ptr().cast(), capacity) };
+            let needed = n.unsigned_abs() as usize;
+            if n >= 0 || needed <= buffer.len() || needed > 1024 * 1024 {
+                break;
+            }
+            buffer.resize(needed.max(buffer.len() * 2), 0);
+        }
         let detail = usize::try_from(n)
             .ok()
             .and_then(|n| buffer.get(..n))
@@ -283,7 +298,10 @@ impl Dll {
     }
 
     fn checked(&self, operation: &'static str, call: impl FnOnce() -> i32) -> Result<(), Error> {
-        let _lock = self.calls.lock().unwrap();
+        let _lock = self
+            .calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if call() == 0 {
             Ok(())
         } else {
@@ -340,7 +358,10 @@ impl RadioApi for Dll {
     }
 
     fn central_supported(&self) -> bool {
-        let _lock = self.calls.lock().unwrap();
+        let _lock = self
+            .calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.central.as_ref().is_some_and(|central| {
             // SAFETY: the loaded versioned export takes no arguments.
             unsafe { (central.nl_ble_central_supported_v4)() == 1 }
@@ -384,7 +405,10 @@ impl RadioApi for Dll {
     fn start(&self, hint: &[u8]) -> Result<BleStartState, Error> {
         let ble = self.ble_exports()?;
         let len = length(hint.len())?;
-        let _lock = self.calls.lock().unwrap();
+        let _lock = self
+            .calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // SAFETY: the native bridge copies the hint during this call.
         match unsafe { (ble.nl_ble_start_v2)(hint.as_ptr(), len) } {
             0 => Ok(BleStartState::Ready),
@@ -394,7 +418,10 @@ impl RadioApi for Dll {
     }
 
     fn stop(&self) -> Result<(), Error> {
-        let _lock = self.calls.lock().unwrap();
+        let _lock = self
+            .calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(stop) = &self.confirmed_ble_stop {
             // SAFETY: the native export takes no arguments and the DLL remains loaded.
             if unsafe { (stop.nl_ble_stop_confirmed_v3)() } != 0 {
@@ -445,7 +472,10 @@ impl RadioApi for Dll {
     }
 
     fn discovery_supported(&self) -> bool {
-        let _lock = self.calls.lock().unwrap();
+        let _lock = self
+            .calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.discovery.as_ref().is_some_and(|discovery| {
             // SAFETY: the loaded versioned export has no parameters.
             unsafe { (discovery.nl_ble_discovery_supported_v5)() == 1 }
@@ -474,6 +504,42 @@ impl RadioApi for Dll {
             // SAFETY: the ten-byte buffer remains live through the synchronous call.
             unsafe { (bridge.nl_ble_discovery_advertise_v5)(generation.0, hint.as_ptr(), 10) }
         })
+    }
+
+    fn discovery_advertise_named(
+        &self,
+        generation: peer_platform::BleGeneration,
+        hint: [u8; 10],
+        name: Option<&str>,
+    ) -> Result<(), Error> {
+        if name.is_none() && hint[0] == 0xd1 {
+            return self.discovery_advertise(generation, hint);
+        }
+        let mut data = hint.to_vec();
+        if let Some(name) = name {
+            let mut end = name.len().min(13);
+            while !name.is_char_boundary(end) {
+                end -= 1;
+            }
+            data.extend_from_slice(&name.as_bytes()[..end]);
+        } else {
+            // The SDK recognizes this marker as an explicitly absent display name.
+            data.push(0);
+        }
+        let bridge = self.discovery_exports()?;
+        let len = length(data.len())?;
+        // Older native bridges accept the original ten-byte hint only.
+        if self
+            .checked("start named Windows BLE discovery advertiser", || {
+                // SAFETY: the combined buffer remains live through the synchronous call.
+                unsafe { (bridge.nl_ble_discovery_advertise_v5)(generation.0, data.as_ptr(), len) }
+            })
+            .is_ok()
+        {
+            Ok(())
+        } else {
+            self.discovery_advertise(generation, hint)
+        }
     }
 
     fn discovery_connect(

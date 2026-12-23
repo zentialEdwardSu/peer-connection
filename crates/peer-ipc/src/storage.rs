@@ -29,7 +29,7 @@ const KEY_LEN: usize = 32;
 #[cfg(unix)]
 const CREDENTIAL_LEN: usize = KEY_LEN;
 #[cfg(windows)]
-const CREDENTIAL_LEN: usize = 2 + KEY_LEN;
+const CREDENTIAL_LEN: usize = 16 + KEY_LEN;
 
 pub(crate) struct ServerStorage {
     root: PathBuf,
@@ -77,11 +77,15 @@ impl ServerStorage {
         platform::restrict_socket(&self.socket())
     }
 
-    pub(crate) fn publish(&self, role: Role, #[cfg(windows)] port: u16) -> io::Result<hmac::Key> {
+    pub(crate) fn publish(
+        &self,
+        role: Role,
+        #[cfg(windows)] address: Address,
+    ) -> io::Result<hmac::Key> {
         let mut credential = Zeroizing::new([0; CREDENTIAL_LEN]);
         let offset = CREDENTIAL_LEN - KEY_LEN;
         #[cfg(windows)]
-        credential[..offset].copy_from_slice(&port.to_be_bytes());
+        credential[..offset].copy_from_slice(&address.to_be_bytes());
         getrandom::fill(&mut credential[offset..]).map_err(io::Error::other)?;
         let file = platform::private_tempfile(&self.root, &credential[..])?;
         file.persist(self.root.join(role.filename()))?;
@@ -119,13 +123,11 @@ pub(crate) fn load(path: &Path) -> io::Result<(Address, hmac::Key)> {
         socket
     };
     #[cfg(windows)]
-    let address = {
-        let port = u16::from_be_bytes([credential[0], credential[1]]);
-        if port == 0 {
-            return Err(wire::invalid("invalid IPC port"));
-        }
-        std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, port)
-    };
+    let address = u128::from_be_bytes(
+        credential[..16]
+            .try_into()
+            .map_err(|_| wire::invalid("invalid pipe ID"))?,
+    );
 
     Ok((
         address,
@@ -135,6 +137,32 @@ pub(crate) fn load(path: &Path) -> io::Result<(Address, hmac::Key)> {
 
 pub(crate) fn ensure_private_dir(path: &Path) -> io::Result<()> {
     platform::ensure_private_dir(&platform::absolute(path)?).map(drop)
+}
+
+pub(crate) fn check_private_output(path: &Path) -> io::Result<()> {
+    let raw = path.as_os_str().as_encoded_bytes();
+    if path.file_name().is_none()
+        || raw
+            .last()
+            .is_some_and(|b| std::path::is_separator(char::from(*b)))
+        || raw.ends_with(b"/.")
+        || (cfg!(windows) && raw.ends_with(b"\\."))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "output must name a file",
+        ));
+    }
+    let target = platform::absolute(path)?;
+    match std::fs::symlink_metadata(&target) {
+        Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let parent = target
+        .parent()
+        .ok_or_else(|| wire::invalid("output has no parent"))?;
+    platform::check_private_output(parent)
 }
 
 pub(crate) fn write_private_new(path: &Path, data: &[u8]) -> io::Result<()> {

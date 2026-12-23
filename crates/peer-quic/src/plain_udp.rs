@@ -61,6 +61,9 @@ impl AsyncUdpSocket for PlainUdp {
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
+        if bufs.is_empty() || meta.is_empty() {
+            return Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
+        }
         let mut buffer = ReadBuf::new(&mut bufs[0]);
         let addr = ready!(self.0.poll_recv_from(cx, &mut buffer))?;
         let len = buffer.filled().len();

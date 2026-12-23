@@ -39,7 +39,7 @@ jobs:
         shell: pwsh
         run: |
           ./native/windows/build-native.ps1 -RunTests
-          "PEER_WINDOWS_DLL_TEST=$((Resolve-Path 'target/native/win32-x86-64/notelink_windows.dll').Path)" >> $env:GITHUB_ENV
+          "PEER_WINDOWS_DLL_TEST=$((Resolve-Path 'target/native/win32-x86-64/peer_connection_windows.dll').Path)" >> $env:GITHUB_ENV
           "PEER_WINDOWS_WFD_FAKE_TEST=$((Resolve-Path 'target/native-msvc/Release/wfd_fake_native.dll').Path)" >> $env:GITHUB_ENV
       - name: Run tests
         if: github.event_name == 'pull_request'

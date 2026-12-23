@@ -32,7 +32,7 @@ impl AssociatedHandoff {
     pub(in crate::bootstrap) async fn verify(self, bytes: u64) -> Result<Report, Error> {
         self.evidence
             .transfer(
-                &self.session.0,
+                self.session.peer(),
                 self.initiator,
                 self.reused,
                 bytes,

@@ -1,0 +1,9 @@
+package io.peerconnection.android
+
+import java.util.UUID
+
+data class BleProfileConfig(
+  val serviceUuid: UUID = UUID.fromString("b6e4f100-77b7-4d35-9f52-3b4be45c3010"),
+  val controlUuid: UUID = UUID.fromString("b6e4f110-77b7-4d35-9f52-3b4be45c3010"),
+  val cccdUuid: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb"),
+)

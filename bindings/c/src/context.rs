@@ -24,6 +24,7 @@ pub const UNTRUSTED: i32 = 7;
 pub const FAILED: i32 = 8;
 pub const PANIC: i32 = 9;
 pub const BUSY: i32 = 10;
+pub const INVITATION_UNAVAILABLE: i32 = 11;
 const REQUEST_LIMIT: usize = 64;
 const HANDLE_LIMIT: usize = 128;
 const PIPE_READ_BATCH: usize = 128 * 1024;
@@ -47,7 +48,7 @@ pub enum Kind {
 }
 
 pub enum Resource {
-    Host(AsyncMutex<Host>),
+    Host(AsyncMutex<Host>, peer_runtime::InvitationIssuer),
     Peer(ConnectedPeer),
     Call(Mutex<Option<IncomingCall>>),
     Offer(Mutex<Option<IncomingPipe>>),
@@ -176,13 +177,18 @@ impl Outcome {
         Self::bytes(Kind::Done, Vec::new())
     }
 
+    // Used directly as the consuming Result::map_or_else callback across the C ABI.
+    #[expect(clippy::needless_pass_by_value)]
     pub fn error(error: Error) -> Self {
-        let (status, detail, data) = match error {
+        let (status, detail, data) = match error.root_cause() {
             Error::Timeout => (TIMEOUT, 0, vec![]),
-            Error::Disconnected => (CLOSED, 0, vec![]),
+            Error::Disconnected | Error::Cancelled => (CLOSED, 0, vec![]),
             Error::UntrustedPeer => (UNTRUSTED, 0, vec![]),
-            Error::Rejected { code, message } => (REJECTED, code, message.into_bytes()),
-            _ => (FAILED, 0, vec![]),
+            Error::Rejected { code, message } => (REJECTED, *code, message.as_bytes().to_vec()),
+            Error::InvitationUnavailable => {
+                (INVITATION_UNAVAILABLE, 0, error.to_string().into_bytes())
+            }
+            _ => (FAILED, 0, error.to_string().into_bytes()),
         };
         Self {
             completion: Completion {
@@ -209,6 +215,7 @@ struct Request {
 
 #[derive(Default)]
 struct State {
+    shutdown: bool,
     resources: HashMap<u64, Arc<Entry>>,
     next_handle: u64,
     requests: HashMap<u64, Request>,
@@ -340,15 +347,28 @@ impl Runtime {
         Ok(())
     }
 
+    pub fn shutdown(&self) {
+        let mut state = lock(&self.shared.state);
+        state.shutdown = true;
+        for request in state.requests.values() {
+            request.cancel.send_replace(true);
+        }
+        drop(state);
+        self.shared.ready.notify_all();
+    }
+
     pub fn poll(&self, timeout_ms: u32) -> Result<(u64, Completion), i32> {
         let state = lock(&self.shared.state);
         let (mut state, _) = self
             .shared
             .ready
             .wait_timeout_while(state, Duration::from_millis(timeout_ms.into()), |state| {
-                state.ready.is_empty()
+                !state.shutdown && state.ready.is_empty()
             })
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.shutdown {
+            return Err(CLOSED);
+        }
         let (id, completion) = state.ready.pop_front().ok_or(TIMEOUT)?;
         state.requests.remove(&id);
         Ok((id, completion))
@@ -418,6 +438,9 @@ impl Shared {
 
 impl State {
     fn reserve(&mut self, id: u64) -> Result<watch::Receiver<bool>, i32> {
+        if self.shutdown {
+            return Err(CLOSED);
+        }
         if id == 0 || self.requests.contains_key(&id) {
             return Err(INVALID);
         }
@@ -468,6 +491,24 @@ mod tests {
     use std::future::pending;
 
     use super::*;
+
+    #[test]
+    fn shutdown_wakes_pollers_and_prevents_resubmission() {
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = Runtime::new(directory.path().join("state").to_str().unwrap()).unwrap();
+        runtime.submit(1, pending()).unwrap();
+        std::thread::scope(|scope| {
+            let waiters: Vec<_> = (0..4)
+                .map(|_| scope.spawn(|| runtime.poll(5000).err()))
+                .collect();
+            runtime.shutdown();
+            runtime.shutdown();
+            for waiter in waiters {
+                assert_eq!(waiter.join().unwrap(), Some(CLOSED));
+            }
+        });
+        assert_eq!(runtime.submit(2, pending()), Err(CLOSED));
+    }
 
     #[test]
     fn bounds_pending_and_ready_requests_and_reuses_polled_ids() {

@@ -214,12 +214,13 @@ impl BleAttempt<'_> {
     fn exchange<T>(
         &self,
         mut activity: Activity<'_>,
+        incoming: bool,
         responder: bool,
         network: BootstrapMode,
         exchange: impl FnOnce(&mut RecordLink<'_, '_>, Instant) -> io::Result<BleExchange<T>>,
     ) -> io::Result<(PendingBootstrap, VerificationEvidence, T)> {
         let exchange = (|| {
-            let mut link = activity.link(!responder, self.deadline)?;
+            let mut link = activity.link(!incoming, self.deadline)?;
             let deadline = if network == BootstrapMode::Lan {
                 self.deadline.min(Instant::now() + Duration::from_secs(15))
             } else {
@@ -238,7 +239,8 @@ impl BleAttempt<'_> {
             let close = deadline
                 .min(pending.deadline())
                 .min(Instant::now() + Duration::from_secs(4));
-            if responder {
+            // Only the physical GATT central can reliably disconnect.
+            if incoming {
                 link.wait_closed(close)?;
             } else {
                 link.close_after_accept(Duration::from_millis(350), close)?;
@@ -416,7 +418,7 @@ fn cancellable<T>(
             biased;
             () = async {
                 while !cancelled() { tokio::time::sleep(Duration::from_millis(25)).await; }
-            } => Err(Error::Disconnected),
+            } => Err(Error::Cancelled),
             result = future => result,
         }
     })

@@ -557,6 +557,9 @@ impl WirelessDriver for WindowsWireless {
                 if established.is_ok() && ready.send(fields).is_ok() {
                     while !loss.is_lost() {
                         thread::park_timeout(Duration::from_millis(100));
+                        if loss.is_lost() {
+                            break;
+                        }
                         if let Err(error) = adapter.refresh() {
                             if verify_uplink {
                                 health = Err(error);
@@ -574,6 +577,20 @@ impl WirelessDriver for WindowsWireless {
                     other => other?,
                 }
                 established?;
+                // A peer can remove its group before our final close. The loss
+                // notification above still ends the data path. For strict STA,
+                // report cleanup separately, only after successful native release
+                // and evidence matching the original association.
+                if sta.is_some()
+                    && matches!(health, Err(Error::Status { code: 20, .. }))
+                    && driver
+                        .sta_status
+                        .get()
+                        .cleanup_outcome(true, true)
+                        .is_clean()
+                {
+                    return Ok(());
+                }
                 health
             }
         })?;
@@ -618,7 +635,10 @@ fn worker_failed() -> Error {
 
 impl Connection {
     pub(crate) fn close(&self) -> Result<(), Error> {
-        let mut worker = self.worker.lock().unwrap();
+        let mut worker = self
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.loss.mark_lost();
         if let Some(owner) = worker.take() {
             owner.thread().unpark();

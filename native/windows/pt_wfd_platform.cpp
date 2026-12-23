@@ -8,10 +8,13 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <aclapi.h>
 #include <bcrypt.h>
 #include <iphlpapi.h>
 #include <objbase.h>
 #include <sddl.h>
+#include <shlobj.h>
+#include <exception>
 #include <wlanapi.h>
 #include "pt_wfd_wlan_notification.hpp"
 #include <winrt/Windows.Devices.Enumeration.h>
@@ -43,6 +46,7 @@ using namespace Windows::Devices::Enumeration;
 using namespace Windows::Devices::WiFiDirect;
 using namespace Windows::Foundation;
 constexpr auto cleanupBudget = 5s;
+constexpr auto temporaryProfilePrefix = L"peer-connection-";
 
 struct PreserveOperation final : Operation {
     Operation& inner;
@@ -147,20 +151,54 @@ struct PrivateSecurity {
     SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), nullptr, FALSE};
 };
 
+// Keep the checked directory open without FILE_SHARE_DELETE for the journal lifetime.
+void verifyJournalDirectory(HANDLE directory, const std::wstring& sid) {
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(directory, &info)) throw osError(GetLastError());
+    if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) throw osError(ERROR_ACCESS_DENIED);
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    PSID owner = nullptr;
+    PACL acl = nullptr;
+    const auto result = GetSecurityInfo(directory, SE_FILE_OBJECT,
+        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, nullptr, &acl, nullptr, &descriptor);
+    if (result != ERROR_SUCCESS) throw osError(result);
+    const std::unique_ptr<void, decltype(&LocalFree)> guard(descriptor, LocalFree);
+    PSID expected = nullptr;
+    if (!ConvertStringSidToSidW(sid.c_str(), &expected)) throw osError(GetLastError());
+    const std::unique_ptr<void, decltype(&LocalFree)> release(expected, LocalFree);
+    SECURITY_DESCRIPTOR_CONTROL control{};
+    DWORD revision{};
+    void* raw = nullptr;
+    if (!owner || !EqualSid(owner, expected) || !acl || acl->AceCount != 1 ||
+        !GetSecurityDescriptorControl(descriptor, &control, &revision) || !(control & SE_DACL_PROTECTED) ||
+        !GetAce(acl, 0, &raw)) throw osError(ERROR_ACCESS_DENIED);
+    const auto ace = static_cast<ACCESS_ALLOWED_ACE*>(raw);
+    if (ace->Header.AceType != ACCESS_ALLOWED_ACE_TYPE || !EqualSid(&ace->SidStart, expected))
+        throw osError(ERROR_ACCESS_DENIED);
+}
+
 class Journal {
 public:
-    Journal(const std::wstring& adapter, const std::wstring& sid) : adapter_(adapter), security_(sid) {
-        const DWORD size = GetEnvironmentVariableW(L"LOCALAPPDATA", nullptr, 0);
-        if (size == 0 || size > 32767) throw Error{Internal};
-        std::wstring directory(size, L'\0');
-        const DWORD written = GetEnvironmentVariableW(L"LOCALAPPDATA", directory.data(), size);
-        if (!written || written >= size) throw Error{Internal};
-        directory.resize(written);
-        const std::filesystem::path base(directory);
+    static std::filesystem::path localData() {
+        PWSTR directory = nullptr;
+        const auto status = SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DEFAULT, nullptr, &directory);
+        const std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> release(directory, CoTaskMemFree);
+        if (FAILED(status) || !directory) throw Error{Internal};
+        return std::filesystem::path(directory);
+    }
+
+    Journal(const std::wstring& adapter, const std::wstring& sid,
+            const std::filesystem::path& base = localData()) : adapter_(adapter), security_(sid) {
         if (!base.is_absolute()) throw Error{Internal};
-        const auto parent = base / L"BetterHv-PeerTransport-Wireless";
+        const auto parent = base / L"peer-connection-wireless";
         if (!CreateDirectoryW(parent.c_str(), &security_.attributes) && GetLastError() != ERROR_ALREADY_EXISTS)
             throw osError(GetLastError());
+        parent_.value = CreateFileW(parent.c_str(), FILE_READ_ATTRIBUTES | READ_CONTROL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (parent_.value == INVALID_HANDLE_VALUE) throw osError(GetLastError());
+        verifyJournalDirectory(parent_.value, sid);
         path_ = parent / (adapter + L".state");
     }
 
@@ -202,7 +240,7 @@ public:
             if (!(reader >> strict.luid >> std::quoted(strict.previousSsid) >>
                     std::quoted(strict.previousFingerprint) >> changed) ||
                 !strict.luid || changed < -1 || changed > 1 || value.type != IntentType::Sta ||
-                !isHex(value.operation, 32, 32) || value.target != L"BetterHv-" + value.operation ||
+                !isHex(value.operation, 32, 32) || value.target != temporaryProfilePrefix + value.operation ||
                 !isHex(value.identity, 18, 64) || !value.identity.starts_with(L"4449524543542d") ||
                 value.previous.size() >= WLAN_MAX_NAME_LENGTH || value.previous.find(L'\0') != std::wstring::npos ||
                 (value.previous.empty()
@@ -258,6 +296,7 @@ public:
 private:
     std::wstring adapter_;
     PrivateSecurity security_;
+    Handle parent_;
     std::filesystem::path path_;
 };
 
@@ -265,7 +304,9 @@ struct AdapterLock {
     Handle handle;
     explicit AdapterLock(const std::wstring& adapter, const std::wstring& sid) {
         PrivateSecurity security(sid);
-        const auto name = LR"(Global\BetterHv.PeerTransport.WFD.)" + sid + L"." + adapter;
+        // Cross-session exclusion is intentional. SeCreateGlobalPrivilege applies to
+        // global file mappings and symbolic links, not named mutexes.
+        const auto name = LR"(Global\peer-connection.WFD.)" + sid + L"." + adapter;
         handle.value = CreateMutexW(&security.attributes, FALSE, name.c_str());
         if (!handle.value) throw osError(GetLastError());
         const auto result = WaitForSingleObject(handle.value, 0);
@@ -791,28 +832,31 @@ public:
 
     void close() override {
         if (intent_ || address_ || inbox_ || listener_ || publisher_ || clients_ || device_ ||
-            pendingPair_ || pendingDevice_ || gcSsid_.len)
+            pendingPair_ || pendingDevice_ || gcSsid_.len || notification_)
             release();
     }
 
     void release() override {
+        std::exception_ptr failure;
+        const auto attempt = [&](auto&& step) {
+            try { step(); }
+            catch (...) { if (!failure) failure = std::current_exception(); }
+        };
         const bool verify = (address_ && !intent_) || gcSsid_.len;
         if (inbox_) {
             std::lock_guard lock(inbox_->mutex);
             inbox_->closed = true;
         }
-        if (listener_) listener_.ConnectionRequested(requestToken_);
+        if (listener_) attempt([&] { listener_.ConnectionRequested(requestToken_); });
         listener_ = nullptr;
-        if (publisher_) {
-            publisher_.Stop();
-        }
+        if (publisher_) attempt([&] { publisher_.Stop(); });
         publisher_ = nullptr;
         inbox_.reset();
         if (clients_) {
-            clients_->close([](const auto& operation) { operation.Cancel(); });
+            attempt([&] { clients_->close([](const auto& operation) { operation.Cancel(); }); });
             clients_.reset();
         }
-        if (auto device = std::exchange(device_, WiFiDirectDevice{nullptr})) device.Close();
+        if (auto device = std::exchange(device_, WiFiDirectDevice{nullptr})) attempt([&] { device.Close(); });
         const auto cancel = [](const auto& pending) {
             const auto deadline = Clock::now() + cleanupBudget;
             quiescePairing([&] { return pending.Status() == AsyncStatus::Started; },
@@ -821,36 +865,34 @@ public:
                     return Clock::now() < deadline;
                 });
         };
-        if (pendingPair_) {
-            cancel(pendingPair_);
-            pendingPair_ = nullptr;
-        }
-        if (pendingDevice_) {
-            cancel(pendingDevice_);
-            if (pendingDevice_.Status() == AsyncStatus::Completed) {
-                if (const auto late = pendingDevice_.GetResults()) late.Close();
+        if (auto pairing = std::exchange(pendingPair_, nullptr))
+            attempt([&] { cancel(pairing); });
+        if (auto device = std::exchange(pendingDevice_, nullptr)) attempt([&] {
+            cancel(device);
+            if (device.Status() == AsyncStatus::Completed) {
+                if (const auto late = device.GetResults()) late.Close();
             }
-            pendingDevice_ = nullptr;
-        }
+        });
         if (intent_) {
-            try {
+            attempt([&] {
                 const auto outcome = restoreStation(*intent_);
-                stopNotification();
                 journal_.clear();
                 staOutcome_ = outcome;
                 intent_.reset();
-            } catch (...) {
-                if (!staOutcome_) staOutcome_ = StaOutcome::RecoveryPending;
-                throw;
-            }
+            });
+            if (intent_ && !staOutcome_) staOutcome_ = StaOutcome::RecoveryPending;
         }
-        if (gcSsid_.len && address_) {
+        // Busy recovery is retried by the driver. The pending request, its
+        // notification and the original station evidence must survive intact.
+        if (intent_) std::rethrow_exception(failure);
+        attempt([&] { stopNotification(); });
+        if (gcSsid_.len && address_) attempt([&] {
             const auto deadline = Clock::now() + cleanupBudget;
             while (addressPresent()) {
                 if (Clock::now() >= deadline) throw Error{Timeout};
                 std::this_thread::sleep_for(50ms);
             }
-        }
+        });
         address_.reset();
         remote_.clear();
         gcSsid_ = {};
@@ -858,13 +900,9 @@ public:
         staDefaults_.clear();
         staBssid_.reset();
         staRequestInFlight_ = false;
-        try {
-            if (verify) verifyGcUplink();
-        } catch (...) {
-            clearUplink();
-            throw;
-        }
+        if (verify) attempt([&] { verifyGcUplink(); });
         clearUplink();
+        if (failure) std::rethrow_exception(failure);
     }
 
 private:
@@ -1185,7 +1223,7 @@ private:
         auto [intent, admission] = admitStation(!handoff || request.sta_allow_disruption != 0);
         if (!handoff) intent.strict.reset();
         intent.operation = nonce();
-        intent.target = L"BetterHv-" + intent.operation;
+        intent.target = temporaryProfilePrefix + intent.operation;
         intent.identity = hex(bytes(request.ssid));
         const bool wasAssociated = admission == StaAdmission::Associated;
         const auto originalAddresses = selectedAddressCreations();
@@ -1342,7 +1380,7 @@ private:
     void startAp(Operation& operation, Fields& fields) override {
         snapshotUplink();
         const auto existing = interfaceAddresses();
-        const auto ssid = L"DIRECT-BH-" + nonce().substr(0, 16);
+        const auto ssid = L"DIRECT-PC-" + nonce().substr(0, 16);
         auto pass = nonce();
         const auto clearPass = [size = pass.size()](wchar_t* secret) {
             SecureZeroMemory(secret, size * sizeof(wchar_t));

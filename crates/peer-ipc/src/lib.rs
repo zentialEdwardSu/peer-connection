@@ -30,11 +30,54 @@ type Stream = net::UnixStream;
 type Address = PathBuf;
 
 #[cfg(windows)]
-type Listener = net::TcpListener;
+type Address = u128;
 #[cfg(windows)]
-type Stream = net::TcpStream;
+trait LocalPipe: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + Unpin {}
 #[cfg(windows)]
-type Address = std::net::SocketAddrV4;
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + Unpin> LocalPipe for T {}
+#[cfg(windows)]
+type Stream = Box<dyn LocalPipe>;
+#[cfg(windows)]
+struct Listener {
+    name: String,
+    next: tokio::sync::Mutex<net::windows::named_pipe::NamedPipeServer>,
+}
+
+#[cfg(windows)]
+fn pipe_name(id: Address) -> String {
+    format!(r"\\.\pipe\PeerConnection-{id:032x}")
+}
+
+#[cfg(windows)]
+impl Listener {
+    fn bind(id: Address) -> io::Result<Self> {
+        let name = pipe_name(id);
+        let next = tokio::sync::Mutex::new(peer_windows_private::pipe(&name, true)?);
+        Ok(Self { name, next })
+    }
+
+    async fn accept(&self) -> io::Result<(Stream, ())> {
+        let mut next = self.next.lock().await;
+        next.connect().await?;
+        // Keep an instance open at all times so another process cannot claim the name.
+        let replacement = peer_windows_private::pipe(&self.name, false)?;
+        Ok((Box::new(std::mem::replace(&mut *next, replacement)), ()))
+    }
+}
+
+#[cfg(windows)]
+async fn open_pipe(id: Address) -> io::Result<Stream> {
+    let name = pipe_name(id);
+    loop {
+        match net::windows::named_pipe::ClientOptions::new().open(&name) {
+            Ok(pipe) => return Ok(Box::new(pipe)),
+            Err(error) if error.raw_os_error() == Some(231) => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
 
 /// IPC protocol version, independent from the remote peer protocol.
 pub const VERSION: u16 = 1;
@@ -155,6 +198,7 @@ pub struct Server {
     keys: Arc<[hmac::Key; 3]>,
     admission: Arc<Semaphore>,
     operations: Arc<Semaphore>,
+    management: Arc<Semaphore>,
     _storage: storage::ServerStorage,
 }
 
@@ -181,11 +225,11 @@ impl Server {
     fn bind_with_limits(state_dir: &Path, pending: usize, active: usize) -> io::Result<Self> {
         let storage = storage::ServerStorage::new(state_dir)?;
         #[cfg(windows)]
-        let (listener, port) = {
-            let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
-            let port = listener.local_addr()?.port();
-            listener.set_nonblocking(true)?;
-            (Listener::from_std(listener)?, port)
+        let (listener, address) = {
+            let mut bytes = [0; 16];
+            getrandom::fill(&mut bytes).map_err(io::Error::other)?;
+            let id = u128::from_be_bytes(bytes);
+            (Listener::bind(id)?, id)
         };
         #[cfg(unix)]
         let (listener, storage) = {
@@ -199,7 +243,7 @@ impl Server {
             storage.publish(
                 role,
                 #[cfg(windows)]
-                port,
+                address,
             )
         });
         let [read, manage, data] = keys;
@@ -208,6 +252,7 @@ impl Server {
             keys: Arc::new([read?, manage?, data?]),
             admission: Arc::new(Semaphore::new(pending)),
             operations: Arc::new(Semaphore::new(active)),
+            management: Arc::new(Semaphore::new(2)),
             _storage: storage,
         })
     }
@@ -226,13 +271,14 @@ impl Server {
             .acquire_owned()
             .await
             .map_err(io::Error::other)?;
-        let (stream, _) = self.listener.accept().await?;
+        let stream = self.listener.accept().await?.0;
         Ok(Pending {
             stream,
             keys: self.keys.clone(),
             deadline: Instant::now() + REQUEST_BUDGET,
             _admission: permit,
             operations: self.operations.clone(),
+            management: self.management.clone(),
         })
     }
 }
@@ -244,6 +290,7 @@ pub struct Pending {
     deadline: Instant,
     _admission: OwnedSemaphorePermit,
     operations: Arc<Semaphore>,
+    management: Arc<Semaphore>,
 }
 
 impl Pending {
@@ -253,15 +300,40 @@ impl Pending {
     ///
     /// Returns an I/O error on rejected authentication, malformed input, timeout or disconnect.
     pub async fn request(mut self) -> io::Result<Request> {
+        #[cfg(unix)]
         configure_stream(&self.stream)?;
         let (role, transcript, command, body) = timed(
             self.deadline,
             wire::read_request(&mut self.stream, &self.keys),
         )
         .await?;
-        let permit = self.operations.try_acquire_owned().map_err(|_| {
-            io::Error::new(io::ErrorKind::WouldBlock, "IPC operation limit reached")
-        })?;
+        let pool = match command {
+            Command::Shutdown
+            | Command::Status
+            | Command::Disconnect
+            | Command::Probe
+            | Command::Unpair
+            | Command::HotspotStop => self.management,
+            _ => self.operations,
+        };
+        let Ok(permit) = pool.try_acquire_owned() else {
+            timed(
+                self.deadline,
+                wire::write_frame(
+                    &mut self.stream,
+                    &self.keys[role.index()],
+                    &transcript,
+                    b"response",
+                    1,
+                    b"capacity",
+                ),
+            )
+            .await?;
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "IPC operation limit reached",
+            ));
+        };
         Ok(Request {
             command,
             body,
@@ -369,7 +441,8 @@ impl Client {
             #[cfg(unix)]
             let mut stream = Stream::connect(&self.address).await?;
             #[cfg(windows)]
-            let mut stream = Stream::connect(self.address).await?;
+            let mut stream = open_pipe(self.address).await?;
+            #[cfg(unix)]
             configure_stream(&stream)?;
             let transcript =
                 wire::send_request(&mut stream, &self.key, self.role, command, body).await?;
@@ -382,6 +455,15 @@ impl Client {
         )
         .await
     }
+}
+
+/// Check a new private output path before requesting a single-use invitation.
+/// A racing creator still cannot overwrite the final file.
+///
+/// # Errors
+/// Returns an error if the target exists or a private file cannot be created in its parent.
+pub fn check_private_output(path: &Path) -> io::Result<()> {
+    storage::check_private_output(path)
 }
 
 /// Create a new current-user-only file without overwriting an existing entry.
@@ -401,11 +483,6 @@ fn configure_stream(stream: &Stream) -> io::Result<()> {
         return Err(wire::denied());
     }
     Ok(())
-}
-
-#[cfg(windows)]
-fn configure_stream(stream: &Stream) -> io::Result<()> {
-    stream.set_nodelay(true)
 }
 
 async fn timed<T>(deadline: Instant, work: impl Future<Output = io::Result<T>>) -> io::Result<T> {

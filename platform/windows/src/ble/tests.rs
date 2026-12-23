@@ -241,6 +241,7 @@ fn discovery_preserves_scan_generation_through_advertiser_stop_and_exact_takeove
     let adv = BleGeneration(2);
     let hint = [0xd1, 0x1f, 0x81, 0x73, 0x4a, 0xb2, 0x10, 0x7c, 0x55, 0xe9];
     let mut updated = hint;
+    updated[0] = 0xd2;
     updated[5] += 1;
     let advertise_candidate = |hint: [u8; 10]| {
         let mut state = mock.lock().unwrap();
@@ -331,7 +332,7 @@ fn discovery_preserves_an_inbound_link_when_watcher_stops() {
     let ble = WindowsBle::new(radio.clone(), true, Arc::new(()));
     let mock = radio.discovery.as_ref().unwrap();
     let adv = BleGeneration(2);
-    let hint = [0xd1, 0x1e, 0x11, 0x22, 0x33, 0x44, 0xaa, 0xbb, 0xcc, 0xdd];
+    let hint = [0xd2, 0x1e, 0x11, 0x22, 0x33, 0x44, 0xaa, 0xbb, 0xcc, 0xdd];
     ble.start_discovery_scan(GEN).unwrap();
     assert_eq!(next(&ble).generation(), GEN);
     ble.start_discovery_advertising(adv, hint).unwrap();
@@ -657,4 +658,18 @@ fn stopping_wakes_a_long_wait_and_stale_stop_does_not_stop_restart() {
             state: BleStartState::Ready
         }
     );
+}
+
+#[test]
+fn poisoned_inbox_and_worker_still_allow_poll_and_drop() {
+    let ble = WindowsBle::new(Arc::new(MockRadio::default()), true, Arc::new(()));
+    let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _worker = ble.worker.lock().unwrap();
+        let mut inbox = ble.events.inbox.lock().unwrap();
+        inbox.active = Some(GEN);
+        panic!("simulate worker panic");
+    }));
+    assert!(poisoned.is_err());
+    assert!(ble.next_event(Duration::from_millis(1)).unwrap().is_none());
+    drop(ble);
 }

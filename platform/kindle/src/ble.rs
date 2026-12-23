@@ -172,10 +172,10 @@ impl KindleBleDriver {
         let result = run.command(if dynamic { START_D1 } else { START }, 0, &[]);
         *slot = Some(run);
         self.shared.changed.notify_all();
-        if dynamic && result.is_err() {
+        if result.is_err() {
             drop(slot);
             drop(worker);
-            self.stop(generation)?;
+            let _ = self.stop(generation);
         }
         result.map(|_| ())
     }
@@ -595,8 +595,14 @@ impl Run {
                     return Err(self.overflow());
                 }
                 let hint = if self.dynamic {
+                    if !(12..=60).contains(&body.len()) {
+                        return Err(invalid());
+                    }
                     let hint = peer_platform::D1Hint::decode(
-                        body[2..].try_into().map_err(|_| invalid())?,
+                        body.get(2..12)
+                            .ok_or_else(invalid)?
+                            .try_into()
+                            .map_err(|_| invalid())?,
                     )?;
                     self.events.retain(
                         |e| !matches!(e,BleEvent::CandidateFound{candidate,..} if candidate.id==id),
@@ -610,8 +616,11 @@ impl Run {
                     generation,
                     candidate: BleCandidate {
                         id,
-                        service_data: (body.len() > 2).then(|| body[2..].to_vec()),
-                        manufacturer_data: None,
+                        service_data: hint
+                            .map(|hint| hint.to_vec())
+                            .or_else(|| (body.len() > 2).then(|| body[2..].to_vec())),
+                        manufacturer_data: (self.dynamic && (13..=60).contains(&body.len()))
+                            .then(|| body[12..].to_vec()),
                         rssi: Some(i16::from_be_bytes([body[0], body[1]])),
                         connectable: None,
                     },

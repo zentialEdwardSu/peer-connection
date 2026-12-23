@@ -177,9 +177,8 @@ impl Invocation {
             ),
             (Some("invite"), [flag, path]) if flag == "--output" => {
                 let path = PathBuf::from(path);
-                if path.exists() {
-                    return Err("invitation output must be a new file");
-                }
+                peer_ipc::check_private_output(&path)
+                    .map_err(|_| "invitation output must be a new file in a writable directory")?;
                 invitation = Some(path);
                 (Command::Invite, Vec::new())
             }
@@ -222,11 +221,15 @@ impl Invocation {
 
     async fn run(self) -> Result<(), &'static str> {
         let client = Client::from_state_dir(&self.state_dir, self.command.role())
+            .inspect_err(|error| eprintln!("IPC credentials {:?} ({error})", error.kind()))
             .map_err(|_| "cannot load daemon credentials")?;
         let reply = client
             .call(self.command, &self.body)
             .await
-            .map_err(|_| "daemon IPC request failed")?;
+            .map_err(|error| {
+                eprintln!("IPC {:?} ({error})", error.kind());
+                "daemon IPC request failed"
+            })?;
         let response = match reply {
             Response::Ok(bytes) => Zeroizing::new(bytes),
             Response::Error(error) => return Err(daemon_failure(&error)),
@@ -278,6 +281,10 @@ fn join_body(
 }
 
 fn read_code() -> Result<String, &'static str> {
+    use std::io::IsTerminal;
+    if io::stdin().is_terminal() {
+        eprintln!("Enter the six-digit pairing code");
+    }
     let mut input = Zeroizing::new(Vec::new());
     io::stdin()
         .lock()

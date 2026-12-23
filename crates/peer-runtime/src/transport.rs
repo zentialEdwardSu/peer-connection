@@ -5,14 +5,14 @@ use std::{
     num::NonZeroU16,
     path::Path,
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
 
 use peer_core::{Carrier, Role};
-use peer_security::{Identity, Pairing, PendingPin, PinStore, TlsPolicy};
+use peer_security::{Identity, Pairing, PinStore, TlsPolicy};
 use rustls::{CommonState, pki_types::ServerName};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -26,12 +26,27 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use crate::wireless::SocketRoute;
 use crate::{Candidate, ConnectedPeer, Error, PeerId, discovery, lock, random, session};
 
+macro_rules! path_binding {
+    ($tls:expr) => {
+        $tls.get_ref()
+            .1
+            .export_keying_material([0; 32], b"EXPORTER-peer-path-v1", Some(b""))
+            .map_err(|_| Error::Protocol("TLS path binding unavailable"))?
+    };
+}
+
 pub(crate) mod first_pair;
+mod mobile;
+mod pairing;
+use pairing::{accept_pairing, pair_client, receive_pair, send_pair};
 #[cfg(feature = "quic")]
 pub(crate) mod multipath;
 mod provisioning;
+mod rfcomm;
 
+pub use mobile::SessionPaths;
 pub use provisioning::BleProvisioner;
+pub use rfcomm::BluetoothHost;
 
 const NORMAL: &[u8; 5] = b"PCV5\x00";
 const PAIR: &[u8; 5] = b"PCV5\x01";
@@ -43,13 +58,69 @@ const INVITATION_INTERVAL: Duration = Duration::from_secs(2);
 const HANDSHAKES: usize = 32;
 const INCOMING_SESSIONS: usize = 32;
 
+// The BLE UUID leaves eight bytes after the discovery version and flags.
+// A per-round salt and a truncated public hint let a scanner select an existing
+// pin without broadcasting a long-lived identifier or waiting for page rotation.
+// Anyone who knows the public ID can compute this value. Always authenticate.
+fn nearby_token(peer: PeerId, salt: [u8; 4]) -> [u8; 8] {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &peer);
+    let mut mac = ring::hmac::Context::with_key(&key);
+    mac.update(b"peer-connection/discovery/d2");
+    mac.update(&salt);
+    let mut id = [0; 8];
+    id[..4].copy_from_slice(&salt);
+    id[4..].copy_from_slice(&mac.sign().as_ref()[..4]);
+    id
+}
+
+pub(crate) fn nearby_id_matches(peer: PeerId, id: [u8; 8]) -> bool {
+    let salt = [id[0], id[1], id[2], id[3]];
+    salt != [0; 4] && nearby_token(peer, salt) == id
+}
+
 struct State {
     compact: bool,
     identity: Identity,
     pins: PinStore,
     admissions: AsyncMutex<Admissions>,
+    trust_writes: Mutex<()>,
     epoch: watch::Sender<u64>,
     dials: Mutex<HashMap<DialKey, Weak<Dial>>>,
+}
+
+struct PickerTokenState {
+    id: [u8; 8],
+    expires: std::time::Instant,
+    last_active: std::time::Instant,
+    owners: usize,
+}
+
+pub(crate) struct PickerToken {
+    peer: PeerId,
+    pub(crate) id: [u8; 8],
+    pub(crate) expires: std::time::Instant,
+}
+
+// Android and other clients may reconstruct a runtime from the same protected
+// identity whenever a picker restarts. The temporary token belongs to that
+// identity within this process, even when its runtime allocation has changed.
+static PICKER_TOKENS: OnceLock<Mutex<HashMap<PeerId, PickerTokenState>>> = OnceLock::new();
+
+fn picker_tokens() -> &'static Mutex<HashMap<PeerId, PickerTokenState>> {
+    PICKER_TOKENS.get_or_init(Mutex::default)
+}
+
+impl Drop for PickerToken {
+    fn drop(&mut self) {
+        let mut tokens = lock(picker_tokens());
+        if let Some(current) = tokens.get_mut(&self.peer)
+            && current.id == self.id
+            && current.expires == self.expires
+        {
+            current.owners -= 1;
+            current.last_active = std::time::Instant::now();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -61,12 +132,28 @@ struct Admissions {
 #[derive(Clone)]
 pub struct PeerRuntime(Arc<State>, SocketRoute, Arc<TransportConfig>);
 
+#[derive(Clone)]
+pub(crate) struct RuntimeId(Weak<State>);
+
+impl RuntimeId {
+    fn matches(&self, runtime: &PeerRuntime) -> bool {
+        self.0.ptr_eq(&Arc::downgrade(&runtime.0))
+    }
+}
+
+impl PeerRuntime {
+    fn owner(&self) -> RuntimeId {
+        RuntimeId(Arc::downgrade(&self.0))
+    }
+}
+
 #[cfg(feature = "quic")]
 type ClientTls = peer_quic::ClientTls;
 #[cfg(not(feature = "quic"))]
 type ClientTls = Arc<rustls::ClientConfig>;
 
 struct TransportConfig {
+    mobile: mobile::Options,
     tls_policy: TlsPolicy,
     tcp_server: TlsAcceptor,
     #[cfg(feature = "quic")]
@@ -97,6 +184,7 @@ impl TransportConfig {
         #[cfg(feature = "quic")]
         let quic_server = peer_quic::ServerTls::with_policy(identity, pins, tls_policy)?;
         Ok(Self {
+            mobile: mobile::Options::default(),
             tls_policy,
             #[cfg(feature = "quic")]
             tcp_server: TlsAcceptor::from(quic_server.tcp_config()),
@@ -118,6 +206,7 @@ impl TransportConfig {
 
     fn scoped(&self) -> Self {
         Self {
+            mobile: self.mobile.clone(),
             tls_policy: self.tls_policy,
             tcp_server: self.tcp_server.clone(),
             #[cfg(feature = "quic")]
@@ -172,17 +261,15 @@ impl PeerRuntime {
     ///
     /// Returns an error if the TLS configuration cannot be constructed.
     pub fn with_tls_policy(&self, policy: TlsPolicy) -> Result<Self, Error> {
-        Ok(Self(
-            self.0.clone(),
-            self.1.clone(),
-            Arc::new(TransportConfig::new(
-                &self.0.identity,
-                &self.0.pins,
-                policy,
-                #[cfg(feature = "quic")]
-                self.2.quic,
-            )?),
-        ))
+        let mut config = TransportConfig::new(
+            &self.0.identity,
+            &self.0.pins,
+            policy,
+            #[cfg(feature = "quic")]
+            self.2.quic,
+        )?;
+        config.mobile = self.2.mobile.clone();
+        Ok(Self(self.0.clone(), self.1.clone(), Arc::new(config)))
     }
 
     /// Returns a runtime with the supplied QUIC limits and UDP backend settings.
@@ -224,13 +311,20 @@ impl PeerRuntime {
         };
         self.1.check()?;
         let executor = tokio::runtime::Handle::current().id();
-        let mut cached = cache.lock().await;
+        let cached = cache.lock().await;
         if let Some(cached) = &*cached
             && cached.executor == executor
         {
             return Ok(cached.endpoint.clone());
         }
+        drop(cached);
         let endpoint = self.quic_endpoint(address, None).await?;
+        let mut cached = cache.lock().await;
+        if let Some(existing) = &*cached
+            && existing.executor == executor
+        {
+            return Ok(existing.endpoint.clone());
+        }
         self.1.check()?;
         let (eviction, mut lifetime) = watch::channel(());
         if self.1.lease_bound() {
@@ -329,6 +423,7 @@ impl PeerRuntime {
                 identity,
                 pins,
                 admissions: AsyncMutex::default(),
+                trust_writes: Mutex::default(),
                 epoch,
                 dials: Mutex::default(),
             }),
@@ -351,7 +446,11 @@ impl PeerRuntime {
     /// Checks whether a session uses this exact network scope.
     #[must_use]
     pub fn matches_route(&self, peer: &ConnectedPeer) -> bool {
-        self.1.same_route(&peer.route)
+        peer.binding
+            .as_ref()
+            .is_some_and(|(_, owner)| owner.matches(self))
+            && peer.path_kind() != peer_platform::PathKind::Bluetooth
+            && self.1.same_route(&peer.route)
     }
 
     /// Checks whether an existing authenticated session satisfies an explicit route and carrier.
@@ -409,11 +508,110 @@ impl PeerRuntime {
             .discovery_hint(&self.0.identity, flags, nonce, page, target)
     }
 
+    /// Create a D3 Wi-Fi Direct owner advertisement for a fresh discovery round.
+    /// The advertised roles are hints. Wireless operations still require authorization.
+    ///
+    /// # Errors
+    /// Fails if randomness or a valid discovery hint is unavailable.
+    pub fn direct_owner_hint(
+        &self,
+        selectable: bool,
+        can_join: bool,
+    ) -> io::Result<peer_platform::D1Hint> {
+        let flags = peer_platform::D1Hint::connectable_flags(false, true);
+        self.nearby_hint(flags, self.nearby_id()?)?
+            .with_group_owner(selectable, can_join)
+    }
+
+    /// Bind a selected D3 client to this identity's fresh round and supply the
+    /// current WLAN frequency to the selected GO in the BLE preface. Pass
+    /// zero for an unassociated adapter or unavailable station information.
+    ///
+    /// # Errors
+    /// Rejects non-D3 selections, invalid frequencies or a repeated binding.
+    pub fn prepare_direct_initiator(
+        &self,
+        selected: &mut peer_platform::SelectedBle,
+        mhz: u32,
+    ) -> io::Result<()> {
+        if selected.hint().group_owner().is_none()
+            || (mhz != 0 && peer_proto::bootstrap::WifiBand::from_frequency_mhz(mhz).is_none())
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mhz = u16::try_from(mhz).map_err(|_| io::ErrorKind::InvalidInput)?;
+        selected.set_nearby_initiator(self.nearby_id()?)?;
+        selected.set_uplink_hint(mhz);
+        Ok(())
+    }
+
+    pub(crate) fn nearby_id(&self) -> io::Result<[u8; 8]> {
+        let mut salt = [0; 4];
+        while salt == [0; 4] {
+            getrandom::fill(&mut salt)
+                .map_err(|_| io::Error::other("discovery randomness unavailable"))?;
+        }
+        Ok(nearby_token(self.peer_id(), salt))
+    }
+
+    // A quick picker refresh can leave observations on another device until its
+    // path lifetime elapses. Reuse the rotating hint for a bounded epoch so the
+    // old and new BLE/LAN observations still correlate, including across SDK clones.
+    pub(crate) fn nearby_picker_id(&self) -> io::Result<PickerToken> {
+        let peer = self.peer_id();
+        let mut tokens = lock(picker_tokens());
+        let now = std::time::Instant::now();
+        let reusable = |token: &PickerTokenState| {
+            now < token.expires
+                && (token.owners != 0
+                    || now.duration_since(token.last_active) < crate::nearby::PICKER_PATH_TTL)
+        };
+        tokens.retain(|_, token| reusable(token));
+        if !tokens.contains_key(&peer) {
+            tokens.insert(
+                peer,
+                PickerTokenState {
+                    id: self.nearby_id()?,
+                    expires: now + std::time::Duration::from_secs(120),
+                    last_active: now,
+                    owners: 0,
+                },
+            );
+        }
+        let token = tokens.get_mut(&peer).expect("picker token assigned");
+        token.owners += 1;
+        Ok(PickerToken {
+            peer,
+            id: token.id,
+            expires: token.expires,
+        })
+    }
+
+    pub(crate) fn nearby_hint(&self, flags: u8, id: [u8; 8]) -> io::Result<peer_platform::D1Hint> {
+        if !nearby_id_matches(self.peer_id(), id) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut bytes = [0; 10];
+        bytes[0] = 0xd2;
+        bytes[1] = flags;
+        bytes[2..].copy_from_slice(&id);
+        peer_platform::D1Hint::decode(bytes)
+    }
+
     /// Return possible local matches only. Require Noise before trusting an identity.
     ///
     /// # Errors
     /// Fails when resumption material cannot be read.
     pub fn discovery_matches(&self, hint: peer_platform::D1Hint) -> io::Result<Vec<PeerId>> {
+        if let Some(id) = hint.round_id() {
+            return Ok(self
+                .paired_peers()
+                .into_iter()
+                .filter_map(|(peer, resumable)| {
+                    (resumable && nearby_id_matches(peer, id)).then_some(peer)
+                })
+                .collect());
+        }
         self.0.pins.discovery_matches(&self.0.identity, hint)
     }
 
@@ -549,6 +747,7 @@ impl PeerRuntime {
             }
         }));
         Ok(Host {
+            owner: self.owner(),
             listeners,
             route: self.1.clone(),
             address,
@@ -572,10 +771,37 @@ impl PeerRuntime {
     /// Returns a pin persistence error if the new trust state could not be
     /// stored durably.
     pub async fn revoke(&self, peer: PeerId) -> Result<bool, Error> {
+        self.revoke_if_epoch(peer, None).await
+    }
+
+    /// Undo a failed application admission only if this outbound pairing
+    /// created the current pin. Existing or subsequently replaced trust survives.
+    ///
+    /// # Errors
+    /// Returns an error on a different runtime or a failed storage mutation.
+    pub async fn rollback_pairing(&self, peer: &ConnectedPeer) -> Result<bool, Error> {
+        if peer
+            .binding
+            .as_ref()
+            .is_none_or(|(_, owner)| !owner.matches(self))
+        {
+            return Err(Error::UntrustedPeer);
+        }
+        let Some(epoch) = peer.created_pin() else {
+            return Ok(false);
+        };
+        self.revoke_if_epoch(peer.peer_id(), Some(epoch)).await
+    }
+
+    async fn revoke_if_epoch(&self, peer: PeerId, expected: Option<u64>) -> Result<bool, Error> {
         let runtime = self.clone();
         blocking(move || {
-            let mut admissions = runtime.0.admissions.blocking_lock();
+            let _write = lock(&runtime.0.trust_writes);
+            if expected.is_some() && runtime.0.pins.noise_epoch(peer) != expected {
+                return Ok(false);
+            }
             let result = runtime.0.pins.revoke(peer);
+            let mut admissions = runtime.0.admissions.blocking_lock();
             if !runtime.0.pins.contains(peer) {
                 runtime.0.epoch.send_modify(|epoch| *epoch += 1);
                 admissions.sessions.retain(|(id, cancellation)| {
@@ -616,16 +842,19 @@ impl PeerRuntime {
         self.register(epoch, peer, &mut admissions)
     }
 
-    async fn commit(
+    async fn commit<T: Send + 'static>(
         &self,
         epoch: u64,
         authenticated: peer_security::AuthenticatedPin,
         deadline: Instant,
         invitation: Option<InvitationClaim>,
-    ) -> Result<watch::Receiver<bool>, Error> {
+        persist: impl FnOnce(&Self, peer_security::AuthenticatedPin) -> Result<T, Error>
+        + Send
+        + 'static,
+    ) -> Result<(T, watch::Receiver<bool>), Error> {
         let runtime = self.clone();
         blocking(move || {
-            let mut admissions = runtime.0.admissions.blocking_lock();
+            let _write = lock(&runtime.0.trust_writes);
             runtime.1.check()?;
             if epoch != *runtime.0.epoch.borrow() {
                 return Err(Error::UntrustedPeer);
@@ -639,8 +868,9 @@ impl PeerRuntime {
                 return Err(Error::InvitationUnavailable);
             }
             let peer = authenticated.peer_id();
-            runtime.0.pins.commit(authenticated)?;
-            runtime.register(epoch, peer, &mut admissions)
+            let stream = persist(&runtime, authenticated)?;
+            let mut admissions = runtime.0.admissions.blocking_lock();
+            Ok((stream, runtime.register(epoch, peer, &mut admissions)?))
         })
         .await
     }
@@ -648,8 +878,28 @@ impl PeerRuntime {
 
 /// A short-lived, single-use code to share with the intended pairing peer.
 pub struct Invitation {
-    code: String,
+    code: zeroize::Zeroizing<String>,
     expires: Instant,
+    nearby: Option<NearbyTarget>,
+}
+
+#[derive(Clone, Copy)]
+struct NearbyTarget([u8; 8], [u8; 16]);
+
+fn check_nearby(target: Option<NearbyTarget>, peer: PeerId) -> Result<(), Error> {
+    if let Some(NearbyTarget(round, hint)) = target
+        && (!nearby_id_matches(peer, round) || discovery::nearby_peer_hint(peer, round) != hint)
+    {
+        return Err(Error::UntrustedPeer);
+    }
+    Ok(())
+}
+
+fn resume_pin_error(error: peer_security::noise::NoiseError) -> Error {
+    match error {
+        peer_security::noise::NoiseError::Security(e) => Error::Security(e),
+        _ => Error::UntrustedPeer,
+    }
 }
 
 impl Invitation {
@@ -692,6 +942,7 @@ impl Invitations {
         Ok(Invitation {
             code: std::mem::take(&mut offer.invitation.code),
             expires: offer.invitation.expires,
+            nearby: offer.invitation.nearby,
         })
     }
 
@@ -733,17 +984,22 @@ impl InvitationIssuer {
         {
             return Err(Error::InvitationUnavailable);
         }
-        let code = generate_code()?;
+        let code = zeroize::Zeroizing::new(generate_code()?);
         let expires = now + INVITATION_DURATION;
         invitations.last_opened = Some(now);
         invitations.offer = Some(Offered {
             invitation: Invitation {
                 code: code.clone(),
                 expires,
+                nearby: None,
             },
             taken: false,
         });
-        Ok(Invitation { code, expires })
+        Ok(Invitation {
+            code,
+            expires,
+            nearby: None,
+        })
     }
 
     /// Closes any outstanding pairing invitation.
@@ -754,6 +1010,7 @@ impl InvitationIssuer {
 
 /// Listens for normal pinned sessions and explicitly authorized pairing.
 pub struct Host {
+    owner: RuntimeId,
     listeners: Vec<JoinHandle<()>>,
     route: SocketRoute,
     address: SocketAddr,
@@ -767,6 +1024,46 @@ pub struct Host {
 }
 
 impl Host {
+    pub(crate) fn set_nearby_invitation(
+        &self,
+        code: &str,
+        deadline: std::time::Instant,
+        remote_round: [u8; 8],
+        peer_hint: [u8; 16],
+    ) -> Result<(), Error> {
+        let mut invitations = lock(&self.pairing);
+        let now = Instant::now();
+        if invitations
+            .offer
+            .as_ref()
+            .is_some_and(|v| v.invitation.expires <= now)
+        {
+            invitations.offer = None;
+        }
+        let expires = Instant::from_std(deadline).min(now + INVITATION_DURATION);
+        if expires <= now
+            || *self.shutdown.borrow()
+            || invitations.offer.is_some()
+            || code.len() != 6
+            || !code.bytes().all(|b| b.is_ascii_digit())
+            || invitations
+                .last_opened
+                .is_some_and(|last| now.duration_since(last) < INVITATION_INTERVAL)
+        {
+            return Err(Error::InvitationUnavailable);
+        }
+        invitations.last_opened = Some(now);
+        invitations.offer = Some(Offered {
+            invitation: Invitation {
+                code: zeroize::Zeroizing::new(code.to_owned()),
+                expires,
+                nearby: Some(NearbyTarget(remote_round, peer_hint)),
+            },
+            taken: false,
+        });
+        Ok(())
+    }
+
     pub(crate) async fn shutdown(mut self) -> io::Result<()> {
         self.shutdown.send_replace(true);
         // Release any pinned listener still waiting for admission. Its stop flag
@@ -791,7 +1088,9 @@ impl Host {
     }
 
     pub(crate) fn matches_runtime(&self, runtime: &PeerRuntime) -> bool {
-        self.route.same_route(&runtime.1.identity()) && !*self.shutdown.borrow()
+        self.owner.matches(runtime)
+            && self.route.same_route(&runtime.1.identity())
+            && !*self.shutdown.borrow()
     }
 
     /// The bound TCP address.
@@ -874,6 +1173,9 @@ impl Drop for Host {
     fn drop(&mut self) {
         self.shutdown.send_replace(true);
         self.close_invitation();
+        for listener in &self.listeners {
+            listener.abort();
+        }
         if let Some(discovery) = self.discovery.take() {
             discovery.abort();
         }
@@ -941,7 +1243,7 @@ impl IncomingAdmission {
     fn offer(self, connected: ConnectedPeer) {
         self.0
             .incoming
-            .send_replace(IncomingDial::Admitted(connected));
+            .send_replace(IncomingDial::Admitted(connected.into_dial_cache()));
     }
 }
 
@@ -1154,7 +1456,8 @@ impl Client {
                         dials.remove(&key);
                     }
                     if let Some(result) = result {
-                        dial.result.send_replace(Some(result));
+                        dial.result
+                            .send_replace(Some(result.map(ConnectedPeer::into_dial_cache)));
                     }
                 });
                 result
@@ -1167,7 +1470,7 @@ impl Client {
             .clone()
             .ok_or(Error::Disconnected)?;
         drop(result);
-        value.map_err(Error::from_dial)
+        value.map_err(Error::from_dial)?.publish()
     }
 
     async fn run_pinned_dial(&self, key: DialKey, dial: &Dial) -> Result<ConnectedPeer, Error> {
@@ -1242,6 +1545,26 @@ impl Client {
     ///
     /// Returns an error on timeout, failed pairing or TLS, or a transport error.
     pub async fn pair(&self, endpoint: SocketAddr, code: &str) -> Result<ConnectedPeer, Error> {
+        self.pair_selected(endpoint, code, None).await
+    }
+
+    pub(crate) async fn pair_nearby(
+        &self,
+        endpoint: SocketAddr,
+        code: &str,
+        round: [u8; 8],
+        hint: [u8; 16],
+    ) -> Result<ConnectedPeer, Error> {
+        self.pair_selected(endpoint, code, Some(NearbyTarget(round, hint)))
+            .await
+    }
+
+    async fn pair_selected(
+        &self,
+        endpoint: SocketAddr,
+        code: &str,
+        target: Option<NearbyTarget>,
+    ) -> Result<ConnectedPeer, Error> {
         let mut revoked = self.runtime.0.epoch.subscribe();
         let epoch = *revoked.borrow_and_update();
         let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
@@ -1249,7 +1572,7 @@ impl Client {
             biased;
             () = self.runtime.1.lost() => Err(Error::Disconnected),
             _ = revoked.changed() => Err(Error::UntrustedPeer),
-            result = timeout_at(deadline, self.connect_pairing(endpoint, code, epoch, deadline)) => {
+            result = timeout_at(deadline, self.connect_pairing(self.runtime.1.connect(endpoint), code, epoch, deadline, target)) => {
                 result.map_err(|_| Error::Timeout)?
             }
         }
@@ -1268,7 +1591,18 @@ impl Client {
         let config = runtime.client_tls(peer)?;
         #[cfg(feature = "quic")]
         let config = config.tcp_config();
-        let mut socket = runtime.1.connect(endpoint).await?;
+        let socket = runtime.1.connect(endpoint).await?;
+        self.authenticate_pinned(socket, config, peer, epoch).await
+    }
+
+    async fn authenticate_pinned(
+        &self,
+        mut socket: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        config: Arc<rustls::ClientConfig>,
+        peer: PeerId,
+        epoch: u64,
+    ) -> Result<PinnedDial, Error> {
+        let runtime = &self.runtime;
         socket.write_all(NORMAL).await?;
         let mut tls = TlsConnector::from(config)
             .connect(server_name(), socket)
@@ -1285,26 +1619,35 @@ impl Client {
         if ready_frame() != ready {
             return Err(Error::Protocol("expected authenticated server readiness"));
         }
-        Ok(PinnedDial::Connected(session::spawn_with(
-            peer,
-            Role::Client,
-            tls,
-            cancellation,
-            &runtime.1,
-            #[cfg(feature = "quic")]
-            multipath::PathSetup::TcpOnly,
-        )))
+        let binding = path_binding!(tls);
+        Ok(PinnedDial::Connected(
+            session::spawn_with(
+                peer,
+                Role::Client,
+                tls,
+                cancellation,
+                &runtime.1,
+                runtime.0.compact,
+                #[cfg(feature = "quic")]
+                multipath::PathSetup::TcpOnly,
+            )
+            .bound(binding, runtime.owner()),
+        ))
     }
 
-    async fn connect_pairing(
+    async fn connect_pairing<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         &self,
-        endpoint: SocketAddr,
+        socket: impl Future<Output = io::Result<S>>,
         code: &str,
         epoch: u64,
         deadline: Instant,
+        target: Option<NearbyTarget>,
     ) -> Result<ConnectedPeer, Error> {
         let runtime = &self.runtime;
-        let code = code.to_owned();
+        let code = zeroize::Zeroizing::new(code.to_owned());
+        let snapshot = target
+            .map(|_| runtime.0.pins.first_pin_snapshot())
+            .transpose()?;
         let local = runtime.peer_id();
         let pairing = blocking(move || {
             Ok(Pairing::start(
@@ -1314,7 +1657,7 @@ impl Client {
             )?)
         })
         .await?;
-        let mut socket = runtime.1.connect(endpoint).await?;
+        let mut socket = socket.await?;
         socket.write_all(PAIR).await?;
         let pending = pair_client(pairing, &mut socket).await?;
         let config = peer_security::pending_client_config(&runtime.0.identity, &pending)?;
@@ -1323,18 +1666,40 @@ impl Client {
             .await?;
         let authenticated = pending.authenticate(tls.get_ref().1)?;
         let peer = authenticated.peer_id();
+        check_nearby(target, peer)?;
         send_pair(&mut tls, 7, &[]).await?;
         receive_pair::<0>(&mut tls, 8).await?;
-        let cancellation = runtime.commit(epoch, authenticated, deadline, None).await?;
-        Ok(session::spawn_with(
+        let ((tls, created_pin), cancellation) = runtime
+            .commit(epoch, authenticated, deadline, None, move |rt, pin| {
+                let existing = rt.0.pins.contains(peer);
+                if let Some(snapshot) = snapshot {
+                    rt.0.pins
+                        .commit_first_as_client(&snapshot, pin, &rt.0.identity, tls.get_ref().1)
+                        .map_err(resume_pin_error)?;
+                } else {
+                    rt.0.pins.commit(pin)?;
+                }
+                let created = if existing {
+                    None
+                } else {
+                    rt.0.pins.noise_epoch(peer)
+                };
+                Ok((tls, created))
+            })
+            .await?;
+        let binding = path_binding!(tls);
+        let connected = session::spawn_with(
             peer,
             Role::Client,
             tls,
             cancellation,
             &runtime.1,
+            runtime.0.compact,
             #[cfg(feature = "quic")]
             multipath::PathSetup::TcpOnly,
-        ))
+        )
+        .bound(binding, runtime.owner());
+        Ok(connected.with_created_pin(created_pin))
     }
 }
 
@@ -1397,14 +1762,7 @@ async fn accept(
     match &mode {
         NORMAL => accept_pinned(runtime, epoch, socket, expected).await,
         PAIR if expected.is_none() => {
-            let invite = lock(pairing).take()?;
-            let deadline = deadline.min(invite.expires);
-            timeout_at(
-                deadline,
-                accept_pairing(runtime, epoch, socket, pairing.clone(), invite, deadline),
-            )
-            .await
-            .map_err(|_| Error::Timeout)?
+            accept_pairing(runtime, epoch, socket, pairing.clone(), deadline).await
         }
         _ => Err(Error::Protocol("unexpected V5 TCP preamble")),
     }
@@ -1413,7 +1771,7 @@ async fn accept(
 async fn accept_pinned(
     runtime: &PeerRuntime,
     epoch: u64,
-    socket: TcpStream,
+    socket: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     expected: Option<PeerId>,
 ) -> Result<ConnectedPeer, Error> {
     let mut tls = runtime.2.tcp_server.accept(socket).await?;
@@ -1433,117 +1791,22 @@ async fn accept_pinned(
     };
     tls.write_all(&ready_frame()).await?;
     tls.flush().await?;
+    let binding = path_binding!(tls);
     let connected = session::spawn_with(
         peer,
         Role::Server,
         tls,
         cancellation,
         &runtime.1,
+        runtime.0.compact,
         #[cfg(feature = "quic")]
         multipath::PathSetup::TcpOnly,
-    );
+    )
+    .bound(binding, runtime.owner());
     if let Some(attempt) = attempt {
         attempt.offer(connected.clone());
     }
     Ok(connected)
-}
-
-async fn accept_pairing(
-    runtime: &PeerRuntime,
-    epoch: u64,
-    mut socket: TcpStream,
-    invites: Arc<Mutex<Invitations>>,
-    invite: Invitation,
-    deadline: Instant,
-) -> Result<ConnectedPeer, Error> {
-    let local = runtime.peer_id();
-    let expires = invite.expires;
-    let pairing = blocking(move || {
-        Ok(Pairing::start(
-            peer_security::Role::Responder,
-            invite.code(),
-            local,
-        )?)
-    })
-    .await?;
-    let pending = pair_server(pairing, &mut socket).await?;
-    let peer = pending.peer_id();
-    let config = peer_security::pending_server_config(&runtime.0.identity, &pending)?;
-    let mut tls = TlsAcceptor::from(config).accept(socket).await?;
-    receive_pair::<0>(&mut tls, 7).await?;
-    let claim = InvitationClaim { invites, expires };
-    let cancellation = runtime
-        .commit(
-            epoch,
-            pending.authenticate(tls.get_ref().1)?,
-            deadline,
-            Some(claim),
-        )
-        .await?;
-    send_pair(&mut tls, 8, &[]).await?;
-    Ok(session::spawn_with(
-        peer,
-        Role::Server,
-        tls,
-        cancellation,
-        &runtime.1,
-        #[cfg(feature = "quic")]
-        multipath::PathSetup::TcpOnly,
-    ))
-}
-
-async fn pair_client(pairing: Pairing, socket: &mut TcpStream) -> Result<PendingPin, Error> {
-    send_pair(socket, 1, &pairing.hello()).await?;
-    let hello = receive_pair(socket, 2).await?;
-    let exchange = blocking(move || Ok(pairing.receive_hello(&hello)?)).await?;
-    send_pair(socket, 3, &exchange.point()).await?;
-    let point = receive_pair(socket, 4).await?;
-    let confirm = blocking(move || Ok(exchange.receive(&point)?)).await?;
-    send_pair(socket, 5, &confirm.tag()).await?;
-    Ok(confirm.verify(&receive_pair(socket, 6).await?)?)
-}
-
-async fn pair_server(pairing: Pairing, socket: &mut TcpStream) -> Result<PendingPin, Error> {
-    let hello = receive_pair(socket, 1).await?;
-    send_pair(socket, 2, &pairing.hello()).await?;
-    let exchange = blocking(move || Ok(pairing.receive_hello(&hello)?)).await?;
-    let point = receive_pair(socket, 3).await?;
-    send_pair(socket, 4, &exchange.point()).await?;
-    let confirm = blocking(move || Ok(exchange.receive(&point)?)).await?;
-    let tag = receive_pair(socket, 5).await?;
-    let local_tag = confirm.tag();
-    let pending = confirm.verify(&tag)?;
-    send_pair(socket, 6, &local_tag).await?;
-    Ok(pending)
-}
-
-async fn send_pair(
-    stream: &mut (impl AsyncWrite + Unpin),
-    opcode: u8,
-    body: &[u8],
-) -> Result<(), Error> {
-    let mut payload = Vec::with_capacity(1 + body.len());
-    payload.push(opcode);
-    payload.extend_from_slice(body);
-    let frame = peer_proto::Frame::new(peer_proto::MessageType::Pair, 0, payload)?;
-    stream.write_all(&frame.encode()).await?;
-    stream.flush().await?;
-    Ok(())
-}
-
-async fn receive_pair<const N: usize>(
-    stream: &mut (impl AsyncRead + Unpin),
-    opcode: u8,
-) -> Result<[u8; N], Error> {
-    let mut wire_header = [0; 17];
-    stream.read_exact(&mut wire_header).await?;
-    let frame = peer_proto::Frame::new(peer_proto::MessageType::Pair, 0, vec![opcode; N + 1])?;
-    if wire_header != frame.encode()[..17] {
-        return Err(Error::Protocol("unexpected pairing frame"));
-    }
-    let mut payload = [0; N];
-    stream.read_exact(&mut payload).await?;
-    Ok(payload)
 }
 
 fn server_name() -> ServerName<'static> {
@@ -1601,99 +1864,4 @@ fn private_directory(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use tokio::time::timeout;
-
-    fn runtime(parent: &Path, name: &str) -> PeerRuntime {
-        PeerRuntime::open(parent.join(name)).unwrap()
-    }
-
-    #[tokio::test]
-    async fn pairing_requires_an_open_invitation_and_one_guess_consumes_it() {
-        timeout(Duration::from_secs(5), async {
-            let directory = tempfile::tempdir().unwrap();
-            let server = runtime(directory.path(), "server");
-            let local = runtime(directory.path(), "local");
-            let host = server.host("127.0.0.1:0".parse().unwrap()).await.unwrap();
-            let endpoint = host.local_addr();
-            let client = local.client();
-            assert!(client.pair(endpoint, "123456").await.is_err());
-            assert!(!server.is_pinned(local.peer_id()));
-            assert!(!local.is_pinned(server.peer_id()));
-
-            let invitation = host.open_invitation().unwrap();
-            let wrong_code = if invitation.code() == "123456" {
-                "123457"
-            } else {
-                "123456"
-            };
-            assert!(client.pair(endpoint, wrong_code).await.is_err());
-            assert!(client.pair(endpoint, invitation.code()).await.is_err());
-            assert!(!server.is_pinned(local.peer_id()));
-            assert!(!local.is_pinned(server.peer_id()));
-        })
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn closing_an_invitation_before_tls_commit_keeps_both_stores_empty() {
-        timeout(Duration::from_secs(5), async {
-            let directory = tempfile::tempdir().unwrap();
-            let server = runtime(directory.path(), "server");
-            let local = runtime(directory.path(), "local");
-            let host = server.host("127.0.0.1:0".parse().unwrap()).await.unwrap();
-            let invite = host.open_invitation().unwrap();
-
-            let mut socket = TcpStream::connect(host.local_addr()).await.unwrap();
-            socket.write_all(PAIR).await.unwrap();
-            let pairing = Pairing::start(
-                peer_security::Role::Initiator,
-                invite.code(),
-                local.peer_id(),
-            )
-            .unwrap();
-            let pending = pair_client(pairing, &mut socket).await.unwrap();
-            let config = peer_security::pending_client_config(&local.0.identity, &pending).unwrap();
-            let mut tls = TlsConnector::from(config)
-                .connect(server_name(), socket)
-                .await
-                .unwrap();
-            host.close_invitation();
-            send_pair(&mut tls, 7, &[]).await.unwrap();
-            assert!(receive_pair::<0>(&mut tls, 8).await.is_err());
-            assert!(!server.is_pinned(local.peer_id()));
-            assert!(!local.is_pinned(server.peer_id()));
-        })
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn revocation_closes_an_in_progress_pairing_before_it_can_pin() {
-        timeout(Duration::from_secs(5), async {
-            let directory = tempfile::tempdir().unwrap();
-            let server = runtime(directory.path(), "server");
-            let local = runtime(directory.path(), "local");
-            let host = server.host("127.0.0.1:0".parse().unwrap()).await.unwrap();
-            let invite = host.open_invitation().unwrap();
-
-            let mut socket = TcpStream::connect(host.local_addr()).await.unwrap();
-            socket.write_all(PAIR).await.unwrap();
-            let pairing = Pairing::start(
-                peer_security::Role::Initiator,
-                invite.code(),
-                local.peer_id(),
-            )
-            .unwrap();
-            let _pending = pair_client(pairing, &mut socket).await.unwrap();
-            assert!(!server.revoke(local.peer_id()).await.unwrap());
-            assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
-            assert!(!server.is_pinned(local.peer_id()));
-            assert!(!local.is_pinned(server.peer_id()));
-        })
-        .await
-        .unwrap();
-    }
-}
+mod tests;

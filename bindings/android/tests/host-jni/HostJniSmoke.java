@@ -1,4 +1,4 @@
-package com.betterhv.peer.android;
+package io.peerconnection.android;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -37,6 +37,7 @@ public final class HostJniSmoke {
             verifyWirelessRequestReuse(server);
             verifyBleBridge(directory.resolve("raw-ble"));
             DiscoverySmoke.verify(directory.resolve("production-discovery"));
+            DiscoverySmoke.verifyNearby(directory.resolve("nearby-discovery"));
             verifyPinRevocation(directory.resolve("revoke-client"), server, hostIdentity, io);
 
             long listener = NativeBridge.host(server, "127.0.0.1:0", true);
@@ -344,7 +345,7 @@ public final class HostJniSmoke {
 
     private static void expectPreparationFailure(long runtime, long request, long generation, String message) {
         try {
-            NativeBridge.prepare(runtime, request, generation, -1, null, null, null);
+            NativeBridge.prepare(runtime, request, generation, -1, null, null, null, 0);
             throw new AssertionError("invalid wireless operation succeeded");
         } catch (Exception error) {
             check(error instanceof IOException && error.getMessage().contains(message),

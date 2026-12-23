@@ -29,7 +29,7 @@ fn canonical_d1_vectors_and_rejection() {
         invalid[0] ^= 1;
         assert!(D1Hint::from_uuid(invalid).is_err());
     }
-    for (i, v) in [(0, 0xd2), (1, 0x80), (1, 0x13)] {
+    for (i, v) in [(0, 0xd3), (1, 0x80), (1, 0x13)] {
         let mut bad = WIN;
         bad[i] = v;
         assert!(D1Hint::decode(bad).is_err());
@@ -37,6 +37,26 @@ fn canonical_d1_vectors_and_rejection() {
     let mut zero = PHONE;
     zero[2..6].fill(0);
     assert!(D1Hint::decode(zero).is_err());
+}
+
+#[test]
+fn d2_has_a_whole_round_id_and_no_directed_or_paged_modes() {
+    let mut bytes = WIN;
+    bytes[0] = 0xd2;
+    let hint = D1Hint::decode(bytes).unwrap();
+    assert_eq!(D1Hint::from_uuid(hint.uuid()).unwrap(), hint);
+    assert_eq!(
+        hint.round_id(),
+        Some([0x11, 0x22, 0x33, 0x44, 0xaa, 0xbb, 0xcc, 0xdd])
+    );
+    assert_eq!(D1Hint::decode(WIN).unwrap().round_id(), None);
+    for flags in [0x10, 0x3c, 0x5c, 0x9c] {
+        bytes[1] = flags;
+        assert!(D1Hint::decode(bytes).is_err());
+    }
+    bytes[1] = 0x1c;
+    bytes[2..6].fill(0);
+    assert!(D1Hint::decode(bytes).is_err());
 }
 
 #[derive(Default)]

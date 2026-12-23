@@ -151,11 +151,27 @@ pub(super) struct AcceptedHandoff {
     evidence: VerificationEvidence,
 }
 
-pub(super) struct VerificationSession(pub ConnectedPeer);
+pub(super) struct VerificationSession(Option<ConnectedPeer>);
+
+impl VerificationSession {
+    pub(super) const fn new(peer: ConnectedPeer) -> Self {
+        Self(Some(peer))
+    }
+
+    pub(super) const fn peer(&self) -> &ConnectedPeer {
+        self.0.as_ref().expect("verification session owns its peer")
+    }
+
+    pub(super) fn into_peer(mut self) -> ConnectedPeer {
+        self.0.take().expect("verification session owns its peer")
+    }
+}
 
 impl Drop for VerificationSession {
     fn drop(&mut self) {
-        self.0.close();
+        if let Some(peer) = &self.0 {
+            peer.close();
+        }
     }
 }
 
@@ -260,6 +276,14 @@ pub(super) struct AssociatedHandoff {
 }
 
 impl AssociatedHandoff {
+    pub(super) fn endpoint(&self) -> SocketAddrV4 {
+        self.evidence.endpoint
+    }
+
+    pub(super) fn binding(&self) -> [u8; 16] {
+        self.evidence.id
+    }
+
     pub(super) fn frequency_mhz(&self) -> Option<u32> {
         self.evidence.frequency.map(|(mhz, _, _)| mhz)
     }
@@ -313,8 +337,8 @@ impl VerificationEvidence {
         initiator: bool,
         resume: Option<&AcceptedHandoff>,
     ) -> Result<VerificationSession, Error> {
-        let session = VerificationSession(peer);
-        let peer = &session.0;
+        let session = VerificationSession::new(peer);
+        let peer = session.peer();
         let admit = || async {
             if let Some(resume) = resume {
                 resume

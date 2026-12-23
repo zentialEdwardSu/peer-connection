@@ -65,3 +65,305 @@ impl Discovery {
         }
     }
 }
+
+/// A bounded, untrusted UTF-8 display name advertised by a nearby device.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DiscoveryName {
+    bytes: [u8; Self::MAX_BYTES],
+    len: u8,
+}
+
+impl DiscoveryName {
+    /// Maximum UTF-8 byte length of a display name.
+    pub const MAX_BYTES: usize = 48;
+
+    /// Validate a nonempty name without control characters.
+    ///
+    /// # Errors
+    /// Returns an error for invalid UTF-8, empty, oversized or control-containing names.
+    pub fn new(bytes: &[u8]) -> Result<Self, DiscoveryError> {
+        let text = std::str::from_utf8(bytes).map_err(|_| DiscoveryError)?;
+        if text.trim().is_empty()
+            || bytes.len() > Self::MAX_BYTES
+            || text.chars().any(char::is_control)
+        {
+            return Err(DiscoveryError);
+        }
+        let mut value = Self {
+            bytes: [0; Self::MAX_BYTES],
+            len: bytes.len() as u8,
+        };
+        value.bytes[..bytes.len()].copy_from_slice(bytes);
+        Ok(value)
+    }
+
+    /// The original UTF-8 text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..usize::from(self.len)]).expect("validated discovery name")
+    }
+}
+
+/// The discovery datagram used by the unified nearby picker.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NearbyDiscovery {
+    /// Query with a fresh unpredictable challenge.
+    Probe([u8; 16]),
+    /// An unverified connection offer and temporary round identifier.
+    Announce {
+        /// The probe challenge echoed verbatim.
+        nonce: [u8; 16],
+        /// Transport listener port on the sender's IP.
+        port: NonZeroU16,
+        /// Random advertiser identifier, independent of the query challenge.
+        id: [u8; 8],
+        /// Rotating identity hint for matching an existing local pin.
+        peer_hint: [u8; 16],
+        /// Whether the local device offers first pairing.
+        pairing: bool,
+    },
+    /// A named offer. Advertisers also send the original offer for older clients.
+    AnnounceNamed {
+        /// The probe challenge echoed verbatim.
+        nonce: [u8; 16],
+        /// Transport listener port on the sender's IP.
+        port: NonZeroU16,
+        /// Temporary advertiser identifier.
+        id: [u8; 8],
+        /// Rotating identity hint for matching an existing local pin.
+        peer_hint: [u8; 16],
+        /// Whether the local device offers first pairing.
+        pairing: bool,
+        /// Unverified display name.
+        name: Option<DiscoveryName>,
+    },
+    /// Request user selection on the receiver before authentication.
+    Connect {
+        /// The initiating round.
+        client: [u8; 8],
+        /// The selected advertising round.
+        server: [u8; 8],
+        /// Rotating hint for the initiating device's identity.
+        peer_hint: [u8; 16],
+    },
+    /// A selected receiver is ready for the sender to start authentication.
+    Ready {
+        /// The initiating round.
+        client: [u8; 8],
+        /// The selected advertising round.
+        server: [u8; 8],
+    },
+    /// The receiver received the request and is waiting for local selection.
+    /// This is only a reachability indication and grants no authentication or consent.
+    Pending {
+        /// The initiating round.
+        client: [u8; 8],
+        /// The selected advertising round.
+        server: [u8; 8],
+    },
+}
+
+impl NearbyDiscovery {
+    /// Encodes a strictly versioned datagram.
+    #[must_use]
+    pub fn encode(self) -> Vec<u8> {
+        let mut out = b"PCD6".to_vec();
+        match self {
+            Self::Probe(nonce) => {
+                out.push(1);
+                out.extend_from_slice(&nonce);
+            }
+            Self::Announce {
+                nonce,
+                port,
+                id,
+                peer_hint,
+                pairing,
+            } => {
+                out.push(2);
+                out.extend_from_slice(&nonce);
+                out.extend_from_slice(&port.get().to_be_bytes());
+                out.extend_from_slice(&id);
+                out.extend_from_slice(&peer_hint);
+                out.push(u8::from(pairing));
+            }
+            Self::AnnounceNamed {
+                nonce,
+                port,
+                id,
+                peer_hint,
+                pairing,
+                name,
+            } => {
+                out.push(5);
+                out.extend_from_slice(&nonce);
+                out.extend_from_slice(&port.get().to_be_bytes());
+                out.extend_from_slice(&id);
+                out.extend_from_slice(&peer_hint);
+                out.push(u8::from(pairing));
+                if let Some(name) = name {
+                    out.extend_from_slice(name.as_str().as_bytes());
+                }
+            }
+            Self::Connect {
+                client,
+                server,
+                peer_hint,
+            } => {
+                out.push(3);
+                out.extend_from_slice(&client);
+                out.extend_from_slice(&server);
+                out.extend_from_slice(&peer_hint);
+            }
+            Self::Ready { client, server } => {
+                out.push(4);
+                out.extend_from_slice(&client);
+                out.extend_from_slice(&server);
+            }
+            Self::Pending { client, server } => {
+                out.push(6);
+                out.extend_from_slice(&client);
+                out.extend_from_slice(&server);
+            }
+        }
+        out
+    }
+
+    /// Decodes exactly one nearby datagram.
+    ///
+    /// # Errors
+    /// Rejects a different version, trailing bytes, invalid flags or zero identifiers.
+    pub fn decode(bytes: &[u8]) -> Result<Self, DiscoveryError> {
+        fn field<const N: usize>(bytes: &[u8]) -> Result<[u8; N], DiscoveryError> {
+            bytes.try_into().map_err(|_| DiscoveryError)
+        }
+        fn id(bytes: &[u8]) -> Result<[u8; 8], DiscoveryError> {
+            let id = field(bytes)?;
+            (id[..4] != [0; 4]).then_some(id).ok_or(DiscoveryError)
+        }
+        let (header, payload) = bytes.split_at_checked(5).ok_or(DiscoveryError)?;
+        if &header[..4] != b"PCD6" {
+            return Err(DiscoveryError);
+        }
+        match (header[4], payload.len()) {
+            (1, 16) => Ok(Self::Probe(field(payload)?)),
+            (2, 43) if payload[42] <= 1 => Ok(Self::Announce {
+                nonce: field(&payload[..16])?,
+                port: NonZeroU16::new(u16::from_be_bytes(field(&payload[16..18])?))
+                    .ok_or(DiscoveryError)?,
+                id: id(&payload[18..26])?,
+                peer_hint: field(&payload[26..42])?,
+                pairing: payload[42] != 0,
+            }),
+            (5, len) if (43..=43 + DiscoveryName::MAX_BYTES).contains(&len) && payload[42] <= 1 => {
+                Ok(Self::AnnounceNamed {
+                    nonce: field(&payload[..16])?,
+                    port: NonZeroU16::new(u16::from_be_bytes(field(&payload[16..18])?))
+                        .ok_or(DiscoveryError)?,
+                    id: id(&payload[18..26])?,
+                    peer_hint: field(&payload[26..42])?,
+                    pairing: payload[42] != 0,
+                    name: (len > 43)
+                        .then(|| DiscoveryName::new(&payload[43..]))
+                        .transpose()?,
+                })
+            }
+            (3, 32) => Ok(Self::Connect {
+                client: id(&payload[..8])?,
+                server: id(&payload[8..16])?,
+                peer_hint: field(&payload[16..])?,
+            }),
+            (4, 16) => Ok(Self::Ready {
+                client: id(&payload[..8])?,
+                server: id(&payload[8..])?,
+            }),
+            (6, 16) => Ok(Self::Pending {
+                client: id(&payload[..8])?,
+                server: id(&payload[8..])?,
+            }),
+            _ => Err(DiscoveryError),
+        }
+    }
+}
+
+#[cfg(test)]
+mod nearby_tests {
+    use super::*;
+
+    #[test]
+    fn nearby_vectors_are_exact_and_separate_from_pcd5() {
+        let probe = NearbyDiscovery::Probe([0x12; 16]);
+        assert_eq!(
+            probe.encode(),
+            [b"PCD6\x01".as_slice(), &[0x12; 16]].concat()
+        );
+        let offer = NearbyDiscovery::Announce {
+            nonce: [0x12; 16],
+            port: NonZeroU16::new(0x1234).unwrap(),
+            id: [0x34; 8],
+            peer_hint: [0x78; 16],
+            pairing: true,
+        };
+        let request = NearbyDiscovery::Connect {
+            client: [1; 8],
+            server: [2; 8],
+            peer_hint: [3; 16],
+        };
+        let ready = NearbyDiscovery::Ready {
+            client: [1; 8],
+            server: [2; 8],
+        };
+        let pending = NearbyDiscovery::Pending {
+            client: [1; 8],
+            server: [2; 8],
+        };
+        assert_eq!(
+            offer.encode(),
+            [
+                b"PCD6\x02".as_slice(),
+                &[0x12; 16],
+                &[0x12, 0x34],
+                &[0x34; 8],
+                &[0x78; 16],
+                &[1]
+            ]
+            .concat(),
+        );
+        for packet in [probe, offer, request, ready, pending] {
+            let mut wire = packet.encode();
+            assert_eq!(NearbyDiscovery::decode(&wire), Ok(packet));
+            for len in 0..wire.len() {
+                assert!(NearbyDiscovery::decode(&wire[..len]).is_err());
+            }
+            assert!(Discovery::decode(&wire).is_err());
+            wire.push(0);
+            assert!(NearbyDiscovery::decode(&wire).is_err());
+        }
+    }
+
+    #[test]
+    fn optional_named_announcements_are_bounded_and_validate_utf8() {
+        let packet = |name| NearbyDiscovery::AnnounceNamed {
+            nonce: [1; 16],
+            port: NonZeroU16::new(44195).unwrap(),
+            id: [2; 8],
+            peer_hint: [3; 16],
+            pairing: true,
+            name,
+        };
+        let name = DiscoveryName::new("我的阅读器".as_bytes()).unwrap();
+        for value in [packet(Some(name)), packet(None)] {
+            assert_eq!(NearbyDiscovery::decode(&value.encode()), Ok(value));
+        }
+        let max = DiscoveryName::new(&[b'a'; DiscoveryName::MAX_BYTES]).unwrap();
+        let mut wire = packet(Some(max)).encode();
+        wire.push(b'b');
+        assert!(NearbyDiscovery::decode(&wire).is_err());
+        for name in [b"".as_slice(), b"  ", b"bad\nname", &[0xff]] {
+            assert!(DiscoveryName::new(name).is_err());
+        }
+        let mut malformed = packet(Some(name)).encode();
+        *malformed.last_mut().unwrap() = 0xff;
+        assert!(NearbyDiscovery::decode(&malformed).is_err());
+    }
+}

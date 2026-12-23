@@ -7,24 +7,27 @@ use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{sync::Mutex, task::JoinHandle};
 
 #[derive(Default)]
-pub(crate) struct State(Mutex<Inner>);
+pub(crate) struct State {
+    // Only controller commands wait for the OS. Invite reads the current listener directly.
+    control: Mutex<Inner>,
+    listener: Mutex<Option<Listener>>,
+}
 
 #[derive(Default)]
 struct Inner {
     controller: Option<MobileHotspot>,
-    listener: Option<Listener>,
 }
 struct Listener {
     tcp: SocketAddr,
     issuer: InvitationIssuer,
     task: JoinHandle<()>,
+    stop: tokio::sync::watch::Sender<bool>,
     lease: Arc<dyn LocalInterfaceLease>,
 }
 impl Drop for Listener {
     fn drop(&mut self) {
         self.issuer.close_invitation();
-        self.task.abort();
-        let _ = self.lease.close();
+        self.stop.send_replace(true);
     }
 }
 
@@ -48,10 +51,19 @@ async fn find() -> Result<Option<WindowsLocalInterface>, Failure> {
 
 impl State {
     pub(crate) async fn invitation(&self) -> Option<(InvitationIssuer, SocketAddr)> {
-        let guard = self.0.lock().await;
-        let listener = guard.listener.as_ref()?;
+        let guard = self.listener.lock().await;
+        let listener = guard.as_ref()?;
         (!listener.task.is_finished() && !listener.lease.is_lost())
             .then(|| (listener.issuer.clone(), listener.tcp))
+    }
+
+    async fn retire(&self) {
+        let retired = self.listener.lock().await.take();
+        if let Some(mut listener) = retired {
+            listener.issuer.close_invitation();
+            listener.stop.send_replace(true);
+            let _ = (&mut listener.task).await;
+        }
     }
 
     pub(crate) async fn command(
@@ -59,9 +71,9 @@ impl State {
         app: &Arc<App>,
         command: Command,
     ) -> Result<Vec<u8>, Failure> {
-        let mut state = self.0.lock().await;
+        let mut state = self.control.lock().await;
         if command == Command::HotspotStop {
-            state.listener.take();
+            self.retire().await;
             if let Some(controller) = state.controller.take() {
                 let (controller, result) = tokio::task::spawn_blocking(move || {
                     let mut controller = controller;
@@ -97,25 +109,27 @@ impl State {
                 }
             }
             let interface = active.as_ref().ok_or(Failure::HotspotBind)?;
-            if !state.listener.as_ref().is_some_and(|l| {
+            if !self.listener.lock().await.as_ref().is_some_and(|l| {
                 !l.task.is_finished()
                     && !l.lease.is_lost()
                     && l.tcp.ip() == interface.address
                     && l.lease.interface_index() == interface.index
             }) {
-                state.listener.take();
-                state.listener = Some(listen(app, interface).await?);
+                self.retire().await;
+                let ready = listen(app, interface).await?;
+                *self.listener.lock().await = Some(ready);
             }
         }
+        let listener = self.listener.lock().await;
         response(
             &serde_json::json!({"active":active.is_some(),"owned":state.controller.as_ref().is_some_and(MobileHotspot::owned),
-            "source":active.as_ref().map(|a|a.address),"tcp":state.listener.as_ref().filter(|l|!l.task.is_finished()).map(|l|l.tcp)}),
+            "source":active.as_ref().map(|a|a.address),"tcp":listener.as_ref().filter(|l|!l.task.is_finished()).map(|l|l.tcp)}),
         )
     }
 
     pub(crate) async fn shutdown(&self) {
-        let mut state = self.0.lock().await;
-        state.listener.take();
+        let mut state = self.control.lock().await;
+        self.retire().await;
         if let Some(mut controller) = state.controller.take() {
             let _ = tokio::task::spawn_blocking(move || controller.stop()).await;
         }
@@ -144,16 +158,27 @@ async fn listen(app: &Arc<App>, interface: &WindowsLocalInterface) -> Result<Lis
     let tcp = host.local_addr();
     let issuer = host.invitation_issuer();
     let owner = Arc::downgrade(app);
+    let (stop, mut stopping) = tokio::sync::watch::channel(false);
+    let task_lease = lease.clone();
     let task = tokio::spawn(async move {
-        while let Some(peer) = host.accept().await {
+        loop {
+            let peer = tokio::select! {
+                biased;
+                _ = stopping.changed() => break,
+                peer = host.accept() => peer,
+            };
+            let Some(peer) = peer else { break };
             let Some(app) = owner.upgrade() else { break };
             let _ = app.start_session(peer, false, &runtime, None, Some(tcp));
         }
+        drop(host);
+        let _ = tokio::task::spawn_blocking(move || task_lease.close()).await;
     });
     Ok(Listener {
         tcp,
         issuer,
         task,
+        stop,
         lease,
     })
 }

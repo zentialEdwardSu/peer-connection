@@ -1,4 +1,4 @@
-package com.betterhv.peer.android;
+package io.peerconnection.android;
 
 import java.util.Arrays;
 

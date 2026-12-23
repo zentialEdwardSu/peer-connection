@@ -618,6 +618,39 @@ fn strict_station_verifies_interface_and_restores_the_observed_association() {
 }
 
 #[test]
+fn strict_station_group_loss_notifies_the_session_but_cleanup_verifies_restoration() {
+    for associated in [false, true] {
+        let api = Arc::new(Mock {
+            frequency: FREQUENCY,
+            sta_associated: AtomicBool::new(associated),
+            ..Mock::new(9)
+        });
+        let radio = driver(&api, &Arc::default(), &[WifiRole::LegacySta], CONSENT)
+            .with_legacy_sta_handoff(associated);
+        let lease = radio
+            .prepare(&attempt(1), &offered(WifiRole::LegacySta))
+            .unwrap();
+        api.unhealthy.store(true, Ordering::Release);
+        until(|| lease.is_lost());
+        assert!(lease.udp_socket(0).is_err());
+        lease.close().unwrap();
+        assert!(
+            radio
+                .legacy_sta_status()
+                .cleanup_outcome(true, true)
+                .is_clean()
+        );
+        assert_eq!(
+            api.calls()
+                .iter()
+                .filter(|&&call| call == Call::Release)
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
 fn strict_station_rejects_invalid_offers_and_legacy_only_adapters() {
     let api = Arc::new(Mock::new(1));
     let radio = driver(&api, &Arc::default(), &[WifiRole::LegacySta], CONSENT)

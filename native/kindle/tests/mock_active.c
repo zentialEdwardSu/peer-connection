@@ -265,13 +265,19 @@ static void send_scan_results(void)
     packet.payload[36] = 0xca;
     packet.payload[37] = 0xfe;
     packet.payload[38] = 0x01;
-    if (scenario("ipc-d1")) {
-        static const uint8_t android_d1[] = {
+    if (scenario("ipc-d1") || scenario("ipc-d2") || scenario("ipc-d3")) {
+        uint8_t dynamic_uuid[] = {
             0xe9, 0x55, 0x7c, 0x10, 0xb2, 0x4a, 0x73, 0x81,
             0x1f, 0xd1, 0x52, 0x94, 0x91, 0x7a, 0x6f, 0xd3,
         };
-        memcpy(service_uuid.uu, android_d1, 16);
-        memcpy(packet.payload + 2, android_d1, 16);
+        if (scenario("ipc-d2"))
+            dynamic_uuid[9] = 0xd2;
+        if (scenario("ipc-d3")) {
+            dynamic_uuid[9] = 0xd3;
+            dynamic_uuid[8] = 0x9e;
+        }
+        memcpy(service_uuid.uu, dynamic_uuid, sizeof dynamic_uuid);
+        memcpy(packet.payload + 2, dynamic_uuid, sizeof dynamic_uuid);
         packet.payload_len = 18;
     }
     beacon_callbacks->scan_results_cb(&scan_token, &packet);

@@ -1,0 +1,15 @@
+[package]
+name = "peer-windows-private"
+version = "0.1.0"
+edition.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+tokio = { version = "1", features = ["net"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+] }
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

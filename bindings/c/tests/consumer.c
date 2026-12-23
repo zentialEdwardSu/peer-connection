@@ -121,7 +121,7 @@ static void verify_batched_read(pc_v5_runtime *host, pc_v5_runtime *client,
         }
         total += data.len;
         if (first.data == NULL) {
-            first = data;
+            first = pc_v5_event_take(&data);
         } else {
             CHECK(pc_v5_event_dispose(&data) == PC_V5_OK);
         }
@@ -146,6 +146,12 @@ int main(int argc, char **argv)
     pc_v5_runtime *client = NULL;
     CHECK(pc_v5_runtime_open((const uint8_t *)argv[1], strlen(argv[1]), &host) == PC_V5_OK);
     CHECK(pc_v5_runtime_open((const uint8_t *)argv[2], strlen(argv[2]), &client) == PC_V5_OK);
+    CHECK(pc_v5_event_take(NULL).data == NULL);
+    CHECK(pc_v5_peer_id(client, 90) == PC_V5_OK);
+    pc_v5_event id_event = completion(client, 90, PC_V5_OK, PC_V5_DONE);
+    pc_v5_event client_id = pc_v5_event_take(&id_event);
+    CHECK(client_id.len == 32 && id_event.len == 0 && id_event.data == NULL);
+    CHECK(pc_v5_event_dispose(&id_event) == PC_V5_OK);
     CHECK(pc_v5_listen(host, 1, SPAN("127.0.0.1:0")) == PC_V5_OK);
     pc_v5_event listener = completion(host, 1, PC_V5_OK, PC_V5_LISTENING);
     CHECK(listener.handle != 0);
@@ -157,16 +163,17 @@ int main(int argc, char **argv)
     pc_v5_event discovered = completion(client, 5, PC_V5_OK, PC_V5_DISCOVERED);
     bytes(&discovered, listener.data, listener.len);
     CHECK(pc_v5_event_dispose(&discovered) == PC_V5_OK);
+    CHECK(pc_v5_host_accept(host, 3, listener.handle) == PC_V5_OK);
     CHECK(pc_v5_invite(host, 2, listener.handle) == PC_V5_OK);
     pc_v5_event invite = completion(host, 2, PC_V5_OK, PC_V5_INVITATION);
     CHECK(invite.len == 6);
-    CHECK(pc_v5_host_accept(host, 3, listener.handle) == PC_V5_OK);
     CHECK(pc_v5_pair(client, 1, listener.data, listener.len, invite.data, invite.len) == PC_V5_OK);
     CHECK(pc_v5_event_dispose(&invite) == PC_V5_OK);
     pc_v5_event paired_client = completion(client, 1, PC_V5_OK, PC_V5_CONNECTED);
     pc_v5_event paired_host = completion(host, 3, PC_V5_OK, PC_V5_CONNECTED);
     CHECK(paired_client.len == 32 && paired_host.len == 32);
     CHECK(memcmp(paired_client.data, paired_host.data, 32) != 0);
+    bytes(&client_id, paired_host.data, paired_host.len);
     CHECK(pc_v5_peer_close(host, listener.handle) == PC_V5_INVALID);
     CHECK(pc_v5_wait_closed(host, 6, listener.handle) == PC_V5_INVALID);
     CHECK(pc_v5_wait_closed(client, 6, paired_client.handle) == PC_V5_OK);
@@ -291,6 +298,8 @@ int main(int argc, char **argv)
         CHECK(pc_v5_receive(host, id, server_peer) == PC_V5_OK);
     }
     CHECK(pc_v5_receive(host, 200, server_peer) == PC_V5_LIMIT);
+    CHECK(pc_v5_runtime_shutdown(host) == PC_V5_OK);
+    CHECK(pc_v5_poll(host, 3000, &canceled) == PC_V5_CLOSED);
     CHECK(pc_v5_runtime_close(host) == PC_V5_OK);
     CHECK(pc_v5_runtime_close(client) == PC_V5_OK);
 
@@ -298,7 +307,20 @@ int main(int argc, char **argv)
     CHECK(pc_v5_listen(host, 1, listener.data, listener.len) == PC_V5_OK);
     pc_v5_event rebound = completion(host, 1, PC_V5_OK, PC_V5_LISTENING);
     bytes(&rebound, listener.data, listener.len);
+    CHECK(pc_v5_invite(host, 91, rebound.handle) == PC_V5_OK);
+    pc_v5_event first_invite = completion(host, 91, PC_V5_OK, PC_V5_INVITATION);
+    CHECK(pc_v5_event_dispose(&first_invite) == PC_V5_OK);
+    CHECK(pc_v5_close_invitation(host, 92, rebound.handle) == PC_V5_OK);
+    pc_v5_event closed_invite = completion(host, 92, PC_V5_OK, PC_V5_DONE);
+    CHECK(pc_v5_event_dispose(&closed_invite) == PC_V5_OK);
     CHECK(pc_v5_event_dispose(&rebound) == PC_V5_OK);
+    for (int removed = 1; removed >= 0; --removed) {
+        CHECK(pc_v5_revoke(host, 93, client_id.data, client_id.len) == PC_V5_OK);
+        pc_v5_event revoked = completion(host, 93, PC_V5_OK, PC_V5_DONE);
+        CHECK(revoked.len == 1 && revoked.data[0] == removed);
+        CHECK(pc_v5_event_dispose(&revoked) == PC_V5_OK);
+    }
+    CHECK(pc_v5_event_dispose(&client_id) == PC_V5_OK);
     CHECK(pc_v5_event_dispose(&listener) == PC_V5_OK);
     CHECK(pc_v5_runtime_close(host) == PC_V5_OK);
     return EXIT_SUCCESS;

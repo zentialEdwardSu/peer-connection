@@ -93,8 +93,12 @@ impl DirectPath {
                 Ok(offer) if self.lifetime.live() => {
                     if let (Some(events), Some(signals)) =
                         (events.upgrade(), self.lifetime.retain())
+                        && events
+                            .send(Event::Pipe(IncomingPipe::native(offer, signals)))
+                            .await
+                            .is_err()
                     {
-                        let _ = events.try_send(Event::Pipe(IncomingPipe::native(offer, signals)));
+                        break;
                     }
                 }
                 Ok(_) | Err(peer_quic::Error::Closed) => break,
@@ -133,16 +137,17 @@ pub(super) async fn connect_direct(
     }
     .map_err(Error::Quic)?;
     let cancellation = runtime.admit(epoch, peer).await?;
-    direct_session(connection, Role::Client, cancellation, &runtime.1)
+    direct_session(connection, Role::Client, cancellation, runtime)
 }
 
 fn direct_session(
     mut connection: Connection,
     role: Role,
     cancellation: watch::Receiver<bool>,
-    route: &crate::wireless::SocketRoute,
+    runtime: &PeerRuntime,
 ) -> Result<ConnectedPeer, Error> {
     let peer = connection.peer_id();
+    let binding = connection.session_binding()?;
     let control = connection
         .take_control()
         .ok_or(Error::Protocol("missing QUIC control stream"))?;
@@ -151,9 +156,11 @@ fn direct_session(
         role,
         control,
         cancellation,
-        route,
+        &runtime.1,
+        runtime.0.compact,
         PathSetup::Direct(Arc::new(connection)),
-    ))
+    )
+    .bound(binding, runtime.owner()))
 }
 
 pub(super) async fn serve(
@@ -230,7 +237,7 @@ async fn admit(
         None => None,
     };
     let connection = pending.accept().await?;
-    let connected = direct_session(connection, Role::Server, cancellation, &runtime.1)?;
+    let connected = direct_session(connection, Role::Server, cancellation, runtime)?;
     if let Some(attempt) = attempt {
         attempt.offer(connected.clone());
     }

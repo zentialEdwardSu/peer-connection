@@ -185,7 +185,7 @@ impl PeerRuntime {
     ) -> Result<Self, Error> {
         if cancelled() {
             attempt.cancel();
-            return Err(Error::Disconnected);
+            return Err(Error::Cancelled);
         }
         let mut guard = CancelPreparation(Some(attempt.clone()));
         let mut task = prepare_on_worker(driver, vec![plan], policy, attempt.clone());
@@ -195,7 +195,7 @@ impl PeerRuntime {
                 while !cancelled() {
                     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                 }
-            } => Error::Disconnected,
+            } => Error::Cancelled,
             () = tokio::time::sleep_until(attempt.deadline().into()) => Error::Timeout,
             result = &mut task => {
                 let route = result.map_err(io::Error::other)??;
@@ -330,6 +330,7 @@ impl SocketRoute {
                 PathKind::Lan | PathKind::Hotspot => Medium::Lan,
                 PathKind::DirectWifi => Medium::WifiDirect,
                 PathKind::Usb => Medium::Usb,
+                PathKind::Bluetooth => Medium::Bluetooth,
             };
             if let Some(wireless) = &h.wireless {
                 link.local_role = match wireless.role() {

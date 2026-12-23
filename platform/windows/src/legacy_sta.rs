@@ -91,21 +91,33 @@ pub(crate) struct StaStatus(Mutex<LegacyStaStatus>);
 
 impl StaStatus {
     pub(crate) fn get(&self) -> LegacyStaStatus {
-        *self.0.lock().unwrap()
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub(crate) fn begin_check(&self) {
-        *self.0.lock().unwrap() = LegacyStaStatus::default();
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = LegacyStaStatus::default();
     }
 
     pub(crate) fn begin_mutation(&self) {
-        let mut status = self.0.lock().unwrap();
+        let mut status = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         status.uplink_changed = None;
         status.recovery = None;
     }
 
     pub(crate) fn observe(&self, fields: &Fields) {
-        let mut status = self.0.lock().unwrap();
+        let mut status = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match fields.sta_association {
             1 => status.association = Some(LegacyStaAssociation::Idle),
             2 => status.association = Some(LegacyStaAssociation::AssociatedRecoverable),
@@ -127,7 +139,7 @@ impl StaStatus {
     pub(crate) fn uncertain(&self) {
         self.0
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .recovery
             .get_or_insert(LegacyStaRecovery::Pending);
     }

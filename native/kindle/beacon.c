@@ -36,21 +36,32 @@ static int32_t read_signed_le32(const uint8_t *source)
 }
 
 static bool describe_uuid(struct kindle_beacon_ad *ad, const uint8_t *data, size_t width,
-                          const uint8_t *target_uuid, bool list)
+                          const uint8_t *target_uuid, bool list, const uint8_t *name, size_t name_len)
 {
     uint8_t uuid[16];
     memcpy(uuid, base_uuid, sizeof uuid);
     size_t end = width == sizeof uuid ? sizeof uuid : 4;
     for (size_t i = 0; i < width; ++i)
         uuid[end - i - 1] = data[i];
-    /* D1 is accepted only in a 128-bit UUID list, never via service data. */
-    static const uint8_t prefix[] = {0xd3, 0x6f, 0x7a, 0x91, 0x94, 0x52, 0xd1};
-    if (list && width == 16 && !memcmp(uuid, prefix, sizeof prefix) &&
-        !(uuid[7] & 0x80) && (uuid[7] & 0x0c) && read_le32(uuid + 8) != 0) {
-        if (ad->has_d1 && memcmp(uuid, ad->d1_uuid, sizeof uuid))
-            ad->ambiguous_d1 = true;
-        memcpy(ad->d1_uuid, uuid, sizeof uuid);
-        ad->has_d1 = true;
+    /* Dynamic discovery uses a complete UUID list or named service-data scan response. */
+    static const uint8_t prefix[] = {0xd3, 0x6f, 0x7a, 0x91, 0x94, 0x52};
+    const uint8_t version = uuid[6];
+    const bool valid_version_flags =
+        (version == 0xd1 && !(uuid[7] & 0x80)) ||
+        (version == 0xd2 && !(uuid[7] & 0xc0) &&
+         (!(uuid[7] & 0x20) || (uuid[7] & 0x12) == 0x12)) ||
+        (version == 0xd3 && (uuid[7] & 0x92) == 0x92);
+    if ((list || name_len != 0) && width == 16 && !memcmp(uuid, prefix, sizeof prefix) &&
+        valid_version_flags &&
+        (uuid[7] & 0x0c) && read_le32(uuid + 8) != 0) {
+        if (ad->has_dynamic_hint && memcmp(uuid, ad->dynamic_uuid, sizeof uuid))
+            ad->ambiguous_dynamic_hint = true;
+        memcpy(ad->dynamic_uuid, uuid, sizeof uuid);
+        ad->has_dynamic_hint = true;
+        if (name_len != 0) {
+            ad->dynamic_name = name;
+            ad->dynamic_name_len = name_len;
+        }
     }
     bool matched = target_uuid != NULL && memcmp(uuid, target_uuid, sizeof uuid) == 0;
     ad->matched_target |= matched;
@@ -91,12 +102,13 @@ static bool parse_ad(const uint8_t *payload, size_t size, const uint8_t *target_
             if (data_size % width != 0)
                 return false;
             for (size_t i = 0; i < data_size; i += width)
-                describe_uuid(ad, data + i, width, target_uuid, true);
+                describe_uuid(ad, data + i, width, target_uuid, true, NULL, 0);
         } else if (type == 0x16 || type == 0x20 || type == 0x21) {
             size_t width = type == 0x16 ? 2 : type == 0x20 ? 4 : 16;
             if (data_size < width)
                 return false;
-            bool matched = describe_uuid(ad, data, width, target_uuid, false);
+            const size_t name_len = width == 16 && data_size - width <= 48 ? data_size - width : 0;
+            bool matched = describe_uuid(ad, data, width, target_uuid, false, data + width, name_len);
             if (ad->service_data == NULL || (matched && !ad->service_data_matches)) {
                 ad->service_data = data + width;
                 ad->service_data_len = data_size - width;

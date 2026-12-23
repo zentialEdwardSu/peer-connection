@@ -582,6 +582,7 @@ name = "peer-ipc"
 version = "0.1.0"
 dependencies = [
  "getrandom 0.3.4",
+ "peer-windows-private",
  "ring",
  "rustix",
  "subtle",
@@ -640,6 +641,7 @@ version = "0.1.0"
 dependencies = [
  "peer-platform",
  "socket2",
+ "tokio",
  "windows",
  "windows-sys 0.61.2",
  "zeroize",
@@ -675,11 +677,13 @@ dependencies = [
  "peer-proto",
  "peer-quic",
  "peer-security",
+ "ring",
  "rustls",
  "socket2",
  "tempfile",
  "tokio",
  "tokio-rustls",
+ "zeroize",
 ]
 
 [[package]]
@@ -713,6 +717,14 @@ dependencies = [
  "socket2",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "peer-windows-private"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

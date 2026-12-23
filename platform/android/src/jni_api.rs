@@ -123,11 +123,13 @@ enum Resource {
     Scope(Scope),
     Host(Arc<HostHandle>),
     Peer(ConnectedPeer),
+    NearbyPeer(Arc<nearby::ManagedPeer>),
     Call(Arc<Mutex<Option<IncomingCall>>>),
     IncomingPipe(Arc<Mutex<Option<IncomingPipe>>>),
     Pipe(Arc<PipeHandle>),
     Operation(watch::Sender<bool>),
     Discovery(Arc<discovery::DiscoveryHandle>),
+    NearbyDiscovery(Arc<nearby::NearbyDiscovery>),
     Selection(Arc<Mutex<Option<discovery::Selection>>>),
     HandoffRequest(Arc<live_handoff::PendingHandoff>),
     Handoff(Arc<Mutex<Option<live_handoff::LiveHandoff>>>),
@@ -192,13 +194,15 @@ fn ble_platform(handle: Handle) -> io::Result<Arc<AndroidPlatform>> {
     }
 }
 fn legacy_ble_platform(handle: Handle) -> io::Result<Arc<AndroidPlatform>> {
-    let platform = ble_platform(handle)?;
-    if platform.supports_dual_discovery() {
+    let app = app(handle)?;
+    if !app.platform.allows_legacy_ble()
+        || app.discovery_active.load(Ordering::Acquire) && !app.platform.legacy_radio_held()
+    {
         return Err(invalid(
             "Use the discovery session for BLE on this Android SDK",
         ));
     }
-    Ok(platform)
+    Ok(app.platform.clone())
 }
 fn host(handle: Handle) -> io::Result<(Handle, Arc<HostHandle>)> {
     match lookup(handle)? {
@@ -209,6 +213,7 @@ fn host(handle: Handle) -> io::Result<(Handle, Arc<HostHandle>)> {
 fn peer(handle: Handle) -> io::Result<ConnectedPeer> {
     match lookup(handle)? {
         (_, Resource::Peer(peer)) => Ok(peer),
+        (_, Resource::NearbyPeer(peer)) => Ok(peer.peer.clone()),
         _ => Err(invalid("invalid peer handle")),
     }
 }
@@ -234,6 +239,7 @@ fn save_pipe(owner: Handle, pipe: Pipe) -> io::Result<Handle> {
 fn close_resource(resource: Resource) {
     match resource {
         Resource::Peer(peer) => peer.close(),
+        Resource::NearbyPeer(peer) => peer.close(),
         Resource::Pipe(pipe) => {
             pipe.stop.send_replace(true);
         }
@@ -251,6 +257,7 @@ fn close_resource(resource: Resource) {
             }
         }
         Resource::Discovery(discovery) => cleanup_background(move || drop(discovery)),
+        Resource::NearbyDiscovery(discovery) => discovery.close(),
         Resource::Selection(selection) => cleanup_background(move || drop(lock(&selection).take())),
         Resource::HandoffRequest(request) => {
             request.cancel();
@@ -414,7 +421,7 @@ fn throw_error(
     if let Some(Error::Rejected { code, message }) = error_kind {
         let message = env.new_string(message)?;
         let exception = env.new_object(
-            "com/betterhv/peer/android/AndroidPeerException$Rejected",
+            "io/peerconnection/android/AndroidPeerException$Rejected",
             "(ILjava/lang/String;)V",
             &[JValue::Int(i32::from(*code)), JValue::Object(&message)],
         )?;
@@ -422,12 +429,13 @@ fn throw_error(
     }
     let class = match error_kind {
         Some(Error::InvitationUnavailable) => {
-            "com/betterhv/peer/android/AndroidPeerException$InvitationUnavailable"
+            "io/peerconnection/android/AndroidPeerException$InvitationUnavailable"
         }
         Some(Error::UntrustedPeer) => {
-            "com/betterhv/peer/android/AndroidPeerException$UntrustedPeer"
+            "io/peerconnection/android/AndroidPeerException$UntrustedPeer"
         }
-        Some(Error::Disconnected) => "com/betterhv/peer/android/AndroidPeerException$Disconnected",
+        Some(Error::Disconnected) => "io/peerconnection/android/AndroidPeerException$Disconnected",
+        Some(Error::Cancelled) => "java/util/concurrent/CancellationException",
         Some(Error::Timeout) => "java/net/SocketTimeoutException",
         _ if error.is::<tokio::time::error::Elapsed>() => "java/net/SocketTimeoutException",
         _ => "java/io/IOException",
@@ -475,7 +483,7 @@ macro_rules! jni {
 }
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_open(
+    Java_io_peerconnection_android_NativeBridge_open(
         directory: JString<'_>,
         adapter: JObject<'_>,
         flags: jint,
@@ -510,7 +518,7 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_close(handle: jlong) -> (),
+    Java_io_peerconnection_android_NativeBridge_close(handle: jlong) -> (),
     (),
     |_env| {
         close(handle);
@@ -519,7 +527,7 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_schedulePreparation(
+    Java_io_peerconnection_android_NativeBridge_schedulePreparation(
         handle: jlong,
         request: jlong,
         timeout: jlong,
@@ -541,7 +549,7 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_prepare(
+    Java_io_peerconnection_android_NativeBridge_prepare(
         handle: jlong,
         request: jlong,
         generation: jlong,
@@ -549,6 +557,7 @@ jni!(
         remote: JByteArray<'_>,
         ssid: JByteArray<'_>,
         password: JByteArray<'_>,
+        frequency: jint,
     ) -> jlong,
     0,
     |env| {
@@ -568,6 +577,7 @@ jni!(
             .transpose()?;
         plan.ssid = optional_bytes(env, &ssid, 32)?;
         plan.passphrase = optional_bytes(env, &password, 63)?;
+        plan.frequency_mhz = u32::try_from(frequency).ok().filter(|mhz| *mhz != 0);
         let driver = Arc::new(
             scope
                 .app
@@ -595,7 +605,7 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_cancelPreparation(
+    Java_io_peerconnection_android_NativeBridge_cancelPreparation(
         handle: jlong,
         request: jlong,
         generation: jlong,
@@ -612,7 +622,7 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_leaseDetails(handle: jlong) -> jobject,
+    Java_io_peerconnection_android_NativeBridge_leaseDetails(handle: jlong) -> jobject,
     std::ptr::null_mut(),
     |env| {
         let (_, scope) = scope(handle)?;
@@ -637,7 +647,7 @@ jni!(
         )?;
         Ok(env
             .new_object(
-                "com/betterhv/peer/android/AndroidLeaseDetails",
+                "io/peerconnection/android/AndroidLeaseDetails",
                 "(Ljava/lang/String;I[B[B)V",
                 &[
                     JValue::Object(ip.as_ref()),
@@ -651,7 +661,7 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_host(
+    Java_io_peerconnection_android_NativeBridge_host(
         handle: jlong,
         endpoint: JString<'_>,
         quic: jboolean,
@@ -692,7 +702,7 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_hostAddress(
+    Java_io_peerconnection_android_NativeBridge_hostAddress(
         handle: jlong,
         quic: jboolean,
     ) -> jstring,
@@ -711,7 +721,7 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_invite(handle: jlong) -> jstring,
+    Java_io_peerconnection_android_NativeBridge_invite(handle: jlong) -> jstring,
     std::ptr::null_mut(),
     |env| {
         let (_, host) = host(handle)?;
@@ -721,7 +731,7 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_closeInvitation(handle: jlong) -> (),
+    Java_io_peerconnection_android_NativeBridge_closeInvitation(handle: jlong) -> (),
     (),
     |_env| {
         let (_, host) = host(handle)?;
@@ -731,7 +741,7 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_enableDiscovery(
+    Java_io_peerconnection_android_NativeBridge_enableDiscovery(
         handle: jlong,
         endpoint: JString<'_>,
     ) -> jstring,
@@ -746,7 +756,7 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_discover(
+    Java_io_peerconnection_android_NativeBridge_discover(
         handle: jlong,
         endpoint: JString<'_>,
         timeout: jlong,
@@ -776,26 +786,30 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_accept(handle: jlong, timeout: jlong) -> jlong,
+    Java_io_peerconnection_android_NativeBridge_acceptOperation(
+        handle: jlong,
+        timeout: jlong,
+        operation: jlong,
+    ) -> jlong,
     0,
     |_env| {
         let (owner, host) = host(handle)?;
         let timeout = duration(timeout)?;
-        let peer = executor()?.block_on(async {
-        let mut stop = host.stop.subscribe();
-        tokio::select! {
-            biased;
-            _ = stop.wait_for(|ended| *ended) => None,
-            accepted = tokio::time::timeout(timeout, async { host.host.lock().await.accept().await }) =>
-                accepted.ok().flatten(),
-        }
-    });
+        let peer = executor()?.block_on(run_operation(owner, operation, async {
+            let mut stop = host.stop.subscribe();
+            Ok(tokio::select! {
+                biased;
+                _ = stop.wait_for(|ended| *ended) => None,
+                accepted = tokio::time::timeout(timeout, async { host.host.lock().await.accept().await }) =>
+                    accepted.ok().flatten(),
+            })
+        }))?;
         Ok(peer.map_or(Ok(0), |peer| store(owner, Resource::Peer(peer)))?)
     }
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_peerId(
+    Java_io_peerconnection_android_NativeBridge_peerId(
         handle: jlong,
         remote: jboolean,
     ) -> jbyteArray,
@@ -811,7 +825,7 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_pairOperation(
+    Java_io_peerconnection_android_NativeBridge_pairOperation(
         handle: jlong,
         endpoint: JString<'_>,
         code: JString<'_>,
@@ -831,7 +845,7 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_connectOperation(
+    Java_io_peerconnection_android_NativeBridge_connectOperation(
         handle: jlong,
         endpoint: JString<'_>,
         expected: JByteArray<'_>,
@@ -862,7 +876,7 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_revoke(
+    Java_io_peerconnection_android_NativeBridge_revoke(
         handle: jlong,
         expected: JByteArray<'_>,
     ) -> jboolean,
@@ -879,13 +893,13 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_beginOperation(handle: jlong) -> jlong,
+    Java_io_peerconnection_android_NativeBridge_beginOperation(handle: jlong) -> jlong,
     0,
     |_env| { Ok(store(handle, Resource::Operation(watch::channel(false).0))?) }
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_callOperation(
+    Java_io_peerconnection_android_NativeBridge_callOperation(
         handle: jlong,
         input: JByteArray<'_>,
         timeout: jlong,
@@ -904,7 +918,7 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_notifyOperation(
+    Java_io_peerconnection_android_NativeBridge_notifyOperation(
         handle: jlong,
         input: JByteArray<'_>,
         operation: jlong,
@@ -921,7 +935,7 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_pollOperation(
+    Java_io_peerconnection_android_NativeBridge_pollOperation(
         handle: jlong,
         timeout: jlong,
         operation: jlong,
@@ -957,7 +971,7 @@ jni!(
             |name| env.new_string(name).map(Into::into),
         )?;
         let object = env.new_object(
-            "com/betterhv/peer/android/NativePeerEvent",
+            "io/peerconnection/android/NativePeerEvent",
             "(IJ[BLjava/lang/String;)V",
             &[
                 JValue::Int(kind),
@@ -974,7 +988,7 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_reply(handle: jlong, input: JByteArray<'_>) -> (),
+    Java_io_peerconnection_android_NativeBridge_reply(handle: jlong, input: JByteArray<'_>) -> (),
     (),
     |env| {
         let (_, Resource::Call(call)) = lookup(handle)? else {
@@ -991,7 +1005,7 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_openPipeOperation(
+    Java_io_peerconnection_android_NativeBridge_openPipeOperation(
         handle: jlong,
         name: JString<'_>,
         timeout: jlong,
@@ -1010,7 +1024,7 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_acceptPipe(handle: jlong) -> jlong,
+    Java_io_peerconnection_android_NativeBridge_acceptPipe(handle: jlong) -> jlong,
     0,
     |_env| {
         let (owner, Resource::IncomingPipe(incoming)) = lookup(handle)? else {
@@ -1026,7 +1040,7 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_rejectPipe(
+    Java_io_peerconnection_android_NativeBridge_rejectPipe(
         handle: jlong,
         code: jint,
         message: JString<'_>,
@@ -1048,13 +1062,14 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_pipeCarrier(handle: jlong) -> jint,
+    Java_io_peerconnection_android_NativeBridge_pipeCarrier(handle: jlong) -> jint,
     -1,
     |_env| {
         Ok(match pipe(handle)?.carrier {
             Carrier::Gatt => 0,
             Carrier::Tcp => 1,
             Carrier::Quic => 2,
+            Carrier::Rfcomm => 3,
         })
     }
 );
@@ -1088,7 +1103,7 @@ fn read_pipe<T>(
 }
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_readPipeOperation(
+    Java_io_peerconnection_android_NativeBridge_readPipeOperation(
         handle: jlong,
         timeout: jlong,
         operation: jlong,
@@ -1106,7 +1121,7 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_readPipeIntoOperation(
+    Java_io_peerconnection_android_NativeBridge_readPipeIntoOperation(
         handle: jlong,
         output: JByteArray<'_>,
         offset: jint,
@@ -1133,7 +1148,7 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_writePipe(
+    Java_io_peerconnection_android_NativeBridge_writePipe(
         handle: jlong,
         input: JByteArray<'_>,
         offset: jint,
@@ -1176,7 +1191,7 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_finishPipe(handle: jlong, timeout: jlong) -> (),
+    Java_io_peerconnection_android_NativeBridge_finishPipe(handle: jlong, timeout: jlong) -> (),
     (),
     |env| {
         let pipe = pipe(handle)?;
@@ -1227,7 +1242,7 @@ fn report_pipe_write_timeout(env: &mut JNIEnv<'_>, completed: bool) -> JResult<(
 }
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_approved(
+    Java_io_peerconnection_android_NativeBridge_approved(
         handle: jlong,
         id: jlong,
         generation: jlong,
@@ -1243,7 +1258,7 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_authorizeWireless(
+    Java_io_peerconnection_android_NativeBridge_authorizeWireless(
         handle: jlong,
         id: jlong,
         generation: jlong,
@@ -1257,7 +1272,7 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_wirelessReady(
+    Java_io_peerconnection_android_NativeBridge_wirelessReady(
         handle: jlong,
         id: jlong,
         generation: jlong,
@@ -1302,7 +1317,7 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_wirelessFailed(
+    Java_io_peerconnection_android_NativeBridge_wirelessFailed(
         handle: jlong,
         id: jlong,
         generation: jlong,
@@ -1318,7 +1333,7 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_wirelessLost(
+    Java_io_peerconnection_android_NativeBridge_wirelessLost(
         handle: jlong,
         id: jlong,
         generation: jlong,
@@ -1333,7 +1348,7 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_bleStart(
+    Java_io_peerconnection_android_NativeBridge_bleStart(
         handle: jlong,
         generation: jlong,
         role: jint,
@@ -1342,7 +1357,12 @@ jni!(
     (),
     |env| {
         let generation = BleGeneration(as_u64(generation));
-        let platform = legacy_ble_platform(handle)?;
+        let app = app(handle)?;
+        let _reservation = discovery::RadioAdmission::reserve(&app)?;
+        let platform = &app.platform;
+        if !platform.allows_legacy_ble() {
+            return Err(invalid("Use the discovery session for BLE on this Android SDK").into());
+        }
         match role {
             0 => platform.start_scan(generation)?,
             1 => platform
@@ -1354,7 +1374,7 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_bleStop(handle: jlong, generation: jlong) -> (),
+    Java_io_peerconnection_android_NativeBridge_bleStop(handle: jlong, generation: jlong) -> (),
     (),
     |_env| {
         legacy_ble_platform(handle)?.stop(BleGeneration(as_u64(generation)))?;
@@ -1363,7 +1383,7 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_bleConnect(
+    Java_io_peerconnection_android_NativeBridge_bleConnect(
         handle: jlong,
         generation: jlong,
         candidate: jlong,
@@ -1379,7 +1399,7 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_bleWrite(
+    Java_io_peerconnection_android_NativeBridge_bleWrite(
         handle: jlong,
         generation: jlong,
         link: jlong,
@@ -1397,7 +1417,7 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_bleDisconnect(
+    Java_io_peerconnection_android_NativeBridge_bleDisconnect(
         handle: jlong,
         generation: jlong,
         link: jlong,
@@ -1431,7 +1451,7 @@ fn ble_failure_code(failure: BleFailure) -> jint {
 }
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_bleEvent(
+    Java_io_peerconnection_android_NativeBridge_bleEvent(
         handle: jlong,
         generation: jlong,
         kind: jint,
@@ -1499,7 +1519,7 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_pollBle(handle: jlong, timeout: jlong) -> jobject,
+    Java_io_peerconnection_android_NativeBridge_pollBle(handle: jlong, timeout: jlong) -> jobject,
     std::ptr::null_mut(),
     |env| {
         let Some(event) = legacy_ble_platform(handle)?.next_event(duration(timeout)?)? else {
@@ -1572,7 +1592,7 @@ jni!(
         let extra = optional_array(env, extra.as_deref())?;
         Ok(env
             .new_object(
-                "com/betterhv/peer/android/AndroidBleEvent",
+                "io/peerconnection/android/AndroidBleEvent",
                 "(IJJ[B[BII)V",
                 &[
                     JValue::Int(kind),
@@ -1590,6 +1610,8 @@ jni!(
 
 #[path = "jni_api/discovery.rs"]
 mod discovery;
+#[path = "jni_api/nearby.rs"]
+mod nearby;
 
 #[path = "jni_api/live_handoff.rs"]
 mod live_handoff;

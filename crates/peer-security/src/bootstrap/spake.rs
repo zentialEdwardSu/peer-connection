@@ -91,6 +91,12 @@ impl SpakeInvitation {
         ensure_live(self.deadline)?;
         Ok(&self.code)
     }
+
+    /// The time at which the invitation expires.
+    #[must_use]
+    pub const fn deadline(&self) -> Instant {
+        self.deadline
+    }
 }
 
 enum State {

@@ -118,6 +118,11 @@ pub(super) fn private_tempfile(parent: &Path, data: &[u8]) -> io::Result<tempfil
     Ok(file)
 }
 
+pub(super) fn check_private_output(parent: &Path) -> io::Result<()> {
+    validate_ancestors(parent)?;
+    private_tempfile(parent, &[])?.close()
+}
+
 pub(super) fn write_private_new(path: &Path, data: &[u8]) -> io::Result<()> {
     let parent = path
         .parent()

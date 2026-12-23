@@ -12,6 +12,7 @@ pub use socket2::Socket;
 use tokio::sync::watch;
 
 mod ble;
+pub mod bluetooth;
 mod discovery;
 pub use ble::{
     BleCandidate, BleDriver, BleEvent, BleFailure, BleGeneration, BleLinkId, BleStartState,
@@ -31,6 +32,8 @@ pub enum PathKind {
     Usb,
     /// Native Wi-Fi Direct link.
     DirectWifi,
+    /// Classic Bluetooth RFCOMM byte stream.
+    Bluetooth,
 }
 
 impl PathKind {
@@ -42,6 +45,7 @@ impl PathKind {
             Self::Hotspot => "hotspot",
             Self::Usb => "usb",
             Self::DirectWifi => "direct_wifi",
+            Self::Bluetooth => "bluetooth",
         }
     }
 }
@@ -82,6 +86,15 @@ pub trait LocalInterfaceLease: Send + Sync {
     /// # Errors
     /// Returns an error for a lost lease or OS error.
     fn udp_socket(&self, port: u16) -> io::Result<UdpSocket>;
+    /// A UDP listener for broadcast probes on the selected IPv4 network.
+    /// Platforms may bind a wildcard address only when reception is
+    /// restricted to this interface. Ordinary data sockets stay source-bound.
+    ///
+    /// # Errors
+    /// Returns an error for a lost lease or unsupported socket configuration.
+    fn discovery_socket(&self, port: u16) -> io::Result<UdpSocket> {
+        self.udp_socket(port)
+    }
     /// Idempotently releases the lease, restores OS state and signals loss.
     ///
     /// # Errors

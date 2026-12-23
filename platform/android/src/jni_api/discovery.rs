@@ -30,7 +30,19 @@ pub(super) struct RadioAdmission {
 struct AdmissionGuard(Arc<App>);
 
 impl RadioAdmission {
-    fn acquire(app: &Arc<App>) -> io::Result<Self> {
+    pub(super) fn acquire(app: &Arc<App>) -> io::Result<Self> {
+        let admission = Self::reserve(app)?;
+        if app.platform.legacy_radio_held() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "legacy BLE is active",
+            ));
+        }
+        Ok(admission)
+    }
+
+    // Legacy startup reserves the same gate until its activity is visible.
+    pub(super) fn reserve(app: &Arc<App>) -> io::Result<Self> {
         app.discovery_active
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| {
@@ -109,11 +121,15 @@ fn generation() -> io::Result<BleGeneration> {
 }
 
 fn decode_hint(env: &JNIEnv<'_>, value: &JByteArray<'_>) -> io::Result<D1Hint> {
-    D1Hint::decode(
+    let hint = D1Hint::decode(
         bytes(env, value, 10)?
             .try_into()
             .map_err(|_| invalid("invalid D1 discovery hint"))?,
-    )
+    )?;
+    if hint.bytes()[0] != 0xd1 {
+        return Err(invalid("legacy Android discovery requires a D1 hint"));
+    }
+    Ok(hint)
 }
 
 fn register_selection(
@@ -128,7 +144,7 @@ fn register_selection(
         Resource::Selection(Arc::new(Mutex::new(Some(selection)))),
     )?;
     let result = env.new_object(
-        "com/betterhv/peer/android/NativeDiscoverySelection",
+        "io/peerconnection/android/NativeDiscoverySelection",
         "(JZ[B)V",
         &[
             JValue::Long(handle),
@@ -143,12 +159,12 @@ fn register_selection(
 }
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_pairedPeers(handle: jlong) -> jobjectArray,
+    Java_io_peerconnection_android_NativeBridge_pairedPeers(handle: jlong) -> jobjectArray,
     std::ptr::null_mut(),
     |env| {
         let (_, scope) = scope(handle)?;
         let peers = scope.runtime.paired_peers();
-        let class = env.find_class("com/betterhv/peer/android/AndroidPairedPeer")?;
+        let class = env.find_class("io/peerconnection/android/AndroidPairedPeer")?;
         let array = env.new_object_array(i32::try_from(peers.len())?, &class, JObject::null())?;
         for (index, (peer, resume)) in peers.into_iter().enumerate() {
             let peer = env.auto_local(env.byte_array_from_slice(&peer)?);
@@ -168,7 +184,7 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_startDiscovery(
+    Java_io_peerconnection_android_NativeBridge_startDiscovery(
         handle: jlong,
         p2p: jboolean,
         pair: jboolean,
@@ -235,7 +251,7 @@ jni!(
             ))))),
         )?;
         let result = env.new_object(
-            "com/betterhv/peer/android/NativeDiscoveryStart",
+            "io/peerconnection/android/NativeDiscoveryStart",
             "(J[B)V",
             &[JValue::Long(handle), JValue::Object(&data)],
         );
@@ -247,21 +263,51 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_pollDiscovery(
+    Java_io_peerconnection_android_NativeBridge_pollDiscoveryOperation(
         handle: jlong,
         timeout: jlong,
+        operation: jlong,
     ) -> jobject,
     std::ptr::null_mut(),
     |env| {
         let (_, discovery) = discovery(handle)?;
-        let mut state_guard = lock(&discovery.0);
+        let cancelled = if operation == 0 {
+            None
+        } else {
+            let (parent, Resource::Operation(stop)) = lookup(operation)? else {
+                return Err(invalid("invalid discovery operation").into());
+            };
+            if parent != handle {
+                return Err(invalid("operation belongs to another discovery").into());
+            }
+            Some(stop.subscribe())
+        };
+        let deadline = Instant::now() + duration(timeout)?;
+        // The platform poll is synchronous. Release its state lock between bounded
+        // waits so advertising updates and cancellation can make progress.
+        let (mut state_guard, event) = loop {
+            if cancelled.as_ref().is_some_and(|stop| *stop.borrow()) {
+                return Err(peer_runtime::Error::Cancelled.into());
+            }
+            let mut guard = lock(&discovery.0);
+            let state = guard
+                .as_mut()
+                .ok_or_else(|| invalid("discovery was consumed"))?;
+            let wait = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(50));
+            if let Some(event) = state.discovery.next_event(wait)? {
+                break (guard, event);
+            }
+            drop(guard);
+            if Instant::now() >= deadline {
+                return Ok(std::ptr::null_mut());
+            }
+            std::thread::yield_now();
+        };
         let state = state_guard
             .as_mut()
             .ok_or_else(|| invalid("discovery was consumed"))?;
-        let wait = duration(timeout)?.min(Duration::from_millis(1_000));
-        let Some(event) = state.discovery.next_event(wait)? else {
-            return Ok(std::ptr::null_mut());
-        };
         let mut authentication = 0;
         let (kind, token, hint, value, matches) = match event {
             BleEvent::Started {
@@ -282,7 +328,7 @@ jni!(
                         .and_then(|value| value.try_into().ok())
                         .ok_or_else(|| invalid("invalid D1 candidate"))?,
                 )?;
-                if hint.is_p2p() != (state.flags & 2 != 0) {
+                if hint.bytes()[0] != 0xd1 || hint.is_p2p() != (state.flags & 2 != 0) {
                     return Ok(std::ptr::null_mut());
                 }
                 let matches = state.runtime.discovery_matches(hint)?;
@@ -338,7 +384,7 @@ jni!(
         }
         Ok(env
             .new_object(
-                "com/betterhv/peer/android/NativeDiscoveryEvent",
+                "io/peerconnection/android/NativeDiscoveryEvent",
                 "(IJ[BI[[BI)V",
                 &[
                     JValue::Int(kind),
@@ -354,7 +400,7 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_updateDiscovery(
+    Java_io_peerconnection_android_NativeBridge_updateDiscovery(
         handle: jlong,
         rotate: jboolean,
         page: jint,
@@ -386,7 +432,7 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_maintainDiscovery(handle: jlong) -> jbyteArray,
+    Java_io_peerconnection_android_NativeBridge_maintainDiscovery(handle: jlong) -> jbyteArray,
     std::ptr::null_mut(),
     |env| {
         let (_, discovery) = discovery(handle)?;
@@ -421,7 +467,7 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_selectDiscovery(
+    Java_io_peerconnection_android_NativeBridge_selectDiscovery(
         handle: jlong,
         incoming: jboolean,
         id: jlong,
@@ -467,7 +513,7 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_shutdownDiscovery(handle: jlong) -> (),
+    Java_io_peerconnection_android_NativeBridge_shutdownDiscovery(handle: jlong) -> (),
     (),
     |_env| {
         let (_, discovery) = discovery(handle)?;

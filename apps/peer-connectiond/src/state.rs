@@ -30,7 +30,7 @@ pub(crate) struct App {
     pub(crate) interface: Option<IpAddr>,
     pub(crate) hotspot: crate::hotspot::State,
     pub(crate) gateway_route: AsyncMutex<crate::local::GatewayCache>,
-    pub(crate) mutations: AsyncMutex<()>,
+    mutations: Mutex<BTreeMap<PeerId, Weak<AsyncMutex<()>>>>,
     pub(crate) pipes: Arc<Semaphore>,
     store: PathBuf,
     endpoint_writer: Mutex<()>,
@@ -131,7 +131,7 @@ impl App {
             interface: None,
             hotspot: crate::hotspot::State::default(),
             gateway_route: AsyncMutex::default(),
-            mutations: AsyncMutex::new(()),
+            mutations: Mutex::default(),
             pipes: Arc::new(Semaphore::new(if profile.compact() { 4 } else { 32 })),
             store,
             endpoint_writer: Mutex::new(()),
@@ -150,6 +150,24 @@ impl App {
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().expect("daemon state mutex poisoned")
+    }
+
+    // Serialize publication and teardown for one identity only. No registry
+    // guard survives a wait or a filesystem operation.
+    pub(crate) async fn mutation(&self, id: PeerId) -> tokio::sync::OwnedMutexGuard<()> {
+        let gate = {
+            let mut gates = self
+                .mutations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            gates.retain(|_, weak| weak.strong_count() != 0);
+            gates.get(&id).and_then(Weak::upgrade).unwrap_or_else(|| {
+                let gate = Arc::new(AsyncMutex::new(()));
+                gates.insert(id, Arc::downgrade(&gate));
+                gate
+            })
+        };
+        gate.lock_owned().await
     }
 
     pub(crate) fn endpoint(&self, id: PeerId) -> Result<SocketAddr, Failure> {
@@ -447,6 +465,7 @@ impl App {
                     path: s.peer.path_kind().as_str(),
                     carrier: match s.peer.control_route().carrier {
                         Carrier::Gatt => "gatt",
+                        Carrier::Rfcomm => "rfcomm",
                         Carrier::Tcp => "tcp",
                         Carrier::Quic => "quic",
                     },
@@ -581,6 +600,54 @@ pub(crate) mod tests {
             incoming.unwrap(),
             endpoint,
         )
+    }
+
+    #[tokio::test]
+    async fn failed_pair_publication_rolls_back_only_the_new_pin() {
+        for cause in [
+            Failure::Capacity,
+            Failure::Storage,
+            Failure::UnknownPeer,
+            Failure::Disconnected,
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let (mut app, peer, _remote, endpoint) = paired_app(directory.path()).await;
+            let id = peer.peer_id();
+            match cause {
+                Failure::Capacity => {
+                    Arc::get_mut(&mut app).unwrap().platform.profile =
+                        crate::platform::Profile::Kindle;
+                    let mut state = app.lock();
+                    state.sessions.insert(PeerId([1; 32]), Sessions::default());
+                    state.sessions.insert(PeerId([2; 32]), Sessions::default());
+                }
+                Failure::Storage => std::fs::create_dir(&app.store).unwrap(),
+                Failure::UnknownPeer => assert!(app.runtime.revoke(id).await.unwrap()),
+                Failure::Disconnected => peer.request_close(),
+                _ => unreachable!(),
+            }
+            let error = crate::publish_pair(&app, &app.runtime, peer, endpoint)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), cause.code());
+            assert!(!app.runtime.is_pinned(id));
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_mutations_only_serialize_the_same_identity() {
+        let directory = tempfile::tempdir().unwrap();
+        let (app, _peer, _remote, _) = paired_app(directory.path()).await;
+        let first = app.mutation(PeerId([1; 32])).await;
+        let second = app.mutation(PeerId([1; 32]));
+        tokio::pin!(second);
+        tokio::select! {
+            biased;
+            _ = &mut second => panic!("same peer raced"),
+            _ = app.mutation(PeerId([2; 32])) => {}
+        }
+        drop(first);
+        drop(second.await);
     }
 
     #[tokio::test]

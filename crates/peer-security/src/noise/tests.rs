@@ -243,6 +243,31 @@ fn d1_matches_both_directions_and_invalidates_revoked_material() {
 }
 
 #[test]
+fn directed_resume_survives_anonymous_exhaustion_and_replay_after_reopen() {
+    let pair = Pair::new();
+    pair.provision();
+    for _ in 0..32 {
+        assert!(pair.reply(&[0; HANDSHAKE_LEN]).is_err());
+    }
+    let (client, init) = pair.start();
+    assert!(matches!(pair.reply(&init), Err(NoiseError::RateLimited)));
+    let (server, reply) =
+        NoiseResponder::reply(&pair.b, &pair.b_pins, Some(pair.a.peer_id()), &init).unwrap();
+    let request = client
+        .finish(&reply)
+        .unwrap()
+        .seal(BootstrapKind::Request, 2, REQUEST)
+        .unwrap();
+    drop(server.confirm(2, &request).unwrap());
+    drop(pair.b_pins);
+    let reopened = PinStore::open(&pair.dir.path().join("b-pins")).unwrap();
+    assert!(matches!(
+        NoiseResponder::reply(&pair.b, &reopened, None, &init),
+        Err(NoiseError::Replay)
+    ));
+}
+
+#[test]
 fn authenticates_request_once_and_never_reuses_reply_keys() {
     let pair = Pair::new();
     assert!(matches!(

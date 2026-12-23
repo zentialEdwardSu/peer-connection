@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <condition_variable>
 #include <mutex>
 #include <optional>
@@ -32,7 +33,13 @@ constexpr auto startup_timeout = 1500ms;
 constexpr auto stop_timeout = 2250ms;
 constexpr auto watcher_poll = 10ms;
 constexpr auto write_timeout = 2s;
-constexpr auto connect_timeout = 12s;
+constexpr auto connect_timeout = 20s;
+void trace_step(const char* phase) {
+    wchar_t value[2]{};
+    if (GetEnvironmentVariableW(L"PEER_BLE_TRACE", value, 2)==1 && value[0]==L'1') {
+        std::fprintf(stderr, "BLE %s\n",phase);
+    }
+}
 std::atomic<uint64_t> next_candidate{0};
 std::atomic<uint64_t> next_link{0};
 
@@ -53,7 +60,8 @@ void require(bool valid) {
     if (!valid) throw std::runtime_error("Windows BLE Central operation failed");
 }
 
-std::optional<nl_ble::discovery_hint> advertised_hint(BluetoothLEAdvertisement const& advertisement) {
+std::optional<nl_ble::discovery_hint> advertised_hint(BluetoothLEAdvertisement const& advertisement,
+        std::vector<uint8_t>& name) {
     std::optional<nl_ble::discovery_hint> hint;
     const auto merge = [&hint](auto candidate) {
         if (!candidate) return true;
@@ -66,12 +74,19 @@ std::optional<nl_ble::discovery_hint> advertised_hint(BluetoothLEAdvertisement c
     }
     for (auto const& section : advertisement.DataSections()) {
         const auto type = section.DataType();
-        if (type != 0x06 && type != 0x07) continue;
+        if (type != 0x06 && type != 0x07 && type != 0x21) continue;
         const auto buffer = section.Data();
-        if (!buffer || buffer.Length() == 0 || buffer.Length() > 254 || buffer.Length() % 16 != 0) continue;
+        if (!buffer || buffer.Length() < 16 || buffer.Length() > 254) continue;
         std::vector<uint8_t> bytes(buffer.Length());
         DataReader::FromBuffer(buffer).ReadBytes(bytes);
         const auto data = std::span<const uint8_t>(bytes);
+        if (type == 0x21) {
+            const auto candidate = nl_ble::discovery_from_ad_uuid(data.first<16>());
+            if (!merge(candidate)) return std::nullopt;
+            if (candidate && data.size() > 16 && data.size() <= 64) name.assign(bytes.begin() + 16, bytes.end());
+            continue;
+        }
+        if (data.size() % 16 != 0) continue;
         for (size_t offset = 0; offset < data.size(); offset += 16) {
             if (!merge(nl_ble::discovery_from_ad_uuid(data.subspan(offset).first<16>()))) return std::nullopt;
         }
@@ -151,12 +166,13 @@ struct central::state : std::enable_shared_from_this<state> {
                 const address observed{args.BluetoothAddress(), args.BluetoothAddressType()};
                 if (observed.value == 0) return;
                 if (self->discovery) {
-                    const auto hint = advertised_hint(args.Advertisement());
+                    std::vector<uint8_t> name;
+                    const auto hint = advertised_hint(args.Advertisement(), name);
                     if (!hint) return;
                     const auto connectable = args.AdvertisementType() == BluetoothLEAdvertisementType::ScanResponse
                         ? connectability::unknown : args.IsConnectable() ? connectability::yes : connectability::no;
                     if (const auto update = self->dynamic_candidates.observe(observed,
-                            {*hint, args.RawSignalStrengthInDBm(), connectable}, clock_type::now(),
+                            {*hint, args.RawSignalStrengthInDBm(), connectable, std::move(name)}, clock_type::now(),
                             [] { return ++next_candidate; })) {
                         self->emit({discovery_candidate, update->first, update->second.encode()});
                     }
@@ -242,15 +258,24 @@ struct central::state : std::enable_shared_from_this<state> {
         { std::lock_guard lock(mutex); require(!retired && !watcher_status.aborted); }
         const auto deadline = clock_type::now() + connect_timeout;
         const auto cancelled = [&] { return retired.load(); };
+        trace_step("open");
         auto open = remote.type == BluetoothAddressType::Unspecified
             ? BluetoothLEDevice::FromBluetoothAddressAsync(remote.value)
             : BluetoothLEDevice::FromBluetoothAddressAsync(remote.value, remote.type);
         device = await_operation(open, deadline, cancelled);
         require(static_cast<bool>(device));
-        auto services = await_operation(device.GetGattServicesForUuidAsync(selected.uuid, BluetoothCacheMode::Uncached),
-            deadline, cancelled);
-        require(services.Status() == GattCommunicationStatus::Success && services.Services().Size() == 1);
-        service = services.Services().GetAt(0);
+        // Dynamic services change UUID on every round. Enumerate the
+        // uncached services once and accept only the exact advertised UUID.
+        trace_step("enumerating services");
+        auto services = await_operation(device.GetGattServicesAsync(BluetoothCacheMode::Uncached), deadline, cancelled);
+        require(services.Status() == GattCommunicationStatus::Success);
+        for (auto const& candidate : services.Services()) {
+            if (candidate.Uuid() != selected.uuid) continue;
+            require(!service);
+            service = candidate;
+        }
+        require(static_cast<bool>(service));
+        trace_step("control characteristic");
         auto characteristics = await_operation(service.GetCharacteristicsForUuidAsync(control_uuid, BluetoothCacheMode::Uncached),
             deadline, cancelled);
         require(characteristics.Status() == GattCommunicationStatus::Success && characteristics.Characteristics().Size() == 1);
@@ -298,12 +323,14 @@ struct central::state : std::enable_shared_from_this<state> {
                 } catch (...) { self->emit({failed, self->link, {}}); }
             }
         });
+        trace_step("subscribe");
         subscription_attempted = true;
         const auto status = await_operation(control.WriteClientCharacteristicConfigurationDescriptorAsync(
             GattClientCharacteristicConfigurationDescriptorValue::Notify), deadline, cancelled);
         std::lock_guard lock(mutex);
         require(!retired && device.ConnectionStatus() == BluetoothConnectionStatus::Connected);
         require(att.subscribed(status == GattCommunicationStatus::Success, session.MaxPduSize()));
+        trace_step("ready");
         emit({ready, link, encode_mtu(att.mtu)});
     }
 
@@ -318,30 +345,38 @@ struct central::state : std::enable_shared_from_this<state> {
             std::lock_guard lock(mutex);
             att.ready = false;
         }
-        if (subscription_attempted && device.ConnectionStatus() == BluetoothConnectionStatus::Connected) {
+        if (subscription_attempted) {
             try {
-                const auto status = await_operation(control.WriteClientCharacteristicConfigurationDescriptorAsync(
-                    GattClientCharacteristicConfigurationDescriptorValue::None), clock_type::now() + 1s, [] { return false; });
-                require(status == GattCommunicationStatus::Success ||
-                    device.ConnectionStatus() == BluetoothConnectionStatus::Disconnected);
+                if (device.ConnectionStatus() == BluetoothConnectionStatus::Connected) {
+                    const auto status = await_operation(control.WriteClientCharacteristicConfigurationDescriptorAsync(
+                        GattClientCharacteristicConfigurationDescriptorValue::None), clock_type::now() + 1s, [] { return false; });
+                    require(status == GattCommunicationStatus::Success ||
+                        device.ConnectionStatus() == BluetoothConnectionStatus::Disconnected);
+                }
             } catch (...) {
                 // Android can close its server concurrently with CCCD removal. Explicit
                 // local session closure still retires the subscription below.
             }
         }
-        if (notify_token.value) control.ValueChanged(std::exchange(notify_token, {}));
-        if (status_token.value) device.ConnectionStatusChanged(std::exchange(status_token, {}));
-        if (mtu_token.value) session.MaxPduSizeChanged(std::exchange(mtu_token, {}));
+        std::exception_ptr failed_step;
+        const auto attempt = [&](auto&& step) {
+            try { step(); }
+            catch (...) { if (!failed_step) failed_step = std::current_exception(); }
+        };
+        if (notify_token.value) attempt([&] { control.ValueChanged(std::exchange(notify_token, {})); });
+        if (status_token.value) attempt([&] { device.ConnectionStatusChanged(std::exchange(status_token, {})); });
+        if (mtu_token.value) attempt([&] { session.MaxPduSizeChanged(std::exchange(mtu_token, {})); });
         if (session) {
-            if (session.CanMaintainConnection()) session.MaintainConnection(false);
-            session.Close();
+            attempt([&] { if (session.CanMaintainConnection()) session.MaintainConnection(false); });
+            attempt([&] { session.Close(); });
         }
-        if (service) service.Close();
-        device.Close();
+        if (service) attempt([&] { service.Close(); });
+        attempt([&] { device.Close(); });
         control = nullptr;
         service = nullptr;
         session = nullptr;
         device = nullptr;
+        if (failed_step) std::rethrow_exception(failed_step);
     }
 
     void run_session() {
@@ -387,18 +422,28 @@ struct central::state : std::enable_shared_from_this<state> {
         try {
             init_apartment();
             try { run_session(); } catch (...) {
-                std::lock_guard lock(mutex);
-                emit({failed, link, {}});
+                trace_step("failed");
+                // A failure to enqueue a diagnostic must not skip either cleanup step.
+                try {
+                    std::lock_guard lock(mutex);
+                    emit({failed, link, {}});
+                } catch (...) {}
             }
-            try {
-                stop_watcher();
-                release_link();
+            bool released = true;
+            try { stop_watcher(); } catch (...) {
+                released = false;
+                watcher = nullptr;
+            }
+            try { release_link(); } catch (...) { released = false; }
+            {
                 std::lock_guard lock(mutex);
-                cleaned = !discovery || !start_called || (watcher_status.confirmed && !watcher_status.aborted);
-            } catch (...) {}
+                cleaned = released && (!discovery || !start_called ||
+                    (watcher_status.confirmed && !watcher_status.aborted));
+            }
             uninit_apartment();
         } catch (...) {}
         std::lock_guard lock(mutex);
+        trace_step(cleaned ? "released" : "release incomplete");
         clean = cleaned;
         finished = true;
         changed.notify_all();
@@ -450,7 +495,7 @@ bool central::write(uint64_t link, const uint8_t* bytes, int length) {
     state_->writing = true;
     state_->written = false;
     state_->changed.notify_all();
-    if (state_->changed.wait_for(lock, write_timeout, [&] { return !state_->writing || state_->finished || state_->retired; })) {
+    if (state_->changed.wait_for(lock, write_timeout + 500ms, [&] { return !state_->writing || state_->finished || state_->retired; })) {
         return state_->written;
     }
     state_->retired = true;
@@ -470,7 +515,7 @@ bool central::stop() {
     std::unique_lock lock(state_->mutex);
     state_->retired = true;
     state_->changed.notify_all();
-    if (!state_->changed.wait_for(lock, stop_timeout, [&] { return state_->finished; })) return false;
+    if (!state_->changed.wait_for(lock, stop_timeout + 1750ms, [&] { return state_->finished; })) return false;
     lock.unlock();
     if (worker_.joinable()) worker_.join();
     return state_->clean;

@@ -86,7 +86,21 @@ fn pair(a: &Identity, b: &Identity) -> (PendingPin, PendingPin) {
 }
 
 fn endpoint(server: Option<ServerTls>, config: Config) -> Endpoint {
-    Endpoint::new(UdpSocket::bind("127.0.0.1:0").unwrap(), server, config).unwrap()
+    Endpoint::from_socket_factory(
+        |addr| UdpSocket::bind(addr.unwrap_or_else(|| "127.0.0.1:0".parse().unwrap())),
+        server,
+        config,
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn auto_backend_requires_rebind_factory() {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    assert!(matches!(
+        Endpoint::new(socket, None, Config::default()),
+        Err(Error::Config)
+    ));
 }
 
 fn setup(config: Config, wrong_server: bool) -> Pair {
@@ -296,14 +310,14 @@ async fn pipe_admission_rejects_early_data_and_expires() {
         .unwrap();
     assert!(matches!(pending.accept().await, Err(Error::EarlyData)));
     assert!(
-        matches!(timeout(Duration::from_secs(2), early_recv.read(&mut [0; 1])).await.expect("RESET_STREAM arrived"), Err(quinn::ReadError::Reset(code)) if code.into_inner() == 1)
+        matches!(timeout(Duration::from_secs(2), early_recv.read(&mut [0; 1])).await.expect("RESET_STREAM arrived"), Err(quinn::ReadError::Reset(code)) if code.into_inner() == u64::from(STREAM_ABORT))
     );
     assert_eq!(
         timeout(Duration::from_secs(2), early_send.stopped())
             .await
             .expect("STOP_SENDING arrived")
             .unwrap(),
-        Some(quinn::VarInt::from_u32(1))
+        Some(quinn::VarInt::from_u32(0x02_0000))
     );
     drop((early_send, early_recv));
 
@@ -318,13 +332,18 @@ async fn pipe_admission_rejects_early_data_and_expires() {
     assert!(reason.is_ok());
     assert!(matches!(rejected, Err(Error::Rejected { code: 42, .. })));
 
+    let (abandoned, ()) = tokio::join!(a.open_pipe("abandoned"), async {
+        drop(b.accept_pipe().await.unwrap());
+    });
+    assert!(matches!(abandoned, Err(Error::Rejected { code: 1, .. })));
+
     let (timeout_send, timeout_recv) = timeout(Duration::from_secs(2), a.inner.open_bi())
         .await
         .unwrap()
         .unwrap();
     let mut stream = Stream::new((timeout_send, timeout_recv), None);
     stream.write_all(&QuicStream::Pipe.encode()).await.unwrap();
-    write_frame(&mut stream, MessageType::PipeOpen, 12, b"timeout".to_vec())
+    write_frame(&mut stream, MessageType::PipeOpen, 13, b"timeout".to_vec())
         .await
         .unwrap();
     let pending = timeout(Duration::from_secs(2), b.accept_pipe())
@@ -343,6 +362,26 @@ async fn pipe_admission_rejects_early_data_and_expires() {
     assert!(matches!(pending.accept().await, Err(Error::Timeout)));
     drop(stream);
     let (_sending, _receiving) = open(&a, &b, "expired slot recovered").await;
+}
+
+#[tokio::test]
+async fn remote_quota_is_distinct_from_abandoning_an_offer() {
+    let peers = setup(
+        Config {
+            max_pipes: 1,
+            ..Config::default()
+        },
+        false,
+    );
+    let (a, b) = peers.admit().await;
+    let reserved = b.pipes.clone().try_acquire_owned().unwrap();
+    assert!(matches!(
+        a.open_pipe("full").await,
+        Err(Error::Rejected { code: 2, .. })
+    ));
+    assert!(matches!(b.accept_pipe().await, Err(Error::AtCapacity)));
+    drop(reserved);
+    let (_sending, _receiving) = open(&a, &b, "quota released").await;
 }
 
 #[tokio::test]
@@ -437,9 +476,7 @@ async fn partial_preface_does_not_block_other_pipe_admissions() {
     let (dropped, ()) = tokio::join!(a.open_pipe("dropped"), async {
         drop(b.accept_pipe().await.unwrap());
     });
-    assert!(
-        matches!(dropped, Err(Error::Io(error)) if error.kind() == io::ErrorKind::ConnectionReset)
-    );
+    assert!(matches!(dropped, Err(Error::Rejected { code: 1, .. })));
 }
 
 #[tokio::test]

@@ -120,7 +120,7 @@ pub struct NoiseResponder {
 struct PinConfirmation {
     pin: NoisePin,
     init_hash: [u8; 32],
-    attempt: Instant,
+    attempt: (Option<PeerId>, Instant),
 }
 
 impl NoiseResponder {
@@ -137,10 +137,10 @@ impl NoiseResponder {
         expected: Option<PeerId>,
         init: &[u8],
     ) -> Result<(Self, [u8; HANDSHAKE_LEN]), NoiseError> {
-        let attempt = pins.reserve_noise_attempt()?;
         let (remote, payload) = handshake_parts(init)?;
         let init_hash = sha256(&[init]);
         pins.reject_confirmed_init(&init_hash)?;
+        let attempt = pins.reserve_noise_attempt(expected)?;
         let local = identity.peer_id();
         let mut matched = None;
         let mut ambiguous = false;

@@ -30,7 +30,7 @@ use super::{
     read_byte_range, scope, store,
 };
 
-struct LanLease {
+pub(super) struct LanLease {
     source: Ipv4Addr,
     index: u32,
     network: u64,
@@ -38,6 +38,15 @@ struct LanLease {
 }
 
 impl LanLease {
+    pub(super) fn new(source: Ipv4Addr, index: u32, network: u64, loss: LeaseLoss) -> Self {
+        Self {
+            source,
+            index,
+            network,
+            loss,
+        }
+    }
+
     fn socket(&self, port: u16, kind: crate::sockets::Kind) -> io::Result<Socket> {
         if self.loss.is_lost() {
             return Err(io::ErrorKind::NotConnected.into());
@@ -78,6 +87,16 @@ impl LocalInterfaceLease for LanLease {
     fn udp_socket(&self, port: u16) -> io::Result<UdpSocket> {
         self.socket(port, crate::sockets::Kind::Datagram)
             .map(Into::into)
+    }
+    fn discovery_socket(&self, port: u16) -> io::Result<UdpSocket> {
+        if self.loss.is_lost() {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        let socket = crate::sockets::discovery_socket(self.network, port)?;
+        if self.loss.is_lost() {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        Ok(socket)
     }
     fn close(&self) -> io::Result<()> {
         self.loss.mark_lost();
@@ -239,12 +258,9 @@ impl Callbacks {
         &self,
         callback: impl FnOnce(&mut JNIEnv<'_>, &JObject<'_>) -> jni::errors::Result<T>,
     ) -> io::Result<T> {
-        let mut env = self.vm.attach_current_thread().map_err(message)?;
-        let result = callback(&mut env, self.java.as_obj());
-        if matches!(result, Err(jni::errors::Error::JavaException)) {
-            let _ = env.exception_clear();
-        }
-        result.map_err(message)
+        crate::rfcomm::with_env(&self.vm, "invoke platform callback", |env| {
+            callback(env, self.java.as_obj())
+        })
     }
 
     fn stage(&self, stage: HandoffStage) -> io::Result<()> {
@@ -298,6 +314,7 @@ fn register_session(
         Carrier::Tcp => 0,
         Carrier::Quic => 1,
         Carrier::Gatt => return Err(invalid("unexpected GATT handoff data plane").into()),
+        Carrier::Rfcomm => return Err(invalid("unexpected RFCOMM handoff data plane").into()),
     };
     let frequency = i32::try_from(info.frequency_mhz.unwrap_or_default())?;
     let session_id = next()?;
@@ -327,7 +344,7 @@ fn register_session(
         );
     }
     let result = env.new_object(
-        "com/betterhv/peer/android/NativeHandoffResult",
+        "io/peerconnection/android/NativeHandoffResult",
         "(JJ[BZZII)V",
         &[
             JValue::Long(session_id),
@@ -346,7 +363,7 @@ fn register_session(
 }
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_scheduleHandoff(
+    Java_io_peerconnection_android_NativeBridge_scheduleHandoff(
         handle: jlong,
         selection: jlong,
         timeout: jlong,
@@ -379,7 +396,7 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_cancelHandoff(handle: jlong) -> (),
+    Java_io_peerconnection_android_NativeBridge_cancelHandoff(handle: jlong) -> (),
     (),
     |_env| {
         if let Ok((_, pending)) = request(handle) {
@@ -390,7 +407,7 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_provideHandoffInvitation(
+    Java_io_peerconnection_android_NativeBridge_provideHandoffInvitation(
         handle: jlong,
         allowed: jboolean,
         input: JByteArray<'_>,
@@ -423,7 +440,7 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_establishHandoff(
+    Java_io_peerconnection_android_NativeBridge_establishHandoff(
         handle: jlong,
         mode: jint,
         expected: JByteArray<'_>,
@@ -512,7 +529,7 @@ jni!(
 );
 
 jni!(
-    Java_com_betterhv_peer_android_NativeBridge_shutdownHandoff(handle: jlong) -> (),
+    Java_io_peerconnection_android_NativeBridge_shutdownHandoff(handle: jlong) -> (),
     (),
     |_env| {
         let (_, Resource::Handoff(session)) = lookup(handle)? else {

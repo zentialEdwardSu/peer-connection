@@ -17,6 +17,38 @@ const ATTEMPT_WINDOW: Duration = Duration::from_secs(10);
 const EXPORTER_LABEL: &[u8] = b"EXPORTER-peer-connection-v5-ble-noise-psk";
 const FIRST_EXPORTER_LABEL: &[u8] = b"EXPORTER-peer-connection-v5-ble-first-noise-psk";
 
+const REPLAY_MAGIC: &[u8] = b"PCRW1";
+
+fn replay_path(path: &std::path::Path) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".replay");
+    name.into()
+}
+
+pub(super) fn load_replays(
+    path: &std::path::Path,
+) -> Result<std::collections::VecDeque<[u8; 32]>, Error> {
+    use std::io::Read;
+    let file = match std::fs::File::open(replay_path(path)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(std::collections::VecDeque::new());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let mut bytes = Vec::new();
+    file.take((REPLAY_MAGIC.len() + 32 * REPLAY_WINDOW + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    let (records, tail) = bytes
+        .strip_prefix(REPLAY_MAGIC)
+        .ok_or(Error::InvalidStore)?
+        .as_chunks::<32>();
+    if !tail.is_empty() || records.len() > REPLAY_WINDOW {
+        return Err(Error::InvalidStore);
+    }
+    Ok(records.iter().copied().collect())
+}
+
 #[derive(Default)]
 pub(super) struct AttemptWindow {
     started: Option<Instant>,
@@ -78,7 +110,7 @@ impl NoisePin {
     pub(crate) fn confirm_init(
         &self,
         init_hash: [u8; 32],
-        attempt: Instant,
+        attempt: (Option<PeerId>, Instant),
     ) -> Result<(), NoiseError> {
         self.with_current(|| {
             let mut confirmed = self
@@ -90,17 +122,32 @@ impl NoisePin {
             if confirmed.contains(&init_hash) {
                 return Err(NoiseError::Replay);
             }
-            let mut attempts = self
+            let mut next = confirmed.clone();
+            if next.len() == REPLAY_WINDOW {
+                next.pop_front();
+            }
+            next.push_back(init_hash);
+            let path = replay_path(&self.store.0.path);
+            let mut bytes = REPLAY_MAGIC.to_vec();
+            for hash in &next {
+                bytes.extend_from_slice(hash);
+            }
+            super::write_temp(&path, &bytes)
+                .map_err(Error::Io)?
+                .persist(&path)
+                .map_err(|err| Error::Io(err.error))?;
+            *confirmed = next;
+            super::sync_parent(&path).map_err(Error::CommittedNotSynced)?;
+            if let Some(bucket) = self
                 .store
                 .0
                 .noise_attempts
                 .lock()
-                .map_err(|_| Error::InvalidStore)?;
-            if confirmed.len() == REPLAY_WINDOW {
-                confirmed.pop_front();
+                .map_err(|_| Error::InvalidStore)?
+                .get_mut(&attempt.0)
+            {
+                bucket.refund(attempt.1);
             }
-            confirmed.push_back(init_hash);
-            attempts.refund(attempt);
             Ok(())
         })
     }
@@ -179,13 +226,32 @@ impl PinStore {
         })?;
         Ok(())
     }
-    pub(crate) fn reserve_noise_attempt(&self) -> Result<Instant, NoiseError> {
+    pub(crate) fn reserve_noise_attempt(
+        &self,
+        expected: Option<PeerId>,
+    ) -> Result<(Option<PeerId>, Instant), NoiseError> {
+        // Only current PSK records can create a dedicated bucket. An arbitrary
+        // untrusted hint must never allocate a new per-peer counter.
+        let pins = self.0.pins.lock().map_err(|_| Error::InvalidStore)?;
+        let eligible = |peer: &PeerId| {
+            pins.entries
+                .get(peer)
+                .is_some_and(|record| record.wrapped_psk.is_some())
+        };
+        let bucket = expected.filter(eligible);
         let mut attempts = self
             .0
             .noise_attempts
             .lock()
             .map_err(|_| Error::InvalidStore)?;
-        attempts.reserve(Instant::now())
+        attempts.retain(|id, _| id.as_ref().is_none_or(eligible));
+        Ok((
+            bucket,
+            attempts
+                .entry(bucket)
+                .or_default()
+                .reserve(Instant::now())?,
+        ))
     }
 
     pub(crate) fn reject_confirmed_init(&self, init_hash: &[u8; 32]) -> Result<(), NoiseError> {

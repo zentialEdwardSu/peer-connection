@@ -2,7 +2,7 @@ use std::{
     collections::VecDeque,
     io,
     ops::Deref,
-    sync::{Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex},
     time::Duration,
 };
 
@@ -11,6 +11,7 @@ use peer_platform::{
 };
 use peer_proto::bootstrap::value_limit;
 
+use peer_platform::bluetooth::RfcommProvider;
 use peer_platform::{BleDriver, BleGeneration};
 use peer_proto::bootstrap::RecordKind;
 
@@ -86,6 +87,7 @@ pub(in crate::bootstrap) struct Duplex {
     mtu: u16,
     fault: Fault,
     pub(in crate::bootstrap) confirmed_stop: bool,
+    pub(super) rfcomm: Option<Arc<dyn RfcommProvider>>,
     pub(in crate::bootstrap) before_stop:
         Option<Box<dyn Fn(usize) -> io::Result<()> + Send + Sync>>,
 }
@@ -102,6 +104,7 @@ impl Duplex {
             mtu,
             fault,
             confirmed_stop: true,
+            rfcomm: None,
             before_stop: None,
         }
     }
@@ -132,6 +135,10 @@ impl<D: Deref<Target = Duplex>> Driver<D> {
 }
 
 impl<D: Deref<Target = Duplex> + Send + Sync> BleDriver for Driver<D> {
+    fn rfcomm_provider(&self) -> Option<Arc<dyn RfcommProvider>> {
+        self.duplex.rfcomm.clone()
+    }
+
     fn supports_confirmed_stop(&self) -> bool {
         self.duplex.confirmed_stop
     }
@@ -256,14 +263,17 @@ impl<D: Deref<Target = Duplex> + Send + Sync> BleDriver for Driver<D> {
             return Err(io::Error::new(io::ErrorKind::NotConnected, NATIVE_ERROR));
         }
         assert!(bytes.len() <= value_limit(self.duplex.mtu).unwrap());
-        let kind = bytes[1];
-        if bytes[4] == 0 {
-            radio.sent[self.side].push(kind);
-        }
+        let (kind, last) = if let [0x10, kind, _, _, index, count, ..] = bytes {
+            if *index == 0 {
+                radio.sent[self.side].push(*kind);
+            }
+            (Some(*kind), index.checked_add(1) == Some(*count))
+        } else {
+            (None, false)
+        };
         let mut bytes = bytes.to_vec();
-        let last = bytes[4] + 1 == bytes[5];
         match self.duplex.fault {
-            Fault::Tamper(record) if kind == record as u8 && last => {
+            Fault::Tamper(record) if last && kind == Some(record as u8) => {
                 *bytes.last_mut().unwrap() ^= 0x80;
             }
             _ => {}
@@ -276,8 +286,8 @@ impl<D: Deref<Target = Duplex> + Send + Sync> BleDriver for Driver<D> {
         });
         if last
             && match self.duplex.fault {
-                Fault::CloseBeforeAccept => kind == RecordKind::EncryptedOffer as u8,
-                Fault::CloseAfterAccept => kind == RecordKind::EncryptedAccept as u8,
+                Fault::CloseBeforeAccept => kind == Some(RecordKind::EncryptedOffer as u8),
+                Fault::CloseAfterAccept => kind == Some(RecordKind::EncryptedAccept as u8),
                 _ => false,
             }
         {

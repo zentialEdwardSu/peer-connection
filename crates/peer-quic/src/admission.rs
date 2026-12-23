@@ -42,7 +42,10 @@ impl<D, T> SharedOffer<D, T> {
     pub(super) async fn submit(&self, decision: D) -> Result<T, Error> {
         let (complete, result) = oneshot::channel();
         {
-            let mut status = self.status.lock().unwrap();
+            let mut status = self
+                .status
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             match std::mem::replace(&mut *status, Status::Taken) {
                 Status::Waiting => *status = Status::Submitted(decision, complete),
                 Status::Failed(error) => return Err(error),
@@ -58,7 +61,10 @@ impl<D, T> SharedOffer<D, T> {
     }
 
     fn fail(&self, error: Error) {
-        let mut status = self.status.lock().unwrap();
+        let mut status = self
+            .status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let previous = std::mem::replace(&mut *status, Status::Taken);
         match previous {
             Status::Waiting => {
@@ -75,7 +81,10 @@ impl<D, T> SharedOffer<D, T> {
     async fn decision(&self) -> Result<(D, Completion<T>), Error> {
         loop {
             {
-                let mut status = self.status.lock().unwrap();
+                let mut status = self
+                    .status
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 match std::mem::replace(&mut *status, Status::Taken) {
                     Status::Waiting => *status = Status::Waiting,
                     Status::Submitted(decision, complete) => return Ok((decision, complete)),
@@ -127,7 +136,10 @@ impl SharedOffer<ControlDecision, Connection> {
 
     fn rejected_simultaneous(&self) -> bool {
         matches!(
-            *self.status.lock().unwrap(),
+            *self
+                .status
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
             Status::Failed(Error::SimultaneousDial)
         )
     }
@@ -225,7 +237,8 @@ impl PipeManager {
                 raw = self.connection.accept_bi() => {
                     let Ok(raw) = raw else { return };
                     let Ok(permit) = self.pipes.clone().try_acquire_owned() else {
-                        drop(Stream::new(raw, None));
+                        // Reject before parsing when no admission permit is available.
+                        Stream::new(raw, None).abort(quinn::VarInt::from_u32(REJECT_BASE + 2));
                         let _ = self.offers.try_send(Err(Error::AtCapacity));
                         continue;
                     };
@@ -292,6 +305,20 @@ async fn admit_pipe(mut stream: Stream, offers: OfferQueue, deadline: Instant) {
     let _ = complete.send(result);
 }
 
+impl SharedOffer<PipeDecision, Option<Stream>> {
+    pub(super) fn reject_unclaimed(&self) {
+        let mut status = self
+            .status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(*status, Status::Waiting) {
+            let (tx, _) = oneshot::channel();
+            *status = Status::Submitted(PipeDecision::Reject(1), tx);
+            self.changed.notify_one();
+        }
+    }
+}
+
 async fn pipe_open(stream: &mut Stream) -> Result<(u64, String), Error> {
     if read_preface(stream).await? != QuicStream::Pipe {
         return Err(Error::Protocol);
@@ -301,6 +328,9 @@ async fn pipe_open(stream: &mut Stream) -> Result<(u64, String), Error> {
         return Err(Error::Protocol);
     }
     let id = frame.request_id();
+    if (id % 2 == 1) != stream.client_initiated() {
+        return Err(Error::Protocol);
+    }
     let name = String::from_utf8(frame.into_payload()).map_err(|_| Error::Protocol)?;
     Ok((id, name))
 }

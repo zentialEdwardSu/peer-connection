@@ -123,11 +123,19 @@ impl State {
 
 impl Discovery {
     pub(super) fn engaged(&self) -> bool {
-        self.events.state.lock().unwrap().engaged
+        self.events
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .engaged
     }
 
     pub(super) fn leave(&self) -> io::Result<()> {
-        let mut state = self.events.state.lock().unwrap();
+        let mut state = self
+            .events
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.owned() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -144,10 +152,18 @@ impl Discovery {
         api: &Arc<dyn RadioApi>,
         generation: BleGeneration,
         hint: Option<[u8; 10]>,
+        name: Option<&str>,
     ) -> io::Result<()> {
         let index = if hint.is_some() { ADV } else { SCAN };
-        let mut reader = self.reader.lock().unwrap();
-        let mut state = self.events.state.lock().unwrap();
+        let mut reader = self
+            .reader
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self
+            .events
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.legs[index].owner.is_some()
             || state.selected
             || (index == SCAN && state.legs[ADV].queue.link.is_some())
@@ -167,7 +183,7 @@ impl Discovery {
             ..Leg::default()
         };
         let start = if let Some(hint) = hint {
-            api.discovery_advertise(generation, hint)
+            api.discovery_advertise_named(generation, hint, name)
         } else {
             api.discovery_scan(generation)
         };
@@ -203,7 +219,11 @@ impl Discovery {
         candidate: CandidateId,
         hint: [u8; 10],
     ) -> io::Result<()> {
-        let mut state = self.events.state.lock().unwrap();
+        let mut state = self
+            .events
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.index(generation) != Some(SCAN)
             || !state.legs[SCAN].live
             || state.selected
@@ -225,7 +245,11 @@ impl Discovery {
         action: impl FnOnce() -> Result<T, Error>,
     ) -> Option<io::Result<T>> {
         {
-            let state = self.events.state.lock().unwrap();
+            let state = self
+                .events
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let leg = &state.legs[state.index(generation)?];
             if !leg.live || leg.queue.link != Some(link) {
                 return Some(Err(stale()));
@@ -235,7 +259,11 @@ impl Discovery {
     }
 
     pub(super) fn stop(&self, api: &dyn RadioApi, generation: BleGeneration) -> io::Result<bool> {
-        let mut state = self.events.state.lock().unwrap();
+        let mut state = self
+            .events
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(index) = state.index(generation) else {
             return Ok(false);
         };
@@ -250,7 +278,11 @@ impl Discovery {
         }
         drop(state);
         api.discovery_stop(generation).map_err(io::Error::from)?;
-        let mut state = self.events.state.lock().unwrap();
+        let mut state = self
+            .events
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let leg = &mut state.legs[index];
         leg.owner = None;
         leg.queue.push(BleEvent::Stopped { generation });
@@ -267,14 +299,18 @@ impl Discovery {
     }
 
     pub(super) fn next_event(&self, timeout: Duration) -> Option<BleEvent> {
-        let state = self.events.state.lock().unwrap();
+        let state = self
+            .events
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (mut state, _) = self
             .events
             .changed
             .wait_timeout_while(state, timeout, |state| {
                 state.engaged && state.owned() && !state.has_events()
             })
-            .unwrap();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.pop()
     }
 
@@ -283,7 +319,7 @@ impl Discovery {
             .events
             .state
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .legs
             .each_ref()
             .map(|leg| leg.owner);
@@ -294,7 +330,12 @@ impl Discovery {
     }
 
     fn halt_reader(&self) -> io::Result<()> {
-        if let Some(reader) = self.reader.lock().unwrap().take() {
+        if let Some(reader) = self
+            .reader
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
             reader.stop.store(true, Ordering::Release);
             reader
                 .thread
@@ -315,7 +356,10 @@ fn spawn_reader(api: Arc<dyn RadioApi>, events: Arc<Events>) -> io::Result<Reade
                 &reader_stop,
                 |payload, timeout| api.discovery_poll(payload, timeout),
                 |frame, payload| {
-                    let mut state = events.state.lock().unwrap();
+                    let mut state = events
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     let result = if let Ok((generation, frame)) = frame {
                         state.handle(generation, &frame, payload);
                         true
@@ -350,7 +394,9 @@ fn decode(
     if role == BleRole::Central
         && frame.kind == 8
         && frame.link.0 != 0
-        && let Some([hint @ .., lo, hi, connectable]) = payload.get(..frame.len)
+        && let Some(body) = payload.get(..frame.len)
+        && let Some((metadata, name)) = body.split_at_checked(13)
+        && let [hint @ .., lo, hi, connectable] = metadata
         && let Ok(hint) = <[u8; 10]>::try_from(hint)
         && peer_platform::D1Hint::decode(hint).is_ok()
         && *connectable <= 2
@@ -360,7 +406,7 @@ fn decode(
             candidate: BleCandidate {
                 id: CandidateId(frame.link.0),
                 service_data: Some(hint.to_vec()),
-                manufacturer_data: None,
+                manufacturer_data: (!name.is_empty() && name.len() <= 48).then(|| name.to_vec()),
                 rssi: Some(i16::from_le_bytes([*lo, *hi])),
                 connectable: match connectable {
                     1 => Some(false),

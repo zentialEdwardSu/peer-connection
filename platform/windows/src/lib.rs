@@ -37,6 +37,11 @@ pub use local::{
 };
 #[cfg(any(windows, test))]
 mod network;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod rfcomm;
+#[cfg(windows)]
+pub use rfcomm::WindowsRfcomm;
 #[cfg(any(windows, test))]
 mod wfd;
 #[cfg(windows)]
@@ -53,7 +58,7 @@ pub use driver::{
 #[cfg(windows)]
 pub use legacy_sta::{LegacyStaAssociation, LegacyStaOutcome, LegacyStaRecovery, LegacyStaStatus};
 #[cfg(windows)]
-pub use wlan::{WindowsWlanState, windows_ready_wlan_interfaces};
+pub use wlan::{WindowsWlanState, windows_ready_wlan_interfaces, windows_uplink_mhz};
 
 #[cfg(any(windows, test))]
 use std::{fmt, io};

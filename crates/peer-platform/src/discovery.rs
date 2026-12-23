@@ -1,6 +1,6 @@
-//! A single event consumer owns both D1 generations until one role wins.
+//! A single event consumer owns scan and advertising until one role wins.
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io,
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
@@ -35,14 +35,62 @@ impl D1Hint {
     /// # Errors
     /// Rejects unsupported or unusable hints.
     pub fn decode(bytes: [u8; 10]) -> io::Result<Self> {
-        if bytes[0] != 0xd1 || bytes[1] & 0x80 != 0 || bytes[1] & 0x0c == 0 || bytes[2..6] == [0; 4]
-        {
+        let valid_flags = match bytes[0] {
+            0xd1 => bytes[1] & 0x80 == 0,
+            // An advertiser may offer to join the caller's group only on direct GATT.
+            0xd2 => bytes[1] & 0xc0 == 0 && (bytes[1] & 0x20 == 0 || bytes[1] & 0x12 == 0x12),
+            // D3 is exclusively a connectable Wi-Fi Direct owner advertisement.
+            0xd3 => bytes[1] & 0x92 == 0x92,
+            _ => false,
+        };
+        if !valid_flags || bytes[1] & 0x0c == 0 || bytes[2..6] == [0; 4] {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "invalid D1 hint",
+                "invalid discovery hint",
             ));
         }
         Ok(Self(bytes))
+    }
+
+    /// D2 identifier shared by BLE handles and UDP endpoints for this discovery round.
+    /// Never use this unverified hint as proof of identity.
+    #[must_use]
+    pub const fn round_id(self) -> Option<[u8; 8]> {
+        match self.0 {
+            [0xd2 | 0xd3, _, round @ ..] => Some(round),
+            _ => None,
+        }
+    }
+
+    /// The advertiser accepts a request for the caller to host a direct group.
+    /// This is only a routing hint, never permission to change networks.
+    #[must_use]
+    pub const fn accepts_caller_group(self) -> bool {
+        self.0[0] == 0xd2 && self.0[1] & 0x20 != 0
+    }
+
+    /// Upgrade a direct nearby advertisement to the opt-in channel planning format.
+    ///
+    /// # Errors
+    /// Rejects non-D2 or non-connectable Wi-Fi Direct advertisements.
+    pub fn with_group_owner(self, selectable: bool, can_join: bool) -> io::Result<Self> {
+        let mut bytes = self.0;
+        if bytes[0] != 0xd2 || self.accepts_caller_group() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        bytes[0] = 0xd3;
+        bytes[1] |= 0x80 | (u8::from(selectable) << 5) | (u8::from(can_join) << 6);
+        Self::decode(bytes)
+    }
+
+    /// D3 owner capabilities (can request a channel, can also join as a client).
+    /// These are unverified discovery hints, never authorization.
+    #[must_use]
+    pub const fn group_owner(&self) -> Option<(bool, bool)> {
+        match self.0 {
+            [0xd3, flags, ..] => Some((flags & 0x20 != 0, flags & 0x40 != 0)),
+            _ => None,
+        }
     }
 
     /// Decode a canonical UUID. Reverse BLE wire-order UUIDs before calling this.
@@ -98,7 +146,7 @@ impl D1Hint {
     /// True when the advertiser rotates through multiple resume pages.
     #[must_use]
     pub const fn is_paged(self) -> bool {
-        self.0[1] & 0x40 != 0
+        self.0[0] == 0xd1 && self.0[1] & 0x40 != 0
     }
 
     /// Public nonce shared by advertisements in one discovery round.
@@ -116,7 +164,7 @@ impl D1Hint {
     /// The intended short nonce of a directed invitation, when present.
     #[must_use]
     pub const fn directed_target(self) -> Option<u16> {
-        if self.0[1] & 0x20 == 0 {
+        if self.0[0] != 0xd1 || self.0[1] & 0x20 == 0 {
             None
         } else {
             Some(u16::from_be_bytes([self.0[6], self.0[7]]))
@@ -158,10 +206,17 @@ pub struct D1CandidateMatches {
 }
 
 impl D1CandidateMatches {
+    /// Returns the unambiguous possible pin while waiting for its page.
+    #[must_use]
+    pub const fn possible_peer(self) -> Option<[u8; 32]> {
+        if self.ambiguous { None } else { self.possible }
+    }
+
     /// Whether this hint belongs to the same advertised discovery round and route.
     #[must_use]
     pub fn same_round(self, hint: D1Hint) -> bool {
-        self.hint.nonce() == hint.nonce()
+        self.hint.round_id() == hint.round_id()
+            && self.hint.nonce() == hint.nonce()
             && self.hint.is_android() == hint.is_android()
             && self.hint.is_p2p() == hint.is_p2p()
     }
@@ -231,8 +286,14 @@ pub struct BleDiscovery {
     scan: Option<BleGeneration>,
     adv: Option<(BleGeneration, D1Hint)>,
     highest: BleGeneration,
+    advertise_only: bool,
     candidates: HashMap<CandidateId, (D1Hint, Instant)>,
     incoming: Option<(BleLinkId, u16)>,
+    incoming_round: Option<[u8; 8]>,
+    incoming_uplink: Option<u16>,
+    caller_group: bool,
+    reply_requested: bool,
+    pending_links: HashMap<BleLinkId, u16>,
     failed: Option<io::ErrorKind>,
 }
 
@@ -262,6 +323,19 @@ impl BleDiscovery {
         scan: BleGeneration,
         advertise: Option<(BleGeneration, D1Hint)>,
     ) -> io::Result<Self> {
+        Self::start_named(driver, scan, advertise, None)
+    }
+
+    /// Start a scan and optional named advertisement.
+    ///
+    /// # Errors
+    /// Rejects unsupported concurrency, invalid generation order and driver failures.
+    pub fn start_named(
+        driver: Arc<dyn BleDriver>,
+        scan: BleGeneration,
+        advertise: Option<(BleGeneration, D1Hint)>,
+        name: Option<&str>,
+    ) -> io::Result<Self> {
         if !driver.supports_confirmed_stop()
             || (advertise.is_some() && !driver.supports_dual_discovery())
         {
@@ -278,14 +352,66 @@ impl BleDiscovery {
             scan: Some(scan),
             adv: None,
             highest: scan,
+            advertise_only: false,
             candidates: HashMap::new(),
             incoming: None,
+            incoming_round: None,
+            incoming_uplink: None,
+            caller_group: false,
+            reply_requested: false,
+            pending_links: HashMap::new(),
             failed: None,
         };
         if let Some((generation, hint)) = advertise {
-            this.update_advertising(generation, hint)?;
+            this.update_named_advertising(generation, hint, name)?;
         }
         Ok(this)
+    }
+
+    /// Start an advertising-only round on a peripheral that cannot scan.
+    ///
+    /// # Errors
+    /// Returns an unsupported capability or driver startup error.
+    pub fn start_advertiser(
+        driver: Arc<dyn BleDriver>,
+        generation: BleGeneration,
+        hint: D1Hint,
+    ) -> io::Result<Self> {
+        Self::start_named_advertiser(driver, generation, hint, None)
+    }
+
+    /// Start a named advertisement on a peripheral that cannot scan.
+    ///
+    /// # Errors
+    /// Returns an unsupported capability or driver startup error.
+    pub fn start_named_advertiser(
+        driver: Arc<dyn BleDriver>,
+        generation: BleGeneration,
+        hint: D1Hint,
+        name: Option<&str>,
+    ) -> io::Result<Self> {
+        if !driver.supports_confirmed_stop() || !driver.roles().contains(&BleRole::Peripheral) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        if generation.0 == 0 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        driver.start_named_discovery_advertising(generation, hint.bytes(), name)?;
+        Ok(Self {
+            driver,
+            scan: None,
+            adv: Some((generation, hint)),
+            highest: generation,
+            advertise_only: true,
+            candidates: HashMap::new(),
+            incoming: None,
+            incoming_round: None,
+            incoming_uplink: None,
+            caller_group: false,
+            reply_requested: false,
+            pending_links: HashMap::new(),
+            failed: None,
+        })
     }
 
     /// Replace just the advertisement after confirming its predecessor stopped.
@@ -297,11 +423,20 @@ impl BleDiscovery {
         generation: BleGeneration,
         hint: D1Hint,
     ) -> io::Result<()> {
-        if !self.driver.supports_dual_discovery() {
+        self.update_named_advertising(generation, hint, None)
+    }
+
+    fn update_named_advertising(
+        &mut self,
+        generation: BleGeneration,
+        hint: D1Hint,
+        name: Option<&str>,
+    ) -> io::Result<()> {
+        if !self.advertise_only && !self.driver.supports_dual_discovery() {
             return Err(io::ErrorKind::Unsupported.into());
         }
         if self.failed.is_some()
-            || self.scan.is_none()
+            || (!self.advertise_only && self.scan.is_none())
             || self.incoming.is_some()
             || generation.0 <= self.highest.0
         {
@@ -309,9 +444,9 @@ impl BleDiscovery {
         }
         self.stop_advertising()?;
         self.highest = generation;
-        if let Err(error) = self
-            .driver
-            .start_discovery_advertising(generation, hint.bytes())
+        if let Err(error) =
+            self.driver
+                .start_named_discovery_advertising(generation, hint.bytes(), name)
         {
             self.failed = Some(error.kind());
             return Err(error);
@@ -379,6 +514,7 @@ impl BleDiscovery {
             }
             BleEvent::LinkReady { link, mtu, .. } if adv => {
                 self.incoming = Some((*link, *mtu));
+                self.pending_links.insert(*link, *mtu);
             }
             BleEvent::Stopped { .. } if scan => {
                 self.scan = None;
@@ -426,6 +562,164 @@ impl BleDiscovery {
         Ok(SelectedBle::new(&self.driver, generation, expected, None))
     }
 
+    /// Pump both D2 roles while the picker evaluates incoming links.
+    /// Link events are delivered to the picker, which owns expiry and buffering.
+    ///
+    /// # Errors
+    /// Returns the driver error if scanning or advertising failed.
+    pub fn next_nearby_event(&mut self, timeout: Duration) -> io::Result<Option<BleEvent>> {
+        let Some(event) = self.driver.next_event(timeout)? else {
+            return Ok(None);
+        };
+        if self.adv.is_some_and(|(g, _)| g == event.generation()) {
+            return Ok(Some(event));
+        }
+        Ok(self.accept(&event).then_some(event))
+    }
+
+    /// Validate a D2 preface addressed to this advertising round.
+    ///
+    /// # Errors
+    /// Rejects unrelated, malformed or reflected prefaces.
+    pub fn nearby_preface(&self, bytes: &[u8]) -> io::Result<[u8; 8]> {
+        self.nearby_request_hint(bytes).map(|(id, _)| id)
+    }
+
+    /// Check the exact advertising version and destination, returning the initiator
+    /// round and its optional, unverified WLAN frequency in MHz.
+    ///
+    /// # Errors
+    /// Rejects stale, reflected or mismatched prefaces.
+    pub fn nearby_request_hint(&self, bytes: &[u8]) -> io::Result<([u8; 8], Option<u16>)> {
+        let (_, hint) = self.adv.ok_or_else(stale)?;
+        parse_preface(bytes, hint)
+    }
+
+    /// Release one unselected D2 link without stopping either role.
+    pub fn dismiss_nearby(&self, link: BleLinkId) {
+        if let Some((generation, _)) = self.adv {
+            let _ = self.driver.disconnect(generation, link);
+        }
+    }
+
+    /// Transfer a D2 link and its bounded queue of records to secure handoff.
+    ///
+    /// # Errors
+    /// Returns an error if scan shutdown or generation validation fails.
+    pub fn select_nearby(
+        mut self,
+        generation: BleGeneration,
+        link: BleLinkId,
+        mtu: u16,
+        initiator: [u8; 8],
+        records: Vec<BleEvent>,
+    ) -> io::Result<SelectedBle> {
+        self.incoming = Some((link, mtu));
+        self.incoming_round = Some(initiator);
+        let mut selected = self.select_incoming(generation, link)?;
+        selected
+            .first
+            .get_mut()
+            .map_err(|_| stale())?
+            .extend(records);
+        Ok(selected)
+    }
+
+    /// Retain the optional frequency request of the selected incoming D3
+    /// link when a multi-link picker drives the BLE event pump itself.
+    ///
+    /// # Errors
+    /// Rejects a preface from another round or initiator.
+    pub fn bind_nearby_request(&mut self, initiator: [u8; 8], preface: &[u8]) -> io::Result<()> {
+        let (remote, uplink) = self.nearby_request_hint(preface)?;
+        if remote != initiator {
+            return Err(stale());
+        }
+        self.incoming_uplink = uplink;
+        self.caller_group = preface.starts_with(b"PCO2");
+        self.reply_requested = preface.starts_with(b"P3") && preface[2] & 0x80 != 0;
+        Ok(())
+    }
+
+    /// Unverified uplink hint from the D3 link selected by `nearby_request`.
+    #[must_use]
+    pub const fn incoming_uplink_mhz(&self) -> Option<u16> {
+        self.incoming_uplink
+    }
+
+    /// Poll for the D2 or D3 initiator's round identifier on a subscribed GATT link.
+    /// Consume only the preface. The handoff still gets `LinkReady` and all secure records.
+    ///
+    /// # Errors
+    /// Rejects stale or closed links, malformed prefaces and requests for other rounds.
+    pub fn nearby_request(
+        &mut self,
+        timeout: Duration,
+    ) -> io::Result<Option<(BleLinkId, [u8; 8])>> {
+        let (generation, hint) = self.adv.ok_or_else(stale)?;
+        let (active, _) = self.incoming.ok_or_else(stale)?;
+        if let Some(id) = self.incoming_round {
+            return Ok(Some((active, id)));
+        }
+        let start = Instant::now();
+        loop {
+            let Some(event) = self
+                .driver
+                .next_event(timeout.saturating_sub(start.elapsed()))?
+            else {
+                return Ok(None);
+            };
+            if event.generation() == generation {
+                match event {
+                    BleEvent::RecordReceived { link, bytes, .. }
+                        if self.pending_links.contains_key(&link) =>
+                    {
+                        let (remote, uplink) = parse_preface(&bytes, hint)?;
+                        let mtu = self.pending_links.remove(&link).ok_or_else(stale)?;
+                        for (unused, _) in self.pending_links.drain() {
+                            let _ = self.driver.disconnect(generation, unused);
+                        }
+                        self.incoming = Some((link, mtu));
+                        self.incoming_round = Some(remote);
+                        self.caller_group = bytes.starts_with(b"PCO2");
+                        self.incoming_uplink = uplink;
+                        self.reply_requested = hint.group_owner().is_some() && bytes[2] & 0x80 != 0;
+                        return Ok(Some((link, remote)));
+                    }
+                    BleEvent::MtuChanged { link, mtu, .. } => {
+                        if let Some(current) = self.pending_links.get_mut(&link) {
+                            *current = mtu;
+                        }
+                    }
+                    BleEvent::LinkClosed { link, .. }
+                    | BleEvent::Failed {
+                        link: Some(link), ..
+                    } => {
+                        self.pending_links.remove(&link);
+                        if self.pending_links.is_empty() {
+                            return Err(stale());
+                        }
+                    }
+                    BleEvent::Failed { link: None, .. } | BleEvent::Stopped { .. } => {
+                        return Err(stale());
+                    }
+                    BleEvent::LinkReady { link, mtu, .. } => {
+                        if self.pending_links.len() >= 4 && !self.pending_links.contains_key(&link)
+                        {
+                            self.driver.disconnect(generation, link)?;
+                        } else {
+                            self.pending_links.insert(link, mtu);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if start.elapsed() >= timeout {
+                return Ok(None);
+            }
+        }
+    }
+
     /// Consume discovery and retain the already subscribed peripheral link.
     ///
     /// # Errors
@@ -440,9 +734,15 @@ impl BleDiscovery {
         if active != generation || id != link || self.failed.is_some() || !hint.can_accept() {
             return Err(stale());
         }
+        if hint.group_owner().is_some() && self.incoming_round.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing D3 initiator",
+            ));
+        }
         self.stop_scan()?;
         self.adv = None;
-        Ok(SelectedBle::new(
+        let mut selected = SelectedBle::new(
             &self.driver,
             generation,
             hint,
@@ -451,7 +751,12 @@ impl BleDiscovery {
                 link,
                 mtu,
             }),
-        ))
+        );
+        selected.initiator = self.incoming_round;
+        selected.caller_group = self.caller_group;
+        selected.reply_requested = self.reply_requested;
+        selected.peer_uplink = self.incoming_uplink;
+        Ok(selected)
     }
 
     fn stop_leg(&mut self, g: BleGeneration) -> io::Result<()> {
@@ -467,6 +772,11 @@ impl BleDiscovery {
     pub fn stop_advertising(&mut self) -> io::Result<()> {
         if let Some((g, _)) = self.adv.take() {
             self.incoming = None;
+            self.incoming_round = None;
+            self.caller_group = false;
+            self.incoming_uplink = None;
+            self.reply_requested = false;
+            self.pending_links.clear();
             self.stop_leg(g)?;
         }
         Ok(())
@@ -491,6 +801,7 @@ impl BleDiscovery {
     /// Rejects reusing generations, pending takeover, and failed or concurrent scans.
     pub fn restart_scan(&mut self, generation: BleGeneration) -> io::Result<()> {
         if self.scan.is_some()
+            || self.advertise_only
             || self.failed.is_some()
             || self.incoming.is_some()
             || generation.0 <= self.highest.0
@@ -523,16 +834,118 @@ impl Drop for BleDiscovery {
     }
 }
 
+// One ATT value at the minimum MTU. Correlation only, verified against the
+// authenticated peer on both sides before the runtime accepts a new pin.
+fn parse_preface(bytes: &[u8], hint: D1Hint) -> io::Result<([u8; 8], Option<u16>)> {
+    let local = hint.round_id().ok_or_else(stale)?;
+    let frequency = match (hint.group_owner(), bytes) {
+        (None, [b'P', b'C', b'R', b'2', ..]) => None,
+        (None, [b'P', b'C', b'O', b'2', ..]) if hint.accepts_caller_group() => None,
+        (Some(_), [b'P', b'3', hi, lo, ..]) => {
+            let mhz = u16::from_be_bytes([*hi & 0x7f, *lo]);
+            (mhz != 0).then_some(mhz)
+        }
+        _ => return Err(io::ErrorKind::InvalidData.into()),
+    };
+    Ok((request_id(bytes, local)?, frequency))
+}
+
+fn request_id(bytes: &[u8], local: [u8; 8]) -> io::Result<[u8; 8]> {
+    if bytes.len() != 20 || bytes[12..] != local || bytes[4..8] == [0; 4] || bytes[4..12] == local {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut remote = [0; 8];
+    remote.copy_from_slice(&bytes[4..12]);
+    Ok(remote)
+}
+
 /// One-shot handoff of a single active generation. Does not permit restarting the driver.
 pub struct SelectedBle {
     driver: Arc<dyn BleDriver>,
     generation: BleGeneration,
     hint: D1Hint,
     role: BleRole,
-    first: Mutex<Option<BleEvent>>,
+    first: Mutex<VecDeque<BleEvent>>,
+    initiator: Option<[u8; 8]>,
+    uplink_mhz: u16,
+    caller_group: bool,
+    reply_requested: bool,
+    peer_uplink: Option<u16>,
+    reply: OnceLock<Option<u16>>,
+    request_link: OnceLock<BleLinkId>,
+    sent: OnceLock<()>,
     stopped: OnceLock<StopResult>,
 }
 impl SelectedBle {
+    /// Request a group hosted by this outgoing caller. Send before the first GATT event.
+    ///
+    /// # Errors
+    /// Requires an opted-in direct advertiser and an outgoing nearby selection.
+    pub fn request_caller_group(&mut self) -> io::Result<()> {
+        if self.role != BleRole::Central
+            || self.initiator.is_none()
+            || !self.hint.accepts_caller_group()
+            || self.sent.get().is_some()
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.caller_group = true;
+        Ok(())
+    }
+
+    /// Whether the GATT caller hosts the Wi-Fi Direct group for this selection.
+    #[must_use]
+    pub const fn caller_group(&self) -> bool {
+        self.caller_group
+    }
+
+    /// Ask the D3 owner to return its original station frequency. Older
+    /// responders can omit the reply. Never use it as the group frequency.
+    pub fn request_owner_uplink(&mut self) {
+        self.reply_requested = self.role == BleRole::Central && self.hint.group_owner().is_some();
+    }
+
+    /// Unverified frequency hint bound to this selection and both round IDs.
+    #[must_use]
+    pub fn peer_uplink_mhz(&self) -> Option<u16> {
+        self.reply.get().copied().flatten().or(self.peer_uplink)
+    }
+
+    /// Supply a non-secret WLAN frequency for a selected D3 owner only.
+    pub fn set_uplink_hint(&mut self, mhz: u16) {
+        self.uplink_mhz = if mhz <= 7115 { mhz } else { 0 };
+    }
+    /// Mark this outgoing D2 selection as a nearby picker request.
+    ///
+    /// # Errors
+    /// Rejects non-D2, non-central, repeated and self-directed requests.
+    pub fn set_nearby_initiator(&mut self, id: [u8; 8]) -> io::Result<()> {
+        if self.role != BleRole::Central
+            || self.initiator.is_some()
+            || id[..4] == [0; 4]
+            || self.hint.round_id().is_none_or(|local| local == id)
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.initiator = Some(id);
+        Ok(())
+    }
+
+    /// Unverified identity hint for the remote side of a D2 handoff.
+    #[must_use]
+    pub const fn remote_round_id(&self) -> Option<[u8; 8]> {
+        match self.role {
+            BleRole::Central => self.hint.round_id(),
+            BleRole::Peripheral => self.initiator,
+        }
+    }
+
+    /// Platform transport associated with the selected radio, if available.
+    #[must_use]
+    pub fn rfcomm_provider(&self) -> Option<Arc<dyn crate::bluetooth::RfcommProvider>> {
+        self.driver.rfcomm_provider()
+    }
+
     fn new(
         driver: &Arc<dyn BleDriver>,
         generation: BleGeneration,
@@ -548,7 +961,15 @@ impl SelectedBle {
             } else {
                 BleRole::Central
             },
-            first: Mutex::new(first),
+            first: Mutex::new(first.into_iter().collect()),
+            initiator: None,
+            uplink_mhz: 0,
+            caller_group: false,
+            reply_requested: false,
+            peer_uplink: None,
+            reply: OnceLock::new(),
+            request_link: OnceLock::new(),
+            sent: OnceLock::new(),
             stopped: OnceLock::new(),
         }
     }
@@ -600,10 +1021,75 @@ impl BleDriver for SelectedBle {
     }
     fn next_event(&self, timeout: Duration) -> io::Result<Option<BleEvent>> {
         self.check(self.generation)?;
-        if let Some(first) = self.first.lock().map_err(|_| stale())?.take() {
+        let first = self.first.lock().map_err(|_| stale())?.pop_front();
+        if let Some(first) = first {
+            if self.reply_requested
+                && let BleEvent::LinkReady {
+                    generation, link, ..
+                } = &first
+            {
+                let mut response = [0; 20];
+                response[..2].copy_from_slice(b"R3");
+                response[2..4].copy_from_slice(&self.uplink_mhz.to_be_bytes());
+                response[4..12].copy_from_slice(&self.hint.round_id().ok_or_else(stale)?);
+                response[12..].copy_from_slice(&self.initiator.ok_or_else(stale)?);
+                self.driver.send(*generation, *link, &response)?;
+            }
             return Ok(Some(first));
         }
-        self.driver.next_event(timeout)
+        let event = self.driver.next_event(timeout)?;
+        if self.reply_requested
+            && self.role == BleRole::Central
+            && let Some(BleEvent::RecordReceived {
+                generation,
+                link,
+                bytes,
+            }) = &event
+            && *generation == self.generation
+            && self.request_link.get() == Some(link)
+            && bytes.len() == 20
+            && bytes.starts_with(b"R3")
+        {
+            if bytes[4..12] != self.hint.round_id().ok_or_else(stale)?
+                || bytes[12..] != self.initiator.ok_or_else(stale)?
+            {
+                return Err(stale());
+            }
+            let mhz = u16::from_be_bytes([bytes[2], bytes[3]]);
+            self.reply
+                .set((mhz != 0).then_some(mhz))
+                .map_err(|_| stale())?;
+            return Ok(None);
+        }
+        if let Some(BleEvent::LinkReady {
+            generation,
+            link,
+            mtu,
+        }) = &event
+            && *generation == self.generation
+            && self.role == BleRole::Central
+            && let Some(initiator) = self.initiator
+            && self.sent.set(()).is_ok()
+        {
+            if *mtu < 23 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let mut request = [0; 20];
+            if self.hint.group_owner().is_some() {
+                request[..2].copy_from_slice(b"P3");
+                request[2..4].copy_from_slice(&self.uplink_mhz.to_be_bytes());
+                if self.reply_requested {
+                    request[2] |= 0x80;
+                    self.request_link.set(*link).map_err(|_| stale())?;
+                }
+            } else {
+                request[..4].copy_from_slice(if self.caller_group { b"PCO2" } else { b"PCR2" });
+            }
+            request[4..12].copy_from_slice(&initiator);
+            request[12..].copy_from_slice(&self.hint.round_id().ok_or_else(stale)?);
+            self.driver.send(*generation, *link, &request)?;
+        }
+        Ok(event)
     }
     fn stop(&self, g: BleGeneration) -> io::Result<()> {
         if g != self.generation {
@@ -623,6 +1109,65 @@ impl Drop for SelectedBle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn d3_preface_binds_rounds_and_version_without_consuming_the_nonce() {
+        let d2 = D1Hint::decode([0xd2, 0x1e, 1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        let owner = d2.with_group_owner(true, true).unwrap();
+        assert_eq!(D1Hint::from_uuid(owner.uuid()).unwrap(), owner);
+        assert_eq!(owner.group_owner(), Some((true, true)));
+        assert_eq!(owner.directed_target(), None);
+        assert!(!owner.is_paged());
+        let local = d2.round_id().unwrap();
+        let peer = [7; 8];
+        let mut bytes = [b"P3".as_slice(), &5220u16.to_be_bytes(), &peer, &local].concat();
+        assert_eq!(bytes.len(), 20);
+        assert_eq!(parse_preface(&bytes, owner).unwrap(), (peer, Some(5220)));
+        assert!(parse_preface(&bytes, d2).is_err());
+        bytes[2..4].fill(0);
+        assert_eq!(parse_preface(&bytes, owner).unwrap(), (peer, None));
+        bytes[..4].copy_from_slice(b"PCR2");
+        assert!(parse_preface(&bytes, owner).is_err());
+        assert_eq!(parse_preface(&bytes, d2).unwrap(), (peer, None));
+    }
+
+    #[test]
+    fn caller_group_request_requires_opt_in_and_both_current_rounds() {
+        let mut wire = [0xd2, 0x3e, 1, 2, 3, 4, 5, 6, 7, 8];
+        let host = D1Hint::decode(wire).unwrap();
+        let caller = [8, 7, 6, 5, 4, 3, 2, 1];
+        let mut bytes = [b"PCO2".as_slice(), &caller, &wire[2..]].concat();
+        assert_eq!(parse_preface(&bytes, host).unwrap(), (caller, None));
+        assert!(host.with_group_owner(true, true).is_err());
+        wire[1] = 0x1e;
+        let legacy = D1Hint::decode(wire).unwrap();
+        assert!(parse_preface(&bytes, legacy).is_err());
+        assert!(parse_preface(&bytes, legacy.with_group_owner(true, true).unwrap()).is_err());
+        bytes[19] ^= 1;
+        assert!(parse_preface(&bytes, host).is_err());
+        bytes[19] ^= 1;
+        bytes[..4].copy_from_slice(b"PCR2");
+        assert_eq!(parse_preface(&bytes, host).unwrap(), (caller, None));
+        for flags in [0x3c, 0x2e, 0x5e, 0x9e] {
+            wire[1] = flags;
+            assert!(D1Hint::decode(wire).is_err());
+        }
+    }
+
+    #[test]
+    fn d2_request_identifies_both_rounds_and_fits_the_minimum_att_payload() {
+        let local = [3; 8];
+        let peer = [7; 8];
+        let mut request = [b"PCR2".as_slice(), &peer, &local].concat();
+        assert_eq!(request.len(), 20);
+        assert_eq!(request_id(&request, local).unwrap(), peer);
+        assert!(request_id(&request, [1; 8]).is_err());
+        assert!(request_id(&request[..19], local).is_err());
+        request[4..12].copy_from_slice(&local);
+        assert!(request_id(&request, local).is_err());
+        request[4..8].fill(0);
+        assert!(request_id(&request, local).is_err());
+    }
 
     fn hint(flags: u8, nonce: u32, slots: [u8; 4]) -> D1Hint {
         let mut bytes = [0xd1, flags, 0, 0, 0, 0, 0, 0, 0, 0];

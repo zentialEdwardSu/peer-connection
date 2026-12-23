@@ -20,13 +20,40 @@ async fn raw(client: &Client) -> Stream {
     #[cfg(unix)]
     let stream = Stream::connect(&client.address).await;
     #[cfg(windows)]
-    let stream = Stream::connect(client.address).await;
+    let stream = open_pipe(client.address).await;
     stream.unwrap()
 }
 
 async fn rejects(server: &Server, kind: ErrorKind) {
     let result = server.accept().await.unwrap().request().await;
     assert_eq!(result.err().unwrap().kind(), kind);
+}
+
+#[tokio::test]
+async fn authenticated_overload_preserves_management_capacity() {
+    let state = fixture();
+    let server = Server::bind_compact(state.path()).unwrap();
+    let _busy = server
+        .operations
+        .clone()
+        .try_acquire_many_owned(u32::try_from(server.operations.available_permits()).unwrap())
+        .unwrap();
+    let data = Client::from_state_dir(state.path(), Role::Data).unwrap();
+    let (response, ()) = tokio::join!(
+        data.call(Command::Pipe, &[]),
+        rejects(&server, ErrorKind::WouldBlock)
+    );
+    assert!(matches!(response.unwrap(), Response::Error(message) if message == "capacity"));
+    for command in [Command::Unpair, Command::HotspotStop, Command::Shutdown] {
+        let client = Client::from_state_dir(state.path(), command.role()).unwrap();
+        let serve = async {
+            let request = server.accept().await.unwrap().request().await.unwrap();
+            assert_eq!(request.command, command);
+            request.reply(Response::Ok(vec![])).await.unwrap();
+        };
+        let (response, ()) = tokio::join!(client.call(command, &[]), serve);
+        assert!(matches!(response.unwrap(), Response::Ok(_)));
+    }
 }
 
 #[tokio::test]
@@ -143,7 +170,24 @@ fn public_directory_and_files_are_rejected_and_private_creation_never_clobbers()
     ensure_private_dir(&private).unwrap();
 
     let path = private.join("invite");
+    for bad in ["foo/", "bar/.", "."] {
+        assert_eq!(
+            crate::check_private_output(Path::new(bad))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+    #[cfg(windows)]
+    assert!(crate::check_private_output(Path::new("foo\\")).is_err());
+    crate::check_private_output(&path).unwrap();
+    assert!(!path.exists());
+    assert!(crate::check_private_output(&path.join("absent")).is_err());
     write_private_new(&path, b"preserved").unwrap();
+    assert_eq!(
+        crate::check_private_output(&path).unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
     assert_eq!(fs::read(&path).unwrap(), b"preserved");
     assert_eq!(
         write_private_new(&path, b"changed").unwrap_err().kind(),

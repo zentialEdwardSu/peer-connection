@@ -23,7 +23,7 @@ use super::{
     super::{ble::RecordLink, handoff::VerificationEvidence},
     AssociatedTransport, BleAttempt, BleExchange, HandoffStage, Listener, PAIR_REQUEST_SEQUENCE,
     Promotion, SecureBootstrap, associate_transport, auth, cancellable, invalid,
-    live::{Authenticated, Handshake},
+    live::{Authenticated, Handshake, check_ble_selection},
     new_handoff_id,
 };
 use crate::{Error, PeerRuntime};
@@ -150,6 +150,7 @@ pub(super) fn establish(
         live: true,
     };
     let owner = RefCell::new(None::<PeerRuntime>);
+    let selected_round = handshake.selected_round;
     let mut prepared_listener = None;
     let cancelled = || {
         (attempt.cancelled)()
@@ -164,6 +165,7 @@ pub(super) fn establish(
     };
     let exchange = ble.exchange(
         ble.activity(),
+        handshake.incoming(),
         p2p.port.is_some(),
         P2P_REQUEST.mode,
         |link, deadline| {
@@ -201,6 +203,7 @@ pub(super) fn establish(
     );
     let result = (|| {
         let (pending, evidence, (promotion, mut network)) = exchange?;
+        check_ble_selection(selected_round, pending.peer_id())?;
         on_stage(HandoffStage::BleStopped)?;
         if let Network::Owner(group) = &mut network {
             group.listener = prepared_listener.take();
@@ -790,7 +793,7 @@ mod tests {
                 &|| driver.started.load(Ordering::Acquire),
             )
             .await;
-        assert!(matches!(result, Err(Error::Disconnected)));
+        assert!(matches!(result, Err(Error::Cancelled)));
         assert!(attempt.was_authorized() && attempt.is_cancelled());
         assert!(driver.cleaned.load(Ordering::Acquire));
     }

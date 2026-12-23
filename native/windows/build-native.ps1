@@ -37,4 +37,4 @@ if ($RunTests) {
 
 $destination = Join-Path $OutputDirectory 'win32-x86-64'
 New-Item -ItemType Directory -Force -Path $destination | Out-Null
-Copy-Item -LiteralPath (Join-Path $build 'Release\notelink_windows.dll') -Destination (Join-Path $destination 'notelink_windows.dll') -Force
+Copy-Item -LiteralPath (Join-Path $build 'Release\peer_connection_windows.dll') -Destination (Join-Path $destination 'peer_connection_windows.dll') -Force

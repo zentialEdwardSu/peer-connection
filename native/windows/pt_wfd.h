@@ -5,7 +5,7 @@
 
 #define PT_WFD_ABI_VERSION UINT32_C(0x00030000)
 
-#if defined(NOTELINK_WINDOWS_EXPORTS)
+#if defined(PEER_CONNECTION_WINDOWS_EXPORTS)
 #define PT_API __declspec(dllexport)
 #else
 #define PT_API __declspec(dllimport)

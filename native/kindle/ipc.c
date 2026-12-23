@@ -289,13 +289,17 @@ static bool on_scan_progress(const struct ace_scan_result *scan, void *context)
         size_t service_size = ad.service_data_matches ? ad.service_data_len : 0;
         if (ipc->dynamic_d1) {
             ipc->reported_count[i] = candidate->seen_count;
-            if (i < ipc->candidate_count && !memcmp(ipc->services[i], ad.d1_uuid, 16) &&
+            if (i < ipc->candidate_count && !memcmp(ipc->services[i], ad.dynamic_uuid, 16) &&
                 now - ipc->reported_ms[i] < 2000)
                 continue;
             ipc->reported_ms[i] = now;
-            memcpy(ipc->services[i], ad.d1_uuid, 16);
+            memcpy(ipc->services[i], ad.dynamic_uuid, 16);
             service_size = 10;
-            memcpy(data + 2, ad.d1_uuid + 6, 10);
+            memcpy(data + 2, ad.dynamic_uuid + 6, 10);
+            if (ad.dynamic_name_len != 0) {
+                memcpy(data + 2 + service_size, ad.dynamic_name, ad.dynamic_name_len);
+                service_size += ad.dynamic_name_len;
+            }
         } else if (service_size != 0)
             memcpy(data + 2, ad.service_data, service_size);
         memcpy(ipc->candidates[i].bytes, packet->address, sizeof packet->address);

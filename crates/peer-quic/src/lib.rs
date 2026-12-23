@@ -27,7 +27,7 @@ use tokio::{
 
 use admission::{ControlDecision, PipeDecision, PipeManager, SharedOffer};
 pub use quinn::ConnectionStats;
-pub use stream::{RecvStream, SendStream, Stream};
+pub use stream::{RecvStream, STREAM_ABORT, SendStream, Stream};
 pub use udp::{UdpBackend, UdpBufferConfig};
 
 const CLOSE: quinn::VarInt = quinn::VarInt::from_u32(1);
@@ -332,6 +332,9 @@ impl Endpoint {
         server: Option<ServerTls>,
         config: Config,
     ) -> Result<Self, Error> {
+        if config.udp_backend == UdpBackend::Auto {
+            return Err(Error::Config);
+        }
         let mut socket = Some(socket);
         Self::from_socket_factory(
             |_| {
@@ -340,13 +343,7 @@ impl Endpoint {
                     .ok_or_else(|| io::ErrorKind::Unsupported.into())
             },
             server,
-            Config {
-                udp_backend: match config.udp_backend {
-                    UdpBackend::Auto => UdpBackend::Native,
-                    backend => backend,
-                },
-                ..config
-            },
+            config,
         )
     }
 
@@ -369,7 +366,14 @@ impl Endpoint {
         server: Option<ServerTls>,
         compact: bool,
     ) -> Result<Self, Error> {
-        Self::new(socket, server, Config::local(compact))
+        Self::new(
+            socket,
+            server,
+            Config {
+                udp_backend: UdpBackend::Native,
+                ..Config::local(compact)
+            },
+        )
     }
 
     /// Builds an SDK endpoint with a route-bound socket factory.
@@ -789,6 +793,18 @@ impl Connection {
         self.inner.stats()
     }
 
+    /// Channel binding scoped to the peer session migration protocol.
+    ///
+    /// # Errors
+    /// Fails if the TLS handshake has no usable exporter.
+    pub fn session_binding(&self) -> Result<[u8; 32], Error> {
+        let mut out = [0; 32];
+        self.inner
+            .export_keying_material(&mut out, b"EXPORTER-peer-path-v1", b"")
+            .map_err(|_| Error::Authentication)?;
+        Ok(out)
+    }
+
     /// Returns the identity proven by the QUIC handshake.
     #[must_use]
     pub fn peer_id(&self) -> PeerId {
@@ -839,7 +855,13 @@ impl Connection {
             .map_err(|_| Error::AtCapacity)?;
         timeout(self.config.admission_timeout, async {
             let raw = self.inner.open_bi().await?;
-            let id = raw.0.id().index() + 1;
+            let stream_id = raw.0.id();
+            let id = stream_id.index() * 2
+                + if stream_id.initiator().is_client() {
+                    1
+                } else {
+                    2
+                };
             let mut stream = Stream::new(raw, Some(permit));
             let open = Frame::new(MessageType::PipeOpen, id, name.as_bytes().to_vec())
                 .map_err(|_| Error::Protocol)?;
@@ -965,7 +987,7 @@ impl PendingPipe {
 
 impl Drop for PendingPipe {
     fn drop(&mut self) {
-        self.offer.abandon();
+        self.offer.reject_unclaimed();
     }
 }
 

@@ -149,6 +149,13 @@ pub struct SupervisedKindleGroupDriver {
 }
 
 impl SupervisedKindleGroupDriver {
+    /// Frequency of the original WLAN captured for this attempt. The driver
+    /// checks the same association again before authorizing the actual join.
+    #[must_use]
+    pub const fn uplink_frequency_mhz(&self) -> u32 {
+        self.original.frequency
+    }
+
     /// Capture the WLAN association and route selected for this join attempt.
     ///
     /// The cancellation check must return promptly. It is checked while establishing

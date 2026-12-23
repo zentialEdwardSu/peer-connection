@@ -14,11 +14,20 @@ static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 #[test]
 fn dynamic_candidate_replacement_and_exact_service() {
-    let mock = Mock::new("d1");
+    for (scenario, version) in [("d1", 0xd1), ("d2", 0xd2), ("d3", 0xd3)] {
+        verify_dynamic_candidate_replacement(scenario, version);
+    }
+}
+
+fn verify_dynamic_candidate_replacement(scenario: &str, version: u8) {
+    let mock = Mock::new(scenario);
     let driver = mock.driver();
     launch_mock(|| driver.start_discovery_scan(GENERATION)).unwrap();
     assert!(matches!(next(&driver), BleEvent::Started { .. }));
-    let hint = [0xd1, 0x1f, 0x81, 0x73, 0x4a, 0xb2, 0x10, 0x7c, 0x55, 0xe9];
+    let flags = if version == 0xd3 { 0x9e } else { 0x1f };
+    let hint = [
+        version, flags, 0x81, 0x73, 0x4a, 0xb2, 0x10, 0x7c, 0x55, 0xe9,
+    ];
     loop {
         let BleEvent::CandidateFound { candidate, .. } = next(&driver) else {
             panic!("missing candidate")

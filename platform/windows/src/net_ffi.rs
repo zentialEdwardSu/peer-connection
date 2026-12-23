@@ -131,6 +131,28 @@ pub(crate) fn canonical(guid: GUID) -> [u8; 16] {
 
 pub(crate) struct WindowsNetwork;
 
+pub(crate) fn broadcast_listener(interface: Interface, port: u16) -> io::Result<Socket> {
+    use windows_sys::Win32::Networking::WinSock::{IP_ADD_IFLIST, IP_IFLIST};
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    let raw = usize::try_from(socket.as_raw_socket()).expect("Windows socket fits usize");
+    // IP_UNICAST_IF selects egress only. A wildcard listener also needs
+    // IP_IFLIST to restrict reception to the authorized adapter.
+    for (option, value) in [
+        (IP_IFLIST, 1_u32.to_ne_bytes()),
+        (IP_ADD_IFLIST, interface.index.to_ne_bytes()),
+        (IP_UNICAST_IF, interface.index.to_be_bytes()),
+    ] {
+        // SAFETY: the owned socket and four-byte DWORD remain live for this call.
+        unsafe {
+            if setsockopt(raw, IPPROTO_IP, option, value.as_ptr(), 4) != 0 {
+                return Err(io::Error::from_raw_os_error(WSAGetLastError()));
+            }
+        }
+    }
+    socket.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into())?;
+    Ok(socket)
+}
+
 struct Ipv4Routes(NonNull<MIB_IPFORWARD_TABLE2>);
 
 impl Ipv4Routes {

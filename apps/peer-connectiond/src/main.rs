@@ -245,6 +245,8 @@ struct DirectResponse {
 #[derive(Serialize)]
 struct Status {
     platform: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wireless_frequency_mhz: Option<u32>,
     peer_id: PeerId,
     tcp: SocketAddr,
     discovery: SocketAddr,
@@ -286,16 +288,41 @@ async fn pair(app: &Arc<App>, body: &[u8]) -> Result<Vec<u8>, Failure> {
     {
         return Err(Failure::InvalidRequest);
     }
-    let _mutation = app.mutations.try_lock().map_err(|_| Failure::Capacity)?;
     let (runtime, endpoint) = match request.endpoint {
         Some(endpoint) => (local::outbound(app, endpoint).await?, endpoint),
         None => local::gateway_host(app).await?,
     };
     let peer = runtime.client().pair(endpoint, &request.code).await?;
+    publish_pair(app, &runtime, peer, endpoint).await
+}
+
+async fn publish_pair(
+    app: &Arc<App>,
+    runtime: &PeerRuntime,
+    peer: peer_runtime::ConnectedPeer,
+    endpoint: SocketAddr,
+) -> Result<Vec<u8>, Failure> {
     let id = PeerId(peer.peer_id());
-    let listener = app.runtime.matches_route(&peer).then_some(app.tcp);
-    app.start_session(peer, true, &runtime, Some(endpoint), listener)?;
-    app.remember(id, endpoint, None).await?;
+    let _mutation = app.mutation(id).await;
+    let publish = async {
+        if !runtime.is_pinned(id.0) {
+            return Err(Failure::UnknownPeer);
+        }
+        if !peer.is_live() {
+            return Err(Failure::Disconnected);
+        }
+        let listener = app.runtime.matches_route(&peer).then_some(app.tcp);
+        app.start_session(peer.clone(), true, runtime, Some(endpoint), listener)?;
+        app.remember(id, endpoint, None).await
+    }
+    .await;
+    if let Err(error) = publish {
+        peer.request_close();
+        if runtime.rollback_pairing(&peer).await? {
+            app.forget(id).await?;
+        }
+        return Err(error);
+    }
     response(&IdentityResponse { peer_id: id })
 }
 
@@ -375,7 +402,7 @@ async fn connect_on_route(
         .client()
         .connect_with_policy(endpoint, id.0, desired)
         .await?;
-    let _publication = app.mutations.lock().await;
+    let _publication = app.mutation(id).await;
     if *cancel.borrow() {
         return Err(Failure::Disconnected);
     }
@@ -479,6 +506,10 @@ async fn dispatch(
             no_body(body)?;
             response(&Status {
                 platform: app.platform.report().await,
+                wireless_frequency_mhz: app
+                    .runtime
+                    .wireless_lease()
+                    .and_then(peer_platform::WirelessLease::operating_frequency_mhz),
                 peer_id: PeerId(app.runtime.peer_id()),
                 tcp: app.tcp,
                 discovery: app.discovery,
@@ -516,7 +547,7 @@ async fn dispatch(
         Command::Disconnect => {
             let id: PeerId = parse(body)?;
             let (peers, cancelled) = {
-                let _mutation = app.mutations.try_lock().map_err(|_| Failure::Capacity)?;
+                let _mutation = app.mutation(id).await;
                 app.disconnect(id)
             };
             wait_closed(&peers).await;
@@ -527,7 +558,7 @@ async fn dispatch(
         Command::Unpair => {
             let id: PeerId = parse(body)?;
             let (changed, peers) = {
-                let _mutation = app.mutations.try_lock().map_err(|_| Failure::Capacity)?;
+                let _mutation = app.mutation(id).await;
                 p2p::interrupt(app, Some(id));
                 let changed = app.runtime.revoke(id.0).await?;
                 let (peers, _) = app.disconnect(id);
@@ -626,12 +657,20 @@ fn open_runtime(options: &Options) -> Result<(PeerRuntime, std::path::PathBuf), 
 
 fn bind_ipc(options: &Options) -> Result<Server, &'static str> {
     ensure_private_dir(&options.state_dir).map_err(|_| "cannot secure state directory")?;
-    if options.profile.compact() {
+    let server = if options.profile.compact() {
         Server::bind_compact(&options.state_dir)
     } else {
         Server::bind(&options.state_dir)
     }
-    .map_err(|_| "cannot bind private IPC socket")
+    .map_err(|_| "cannot bind private IPC socket")?;
+    // Only the daemon holding the exclusive IPC instance lock owns this handoff.
+    #[cfg(windows)]
+    if let Err(error) = std::fs::remove_file(options.state_dir.join("group.wifi"))
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err("cannot remove stale group.wifi handoff");
+    }
+    Ok(server)
 }
 
 async fn run(options: Options) -> Result<(), &'static str> {
@@ -682,7 +721,7 @@ async fn run(options: Options) -> Result<(), &'static str> {
             biased;
             () = &mut signal => break Ok(()),
             _ = stopping.changed() => break Ok(()),
-            job = clients.join_next(), if !clients.is_empty() && requests.len() < task_limit => match job {
+            job = clients.join_next(), if !clients.is_empty() && requests.len() < task_limit + 2 => match job {
                 Some(Ok(Ok(request))) => Work::Handle(request),
                 _ => Work::Finished,
             },

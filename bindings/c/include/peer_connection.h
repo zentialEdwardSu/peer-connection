@@ -29,7 +29,8 @@ enum pc_v5_status {
     PC_V5_UNTRUSTED = 7,
     PC_V5_FAILED = 8,
     PC_V5_PANIC = 9,
-    PC_V5_BUSY = 10
+    PC_V5_BUSY = 10,
+    PC_V5_INVITATION_UNAVAILABLE = 11
 };
 
 enum pc_v5_event_kind {
@@ -62,9 +63,22 @@ typedef struct pc_v5_event {
     int32_t status;
     uint32_t kind;
     uint16_t detail;        /* Remote code on PC_V5_REJECTED or pc_v5_close_reason on PC_V5_PEER_CLOSED. */
-    const uint8_t *data;    /* Owned bytes or NULL. A rejection or close can carry a message. */
+    const uint8_t *data;    /* Owned bytes or NULL, including diagnostics on rejection, close, PC_V5_FAILED and PC_V5_INVITATION_UNAVAILABLE. */
     size_t len;
 } pc_v5_event;
+
+/* Transfer sole ownership into empty storage. Never dispose a shallow copy. */
+static inline pc_v5_event pc_v5_event_take(pc_v5_event *source) {
+    if (source == NULL) {
+        pc_v5_event empty = {0};
+        return empty;
+    }
+    pc_v5_event result = *source;
+    source->data = NULL;
+    source->len = 0;
+    source->handle = 0;
+    return result;
+}
 
 /*
  * All input spans are copied before return. Supply a readable pointer for a
@@ -83,7 +97,9 @@ typedef struct pc_v5_event {
  * Calls may run on multiple threads, including concurrent pollers. The
  * caller must join all threads using a runtime before closing it. Close is
  * synchronous and releases the runtime, workers, queued events and handles.
- * It accepts NULL. Use finite poll timeouts to coordinate thread shutdown.
+ * It accepts NULL. First call runtime_shutdown to cancel operations, discard
+ * outstanding completions and wake all pollers with PC_V5_CLOSED. Join all
+ * callers before runtime_close. Shutdown is idempotent and never frees the token.
  * Poll needs writable, suitably aligned event storage. It only writes on
  * success. Dispose delivered events before reusing their storage. An event
  * owns its allocation even after runtime close. Keep its pointer and length
@@ -103,6 +119,11 @@ typedef struct pc_v5_event {
  */
 uint32_t pc_v5_abi_version(void);
 int32_t pc_v5_runtime_open(const uint8_t *directory, size_t len, pc_v5_runtime **out);
+int32_t pc_v5_runtime_shutdown(const pc_v5_runtime *runtime);
+/* DONE payloads are the 32-byte local ID and one byte (1 if removed), respectively. */
+int32_t pc_v5_peer_id(const pc_v5_runtime *runtime, pc_v5_request request);
+int32_t pc_v5_revoke(const pc_v5_runtime *runtime, pc_v5_request request, const uint8_t *peer_id, size_t len);
+int32_t pc_v5_close_invitation(const pc_v5_runtime *runtime, pc_v5_request request, pc_v5_handle host);
 int32_t pc_v5_runtime_close(pc_v5_runtime *runtime);
 int32_t pc_v5_poll(const pc_v5_runtime *runtime, uint32_t timeout_ms, pc_v5_event *out);
 int32_t pc_v5_event_dispose(pc_v5_event *event);
@@ -122,8 +143,8 @@ int32_t pc_v5_enable_discovery(const pc_v5_runtime *runtime, pc_v5_request reque
  * pin to authenticate a candidate before trusting it. */
 int32_t pc_v5_discover(const pc_v5_runtime *runtime, pc_v5_request request,
                         const uint8_t *target, size_t len, uint32_t window_ms);
-/* Obtain the invitation before submitting host_accept. While an accept is
- * waiting, invite can complete with PC_V5_BUSY. */
+/* The invitation issuer is independent of host_accept. Invitations may be
+ * opened and closed while a pending accept waits for a connection. */
 int32_t pc_v5_invite(const pc_v5_runtime *runtime, pc_v5_request request, pc_v5_handle host);
 int32_t pc_v5_host_accept(const pc_v5_runtime *runtime, pc_v5_request request, pc_v5_handle host);
 int32_t pc_v5_pair(const pc_v5_runtime *runtime, pc_v5_request request,

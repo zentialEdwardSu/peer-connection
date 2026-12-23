@@ -125,12 +125,20 @@ impl BleEvent {
 /// keep native addresses private and give each new link a fresh handle within its generation.
 /// A stale operation cannot stop or modify a newer generation.
 pub trait BleDriver: Send + Sync {
+    /// Optional Classic data transport for the same platform. This must not start
+    /// discovery, initiate pairing or wait for radio access.
+    fn rfcomm_provider(&self) -> Option<std::sync::Arc<dyn crate::bluetooth::RfcommProvider>> {
+        None
+    }
+
     /// Whether this driver can scan and advertise D1 concurrently.
     fn supports_dual_discovery(&self) -> bool {
         false
     }
 
     /// Scan only for dynamic D1 services. Candidate updates carry ten hint bytes in `service_data`.
+    /// Drivers may include the optional UTF-8 nearby display name in `manufacturer_data`,
+    /// with a single zero byte indicating the advertiser explicitly cleared it.
     /// The driver must roll back partial starts before returning an error.
     ///
     /// # Errors
@@ -150,6 +158,20 @@ pub trait BleDriver: Send + Sync {
         _hint: [u8; 10],
     ) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Advertise a dynamic service with an optional application display name.
+    /// Drivers that cannot include the name may advertise just the service UUID.
+    ///
+    /// # Errors
+    /// Returns an error when the dynamic service cannot start.
+    fn start_named_discovery_advertising(
+        &self,
+        generation: BleGeneration,
+        hint: [u8; 10],
+        _name: Option<&str>,
+    ) -> io::Result<()> {
+        self.start_discovery_advertising(generation, hint)
     }
 
     /// Connect to the selected candidate only while its exact D1 service still matches.

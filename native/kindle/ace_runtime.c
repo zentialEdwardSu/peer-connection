@@ -280,7 +280,7 @@ static void add_candidate(struct ace_scan_result *result, const struct ace_scan_
 {
     struct kindle_beacon_ad ad;
     kindle_beacon_describe(packet, options->target_uuid, &ad);
-    if (!(options->dynamic_d1 ? ad.has_d1 && !ad.ambiguous_d1 : ad.matched_target))
+    if (!(options->dynamic_d1 ? ad.has_dynamic_hint && !ad.ambiguous_dynamic_hint : ad.matched_target))
         return;
 
     for (size_t i = 0; i < result->candidate_count; ++i) {
@@ -292,8 +292,10 @@ static void add_candidate(struct ace_scan_result *result, const struct ace_scan_
         ++candidate->seen_count;
         struct kindle_beacon_ad prior;
         kindle_beacon_describe(&candidate->packet, options->target_uuid, &prior);
-        if (options->dynamic_d1 || prior.service_data == NULL ||
-            (ad.service_data != NULL && (!prior.service_data_matches || ad.service_data_matches)))
+        if ((options->dynamic_d1 && (memcmp(prior.dynamic_uuid, ad.dynamic_uuid, 16) ||
+             prior.dynamic_name_len == 0 || ad.dynamic_name_len != 0)) ||
+            (!options->dynamic_d1 && (prior.service_data == NULL ||
+             (ad.service_data != NULL && (!prior.service_data_matches || ad.service_data_matches)))))
             candidate->packet = *packet;
         candidate->packet.rssi = packet->rssi;
         return;

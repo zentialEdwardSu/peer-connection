@@ -1,6 +1,6 @@
 use std::{
     io,
-    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV6},
+    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV6, UdpSocket},
     num::NonZeroU32,
 };
 
@@ -33,6 +33,16 @@ pub(crate) fn bound(
         return Err(io::ErrorKind::AddrNotAvailable.into());
     }
     bound_wireless(address, index, network, port, kind, || Ok(false)).map(|(socket, _)| socket)
+}
+
+pub(crate) fn discovery_socket(network: u64, port: u16) -> io::Result<UdpSocket> {
+    if network == 0 {
+        return Err(io::ErrorKind::AddrNotAvailable.into());
+    }
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    select_network(&socket, network)?;
+    socket.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into())?;
+    Ok(socket.into())
 }
 
 pub(crate) fn bound_wireless(

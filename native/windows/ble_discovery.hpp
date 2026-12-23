@@ -15,8 +15,14 @@ constexpr uint32_t discovery_prefix1 = 0xd36f7a91;
 constexpr uint16_t discovery_prefix2 = 0x9452;
 
 inline std::optional<discovery_hint> decode_discovery_hint(std::span<const uint8_t> bytes) {
-    if (bytes.size() != discovery_hint{}.size() || bytes[0] != 0xd1 || (bytes[1] & 0x80) ||
-        !(bytes[1] & 0x0c) || std::ranges::none_of(bytes.subspan(2, 4), [](uint8_t byte) { return byte != 0; })) {
+    if (bytes.size() != discovery_hint{}.size()) return std::nullopt;
+    const auto version = bytes[0];
+    if (version != 0xd1 && version != 0xd2 && version != 0xd3) return std::nullopt;
+    if (version == 0xd3 && (bytes[1] & 0x92) != 0x92) return std::nullopt;
+    if (version == 0xd2 && (bytes[1] & 0x20) && (bytes[1] & 0x12) != 0x12) return std::nullopt;
+    const uint8_t reserved = version == 0xd2 ? 0xc0 : (version == 0xd1 ? 0x80 : 0);
+    if ((bytes[1] & reserved) || !(bytes[1] & 0x0c) ||
+        std::ranges::none_of(bytes.subspan(2, 4), [](uint8_t byte) { return byte != 0; })) {
         return std::nullopt;
     }
     discovery_hint hint{};
@@ -49,12 +55,14 @@ struct discovery_metadata {
     discovery_hint hint;
     int16_t rssi;
     connectability connectable;
+    std::vector<uint8_t> name;
 
     std::vector<uint8_t> encode() const {
         const auto signal = static_cast<uint16_t>(rssi);
         std::vector<uint8_t> result(hint.begin(), hint.end());
         result.insert(result.end(), {static_cast<uint8_t>(signal), static_cast<uint8_t>(signal >> 8),
             static_cast<uint8_t>(connectable)});
+        result.insert(result.end(), name.begin(), name.end());
         return result;
     }
 };
@@ -90,7 +98,9 @@ public:
         if (existing->data.hint == value.hint && value.connectable == connectability::unknown) {
             value.connectable = existing->data.connectable;
         }
-        const bool changed = existing->data.hint != value.hint || existing->data.connectable != value.connectable;
+        if (existing->data.hint == value.hint && value.name.empty()) value.name = existing->data.name;
+        const bool changed = existing->data.hint != value.hint || existing->data.connectable != value.connectable ||
+            existing->data.name != value.name;
         existing->data = value;
         existing->seen = now;
         if (!changed && now - existing->reported < refresh) return std::nullopt;

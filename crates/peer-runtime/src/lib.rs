@@ -1,6 +1,7 @@
 //! Tokio SDK for authenticated V5 sessions and LAN discovery.
 
 pub mod bootstrap;
+mod continuity;
 mod discovery;
 mod nearby;
 mod session;
@@ -14,7 +15,9 @@ use std::{
 };
 
 pub use discovery::Candidate;
-pub use nearby::{Connection, Device, Discovery, PeerSdk};
+pub use nearby::{
+    Connection, Device, DeviceId, DirectRole, Discovery, DiscoveryEvent, DiscoveryOptions, PeerSdk,
+};
 pub use peer_core::{Carrier, StreamCheckpoint, TransferId};
 pub use peer_platform::{LocalInterfaceLease, PathKind};
 #[cfg(feature = "quic")]
@@ -25,11 +28,34 @@ pub use session::{
 };
 pub use transfer::ResumableFile;
 pub use transport::{
-    BleProvisioner, Client, Host, Invitation, InvitationIssuer, PeerRuntime, TransportPolicy,
+    BleProvisioner, BluetoothHost, Client, Host, Invitation, InvitationIssuer, PeerRuntime,
+    SessionPaths, TransportPolicy,
 };
+
+// Expose handle types to diagnostics without logging pins, keys or endpoint details.
+macro_rules! debug_handle {
+    ($($handle:ty),+ $(,)?) => {$(
+        impl std::fmt::Debug for $handle {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct(stringify!($handle)).finish_non_exhaustive()
+            }
+        }
+    )+};
+}
+debug_handle!(
+    PeerSdk,
+    Discovery,
+    PeerRuntime,
+    ConnectedPeer,
+    Connection,
+    Pipe,
+    Host,
+    Client
+);
 
 /// An SDK operation failed.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     /// The socket or filesystem reported an I/O error.
     Io(io::Error),
@@ -42,6 +68,8 @@ pub enum Error {
     Security(peer_security::Error),
     /// The state machine rejected a local command or a peer message.
     Session(peer_core::SessionError),
+    /// The caller explicitly cancelled the operation.
+    Cancelled,
     /// The operation exceeded its deadline.
     Timeout,
     /// A simultaneous caller received the shared transport failure.
@@ -72,6 +100,7 @@ impl std::fmt::Display for Error {
             Self::Frame(e) => write!(f, "frame: {e}"),
             Self::Security(e) => write!(f, "security: {e}"),
             Self::Session(e) => write!(f, "session: {e}"),
+            Self::Cancelled => f.write_str("operation cancelled"),
             Self::Timeout => f.write_str("operation timed out"),
             Self::SharedDial(error) => error.fmt(f),
             Self::InvitationUnavailable => f.write_str("pairing invitation unavailable"),
@@ -101,11 +130,27 @@ impl std::error::Error for Error {
 }
 
 impl Error {
+    /// Returns the underlying failure even for a coalesced dial.
+    #[must_use]
+    pub fn root_cause(&self) -> &Self {
+        let mut cause = self;
+        while let Self::SharedDial(inner) = cause {
+            cause = inner;
+        }
+        cause
+    }
+
     fn from_dial(error: Arc<Self>) -> Self {
         match Arc::try_unwrap(error) {
             Ok(error) => error,
             Err(shared) => match shared.as_ref() {
+                Self::Cancelled => Self::Cancelled,
                 Self::Timeout => Self::Timeout,
+                Self::InvitationUnavailable => Self::InvitationUnavailable,
+                Self::Rejected { code, message } => Self::Rejected {
+                    code: *code,
+                    message: message.clone(),
+                },
                 Self::Disconnected => Self::Disconnected,
                 Self::UntrustedPeer => Self::UntrustedPeer,
                 Self::Protocol(message) => Self::Protocol(message),

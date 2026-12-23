@@ -146,15 +146,18 @@ impl FirstPair {
             if *cancellation.borrow() {
                 return Err(Error::Disconnected);
             }
+            let binding = path_binding!(tls);
             Ok(session::spawn_with(
                 peer,
                 Role::Client,
                 tls,
                 cancellation,
                 &runtime.1,
+                runtime.0.compact,
                 #[cfg(feature = "quic")]
                 multipath::PathSetup::TcpOnly,
-            ))
+            )
+            .bound(binding, runtime.owner()))
         };
         guarded(&runtime, epoch, deadline, exchange).await
     }
@@ -220,15 +223,18 @@ impl FirstPair {
             if *cancellation.borrow() {
                 return Err(Error::Disconnected);
             }
+            let binding = path_binding!(tls);
             Ok(session::spawn_with(
                 peer,
                 Role::Server,
                 tls,
                 cancellation,
                 &runtime.1,
+                runtime.0.compact,
                 #[cfg(feature = "quic")]
                 multipath::PathSetup::TcpOnly,
-            ))
+            )
+            .bound(binding, runtime.owner()))
         };
         guarded(&runtime, epoch, deadline, exchange).await
     }
@@ -257,7 +263,7 @@ impl FirstPair {
         let guard = CancelOnDrop(Arc::new(AtomicBool::new(false)));
         let cancelled = guard.0.clone();
         blocking(move || {
-            let mut admissions = self.runtime.0.admissions.blocking_lock();
+            let _write = crate::lock(&self.runtime.0.trust_writes);
             let check = || {
                 self.check()?;
                 if cancelled.load(Ordering::Acquire) {
@@ -280,6 +286,7 @@ impl FirstPair {
                 _ => Error::UntrustedPeer,
             })?;
             check()?;
+            let mut admissions = self.runtime.0.admissions.blocking_lock();
             let cancellation = self.runtime.register(self.epoch, peer, &mut admissions)?;
             Ok((tls, cancellation))
         })

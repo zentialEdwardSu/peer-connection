@@ -120,7 +120,7 @@ impl BleAttempt<'_> {
             let candidate = activity.candidate(self.deadline)?;
             activity.connect(candidate, self.deadline)?;
         }
-        self.exchange(activity, responder, network, |link, deadline| {
+        self.exchange(activity, responder, responder, network, |link, deadline| {
             let (channel, request) = handshake(link, responder, deadline)?;
             let (pending, endpoint, state) = handoff(link, channel, request, deadline)?;
             Ok(BleExchange {
@@ -225,7 +225,7 @@ pub(super) fn verify(
             } else {
                 None
             };
-            let _warm_cleanup = session.clone().map(VerificationSession);
+            let _warm_cleanup = session.clone().map(VerificationSession::new);
             let accepted = resume.initiate(lan)?;
             report("stage=ble_stopped mode=resume route=lan")?;
             cancellable(
@@ -285,7 +285,7 @@ pub(super) fn verify(
             } else {
                 None
             };
-            let _warm_cleanup = session.clone().map(VerificationSession);
+            let _warm_cleanup = session.clone().map(VerificationSession::new);
             let accepted = resume.respond(lan, &host, report)?;
             report("stage=ble_stopped mode=resume route=lan")?;
             cancellable(

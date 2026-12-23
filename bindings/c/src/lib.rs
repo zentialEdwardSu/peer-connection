@@ -105,6 +105,26 @@ entrypoint!(pc_v5_runtime_open(path: *const u8, len: usize, out: *mut *mut PcV5R
     Ok(())
 });
 
+entrypoint!(pc_v5_runtime_shutdown(context: *const PcV5Runtime) {
+    runtime!(context).shutdown();
+    Ok(())
+});
+
+entrypoint!(pc_v5_peer_id(context: *const PcV5Runtime, id: u64) {
+    let runtime = runtime!(context);
+    let peer = runtime.peer.peer_id();
+    runtime.submit(id, async move { Ok(Outcome::bytes(Kind::Done, peer.to_vec())) })
+});
+
+entrypoint!(pc_v5_revoke(context: *const PcV5Runtime, id: u64, data: *const u8, len: usize) {
+    let peer = copy(data, len)?.try_into().map_err(|_| INVALID)?;
+    let runtime = runtime!(context);
+    let owner = runtime.peer.clone();
+    runtime.submit(id, async move {
+        Ok(owner.revoke(peer).await.map_or_else(Outcome::error, |removed| Outcome::bytes(Kind::Done, vec![u8::from(removed)])))
+    })
+});
+
 entrypoint!(pc_v5_runtime_close(context: *mut PcV5Runtime) {
     if !context.is_null() {
         // SAFETY: the caller exclusively owns this box and no calls can still use it.
@@ -166,7 +186,8 @@ entrypoint!(pc_v5_listen(context: *const PcV5Runtime, id: u64, address: *const u
         Ok(match listener {
             Ok(host) => {
                 let address = host.local_addr().to_string().into_bytes();
-                Outcome::resource(Kind::Listening, Resource::Host(AsyncMutex::new(host)), address)
+                let issuer = host.invitation_issuer();
+                Outcome::resource(Kind::Listening, Resource::Host(AsyncMutex::new(host), issuer), address)
             }
             Err(error) => Outcome::error(error),
         })
@@ -260,7 +281,7 @@ macro_rules! resource_operation {
     };
 }
 
-resource_operation!(pc_v5_host_accept, Host(host), {
+resource_operation!(pc_v5_host_accept, Host(host, _issuer), {
     host.lock()
         .await
         .accept()
@@ -269,16 +290,20 @@ resource_operation!(pc_v5_host_accept, Host(host), {
         .ok_or(CLOSED)
 });
 
-resource_operation!(pc_v5_invite, Host(host), {
-    let host = host.try_lock().map_err(|_| BUSY)?;
-    Ok(host
+resource_operation!(pc_v5_close_invitation, Host(_host, issuer), {
+    issuer.close_invitation();
+    Ok(Outcome::done(()))
+});
+
+resource_operation!(pc_v5_invite, Host(_host, issuer), {
+    Ok(issuer
         .open_invitation()
         .map_or_else(Outcome::error, |invitation| {
             Outcome::bytes(Kind::Invitation, invitation.code().as_bytes().to_vec())
         }))
 });
 
-resource_operation!(pc_v5_enable_discovery, Host(host), address => endpoint, {
+resource_operation!(pc_v5_enable_discovery, Host(host, _issuer), address => endpoint, {
     let mut host = host.try_lock().map_err(|_| BUSY)?;
     Ok(host
         .enable_discovery(address)

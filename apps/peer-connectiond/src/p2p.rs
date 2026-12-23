@@ -333,11 +333,11 @@ async fn list(radio: &ClientRadio) -> Result<Vec<u8>, Failure> {
 }
 
 #[cfg(windows)]
-async fn join(
-    app: &Arc<App>,
+async fn begin_join(
+    app: &App,
     radio: &ClientRadio,
-    input: peer_connectiond::P2pJoin,
-) -> Result<Vec<u8>, Failure> {
+    input: &peer_connectiond::P2pJoin,
+) -> Result<Arc<RadioRequest>, Failure> {
     use peer_connectiond::{P2pAuth, valid_code};
     if input.endpoint_id.is_empty()
         || input.endpoint_id.len() > 1024
@@ -345,8 +345,11 @@ async fn join(
     {
         return Err(Failure::InvalidRequest);
     }
-    let request = {
-        let _publication = app.mutations.lock().await;
+    {
+        let _publication = match &input.auth {
+            P2pAuth::Connect(id) => Some(app.mutation(*id).await),
+            P2pAuth::Pair(_) => None,
+        };
         let target = match &input.auth {
             P2pAuth::Pair(code) if valid_code(code) => None,
             P2pAuth::Pair(_) => return Err(Failure::InvalidRequest),
@@ -355,8 +358,18 @@ async fn join(
         };
         radio
             .requests
-            .begin(RequestKind::Join(target), Duration::from_secs(75))?
-    };
+            .begin(RequestKind::Join(target), Duration::from_secs(75))
+    }
+}
+
+#[cfg(windows)]
+async fn join(
+    app: &Arc<App>,
+    radio: &ClientRadio,
+    input: peer_connectiond::P2pJoin,
+) -> Result<Vec<u8>, Failure> {
+    use peer_connectiond::P2pAuth;
+    let request = begin_join(app, radio, &input).await?;
     let mut plan = WirelessPlan::new(WifiRole::P2pClient);
     plan.target = Some(input.endpoint_id);
     let runtime = app
@@ -406,7 +419,7 @@ async fn join(
         }) => result.map_err(|_| Failure::Timeout)??,
     };
     let id = PeerId(peer.peer_id());
-    let _publication = app.mutations.lock().await;
+    let _publication = app.mutation(id).await;
     let valid = radio.requests.check(&request).and_then(|()| {
         if matches!(input.auth, P2pAuth::Connect(expected) if expected != id)
             || !app.runtime.is_pinned(id.0)
@@ -422,11 +435,18 @@ async fn join(
         }
         Ok(())
     });
-    if let Err(failure) = valid {
-        peer.close();
-        return Err(failure);
-    }
-    let session = app.start_session(peer, true, &runtime, Some(address), None)?;
+    let session = match valid
+        .and_then(|()| app.start_session(peer.clone(), true, &runtime, Some(address), None))
+    {
+        Ok(session) => session,
+        Err(failure) => {
+            peer.request_close();
+            if matches!(input.auth, P2pAuth::Pair(_)) {
+                runtime.rollback_pairing(&peer).await?;
+            }
+            return Err(failure);
+        }
+    };
     crate::response(
         &serde_json::json!({"peer_id":id,"path":session.peer.path_kind().as_str(),"interface_index":lease.interface_index(),"source":lease.local_addr(),"remote":address,"carrier":if session.peer.control_route().carrier == peer_runtime::Carrier::Quic { "quic" } else { "tcp" }}),
     )

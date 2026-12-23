@@ -7,7 +7,7 @@ plugins {
 }
 
 android {
-    namespace = "com.betterhv.peer.android"
+    namespace = "io.peerconnection.android"
     compileSdk = 37
     defaultConfig {
         minSdk = 29
@@ -90,6 +90,6 @@ tasks.register<JavaExec>("hostJniSmoke") {
     description = "Runs a desktop JVM smoke test against the real Rust JNI library."
     dependsOn(hostJni)
     classpath = files(compileHostJniSmoke.flatMap { it.destinationDirectory }, hostSmokeClasspath)
-    mainClass.set("com.betterhv.peer.android.HostJniSmoke")
+    mainClass.set("io.peerconnection.android.HostJniSmoke")
     jvmArgs("-Xcheck:jni", "-Djava.library.path=${hostRustOutput.get().asFile.resolve("debug")}")
 }

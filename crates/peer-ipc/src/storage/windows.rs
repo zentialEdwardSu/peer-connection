@@ -1,13 +1,8 @@
 use std::{
-    env,
     fs::{self, File, OpenOptions},
-    io::{self, Write},
-    os::windows::{
-        fs::{MetadataExt, OpenOptionsExt},
-        process::CommandExt,
-    },
+    io,
+    os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Component, Path, PathBuf, Prefix},
-    process::{Command, Stdio},
 };
 
 use crate::wire;
@@ -17,10 +12,6 @@ const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const REPARSE_POINT: u32 = 0x0400;
 const LIST_DIRECTORY_AND_READ_ATTRIBUTES: u32 = 0x0081;
 const SHARE_READ_WRITE: u32 = 0x0003;
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-const ACL_HELPER: &str = include_str!("windows_acl.ps1");
-
 // Open without FILE_SHARE_DELETE to pin the inspected directory names.
 pub(super) type DirectoryGuard = Vec<File>;
 
@@ -43,9 +34,9 @@ pub(super) fn absolute(path: &Path) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-fn pin(path: &Path) -> io::Result<File> {
+fn pin(path: &Path, verify: bool) -> io::Result<File> {
     let file = OpenOptions::new()
-        .access_mode(LIST_DIRECTORY_AND_READ_ATTRIBUTES)
+        .access_mode(LIST_DIRECTORY_AND_READ_ATTRIBUTES | if verify { 0x0002_0000 } else { 0 })
         .custom_flags(OPEN_DIRECTORY | OPEN_REPARSE_POINT)
         .share_mode(SHARE_READ_WRITE)
         .open(path)?;
@@ -60,55 +51,9 @@ fn guard(path: &Path) -> io::Result<DirectoryGuard> {
     let ancestors = path.ancestors().collect::<Vec<_>>();
     let mut directories = Vec::with_capacity(ancestors.len());
     for ancestor in ancestors.into_iter().rev().filter(|item| item.has_root()) {
-        directories.push(pin(ancestor)?);
+        directories.push(pin(ancestor, path == ancestor)?);
     }
     Ok(directories)
-}
-
-fn acl(action: &str, path: &Path, data: Option<&[u8]>) -> io::Result<()> {
-    let system_root = env::var_os("SystemRoot").ok_or_else(wire::denied)?;
-    let helper = PathBuf::from(system_root).join("System32/WindowsPowerShell/v1.0/powershell.exe");
-    if !helper.is_absolute() {
-        return Err(wire::denied());
-    }
-
-    let mut command = Command::new(helper);
-    command
-        .args([
-            "-NoProfile",
-            "-NoLogo",
-            "-NonInteractive",
-            "-Command",
-            ACL_HELPER,
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .env("PEER_IPC_ACL_ACTION", action)
-        .env("PEER_IPC_ACL_PATH", path)
-        .stdin(if data.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let mut child = command.spawn()?;
-    let written = if let Some(data) = data {
-        let mut input = child.stdin.take().ok_or_else(wire::denied)?;
-        input.write_all(data)
-    } else {
-        Ok(())
-    };
-    let status = child.wait()?;
-    if status.code() == Some(3) {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "private IPC file already exists",
-        ));
-    }
-    if !status.success() {
-        return Err(wire::denied());
-    }
-    written
 }
 
 pub(super) fn ensure_private_dir(path: &Path) -> io::Result<DirectoryGuard> {
@@ -116,16 +61,16 @@ pub(super) fn ensure_private_dir(path: &Path) -> io::Result<DirectoryGuard> {
         .parent()
         .ok_or_else(|| wire::invalid("IPC directory has no parent"))?;
     let mut guard = guard(parent)?;
-    acl("ensure-directory", path, None)?;
-    guard.push(pin(path)?);
+    peer_windows_private::create_directory(path)?;
+    guard.push(pin(path, true)?);
     // Recheck the pinned name. Never accept a directory exchanged during creation.
-    acl("verify-directory", path, None)?;
+    peer_windows_private::verify(guard.last().ok_or_else(wire::denied)?, true)?;
     Ok(guard)
 }
 
 pub(super) fn verify_private_dir(path: &Path) -> io::Result<DirectoryGuard> {
     let guard = guard(path)?;
-    acl("verify-directory", path, None)?;
+    peer_windows_private::verify(guard.last().ok_or_else(wire::denied)?, true)?;
     Ok(guard)
 }
 
@@ -143,32 +88,45 @@ pub(super) fn private_tempfile(
     parent: &Path,
     data: &[u8],
 ) -> io::Result<tempfile::NamedTempFile<()>> {
-    tempfile::Builder::new().make_in(parent, |path| acl("write-new", path, Some(data)))
+    tempfile::Builder::new().make_in(parent, |path| peer_windows_private::write_new(path, data))
 }
 
 pub(super) fn open_lock(path: &Path) -> io::Result<File> {
-    match acl("write-new", path, Some(&[])) {
+    match peer_windows_private::write_new(path, &[]) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             reject_reparse(path)?;
-            acl("verify-file", path, None)?;
         }
         Err(error) => return Err(error),
     }
-    OpenOptions::new()
+    let file = OpenOptions::new()
         .read(true)
         .write(true)
         .custom_flags(OPEN_REPARSE_POINT)
-        .open(path)
+        .open(path)?;
+    if file.metadata()?.file_attributes() & REPARSE_POINT != 0 {
+        return Err(wire::denied());
+    }
+    peer_windows_private::verify(&file, false)?;
+    Ok(file)
 }
 
 pub(super) fn open_credential(path: &Path) -> io::Result<File> {
     reject_reparse(path)?;
-    acl("verify-file", path, None)?;
-    OpenOptions::new()
+    let file = OpenOptions::new()
         .read(true)
         .custom_flags(OPEN_REPARSE_POINT)
-        .open(path)
+        .open(path)?;
+    if file.metadata()?.file_attributes() & REPARSE_POINT != 0 {
+        return Err(wire::denied());
+    }
+    peer_windows_private::verify(&file, false)?;
+    Ok(file)
+}
+
+pub(super) fn check_private_output(parent: &Path) -> io::Result<()> {
+    let _guard = guard(parent)?;
+    private_tempfile(parent, &[])?.close()
 }
 
 pub(super) fn write_private_new(path: &Path, data: &[u8]) -> io::Result<()> {
@@ -176,5 +134,7 @@ pub(super) fn write_private_new(path: &Path, data: &[u8]) -> io::Result<()> {
         .parent()
         .ok_or_else(|| wire::invalid("IPC file has no parent"))?;
     let _guard = guard(parent)?;
-    acl("write-new", path, Some(data))
+    private_tempfile(parent, data)?
+        .persist_noclobber(path)
+        .map_err(|error| error.error)
 }

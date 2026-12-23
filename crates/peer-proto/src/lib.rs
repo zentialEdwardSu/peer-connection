@@ -7,7 +7,7 @@ use std::fmt;
 pub mod bootstrap;
 mod discovery;
 mod quic;
-pub use discovery::{Discovery, DiscoveryError};
+pub use discovery::{Discovery, DiscoveryError, DiscoveryName, NearbyDiscovery};
 pub use quic::{QuicStream, QuicStreamError};
 
 const PREFIX_LEN: usize = 4;

@@ -179,7 +179,10 @@ impl WirelessLease for Lease {
         if self.connection.loss.is_lost() {
             return None;
         }
-        let credentials = self.credentials.lock().unwrap();
+        let credentials = self
+            .credentials
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         credentials.as_ref().map(|value| WifiCredentials {
             ssid: value.ssid.clone(),
             passphrase: value.passphrase.clone(),
@@ -187,7 +190,10 @@ impl WirelessLease for Lease {
     }
 
     fn close(&self) -> io::Result<()> {
-        self.credentials.lock().unwrap().take();
+        self.credentials
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         self.connection.close().map_err(Into::into)
     }
 }

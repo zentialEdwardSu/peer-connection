@@ -1,4 +1,5 @@
 """Exercise the shipped supervisor against a simulated Scribe, without a radio."""
+import fcntl
 import os
 from contextlib import suppress
 from pathlib import Path
@@ -51,8 +52,8 @@ else echo " freq: $(cat "$MOCK/group-frequency")"; fi
 echo "$*" >> "$MOCK/radio"
 p="$MOCK/sys/class/net/p2p0"
 if [ "$3" = 1 ]; then
-    mkdir -p "$p/statistics"; echo 22 > "$p/ifindex"; echo 0 > "$p/statistics/rx_bytes"
-else rm "$p/ifindex" "$p/statistics/rx_bytes"; rmdir "$p/statistics" "$p"; fi
+    mkdir -p "$p/statistics" "$p/phy80211"; echo 2 > "$p/phy80211/index"; echo 22 > "$p/ifindex"; echo 0 > "$p/statistics/rx_bytes"
+else rm "$p/ifindex" "$p/statistics/rx_bytes" "$p/phy80211/index"; rmdir "$p/statistics" "$p/phy80211" "$p"; fi
 """)
         self.stub("ip", """
 echo "$*" >> "$MOCK/ip.log"
@@ -113,8 +114,18 @@ ip=192.168.49.25 interface=p2p0 /bin/sh "$GROUP_DIR/dhcp.sh" bound
     def launch(self, mode, mhz, heartbeat, *, start_new_session=False):
         # Standalone BusyBox shells can run built-in applets (including ip)
         # instead of the test doubles at the front of PATH.
+        shell = ["bash"]
+        busybox = os.environ.get("PEER_TEST_BUSYBOX")
+        if busybox and mode == "--preflight":
+            shell = [busybox, "ash"]
+            for applet in ("flock", "stat"):
+                target = self.root / "bin" / applet
+                if not target.exists() and subprocess.run(
+                    [busybox, applet, "--help"], capture_output=True
+                ).returncode == 0:
+                    target.symlink_to(busybox)
         return subprocess.Popen(
-            ["bash", self.script, mode, "192.168.49.1", mhz, heartbeat, "57"],
+            [*shell, self.script, mode, "192.168.49.1", mhz, heartbeat, "57"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             start_new_session=start_new_session,
             env=dict(os.environ, MOCK=str(self.root), PATH=f"{self.root}/bin:{os.environ['PATH']}"),
@@ -246,6 +257,61 @@ esac
             if " add " in line or " del " in line:
                 self.assertIn("/32 dev p2p0", line)
             self.assertNotIn("replace", line)
+
+    def test_recovery_locks_directory_before_inspecting_lease(self):
+        directory = self.root / "var/run/peer-connection-kindle-group"
+        directory.mkdir(mode=0o700)
+        (directory / "lease").write_text("partial")
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.launch("--preflight", "same", "local") as proc:
+                _, err = proc.communicate(timeout=4)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("group recovery in progress", err)
+            self.assertEqual((directory / "lease").read_text(), "partial")
+        finally:
+            os.close(fd)
+
+    def test_recover_initial_and_creating_windows_with_reused_pid(self):
+        directory = self.root / "var/run/peer-connection-kindle-group"
+        directory.mkdir(mode=0o700)
+        (directory / "lease.tmp").write_text("partial")
+        with self.launch("--preflight", "same", "local") as proc:
+            self.assertEqual(proc.wait(timeout=4), 0, proc.stderr.read())
+        self.assertFalse(directory.exists())
+
+        directory.mkdir(mode=0o700)
+        (directory / "lease").write_text(f"{os.getpid()} 18 2 192.168.49.1 0 - 1 creating\n")
+        self.file("sys/class/net/p2p0/ifindex", "22")
+        self.file("sys/class/net/p2p0/phy80211/index", "3")
+        self.file("sys/class/net/p2p0/statistics/rx_bytes", "0")
+        with self.launch("--preflight", "same", "local") as proc:
+            self.assertNotEqual(proc.wait(timeout=4), 0)
+        self.assertFalse((self.root / "radio").exists())
+        self.file("sys/class/net/p2p0/phy80211/index", "2")
+        with self.launch("--preflight", "same", "local") as proc:
+            self.assertEqual(proc.wait(timeout=4), 0, proc.stderr.read())
+        self.assert_clean_lease()
+
+    def test_crash_recovery_respects_active_and_foreign_interfaces(self):
+        with self.launch("--lease-only", "same", "local", start_new_session=True) as proc:
+            try:
+                self.lease_ready(proc, 5200)
+                with self.launch("--preflight", "same", "local") as check:
+                    self.assertNotEqual(check.wait(timeout=4), 0)
+                self.assertIsNone(proc.poll())
+            finally:
+                proc.kill()
+                proc.wait(timeout=3)
+        self.file("sys/class/net/p2p0/ifindex", "23")
+        with self.launch("--preflight", "same", "local") as check:
+            self.assertNotEqual(check.wait(timeout=4), 0)
+        self.assertTrue((self.root / "address").exists())
+        self.file("sys/class/net/p2p0/ifindex", "22")
+        with self.launch("--preflight", "same", "local") as check:
+            self.assertEqual(check.wait(timeout=6), 0, check.stderr.read())
+        self.assert_clean_lease()
 
     def test_lease_only_same_channel_does_not_start_a_daemon(self):
         with self.launch("--lease-only", "same", "local") as proc:

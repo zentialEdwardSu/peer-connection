@@ -8,9 +8,10 @@ use std::{
 use windows_sys::Win32::{
     Foundation::HANDLE,
     NetworkManagement::WiFi::{
-        WLAN_CONNECTION_ATTRIBUTES, WLAN_INTERFACE_INFO, WLAN_INTERFACE_INFO_LIST, WlanCloseHandle,
-        WlanEnumInterfaces, WlanFreeMemory, WlanOpenHandle, WlanQueryInterface,
-        wlan_interface_state_connected as WLAN_STATE_CONNECTED,
+        WLAN_ASSOCIATION_ATTRIBUTES, WLAN_BSS_ENTRY, WLAN_BSS_LIST, WLAN_CONNECTION_ATTRIBUTES,
+        WLAN_INTERFACE_INFO, WLAN_INTERFACE_INFO_LIST, WlanCloseHandle, WlanEnumInterfaces,
+        WlanFreeMemory, WlanGetNetworkBssList, WlanOpenHandle, WlanQueryInterface,
+        dot11_BSS_type_any, wlan_interface_state_connected as WLAN_STATE_CONNECTED,
         wlan_interface_state_disconnected as WLAN_STATE_DISCONNECTED,
         wlan_intf_opcode_current_connection,
     },
@@ -43,7 +44,7 @@ impl WlanHandle {
         Ok(NonNull::new(list).map(WlanData))
     }
 
-    fn ssid(&self, interface: &WLAN_INTERFACE_INFO) -> Option<Vec<u8>> {
+    fn association(&self, interface: &WLAN_INTERFACE_INFO) -> Option<WLAN_ASSOCIATION_ATTRIBUTES> {
         let mut size = 0;
         let mut data = null_mut();
         // SAFETY: the handle and interface GUID are live, output locations are writable,
@@ -65,12 +66,86 @@ impl WlanHandle {
             return None;
         }
         // SAFETY: the queried allocation is large enough for the documented output type.
-        let ssid = unsafe { data.0.as_ref() }
-            .wlanAssociationAttributes
-            .dot11Ssid;
+        Some(unsafe { data.0.as_ref() }.wlanAssociationAttributes)
+    }
+
+    fn ssid(&self, interface: &WLAN_INTERFACE_INFO) -> Option<Vec<u8>> {
+        let ssid = self.association(interface)?.dot11Ssid;
         let bytes = ssid.ucSSID.get(..ssid.uSSIDLength as usize)?;
         (!bytes.is_empty()).then(|| bytes.to_vec())
     }
+}
+
+/// Current station frequency on the specified adapter, independent of Internet access.
+/// No scan is initiated. A disconnected adapter or missing/ambiguous BSS data has no hint.
+///
+/// # Errors
+/// Returns the WLAN service error if interface enumeration or reading the BSS cache fails.
+pub fn windows_uplink_mhz(adapter: [u8; 16]) -> io::Result<Option<u32>> {
+    let handle = WlanHandle::open()?;
+    let Some(list) = handle.interfaces()? else {
+        return Ok(None);
+    };
+    let Some(row) = list
+        .rows()
+        .iter()
+        .find(|r| canonical(r.InterfaceGuid) == adapter && r.isState == WLAN_STATE_CONNECTED)
+    else {
+        return Ok(None);
+    };
+    let Some(current) = handle.association(row) else {
+        return Ok(None);
+    };
+    let mut raw = null_mut();
+    // SAFETY: valid handle, GUID and writable output. A null SSID queries the full cache.
+    win32(unsafe {
+        WlanGetNetworkBssList(
+            handle.0,
+            &raw const row.InterfaceGuid,
+            null(),
+            dot11_BSS_type_any,
+            0,
+            null(),
+            &raw mut raw,
+        )
+    })?;
+    let Some(ptr) = NonNull::new(raw) else {
+        return Ok(None);
+    };
+    let data = WlanData(ptr);
+    // SAFETY: the API supplies a header even for an empty list. Only read its two scalars.
+    let (size, count) = unsafe {
+        let p = data.0.as_ptr();
+        ((*p).dwTotalSize as usize, (*p).dwNumberOfItems as usize)
+    };
+    let header = std::mem::offset_of!(WLAN_BSS_LIST, wlanBssEntries);
+    if count > size.saturating_sub(header) / size_of::<WLAN_BSS_ENTRY>() || count == 0 {
+        return Ok(None);
+    }
+    // SAFETY: the entry count fits the checked allocation, held live by data.
+    let entries = unsafe {
+        std::slice::from_raw_parts(
+            (&raw const (*data.0.as_ptr()).wlanBssEntries).cast::<WLAN_BSS_ENTRY>(),
+            count,
+        )
+    };
+    let mut matches = entries
+        .iter()
+        .filter(|e| e.dot11Bssid == current.dot11Bssid)
+        .map(|e| e.ulChCenterFrequency);
+    let Some(khz) = matches.next() else {
+        return Ok(None);
+    };
+    if khz == 0
+        || khz % 1000 != 0
+        || matches.any(|n| n != khz)
+        || handle
+            .association(row)
+            .is_none_or(|now| now.dot11Bssid != current.dot11Bssid)
+    {
+        return Ok(None);
+    }
+    Ok(Some(khz / 1000))
 }
 
 impl Drop for WlanHandle {

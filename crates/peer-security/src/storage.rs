@@ -189,7 +189,7 @@ struct Database {
     _lock: File,
     pins: Mutex<PinRecords>,
     confirmed_inits: Mutex<VecDeque<[u8; 32]>>,
-    noise_attempts: Mutex<noise_psk::AttemptWindow>,
+    noise_attempts: Mutex<BTreeMap<Option<PeerId>, noise_psk::AttemptWindow>>,
 }
 
 #[derive(Clone, Default)]
@@ -361,12 +361,13 @@ impl PinStore {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
+        let confirmed = noise_psk::load_replays(&path)?;
         Ok(Self(Arc::new(Database {
             path,
             _lock: lock,
             pins: Mutex::new(pins),
-            confirmed_inits: Mutex::new(VecDeque::new()),
-            noise_attempts: Mutex::new(noise_psk::AttemptWindow::default()),
+            confirmed_inits: Mutex::new(confirmed),
+            noise_attempts: Mutex::default(),
         })))
     }
 

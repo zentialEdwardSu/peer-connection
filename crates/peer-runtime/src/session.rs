@@ -1,4 +1,7 @@
+mod frames;
 mod pipe_io;
+
+use frames::run_io;
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -9,9 +12,9 @@ use peer_core::{
     Action, Carrier, Command, Core, INITIAL_PIPE_CREDIT, LinkRoute, MAX_PIPES, Role, SessionError,
     SessionEvent,
 };
-use peer_proto::{Decoder, Frame, MAX_FRAME_LEN, MAX_PAYLOAD_LEN, MessageType};
+use peer_proto::{Frame, MAX_PAYLOAD_LEN};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
 };
 
@@ -22,7 +25,6 @@ use crate::{Error, PeerId};
 const APPLICATION_QUEUE: usize = 64;
 const INBOUND_QUEUE: usize = 8;
 const OUTBOUND_QUEUE: usize = 4;
-const WRITE_BATCH_BYTES: usize = 128 * 1024;
 const WRITE_REQUEST_BYTES: usize = 4 * MAX_PAYLOAD_LEN;
 const ABANDONED: u16 = 1;
 const PIPE_WINDOW: usize = INITIAL_PIPE_CREDIT as usize;
@@ -30,6 +32,7 @@ const CREDIT_BATCH: usize = 32 * 1024;
 
 type Answer<T> = oneshot::Sender<Result<T, Error>>;
 type Requests = mpsc::Sender<Request>;
+type RouteUpdates = Arc<OnceLock<watch::Receiver<(crate::PathKind, LinkRoute)>>>;
 
 /// First observed terminal condition for an established session.
 #[derive(Clone, Debug)]
@@ -44,9 +47,17 @@ pub enum CloseReason {
     Failed(Arc<Error>),
 }
 
+struct EventQueue {
+    receiver: Mutex<mpsc::Receiver<Event>>,
+    publication: SyncMutex<Option<std::sync::Weak<()>>>,
+    created_pin: OnceLock<u64>,
+}
+
 /// An authenticated peer on a V5 connection.
 #[derive(Clone)]
 pub struct ConnectedPeer {
+    pub(crate) binding: Option<(Arc<[u8; 32]>, crate::transport::RuntimeId)>,
+    current: RouteUpdates,
     pub(crate) route: crate::wireless::RouteIdentity,
     link: LinkRoute,
     path_kind: crate::PathKind,
@@ -56,7 +67,9 @@ pub struct ConnectedPeer {
     requests: Requests,
     call_slots: Arc<Semaphore>,
     actor_ready: Arc<Notify>,
-    events: Arc<Mutex<mpsc::Receiver<Event>>>,
+    events: Arc<EventQueue>,
+    // Only published handles own a ticket. Dial caches must not prevent promotion.
+    ticket: Option<Arc<()>>,
     closed: watch::Receiver<bool>,
     reason: Arc<OnceLock<CloseReason>>,
     revoked: watch::Receiver<bool>,
@@ -64,6 +77,24 @@ pub struct ConnectedPeer {
 }
 
 impl ConnectedPeer {
+    pub(crate) fn bound(mut self, binding: [u8; 32], owner: crate::transport::RuntimeId) -> Self {
+        self.binding = Some((Arc::new(binding), owner));
+        self
+    }
+
+    pub(crate) fn bluetooth(mut self) -> Self {
+        self.path_kind = crate::PathKind::Bluetooth;
+        self.link.carrier = Carrier::Rfcomm;
+        self.link.medium = peer_core::Medium::Bluetooth;
+        self.track_route(watch::channel((self.path_kind, self.link)).1);
+        self
+    }
+
+    pub(crate) fn track_route(&self, route: watch::Receiver<(crate::PathKind, LinkRoute)>) {
+        self.current
+            .set(route)
+            .expect("a session has only one path manager");
+    }
     /// Returns whether the authenticated session can still be used.
     #[must_use]
     pub fn is_live(&self) -> bool {
@@ -82,16 +113,17 @@ impl ConnectedPeer {
     /// Route of the session control stream, including its local topology when known.
     #[must_use]
     pub fn control_route(&self) -> LinkRoute {
-        self.link
+        self.current.get().map_or(self.link, |v| v.borrow().1)
     }
 
     /// Kind of local interface carrying session control.
     #[must_use]
     pub fn path_kind(&self) -> crate::PathKind {
-        self.path_kind
+        self.current.get().map_or(self.path_kind, |v| v.borrow().0)
     }
 
-    /// Returns whether new pipes currently have a live QUIC path.
+    /// Returns whether new pipes can open independent native QUIC streams.
+    /// Migratable pipes use the session byte stream even on a QUIC path.
     #[must_use]
     pub fn has_quic_path(&self) -> bool {
         #[cfg(feature = "quic")]
@@ -227,15 +259,64 @@ impl ConnectedPeer {
             biased;
             () = cancellation(&mut revoked) => None,
             () = cancellation(&mut shutdown) => None,
-            event = async { self.events.lock().await.recv().await } => {
+            event = async { self.events.receiver.lock().await.recv().await } => {
                 if *revoked.borrow() || *shutdown.borrow() { None } else { event }
             }
         }
     }
 
-    /// Closes this connection and all its in-progress operations.
-    pub fn close(&self) {
+    pub(super) fn with_created_pin(self, epoch: Option<u64>) -> Self {
+        if let Some(epoch) = epoch {
+            let _ = self.events.created_pin.set(epoch);
+        }
+        self
+    }
+
+    pub(super) fn created_pin(&self) -> Option<u64> {
+        self.events.created_pin.get().copied()
+    }
+
+    pub(super) fn into_dial_cache(mut self) -> Self {
+        self.ticket = None;
+        self
+    }
+
+    pub(super) fn publish(mut self) -> Result<Self, Error> {
+        let mut publication = crate::lock(&self.events.publication);
+        let current = publication.as_mut().ok_or(Error::Disconnected)?;
+        let ticket = current.upgrade().unwrap_or_else(|| {
+            let ticket = Arc::new(());
+            *current = Arc::downgrade(&ticket);
+            ticket
+        });
+        self.ticket = Some(ticket);
+        drop(publication);
+        Ok(self)
+    }
+
+    pub(crate) fn claim_for_promotion(&self) -> bool {
+        // Serialize a late coalesced dial delivery with the single takeover.
+        let mut publication = crate::lock(&self.events.publication);
+        if publication.is_none()
+            || self
+                .ticket
+                .as_ref()
+                .is_none_or(|t| Arc::strong_count(t) != 1)
+        {
+            return false;
+        }
+        *publication = None;
+        true
+    }
+
+    /// Requests shutdown without waiting for transport cleanup.
+    pub fn request_close(&self) {
         self.stop.send_replace(true);
+    }
+
+    /// Compatibility alias for `request_close`. For handoff sessions await shutdown.
+    pub fn close(&self) {
+        self.request_close();
     }
 
     /// Waits until the connection has closed.
@@ -403,6 +484,7 @@ impl IncomingPipe {
 
 /// A named, flow-controlled, duplex byte stream.
 pub struct Pipe {
+    current: RouteUpdates,
     path_kind: crate::PathKind,
     reader: PipeReader,
     writer: PipeWriter,
@@ -413,6 +495,7 @@ impl Pipe {
     fn native(stream: peer_quic::Stream, signals: SessionSignals) -> Self {
         let (recv, send) = stream.into_parts();
         Self {
+            current: Arc::default(),
             path_kind: signals.lifetime.path_kind,
             reader: PipeReader(Reader::Quic(recv, signals.clone())),
             writer: PipeWriter(Writer::Quic(send, signals)),
@@ -422,17 +505,28 @@ impl Pipe {
     /// Kind of local interface carrying this pipe.
     #[must_use]
     pub fn path_kind(&self) -> crate::PathKind {
-        self.path_kind
+        self.current.get().map_or(self.path_kind, |v| v.borrow().0)
     }
 
-    /// Returns the carrier on which this pipe was opened.
+    /// Returns the current carrier, including after a logical session migrates.
     #[must_use]
     pub fn carrier(&self) -> Carrier {
+        if let Some(route) = self.current.get() {
+            return route.borrow().1.carrier;
+        }
         match self.reader.0 {
             Reader::Tcp(_) => Carrier::Tcp,
             #[cfg(feature = "quic")]
             Reader::Quic(..) => Carrier::Quic,
         }
+    }
+
+    /// Flushes buffered writes into the transport. Use finish for a clean EOF.
+    ///
+    /// # Errors
+    /// Returns an I/O error on reset or disconnection.
+    pub async fn flush(&mut self) -> std::io::Result<()> {
+        AsyncWriteExt::flush(self).await
     }
 
     /// Abandons both directions immediately. No delivery confirmation is implied.
@@ -560,7 +654,11 @@ impl PipeReader {
 #[cfg(feature = "quic")]
 fn quic_pipe_error(error: Error) -> Error {
     if let Error::Io(io) = &error
-        && peer_quic::stream_reset_code(io) == Some(u64::from(ABANDONED))
+        // After acceptance a writer reset means the peer abandoned this pipe.
+        // Older V5 writers used raw code 1 for the same operation.
+        && peer_quic::stream_reset_code(io).is_some_and(|code| {
+            code == u64::from(peer_quic::STREAM_ABORT) || code == u64::from(ABANDONED)
+        })
     {
         Error::Rejected {
             code: ABANDONED,
@@ -573,7 +671,7 @@ fn quic_pipe_error(error: Error) -> Error {
 
 impl Drop for TcpReader {
     fn drop(&mut self) {
-        let mut state = self.buffer.inner.lock().expect("pipe buffer lock");
+        let mut state = crate::lock(&self.buffer.inner);
         state.reader = None;
         state.discarded = Some(state.bytes.len());
         state.bytes = VecDeque::new();
@@ -598,7 +696,7 @@ impl TcpReader {
         if *self.revoked.borrow() || *self.shutdown.borrow() {
             return Ready(Err(Error::Disconnected));
         }
-        let mut state = self.buffer.inner.lock().expect("pipe buffer lock");
+        let mut state = crate::lock(&self.buffer.inner);
         match &state.end {
             ReceiveEnd::Reset(code, message) => {
                 return Ready(Err(Error::Rejected {
@@ -859,7 +957,7 @@ struct PipeState {
 
 impl Drop for PipeState {
     fn drop(&mut self) {
-        let mut state = self.buffer.inner.lock().expect("pipe buffer lock");
+        let mut state = crate::lock(&self.buffer.inner);
         if matches!(state.end, ReceiveEnd::Open) {
             state.end = ReceiveEnd::Disconnected;
             state.bytes = VecDeque::new();
@@ -869,7 +967,8 @@ impl Drop for PipeState {
 }
 
 struct Actor {
-    pending_notification: Option<Event>,
+    current: RouteUpdates,
+    pending_event: Option<Event>,
     path_kind: crate::PathKind,
     core: Core,
     calls: HashMap<u64, (Answer<Vec<u8>>, OwnedSemaphorePermit)>,
@@ -891,7 +990,7 @@ impl Drop for Actor {
     fn drop(&mut self) {
         if *self.revoked.borrow() || *self.stop.borrow() {
             for pipe in self.pipes.values() {
-                let mut state = pipe.buffer.inner.lock().expect("pipe buffer lock");
+                let mut state = crate::lock(&pipe.buffer.inner);
                 state.end = ReceiveEnd::Disconnected;
                 state.bytes = VecDeque::new();
             }
@@ -915,6 +1014,7 @@ where
         stream,
         revoked,
         &crate::wireless::SocketRoute::default(),
+        false,
         #[cfg(feature = "quic")]
         PathSetup::TcpOnly,
     )
@@ -926,6 +1026,7 @@ pub(crate) fn spawn_with<T>(
     stream: T,
     revoked: watch::Receiver<bool>,
     route: &crate::wireless::SocketRoute,
+    compact: bool,
     #[cfg(feature = "quic")] setup: PathSetup,
 ) -> ConnectedPeer
 where
@@ -961,10 +1062,12 @@ where
     };
     let link = route.link(carrier);
     let actor_ready = Arc::new(Notify::new());
+    let current = RouteUpdates::default();
     let actor = Actor {
-        pending_notification: None,
+        current: current.clone(),
+        pending_event: None,
         path_kind,
-        core: Core::new_with_link(link, role),
+        core: Core::with_pipe_limit(link, role, if compact { 4 } else { MAX_PIPES }),
         calls: HashMap::new(),
         opens: HashMap::new(),
         pipes: HashMap::new(),
@@ -1002,7 +1105,10 @@ where
         actor_paths.close();
         closed.send_replace(true);
     });
+    let ticket = Arc::new(());
     ConnectedPeer {
+        binding: None,
+        current,
         route: route.identity(),
         link,
         path_kind,
@@ -1011,7 +1117,12 @@ where
         paths,
         requests,
         actor_ready,
-        events: Arc::new(Mutex::new(event_queue)),
+        events: Arc::new(EventQueue {
+            receiver: Mutex::new(event_queue),
+            publication: SyncMutex::new(Some(Arc::downgrade(&ticket))),
+            created_pin: OnceLock::new(),
+        }),
+        ticket: Some(ticket),
         call_slots: Arc::new(Semaphore::new(peer_core::MAX_PENDING_CALLS)),
         closed: closure,
         reason,
@@ -1090,87 +1201,6 @@ pub(crate) async fn cancellation(receiver: &mut watch::Receiver<bool>) {
     }
 }
 
-async fn run_io(
-    read: impl AsyncRead + Unpin,
-    write: impl AsyncWrite + Unpin,
-    decoded: mpsc::Sender<Result<Frame, Error>>,
-    to_write: mpsc::Receiver<Frame>,
-    actor: impl Future<Output = Result<(), Error>>,
-) -> Result<(), Error> {
-    tokio::select! {
-        result = actor => result,
-        result = write_frames(write, to_write) => result,
-        () = read_frames(read, decoded) => unreachable!(),
-    }
-}
-
-async fn read_frames(stream: impl AsyncRead + Unpin, incoming: mpsc::Sender<Result<Frame, Error>>) {
-    if let Err(error) = decode_frames(stream, &incoming).await {
-        let _ = incoming.send(Err(error)).await;
-    }
-    // Dropping the sender lets the actor drain the final decoded frames.
-    drop(incoming);
-    std::future::pending::<()>().await;
-}
-
-async fn decode_frames(
-    mut stream: impl AsyncRead + Unpin,
-    incoming: &mpsc::Sender<Result<Frame, Error>>,
-) -> Result<(), Error> {
-    let mut decoder = Decoder::new();
-    let mut buffer = vec![0_u8; 32 * 1024];
-    loop {
-        let n = stream.read(&mut buffer).await?;
-        if n == 0 {
-            decoder.finish()?;
-            return Ok(());
-        }
-        let mut remaining = &buffer[..n];
-        while !remaining.is_empty() {
-            if let Some(frame) = decoder.decode(&mut remaining)? {
-                incoming
-                    .send(Ok(frame))
-                    .await
-                    .map_err(|_| Error::Disconnected)?;
-            }
-        }
-    }
-}
-
-async fn write_frames(
-    mut stream: impl AsyncWrite + Unpin,
-    mut outgoing: mpsc::Receiver<Frame>,
-) -> Result<(), Error> {
-    let mut bytes = Vec::with_capacity(WRITE_BATCH_BYTES);
-    let mut next = None;
-    loop {
-        let frame = if let Some(frame) = next.take() {
-            frame
-        } else if let Some(frame) = outgoing.recv().await {
-            frame
-        } else {
-            return Ok(());
-        };
-        let mut bulk = frame.message_type() == MessageType::PipeData;
-        frame.encode_into(&mut bytes);
-        while bulk && bytes.len() < WRITE_BATCH_BYTES {
-            let Ok(frame) = outgoing.try_recv() else {
-                break;
-            };
-            let frame_len = MAX_FRAME_LEN - MAX_PAYLOAD_LEN + frame.payload().len();
-            if bytes.len() + frame_len > WRITE_BATCH_BYTES {
-                next = Some(frame);
-                break;
-            }
-            bulk = frame.message_type() == MessageType::PipeData;
-            frame.encode_into(&mut bytes);
-        }
-        stream.write_all(&bytes).await?;
-        stream.flush().await?;
-        bytes.clear();
-    }
-}
-
 impl Actor {
     async fn run(
         mut self,
@@ -1180,6 +1210,7 @@ impl Actor {
         outgoing: mpsc::Sender<Frame>,
     ) -> Result<(), Error> {
         let mut next = None;
+        let mut draining = false;
         let mut prioritise_direct = false;
         let actor_ready = self.ready.clone();
         let events = self.events.clone();
@@ -1198,23 +1229,34 @@ impl Actor {
                 };
                 prioritise_direct = !prioritise_direct;
             }
+            if draining {
+                // EOF can race an automatic response still in direct/core or next.
+                let Some(frame) = next.take() else {
+                    return Ok(());
+                };
+                outgoing
+                    .send(frame)
+                    .await
+                    .map_err(|_| Error::Disconnected)?;
+                continue;
+            }
             tokio::select! {
                 permit = outgoing.reserve(), if next.is_some() => {
                     permit.map_err(|_| Error::Disconnected)?.send(next.take().expect("pending outbound frame"));
                 }
-                // Bound overflow to one decoded notification. While it waits,
+                // Bound overflow to one decoded event. While it waits,
                 // still drive writes, local requests, cancellations and shutdown.
-                permit = events.reserve(), if self.pending_notification.is_some() => {
+                permit = events.reserve(), if self.pending_event.is_some() => {
                     permit.map_err(|_| Error::Disconnected)?
-                        .send(self.pending_notification.take().expect("pending notification"));
+                        .send(self.pending_event.take().expect("pending event"));
                 }
-                frame = incoming.recv(), if self.pending_notification.is_none() && self.direct.len() < INBOUND_QUEUE => {
-                    let Some(frame) = frame else { return Ok(()) };
+                frame = incoming.recv(), if self.pending_event.is_none() && self.direct.len() < INBOUND_QUEUE => {
+                    let Some(frame) = frame else { draining = true; continue };
                     self.deliver_frame(frame?)?;
                 }
                 () = actor_ready.notified() => {}
                 req = requests.recv() => {
-                    self.handle(req.ok_or(Error::Disconnected)?);
+                    if let Some(req) = req { self.handle(req); } else { draining = true; }
                 }
                 item = abandon.recv(), if self.drops.len() < APPLICATION_QUEUE => {
                     if let Some(item) = item {
@@ -1378,6 +1420,7 @@ impl Actor {
             },
         );
         Ok(Pipe {
+            current: self.current.clone(),
             path_kind: self.path_kind,
             reader: PipeReader(Reader::Tcp(TcpReader {
                 _guard: guard.clone(),
@@ -1409,7 +1452,7 @@ impl Actor {
         self.calls
             .retain(|&id, (answer, _)| !answer.is_closed() || !self.core.cancel_queued_call(id));
         self.pipes.retain(|&id, pipe| {
-            let mut state = pipe.buffer.inner.lock().expect("pipe buffer lock");
+            let mut state = crate::lock(&pipe.buffer.inner);
             let read_ended = matches!(state.end, ReceiveEnd::Fin);
             // An abandoned reader discards bytes without reopening the peer's credit
             // window. Once FIN arrives, account for the discarded bytes to retire the pipe.
@@ -1482,11 +1525,11 @@ impl Actor {
         true
     }
 
-    fn deliver_notification(&mut self, payload: Vec<u8>) -> Result<(), Error> {
-        match self.events.try_send(Event::Notification(payload)) {
+    fn queue_event(&mut self, event: Event) -> Result<(), Error> {
+        match self.events.try_send(event) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(event)) => {
-                self.pending_notification = Some(event);
+                self.pending_event = Some(event);
             }
             Err(mpsc::error::TrySendError::Closed(_)) => return Err(Error::Disconnected),
         }
@@ -1495,7 +1538,7 @@ impl Actor {
 
     fn deliver(&mut self, event: SessionEvent) -> Result<(), Error> {
         match event {
-            SessionEvent::Notify(payload) => self.deliver_notification(payload)?,
+            SessionEvent::Notify(payload) => self.queue_event(Event::Notification(payload))?,
             SessionEvent::Call { id, payload } => {
                 let requests = self.requests.upgrade().ok_or(Error::Disconnected)?;
                 let call = IncomingCall {
@@ -1503,7 +1546,7 @@ impl Actor {
                     requests,
                     guard: self.guard(id, DropKind::Call),
                 };
-                let _ = self.events.try_send(Event::Call(call));
+                self.queue_event(Event::Call(call))?;
             }
             SessionEvent::Reply { id, payload } => {
                 if let Some((answer, slot)) = self.calls.remove(&id) {
@@ -1526,7 +1569,7 @@ impl Actor {
                         guard: self.guard(id, DropKind::Offer),
                     },
                 };
-                let _ = self.events.try_send(Event::Pipe(pipe));
+                self.queue_event(Event::Pipe(pipe))?;
             }
             SessionEvent::PipeAccepted(id) => {
                 // Keep canceled opens in the map until their reset is queued.
@@ -1547,7 +1590,7 @@ impl Actor {
             }
             SessionEvent::PipeData { id, bytes } => {
                 if let Some(pipe) = self.pipes.get_mut(&id) {
-                    let mut state = pipe.buffer.inner.lock().expect("pipe buffer lock");
+                    let mut state = crate::lock(&pipe.buffer.inner);
                     if let Some(discarded) = &mut state.discarded {
                         *discarded += bytes.len();
                         return Ok(());
@@ -1559,10 +1602,6 @@ impl Actor {
                         // Transfer ownership of the decoded allocation when the ring is empty.
                         state.bytes = bytes.into();
                     } else {
-                        if state.bytes.capacity() - state.bytes.len() < bytes.len() {
-                            let additional = PIPE_WINDOW - state.bytes.len();
-                            state.bytes.reserve_exact(additional);
-                        }
                         state.bytes.extend(bytes);
                     }
                     state.wake_reader();
@@ -1570,7 +1609,7 @@ impl Actor {
             }
             SessionEvent::PipeFin(id) => {
                 if let Some(pipe) = self.pipes.get_mut(&id) {
-                    let mut state = pipe.buffer.inner.lock().expect("pipe buffer lock");
+                    let mut state = crate::lock(&pipe.buffer.inner);
                     state.end = ReceiveEnd::Fin;
                     state.wake_reader();
                 }
@@ -1583,7 +1622,7 @@ impl Actor {
                             message: message.clone(),
                         }));
                     }
-                    let mut state = pipe.buffer.inner.lock().expect("pipe buffer lock");
+                    let mut state = crate::lock(&pipe.buffer.inner);
                     state.end = ReceiveEnd::Reset(code, message);
                     state.bytes = VecDeque::new();
                     state.consumed = 0;
@@ -1612,687 +1651,4 @@ fn check_payload(len: usize) -> Result<(), Error> {
     Ok(())
 }
 #[cfg(test)]
-mod tests {
-    use std::{
-        pin::Pin,
-        task::{Context, Poll},
-        time::Duration,
-    };
-
-    use peer_proto::MessageType;
-    use tokio::{
-        io::{DuplexStream, duplex},
-        time::timeout,
-    };
-
-    use super::*;
-
-    const TEST_TIMEOUT: Duration = Duration::from_secs(5);
-
-    fn tcp_reader(pipe: &PipeReader) -> &TcpReader {
-        match &pipe.0 {
-            Reader::Tcp(reader) => reader,
-            #[cfg(feature = "quic")]
-            Reader::Quic(..) => panic!("expected loopback TCP pipe"),
-        }
-    }
-
-    fn buffered_state(pipe: &Pipe) -> (usize, bool) {
-        let state = tcp_reader(&pipe.reader).buffer.inner.lock().unwrap();
-        (state.bytes.len(), matches!(state.end, ReceiveEnd::Fin))
-    }
-
-    fn loopback() -> (ConnectedPeer, ConnectedPeer) {
-        let (first, second) = duplex(4096);
-        let (_, first_revoked) = watch::channel(false);
-        let (_, second_revoked) = watch::channel(false);
-        (
-            spawn([1; 32], Role::Client, first, first_revoked),
-            spawn([2; 32], Role::Server, second, second_revoked),
-        )
-    }
-
-    async fn read_frame(remote: &mut DuplexStream) -> Frame {
-        let length = remote.read_u32().await.unwrap();
-        let mut encoded = length.to_be_bytes().to_vec();
-        encoded.resize(4 + usize::try_from(length).unwrap(), 0);
-        remote.read_exact(&mut encoded[4..]).await.unwrap();
-        Decoder::new()
-            .decode(&mut encoded.as_slice())
-            .unwrap()
-            .unwrap()
-    }
-
-    async fn accept_tcp_pipe(remote: &mut DuplexStream, local: &ConnectedPeer) -> Pipe {
-        let open = Frame::new(MessageType::PipeOpen, 1, b"test".to_vec()).unwrap();
-        remote.write_all(&open.encode()).await.unwrap();
-        let Some(Event::Pipe(offer)) = local.next_event().await else {
-            panic!("expected TCP offer");
-        };
-        let pipe = offer.accept().await.unwrap();
-        assert_eq!(
-            read_frame(remote).await.message_type(),
-            MessageType::PipeAccept
-        );
-        pipe
-    }
-
-    #[tokio::test]
-    async fn tcp_credit_returns_at_32_kib_or_on_drain() {
-        timeout(TEST_TIMEOUT, async {
-            let (stream, mut remote) = duplex(4096);
-            let (_, revoked) = watch::channel(false);
-            let local = spawn([1; 32], Role::Server, stream, revoked);
-            let mut pipe = accept_tcp_pipe(&mut remote, &local).await;
-            let data = Frame::new(MessageType::PipeData, 1, vec![7; 32 * 1024 + 3]).unwrap();
-            remote.write_all(&data.encode()).await.unwrap();
-
-            let mut output = vec![0; 32 * 1024 - 1];
-            assert_eq!(pipe.read_into(&mut output).await.unwrap(), output.len());
-            let ping = Frame::new(MessageType::Ping, 2, Vec::new()).unwrap();
-            remote.write_all(&ping.encode()).await.unwrap();
-            assert_eq!(
-                read_frame(&mut remote).await.message_type(),
-                MessageType::Pong
-            );
-
-            assert_eq!(pipe.read_into(&mut output[..1]).await.unwrap(), 1);
-            assert_eq!(read_frame(&mut remote).await.pipe_credit(), Some(32 * 1024));
-            assert_eq!(pipe.read_into(&mut output).await.unwrap(), 3);
-            assert_eq!(read_frame(&mut remote).await.pipe_credit(), Some(3));
-        })
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn drained_tcp_credit_retries_after_the_control_queue_fills() {
-        timeout(TEST_TIMEOUT, async {
-            let (stream, mut remote) = duplex(4096);
-            let (_, revoked) = watch::channel(false);
-            let local = spawn([1; 32], Role::Server, stream, revoked);
-            let mut pipe = accept_tcp_pipe(&mut remote, &local).await;
-
-            let mut queued = 0;
-            loop {
-                match local.notify(vec![0; 8192]).await {
-                    Ok(()) => queued += 1,
-                    Err(Error::Session(SessionError::QuotaExceeded)) => break,
-                    Err(error) => panic!("unexpected notification error: {error}"),
-                }
-            }
-            assert!(queued >= peer_core::MAX_QUEUED_CONTROLS);
-            let data = Frame::new(MessageType::PipeData, 1, vec![7]).unwrap();
-            remote.write_all(&data.encode()).await.unwrap();
-            assert_eq!(pipe.read_chunk().await.unwrap().unwrap(), [7]);
-            for _ in 0..queued {
-                assert_eq!(
-                    read_frame(&mut remote).await.message_type(),
-                    MessageType::Notify
-                );
-            }
-            assert_eq!(read_frame(&mut remote).await.pipe_credit(), Some(1));
-        })
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn partial_tcp_credit_preserves_bytes_through_tiny_grants_and_fin() {
-        timeout(TEST_TIMEOUT, async {
-            let (stream, mut remote) = duplex(4096);
-            let (_, revoked) = watch::channel(false);
-            let local = spawn([1; 32], Role::Server, stream, revoked);
-            let mut pipe = accept_tcp_pipe(&mut remote, &local).await;
-            let payload = (0..251_u8)
-                .cycle()
-                .take(512 * 1024 + 19)
-                .collect::<Vec<_>>();
-            let ((), ()) = tokio::join!(
-                async {
-                    pipe.write_all(&payload).await.unwrap();
-                    pipe.finish().await.unwrap();
-                },
-                async {
-                    let mut offset = 0;
-                    while offset < 512 * 1024 {
-                        let frame = read_frame(&mut remote).await;
-                        assert_eq!(frame.message_type(), MessageType::PipeData);
-                        let end = offset + frame.payload().len();
-                        assert_eq!(frame.payload(), &payload[offset..end]);
-                        offset = end;
-                    }
-                    assert_eq!(offset, 512 * 1024);
-                    for count in [1_u32, 2, 1, 3, 12] {
-                        let credit =
-                            Frame::new(MessageType::PipeCredit, 1, count.to_be_bytes().to_vec())
-                                .unwrap();
-                        remote.write_all(&credit.encode()).await.unwrap();
-                        let frame = read_frame(&mut remote).await;
-                        assert_eq!(frame.message_type(), MessageType::PipeData);
-                        let end = offset + count as usize;
-                        assert_eq!(frame.payload(), &payload[offset..end]);
-                        offset = end;
-                    }
-                    assert_eq!(offset, payload.len());
-                    assert_eq!(
-                        read_frame(&mut remote).await.message_type(),
-                        MessageType::PipeFin
-                    );
-                },
-            );
-        })
-        .await
-        .unwrap();
-    }
-
-    #[derive(Default)]
-    struct FlushRecorder {
-        pending: Vec<u8>,
-        flushed: Vec<Vec<u8>>,
-    }
-
-    impl AsyncWrite for FlushRecorder {
-        fn poll_write(
-            mut self: Pin<&mut Self>,
-            _: &mut Context<'_>,
-            bytes: &[u8],
-        ) -> Poll<std::io::Result<usize>> {
-            self.pending.extend_from_slice(bytes);
-            Poll::Ready(Ok(bytes.len()))
-        }
-
-        fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-            let bytes = std::mem::take(&mut self.pending);
-            self.flushed.push(bytes);
-            Poll::Ready(Ok(()))
-        }
-
-        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-    }
-
-    #[tokio::test]
-    async fn tcp_writer_flushes_at_batch_limit_and_after_each_non_data_frame() {
-        let data = Frame::new(MessageType::PipeData, 1, vec![5; MAX_PAYLOAD_LEN]).unwrap();
-        let small = Frame::new(MessageType::PipeData, 1, vec![6]).unwrap();
-        let credit = Frame::new(MessageType::PipeCredit, 1, 1_u32.to_be_bytes().to_vec()).unwrap();
-        let fin = Frame::new(MessageType::PipeFin, 1, Vec::new()).unwrap();
-        let ping = Frame::new(MessageType::Ping, 2, Vec::new()).unwrap();
-        let other_data = Frame::new(MessageType::PipeData, 3, vec![7]).unwrap();
-        let groups = [
-            vec![&small, &data],
-            vec![&data, &data],
-            vec![&small, &credit],
-            vec![&small, &fin],
-            vec![&ping],
-            vec![&other_data],
-        ];
-        let (outgoing, queued) = mpsc::channel(16);
-        for frame in groups.iter().flatten() {
-            outgoing.try_send((*frame).clone()).unwrap();
-        }
-        drop(outgoing);
-        let mut stream = FlushRecorder::default();
-        write_frames(&mut stream, queued).await.unwrap();
-        let expected = groups.map(|frames| {
-            frames
-                .into_iter()
-                .flat_map(Frame::encode)
-                .collect::<Vec<_>>()
-        });
-        assert_eq!(stream.flushed, expected);
-        assert_eq!(stream.flushed[1].len(), 128 * 1024);
-        assert_eq!(stream.pending, []);
-    }
-
-    #[tokio::test]
-    async fn canceled_tcp_open_resets_a_silent_peer_and_reclaims_the_slot() {
-        timeout(TEST_TIMEOUT, async {
-            let (stream, mut remote) = duplex(4096);
-            let (_, revoked) = watch::channel(false);
-            let local = spawn([1; 32], Role::Client, stream, revoked);
-            for _ in 0..MAX_PIPES * 2 {
-                let mut opening = Box::pin(local.open_pipe("abandoned"));
-                let open = tokio::select! {
-                    _ = &mut opening => panic!("silent peer cannot resolve PipeOpen"),
-                    frame = read_frame(&mut remote) => frame,
-                };
-                assert_eq!(open.message_type(), MessageType::PipeOpen);
-                drop(opening);
-
-                // Only the cancellation wakes the actor. The peer hasn't sent a frame.
-                let reset = read_frame(&mut remote).await;
-                assert_eq!(reset.message_type(), MessageType::PipeReset);
-                assert_eq!(reset.request_id(), open.request_id());
-                assert_eq!(reset.status().unwrap().0, ABANDONED);
-
-                // An acceptance already in flight can arrive after the matching reset.
-                let late = Frame::new(MessageType::PipeAccept, open.request_id(), vec![]).unwrap();
-                remote.write_all(&late.encode()).await.unwrap();
-            }
-            let mut opening = Box::pin(local.open_pipe("live"));
-            let open = tokio::select! {
-                _ = &mut opening => panic!("unexpected completion before PipeAccept"),
-                frame = read_frame(&mut remote) => frame,
-            };
-            assert_eq!(open.message_type(), MessageType::PipeOpen);
-            let accept = Frame::new(MessageType::PipeAccept, open.request_id(), vec![]).unwrap();
-            remote.write_all(&accept.encode()).await.unwrap();
-            assert_eq!(opening.await.unwrap().carrier(), Carrier::Tcp);
-        })
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn canceled_tcp_open_retries_reset_after_the_control_queue_drains() {
-        timeout(TEST_TIMEOUT, async {
-            let (stream, mut remote) = duplex(4096);
-            let (_, revoked) = watch::channel(false);
-            let local = spawn([1; 32], Role::Client, stream, revoked);
-            let mut opening = Box::pin(local.open_pipe("blocked"));
-            let open = tokio::select! {
-                _ = &mut opening => panic!("silent peer cannot resolve PipeOpen"),
-                frame = read_frame(&mut remote) => frame,
-            };
-            assert_eq!(open.message_type(), MessageType::PipeOpen);
-
-            // Stop reading until the writer, outbound channel and Core control queue fill.
-            let mut queued = 0;
-            loop {
-                match local.notify(vec![42; 8192]).await {
-                    Ok(()) => queued += 1,
-                    Err(Error::Session(SessionError::QuotaExceeded)) => break,
-                    Err(error) => panic!("unexpected notification error: {error}"),
-                }
-            }
-            assert!(queued >= peer_core::MAX_QUEUED_CONTROLS);
-            drop(opening);
-
-            // The late acceptance must not lose the reset while the control queue is full.
-            let mut frames = Frame::new(MessageType::PipeAccept, open.request_id(), vec![])
-                .unwrap()
-                .encode();
-            Frame::new(MessageType::Notify, 0, vec![1])
-                .unwrap()
-                .encode_into(&mut frames);
-            remote.write_all(&frames).await.unwrap();
-            assert!(
-                matches!(local.next_event().await, Some(Event::Notification(bytes)) if bytes == [1])
-            );
-
-            for _ in 0..queued {
-                assert_eq!(
-                    read_frame(&mut remote).await.message_type(),
-                    MessageType::Notify
-                );
-            }
-            let reset = read_frame(&mut remote).await;
-            assert_eq!(reset.message_type(), MessageType::PipeReset);
-            assert_eq!(reset.request_id(), open.request_id());
-            assert_eq!(reset.status().unwrap().0, ABANDONED);
-        })
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn close_reasons_survive_all_peer_clones() {
-        timeout(TEST_TIMEOUT, async {
-            for truncated in [false, true] {
-                let (stream, mut remote) = duplex(4096);
-                let (_, revoked) = watch::channel(false);
-                let local = spawn([1; 32], Role::Server, stream, revoked);
-                if truncated {
-                    remote.write_all(&[0, 0]).await.unwrap();
-                }
-                remote.shutdown().await.unwrap();
-                local.wait_closed().await;
-                match local.clone().close_reason().unwrap() {
-                    CloseReason::Failed(error) if truncated => {
-                        assert!(matches!(**error, Error::Frame(_)));
-                    }
-                    CloseReason::EndOfStream if !truncated => (),
-                    other => panic!("unexpected close reason: {other:?}"),
-                }
-            }
-            let (local, _remote) = loopback();
-            local.close();
-            local.wait_closed().await;
-            assert!(matches!(local.close_reason(), Some(CloseReason::Local)));
-        })
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn sends_pong_and_drains_a_final_frame_on_eof() {
-        timeout(TEST_TIMEOUT, async {
-            let (stream, mut remote) = duplex(4096);
-            let (_, revoked) = watch::channel(false);
-            let local = spawn([1; 32], Role::Server, stream, revoked);
-            let ping = Frame::new(MessageType::Ping, 42, vec![2, 3])
-                .unwrap()
-                .encode();
-            remote.write_all(&ping).await.unwrap();
-            let expected = Frame::new(MessageType::Pong, 42, vec![2, 3])
-                .unwrap()
-                .encode();
-            let mut output = vec![0; expected.len()];
-            remote.read_exact(&mut output).await.unwrap();
-            assert_eq!(output, expected);
-
-            let last = Frame::new(MessageType::Notify, 0, vec![4])
-                .unwrap()
-                .encode();
-            remote.write_all(&last).await.unwrap();
-            remote.shutdown().await.unwrap();
-            let Some(Event::Notification(event)) = local.next_event().await else {
-                panic!("the session dropped its final message");
-            };
-            assert_eq!(event, vec![4]);
-            assert!(local.next_event().await.is_none());
-            local.wait_closed().await;
-        })
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn reclaims_pipe_slots_after_fin_has_arrived_before_read() {
-        timeout(TEST_TIMEOUT, async {
-            let (client, server) = loopback();
-            for _ in 0..(peer_core::MAX_PIPES * 2) {
-                let (client, server) = tokio::join!(client.open_pipe("sequential"), async {
-                    let Some(Event::Pipe(offer)) = server.next_event().await else {
-                        panic!("expected a pipe offer");
-                    };
-                    offer.accept().await
-                });
-                let mut client = client.unwrap();
-                let mut server = server.unwrap();
-                client.write_all(b"request").await.unwrap();
-                client.finish().await.unwrap();
-                server.write_all(b"response").await.unwrap();
-                server.finish().await.unwrap();
-                while !buffered_state(&client).1 || !buffered_state(&server).1 {
-                    tokio::task::yield_now().await;
-                }
-                assert_eq!(client.read_chunk().await.unwrap().unwrap(), b"response");
-                assert!(client.read_chunk().await.unwrap().is_none());
-                assert_eq!(server.read_chunk().await.unwrap().unwrap(), b"request");
-                assert!(server.read_chunk().await.unwrap().is_none());
-            }
-        })
-        .await
-        .unwrap();
-    }
-
-    async fn open_pair(client: &ConnectedPeer, server: &ConnectedPeer) -> (Pipe, Pipe) {
-        let (open, accepted) = tokio::join!(client.open_pipe("test"), async {
-            let Some(Event::Pipe(offer)) = server.next_event().await else {
-                panic!("expected a pipe offer");
-            };
-            offer.accept().await
-        });
-        (open.unwrap(), accepted.unwrap())
-    }
-
-    #[tokio::test]
-    async fn reset_reclaims_backlog_while_stale_readers_live() {
-        timeout(TEST_TIMEOUT, async {
-            let (client, server) = loopback();
-            let mut retired = Vec::new();
-            for _ in 0..MAX_PIPES * 2 {
-                let (mut sender, receiver) = open_pair(&client, &server).await;
-                sender.write_all(&vec![42; PIPE_WINDOW]).await.unwrap();
-                while buffered_state(&receiver).0 < PIPE_WINDOW {
-                    tokio::task::yield_now().await;
-                }
-                drop(sender);
-                let reader = tcp_reader(&receiver.reader);
-                loop {
-                    {
-                        let state = reader.buffer.inner.lock().unwrap();
-                        if matches!(state.end, ReceiveEnd::Reset(..)) {
-                            assert_eq!(state.bytes.capacity(), 0);
-                            break;
-                        }
-                    }
-                    tokio::task::yield_now().await;
-                }
-                retired.push(receiver);
-            }
-            for reader in &mut retired {
-                assert!(matches!(
-                    reader.read_chunk().await,
-                    Err(Error::Rejected {
-                        code: ABANDONED,
-                        ..
-                    })
-                ));
-            }
-        })
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn unread_fin_counts_towards_quota_and_partial_reads_return_credit() {
-        timeout(TEST_TIMEOUT, async {
-            let (client, server) = loopback();
-            let mut undrained = Vec::new();
-            for _ in 0..MAX_PIPES {
-                let (mut sender, mut receiver) = open_pair(&client, &server).await;
-                sender.write_all(b"tail").await.unwrap();
-                sender.finish().await.unwrap();
-                receiver.finish().await.unwrap();
-                while !buffered_state(&receiver).1 || !buffered_state(&sender).1 {
-                    tokio::task::yield_now().await;
-                }
-                undrained.push((sender, receiver));
-            }
-            assert!(matches!(
-                server.open_pipe("extra").await,
-                Err(Error::Session(SessionError::QuotaExceeded))
-            ));
-            for (_, receiver) in &mut undrained {
-                let mut bytes = [0; 4];
-                assert_eq!(receiver.read_into(&mut bytes[..2]).await.unwrap(), 2);
-                assert_eq!(receiver.read_into(&mut bytes[2..]).await.unwrap(), 2);
-                assert_eq!(&bytes, b"tail");
-                assert_eq!(receiver.read_into(&mut bytes).await.unwrap(), 0);
-            }
-            let (mut sender, mut receiver) = open_pair(&client, &server).await;
-            let payload = vec![0x5a; PIPE_WINDOW * 4 + 3];
-            let ((), ()) = tokio::join!(
-                async {
-                    sender.write_all(&payload).await.unwrap();
-                    sender.finish().await.unwrap();
-                },
-                async {
-                    let mut bytes = [0; 511];
-                    let mut total = 0;
-                    loop {
-                        let count = receiver.read_into(&mut bytes).await.unwrap();
-                        if count == 0 {
-                            break;
-                        }
-                        assert_eq!(&bytes[..count], &payload[total..total + count]);
-                        total += count;
-                    }
-                    assert_eq!(total, payload.len());
-                }
-            );
-        })
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn abandoned_reader_discards_without_holding_the_finished_pipe_slot() {
-        timeout(TEST_TIMEOUT, async {
-            let (client, server) = loopback();
-            let mut writers = Vec::new();
-            for _ in 0..MAX_PIPES * 2 {
-                let (mut sender, receiver) = open_pair(&client, &server).await;
-                sender.write_all(&vec![42; PIPE_WINDOW]).await.unwrap();
-                while buffered_state(&receiver).0 != PIPE_WINDOW {
-                    tokio::task::yield_now().await;
-                }
-                let (reader, mut writer) = receiver.split();
-                let buffer = tcp_reader(&reader).buffer.clone();
-                drop(reader);
-                assert_eq!(buffer.inner.lock().unwrap().bytes.capacity(), 0);
-                sender.finish().await.unwrap();
-                writer.finish().await.unwrap();
-                assert!(sender.read_chunk().await.unwrap().is_none());
-                writers.push(writer);
-            }
-        })
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn blocked_write_does_not_starve_rpc_and_cancel_leaves_only_its_admitted_prefix() {
-        timeout(TEST_TIMEOUT, async {
-            let (client, server) = loopback();
-            let (mut sender, mut receiver) = open_pair(&client, &server).await;
-            let payload = vec![42; PIPE_WINDOW * 2];
-            {
-                let writing = sender.write_all(&payload);
-                tokio::pin!(writing);
-                tokio::select! {
-                    result = &mut writing => panic!("write completed without credit: {result:?}"),
-                    () = async {
-                        while buffered_state(&receiver).0 < PIPE_WINDOW {
-                            tokio::task::yield_now().await;
-                        }
-                        let (reply, ()) = tokio::join!(client.call(b"rpc".to_vec()), async {
-                            let Some(Event::Call(call)) = server.next_event().await else {
-                                panic!("expected the call while the pipe is blocked");
-                            };
-                            assert_eq!(call.payload(), b"rpc");
-                            call.reply(b"reply".to_vec()).await.unwrap();
-                        });
-                        assert_eq!(reply.unwrap(), b"reply");
-                    } => {}
-                }
-            }
-            let ((), ()) = tokio::join!(
-                async {
-                    sender.write_all(b"replacement").await.unwrap();
-                    sender.finish().await.unwrap();
-                },
-                async {
-                    let mut actual = Vec::new();
-                    while let Some(bytes) = receiver.read_chunk().await.unwrap() {
-                        actual.extend_from_slice(&bytes);
-                    }
-                    assert_eq!(&actual[..PIPE_WINDOW], &payload[..PIPE_WINDOW]);
-                    assert_eq!(&actual[PIPE_WINDOW..], b"replacement");
-                }
-            );
-        })
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn fin_can_drain_after_connection_eof_and_reset_can_discard_it() {
-        timeout(TEST_TIMEOUT, async {
-            for reset in [false, true] {
-                let (stream, mut remote) = duplex(4096);
-                let (_, revoked) = watch::channel(false);
-                let local = spawn([1; 32], Role::Server, stream, revoked);
-                let open = Frame::new(MessageType::PipeOpen, 1, b"test".to_vec()).unwrap();
-                remote.write_all(&open.encode()).await.unwrap();
-                let Some(Event::Pipe(offer)) = local.next_event().await else {
-                    panic!("expected TCP offer");
-                };
-                let mut pipe = offer.accept().await.unwrap();
-                let mut accept = [0; 16];
-                remote.read_exact(&mut accept).await.unwrap();
-                let data = Frame::new(MessageType::PipeData, 1, b"tail".to_vec()).unwrap();
-                let fin = Frame::new(MessageType::PipeFin, 1, Vec::new()).unwrap();
-                let mut encoded = data.encode();
-                fin.encode_into(&mut encoded);
-                if reset {
-                    Frame::new(MessageType::PipeReset, 1, ABANDONED.to_be_bytes().to_vec())
-                        .unwrap()
-                        .encode_into(&mut encoded);
-                }
-                remote.write_all(&encoded).await.unwrap();
-                remote.shutdown().await.unwrap();
-                local.wait_closed().await;
-                if reset {
-                    assert!(matches!(
-                        pipe.read_chunk().await,
-                        Err(Error::Rejected {
-                            code: ABANDONED,
-                            ..
-                        })
-                    ));
-                    assert_eq!(buffered_state(&pipe).0, 0);
-                } else {
-                    assert_eq!(pipe.read_chunk().await.unwrap().unwrap(), b"tail");
-                    assert!(pipe.read_chunk().await.unwrap().is_none());
-                }
-            }
-        })
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn local_revocation_suppresses_already_buffered_events() {
-        timeout(TEST_TIMEOUT, async {
-            let (stream, mut remote) = duplex(4096);
-            let (cancel, revoked) = watch::channel(false);
-            let local = spawn([1; 32], Role::Server, stream, revoked);
-            let message = Frame::new(MessageType::Notify, 0, vec![4])
-                .unwrap()
-                .encode();
-            remote.write_all(&message).await.unwrap();
-            let ping = Frame::new(MessageType::Ping, 7, vec![]).unwrap().encode();
-            remote.write_all(&ping).await.unwrap();
-            let mut response = [0; 16];
-            remote.read_exact(&mut response).await.unwrap();
-            cancel.send_replace(true);
-            assert!(local.next_event().await.is_none());
-            local.wait_closed().await;
-        })
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn local_revocation_suppresses_already_buffered_pipe_data() {
-        timeout(TEST_TIMEOUT, async {
-            let (local_stream, remote_stream) = duplex(4096);
-            let (cancel, revoked) = watch::channel(false);
-            let (_, remote_revoked) = watch::channel(false);
-            let local = spawn([1; 32], Role::Server, local_stream, revoked);
-            let remote = spawn([2; 32], Role::Client, remote_stream, remote_revoked);
-            let (remote, local) = tokio::join!(remote.open_pipe("revocation"), async {
-                let Some(Event::Pipe(offer)) = local.next_event().await else {
-                    panic!("expected a pipe offer");
-                };
-                offer.accept().await
-            });
-            let mut local = local.unwrap();
-            let mut remote = remote.unwrap();
-            remote.write_all(b"queued bytes").await.unwrap();
-            while buffered_state(&local).0 == 0 {
-                tokio::task::yield_now().await;
-            }
-            cancel.send_replace(true);
-            assert!(matches!(local.read_chunk().await, Err(Error::Disconnected)));
-        })
-        .await
-        .unwrap();
-    }
-}
+mod tests;
