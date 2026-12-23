@@ -1,6 +1,11 @@
 mod aliases;
+mod annotations;
 mod connection;
 mod discovery;
+mod export;
+mod overlay;
+mod store;
+mod tasks;
 
 use std::{
     future::pending,
@@ -11,9 +16,9 @@ use std::{
 };
 
 use demo_core::{Command, Update};
-use peer_platform::BleEvent;
+use peer_platform::D1Authentication;
 use peer_platform_kindle::{KindleBleDriver, KindlePowerManager, KindleTransferGuard};
-use peer_runtime::{Carrier, PeerRuntime};
+use peer_runtime::{Carrier, Device, DiscoveryEvent, Error, PeerRuntime};
 use serde_json::{Value, json};
 use tokio::{
     runtime::Runtime,
@@ -22,14 +27,17 @@ use tokio::{
 
 use crate::{
     documents::Browser,
-    ipc::{Ipc, Network, Op, Request},
+    ipc::{Network, Op, Request, Server},
 };
 use aliases::Aliases;
 use connection::{ConnectEvent, Connecting, Context, Link, runtime_error};
-use discovery::{Auth, Row, Scan};
+use discovery::Scan;
 
 const DOCUMENTS: &str = "/mnt/us/documents";
-const INBOX: &str = "/mnt/us/documents/PeerDemo";
+const INBOX: &str = "/mnt/us/documents/Mercury";
+#[cfg(test)]
+const HOME: &str = ".";
+#[cfg(not(test))]
 const HOME: &str = "/pdata/peer-transfer-demo";
 const HELPER: &str = "/pdata/.peer-transfer-demo/peer-kindle-ble-helper";
 const TICK: Duration = Duration::from_millis(150);
@@ -44,27 +52,32 @@ pub fn run() -> io::Result<()> {
             .build()?,
     );
     executor.block_on(async {
-        let ipc = Ipc::inherited()?;
-        let hello = ipc.recv().await?;
-        if hello.generation != 0 || !matches!(hello.op, Op::Hello {}) {
-            return Err(io::ErrorKind::InvalidData.into());
+        if std::env::args_os().skip(1).collect::<Vec<_>>() != ["--service"] {
+            return Err(io::ErrorKind::InvalidInput.into());
         }
-        let mut app = match App::open(ipc, executor.clone(), hello.id) {
-            Ok(app) => app,
-            Err(error) => return Err(error),
-        };
-        let result = app.event("hello", json!({})).await;
-        let loop_result = match result {
-            Ok(()) => app.drive().await,
-            Err(error) => Err(error),
-        };
+        unsafe {
+            libc::umask(0o077);
+        }
+        let home = Path::new(HOME);
+        let ipc = Server::start(home)?;
+        store::init()?;
+        let mut app = App::open(ipc, executor.clone(), 0)?;
+        let pid_path = home.join("service.pid");
+        {
+            use std::io::Write;
+            let mut pid = tempfile::NamedTempFile::new_in(home)?;
+            writeln!(pid, "{}", std::process::id())?;
+            pid.persist(&pid_path).map_err(|e| e.error)?;
+        }
+        let loop_result = app.drive().await;
+        app.overlay.stop().await;
+        let _ = std::fs::remove_file(pid_path);
+        let _ = std::fs::remove_file(home.join("mercury.sock"));
+        app.tasks.cancel_worker();
         let cleanup = app.cleanup().await;
         if cleanup.is_err() {
             let _ = app
-                .event(
-                    "error",
-                    json!({"message":"Kindle cleanup could not be confirmed"}),
-                )
+                .event("error", json!({"message":"请检查无线网络是否恢复"}))
                 .await;
         }
         let _ = app.event("closed", json!({})).await;
@@ -84,7 +97,7 @@ pub fn run() -> io::Result<()> {
 }
 
 struct App {
-    ipc: Ipc,
+    ipc: Server,
     executor: Arc<Runtime>,
     runtime: PeerRuntime,
     ble: Arc<KindleBleDriver>,
@@ -101,18 +114,24 @@ struct App {
     transfer: Option<KindleTransferGuard>,
     pending_offer: Option<String>,
     last_progress: Option<Instant>,
+    tasks: tasks::Tasks,
+    overlay: overlay::Overlay,
+    automatic: std::collections::BTreeSet<String>,
 }
 
 enum Input {
     Request(io::Result<Request>),
     Connecting(Option<ConnectEvent>),
     Connected(Option<Update>),
+    Discovery(Result<DiscoveryEvent, Error>),
+    Export(Result<export::Product, &'static str>),
     Tick,
+    Overlay(bool),
     Signal,
 }
 
 impl App {
-    fn open(ipc: Ipc, executor: Arc<Runtime>, last_request: u64) -> io::Result<Self> {
+    fn open(ipc: Server, executor: Arc<Runtime>, last_request: u64) -> io::Result<Self> {
         let aliases_path = Path::new(HOME).join("aliases.json");
         let aliases = Aliases::load(&aliases_path)?;
         let runtime =
@@ -135,6 +154,9 @@ impl App {
             transfer: None,
             pending_offer: None,
             last_progress: None,
+            tasks: tasks::Tasks::default(),
+            overlay: overlay::Overlay::default(),
+            automatic: store::automatic()?,
         })
     }
 
@@ -148,6 +170,7 @@ impl App {
                 biased;
                 _ = terminate.recv() => Input::Signal,
                 _ = interrupt.recv() => Input::Signal,
+                ready = self.overlay.next() => Input::Overlay(ready),
                 request = self.ipc.recv() => Input::Request(request),
                 update = async {
                     if let Some(connection) = &mut self.connecting { connection.events.recv().await }
@@ -157,17 +180,52 @@ impl App {
                     if let Some(link) = &mut self.live { link.session.next().await }
                     else { pending().await }
                 } => Input::Connected(update),
-                _ = tick.tick() => Input::Tick,
+                finished=async {
+                    if let Some(worker)=&mut self.tasks.worker { worker.await.unwrap_or(Err("导出中断")) }
+                    else {pending().await}
+                }=>Input::Export(finished),
+                event = async {
+                    if let Some(scan)=&mut self.scan { scan.events.next_event().await }
+                    else {pending().await}
+                } => Input::Discovery(event),
+                _ = tick.tick(), if self.scan.is_some() || self.live.is_some() || self.ipc.ready => Input::Tick,
             };
             match input {
                 Input::Signal => return Ok(()),
-                Input::Request(request) => {
-                    if !self.request(request?).await? {
-                        return Ok(());
+                Input::Overlay(ready) => self.overlay_transition(ready).await?,
+                Input::Request(result) => match result {
+                    Ok(hello)
+                        if !self.ipc.ready
+                            && hello.generation == 0
+                            && matches!(hello.op, Op::Hello {}) =>
+                    {
+                        self.last_request = hello.id;
+                        self.ipc.ready = true;
+                        self.snapshot().await?;
+                        self.configure_overlay(None).await?;
                     }
-                }
+                    Ok(req)
+                        if self.ipc.ready
+                            && req.id > self.last_request
+                            && !matches!(req.op, Op::Hello {}) =>
+                    {
+                        if !self.request(req).await? {
+                            return Ok(());
+                        }
+                    }
+                    _ => {
+                        self.ipc.detach();
+                        self.tasks.detach();
+                        if let Some(connector) = &self.connecting {
+                            connector.cancel();
+                        }
+                        self.close_scan().await?;
+                    }
+                },
+                Input::Export(result) => self.finish_export(result).await?,
                 Input::Connecting(update) => self.connection(update).await?,
                 Input::Connected(update) => self.update(update).await?,
+                Input::Discovery(event) => self.discovery(event).await?,
                 Input::Tick => self.tick().await?,
             }
         }
@@ -179,19 +237,15 @@ impl App {
 
     async fn error(&self, cause: &io::Error) -> io::Result<()> {
         let message = match cause.kind() {
-            io::ErrorKind::TimedOut => "Connection or operation timed out",
-            io::ErrorKind::Interrupted => "Operation cancelled",
-            io::ErrorKind::PermissionDenied => {
-                "Authentication or radio policy rejected the request"
-            }
-            io::ErrorKind::NotConnected | io::ErrorKind::AddrNotAvailable => {
-                "The selected network is unavailable"
-            }
-            io::ErrorKind::NotFound => "The selection is unavailable. Refresh and try again",
-            io::ErrorKind::InvalidInput => "Invalid input for the current screen",
-            io::ErrorKind::AlreadyExists => "A file or connection operation is already active",
-            io::ErrorKind::Unsupported => "This operation is unavailable on the device",
-            _ => "The local operation failed",
+            io::ErrorKind::TimedOut => "操作超时",
+            io::ErrorKind::Interrupted => "操作已取消",
+            io::ErrorKind::PermissionDenied => "请检查设备配对和无线权限",
+            io::ErrorKind::NotConnected | io::ErrorKind::AddrNotAvailable => "网络不可用",
+            io::ErrorKind::NotFound => "请刷新后重新选择",
+            io::ErrorKind::InvalidInput => "请检查输入",
+            io::ErrorKind::AlreadyExists => "请先完成当前操作",
+            io::ErrorKind::Unsupported => "设备暂不支持此操作",
+            _ => "操作失败，请重试",
         };
         self.event("error", json!({"message":message})).await
     }
@@ -217,7 +271,8 @@ impl App {
 
     async fn perform(&mut self, op: Op) -> io::Result<()> {
         match op {
-            Op::Discover { network } => self.start_scan(network).await,
+            Op::Discover {} => self.start_scan().await,
+            Op::Overlay { enabled } => self.configure_overlay(Some(enabled)).await,
             Op::Select { row } => {
                 self.select(row)?;
                 self.event("stage", json!({"name":"connecting"})).await
@@ -227,7 +282,27 @@ impl App {
                 .as_mut()
                 .ok_or(io::ErrorKind::NotConnected)?
                 .code(code),
-            Op::Text { text } => self.command(Command::Text(text)),
+            Op::History { page } => self.history(page).await,
+            Op::ClearHistory {} => {
+                store::clear()?;
+                self.tasks.recent_dirty = true;
+                self.history(0).await
+            }
+            Op::AutoReceive { peer, enabled } => {
+                let id = aliases::parse(&peer)
+                    .filter(|id| self.runtime.is_pinned(*id))
+                    .ok_or(io::ErrorKind::InvalidInput)?;
+                let peer = aliases::format(id);
+                store::set_auto(&peer, enabled)?;
+                if enabled {
+                    self.automatic.insert(peer);
+                } else {
+                    self.automatic.remove(&peer);
+                }
+                self.paired(0).await
+            }
+            Op::SendExport { mode } => self.convert(mode).await,
+            Op::ConfirmExport { allow } => self.confirm(allow).await,
             Op::Browse { page } => self.files(page).await,
             Op::OpenDir { row } => {
                 self.documents.enter(row)?;
@@ -242,7 +317,7 @@ impl App {
                     return Err(io::ErrorKind::AlreadyExists.into());
                 }
                 let (name, file) = self.documents.book(row)?;
-                self.file_command(Command::Handle(name, file))
+                self.send_file(name, file)
             }
             Op::Accept { transfer } => self.reply_offer(transfer, true),
             Op::Reject { transfer } => self.reply_offer(transfer, false),
@@ -261,82 +336,79 @@ impl App {
         }
     }
 
-    async fn start_scan(&mut self, network: Network) -> io::Result<()> {
-        self.start_scan_with_history(network, Vec::new()).await
-    }
-
-    async fn start_scan_with_history(
-        &mut self,
-        network: Network,
-        previous_scan: Vec<Row>,
-    ) -> io::Result<()> {
+    async fn start_scan(&mut self) -> io::Result<()> {
         if self.scan_cleanup_failed {
             return Err(io::Error::other(
                 "previous scan cleanup could not be confirmed",
             ));
         }
-        if self.connecting.is_some() || self.live.is_some() {
+        if self.connecting.is_some() || self.live.is_some() || !self.ipc.ready {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
         let generation = self
             .generation
             .checked_add(1)
             .ok_or(io::ErrorKind::InvalidData)?;
-        let ble = self.ble.clone();
-        let scan = async {
-            self.close_scan().await?;
-            tokio::task::spawn_blocking(move || {
-                Scan::start(ble, generation, network, previous_scan)
-            })
-            .await
-            .map_err(io::Error::other)?
-        }
-        .await;
-        let scan = match scan {
-            Ok(scan) => scan,
+        self.close_scan().await?;
+        let scan = Scan::start(self.ble.clone(), self.runtime.clone()).await;
+        match scan {
+            Ok(s) => self.scan = Some(s),
             Err(error) => {
                 self.event("idle", json!({})).await?;
                 return Err(error);
             }
-        };
-        let address = scan.address;
-        self.scan = Some(scan);
+        }
         self.generation = generation;
-        self.event(
-            "scanning",
-            json!({"network":network.name(),"address":address.source,"prefix":address.prefix}),
-        )
-        .await
+        self.event("scanning", json!({})).await
     }
 
     async fn close_scan(&mut self) -> io::Result<()> {
         if let Some(scan) = self.scan.take() {
-            let closed = tokio::task::spawn_blocking(move || scan.close())
-                .await
-                .map_err(io::Error::other)
-                .and_then(|result| result);
-            if closed.is_err() {
-                self.scan_cleanup_failed = true;
-            }
+            let closed = scan.close().await;
+            self.scan_cleanup_failed |= closed.is_err();
             closed?;
         }
         Ok(())
     }
 
+    async fn discovery(&mut self, event: Result<DiscoveryEvent, Error>) -> io::Result<()> {
+        match event {
+            Ok(update) => {
+                let Some((id, device)) = self.scan.as_mut().and_then(|s| s.apply(update)) else {
+                    return Ok(());
+                };
+                match device {
+                    Some(dev) => self.candidate(dev).await,
+                    None => self.event("candidate_lost", json!({"row":id})).await,
+                }
+            }
+            Err(Error::Timeout) if self.ipc.ready => {
+                if let Err(error) = self.start_scan().await {
+                    self.error(&error).await?;
+                }
+                Ok(())
+            }
+            Err(error) => {
+                self.close_scan().await?;
+                self.event("idle", json!({})).await?;
+                self.error(&runtime_error(error)).await
+            }
+        }
+    }
+
     fn select(&mut self, id: u64) -> io::Result<()> {
-        let (row, auth) = self
+        let row = self
             .scan
             .as_ref()
             .ok_or(io::ErrorKind::NotConnected)?
             .select(id)?;
         let context = Context {
             executor: self.executor.clone(),
-            runtime: self.runtime.clone(),
             power: self.power.clone(),
             inbox: INBOX.into(),
         };
         let scan = self.scan.take().expect("selected scan");
-        self.connecting = Some(Connecting::start(context, scan, row, auth)?);
+        self.connecting = Some(Connecting::start(context, scan, row)?);
         Ok(())
     }
 
@@ -349,14 +421,10 @@ impl App {
                     .request_code();
                 self.event("pin", json!({"seconds":seconds})).await
             }
-            Some(ConnectEvent::Stage(stage)) => {
-                use peer_runtime::bootstrap::production::HandoffStage;
-                let stage = match stage {
-                    HandoffStage::BleStopped => "ble_stopped",
-                    HandoffStage::WirelessReady => "wireless_ready",
-                    HandoffStage::SessionReady => "associating",
-                };
-                self.event("stage", json!({"name":stage})).await
+            Some(ConnectEvent::DisplayPin(digits, seconds)) => {
+                let code = std::str::from_utf8(&digits[..]).map_err(io::Error::other)?;
+                self.event("display_pin", json!({"seconds":seconds,"code":code}))
+                    .await
             }
             Some(ConnectEvent::Complete(result)) => {
                 let connecting = self.connecting.take().expect("handoff worker");
@@ -372,23 +440,33 @@ impl App {
                         Carrier::Tcp => "tcp",
                         Carrier::Quic => "quic",
                         Carrier::Gatt => "gatt",
+                        Carrier::Rfcomm => "rfcomm",
                     };
                     let network = link.network.name();
+                    if self
+                        .aliases
+                        .remember_platform(&self.aliases_path, info.peer_id, link.display_platform)
+                        .is_err()
+                    {
+                        eprintln!("Mercury could not persist the device name");
+                    }
                     self.live = Some(*link);
                     let peer = aliases::format(info.peer_id);
                     self.event(
                         "session",
                         json!({"peer":peer,"name":self.aliases.name(info.peer_id),
-                        "network":network,"carrier":carrier,"frequency":info.frequency_mhz}),
+                        "network":network,"carrier":carrier,"frequency":info.frequency_mhz,
+                        "peer_uplink_mhz":info.peer_uplink_mhz}),
                     )
                     .await
                 } else {
+                    self.event("idle", json!({})).await?;
                     if let Err(error) = result
                         && !cancelled
                     {
                         self.error(&runtime_error(error)).await?;
                     }
-                    self.event("idle", json!({})).await
+                    Ok(())
                 }
             }
             None => {
@@ -403,6 +481,23 @@ impl App {
     }
 
     async fn tick(&mut self) -> io::Result<()> {
+        if self.ipc.ready && self.tasks.recent_dirty {
+            self.recent().await?;
+        }
+        if self.ipc.ready && self.tasks.share_check.elapsed() >= Duration::from_secs(2) {
+            self.tasks.share_check = Instant::now();
+            if Path::new(HOME).join("share.json").exists() {
+                self.handoff().await?;
+            }
+        }
+        if self.transfer.is_some()
+            && self.tasks.lease_started.elapsed() >= Duration::from_secs(10 * 60)
+        {
+            if let Ok(lease) = self.power.acquire_transfer(TRANSFER_BUDGET) {
+                self.transfer = Some(lease);
+                self.tasks.lease_started = Instant::now();
+            }
+        }
         if let Some(link) = &self.live {
             let power = self.power.snapshot();
             if !link.refresh_lan()
@@ -415,82 +510,28 @@ impl App {
             }
             return Ok(());
         }
-        let Some(mut scan) = self.scan.take() else {
-            return Ok(());
-        };
-        let (mut scan, ble) = tokio::task::spawn_blocking(move || {
-            let result = scan.poll();
-            (scan, result)
-        })
-        .await
-        .map_err(io::Error::other)?;
-        let network = scan.network;
-        let restart = matches!(ble, Ok(Some(BleEvent::Stopped { .. })))
-            || scan.round_expired() && ble.is_ok();
-        if restart {
-            let history = scan.take_match_history();
-            self.scan = Some(scan);
-            if let Err(error) = self.start_scan_with_history(network, history).await {
-                self.error(&error).await?;
-            }
-            return Ok(());
-        }
-        self.scan = Some(scan);
-        match ble {
-            Ok(Some(BleEvent::CandidateFound { candidate, .. })) => {
-                let scan = self.scan.as_mut().expect("active scan");
-                let id = candidate.id;
-                let previous = scan.rows.iter().any(|row| row.id == id);
-                if let Some(row) = scan.found(&self.runtime, candidate)? {
-                    let colliding = scan
-                        .rows
-                        .iter()
-                        .copied()
-                        .filter(|other| other.short_mark() == row.short_mark())
-                        .collect::<Vec<_>>();
-                    for row in colliding {
-                        self.candidate(row).await?;
-                    }
-                } else if previous {
-                    self.event("candidate_lost", json!({"row":id.0})).await?;
-                }
-            }
-            Ok(Some(BleEvent::Failed { .. })) | Err(_) => {
-                self.close_scan().await.ok();
-                self.error(&io::ErrorKind::NotConnected.into()).await?;
-                self.event("idle", json!({})).await?;
-                return Ok(());
-            }
-            _ => {}
-        }
-        let (changed, removed) = self.scan.as_mut().expect("active scan").expire();
-        for row in changed {
-            self.candidate(row).await?;
-        }
-        for id in removed {
-            self.event("candidate_lost", json!({"row":id.0})).await?;
-        }
         Ok(())
     }
 
-    async fn candidate(&self, row: Row) -> io::Result<()> {
-        let [a, b, c, d] = row.nonce();
-        let collision = self.scan.as_ref().is_some_and(|scan| {
-            scan.rows
-                .iter()
-                .any(|other| other.id != row.id && other.short_mark() == row.short_mark())
-        });
-        let mark = if collision {
-            format!("{a:02X}{b:02X}{c:02X}{d:02X}")
-        } else {
-            format!("{c:02X}{d:02X}")
+    async fn candidate(&self, row: Device) -> io::Result<()> {
+        let mark = row
+            .short_code()
+            .map(|s| format!("{s:04X}"))
+            .unwrap_or_default();
+        let id = match row.authentication() {
+            D1Authentication::Resume(id) if self.runtime.is_pinned(id) => Some(id),
+            _ => None,
         };
-        let name = match row.auth {
-            Some(Auth::Resume(peer)) => self.aliases.name(peer),
-            _ => row.platform().to_owned(),
-        };
-        self.event("candidate", json!({"row":row.id.0,"platform":row.platform(),"mark":mark,"name":name,
-            "paired":matches!(row.auth, Some(Auth::Resume(_))),"enabled":row.enabled(),"rssi":row.rssi})).await
+        let name = id
+            .map(|peer| self.aliases.name(peer))
+            .unwrap_or_else(|| format!("设备 {mark}"));
+        self.event(
+            "candidate",
+            json!({"row":row.id().1,"name":name,"mark":mark,
+            "peer":id.map(aliases::format),"paired":id.is_some(),"incoming":row.incoming(),
+            "enabled":discovery::enabled(row),"rssi":row.signal()}),
+        )
+        .await
     }
 
     async fn files(&mut self, page: usize) -> io::Result<()> {
@@ -528,7 +569,7 @@ impl App {
         )
         .await?;
         for (peer, resume) in peers.into_iter().skip(offset).take(12) {
-            self.event("peer", json!({"peer":aliases::format(peer),"name":self.aliases.name(peer),"resume":resume})).await?;
+            self.event("peer", json!({"peer":aliases::format(peer),"name":self.aliases.name(peer),"resume":resume,"auto":self.automatic.contains(&aliases::format(peer))})).await?;
         }
         Ok(())
     }
@@ -538,14 +579,13 @@ impl App {
         if self.live.is_some() || self.connecting.is_some() {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
+        store::set_auto(&aliases::format(id), false)?;
+        self.automatic.remove(&aliases::format(id));
+        let scanning = self.scan.is_some();
+        self.close_scan().await?;
         self.runtime.revoke(id).await.map_err(runtime_error)?;
-        if let Some(scan) = &mut self.scan {
-            scan.clear_match_history();
-            for row in std::mem::take(&mut scan.rows) {
-                self.ipc
-                    .event(self.generation, "candidate_lost", json!({"row":row.id.0}))
-                    .await?;
-            }
+        if scanning && self.ipc.ready {
+            self.start_scan().await?;
         }
         self.aliases.update(&self.aliases_path, id, None)?;
         self.paired(0).await
@@ -567,6 +607,7 @@ impl App {
         self.command(command)?;
         self.last_progress = None;
         self.transfer = Some(guard);
+        self.tasks.lease_started = Instant::now();
         Ok(())
     }
 
@@ -585,12 +626,37 @@ impl App {
 
     async fn update(&mut self, update: Option<Update>) -> io::Result<()> {
         match update {
-            Some(Update::Text(text)) => self.event("text", json!({"text":text})).await,
             Some(Update::Offer(offer)) => {
+                if self.tasks.worker.is_some() || self.tasks.warning.is_some() {
+                    let (_, peer) = self.identity()?;
+                    self.command(Command::Reject(offer.id))?;
+                    self.tasks.busy_offer = Some(store::Transfer {
+                        name: offer.name,
+                        peer,
+                        size: offer.size,
+                        received: true,
+                    });
+                    return Ok(());
+                }
                 // Core gives its single file slot to this offer. A locally queued send
                 // may hold a power guard while its busy response is still pending.
                 self.transfer = None;
+                self.record("failed");
+                let (id, peer) = self.identity()?;
+                self.tasks.active = Some(store::Transfer {
+                    name: offer.name.clone(),
+                    peer,
+                    size: offer.size,
+                    received: true,
+                });
                 self.pending_offer = Some(offer.id.clone());
+                if self.automatic.contains(&id) && self.reply_offer(offer.id.clone(), true).is_ok()
+                {
+                    return Ok(());
+                }
+                if !self.ipc.ready {
+                    tasks::show_window();
+                }
                 self.event(
                     "file_offer",
                     json!({"transfer":offer.id,"name":offer.name,"size":offer.size}),
@@ -598,15 +664,17 @@ impl App {
                 .await
             }
             Some(Update::Progress { id, bytes, size }) => {
+                self.tasks.progress = bytes;
                 if bytes == size
                     || self
                         .last_progress
                         .is_none_or(|at| at.elapsed() >= Duration::from_millis(250))
                 {
                     self.last_progress = Some(Instant::now());
+                    let name = self.tasks.active.as_ref().map(|t| t.name.as_str());
                     self.event(
                         "file_progress",
-                        json!({"transfer":id,"bytes":bytes,"size":size}),
+                        json!({"transfer":id,"bytes":bytes,"size":size,"name":name}),
                     )
                     .await?;
                 }
@@ -618,13 +686,39 @@ impl App {
                     .file_name()
                     .and_then(|name| name.to_str())
                     .unwrap_or("book");
+                if let Some(t) = &mut self.tasks.active {
+                    t.name = name.into();
+                }
+                self.record("saved");
                 self.event("file_saved", json!({"name":name})).await
             }
             Some(Update::Sent(name)) => {
                 self.transfer = None;
+                self.record("sent");
                 self.event("file_sent", json!({"name":name})).await
             }
             Some(Update::TransferError(message)) => {
+                if let Some(rejected) = self.tasks.busy_offer.take() {
+                    self.tasks.recent_dirty = true;
+                    let _ = store::append(
+                        rejected,
+                        if message == "rejected" {
+                            "rejected"
+                        } else {
+                            "failed"
+                        },
+                    );
+                    if self.tasks.confirmed {
+                        self.confirm(true).await?;
+                    }
+                    return Ok(());
+                }
+                self.record(match message.as_str() {
+                    "cancelled" => "cancelled",
+                    "rejected" => "rejected",
+                    "outcome_unknown" | "saved_with_teardown_error" => "outcome_unknown",
+                    _ => "failed",
+                });
                 if self.transfer.take().is_none() {
                     self.pending_offer = None;
                 }
@@ -632,11 +726,14 @@ impl App {
             }
             Some(Update::Error(message)) => self.event("error", json!({"message":message})).await,
             Some(Update::Closed) | None => self.disconnect().await,
-            Some(Update::Delivered(text)) => self.event("text_sent", json!({"text":text})).await,
         }
     }
 
     async fn cancel(&mut self) -> io::Result<()> {
+        if self.tasks.worker.is_some() {
+            self.tasks.cancel_worker();
+            return Ok(());
+        }
         if let Some(connecting) = &self.connecting {
             connecting.cancel();
             return self.event("stage", json!({"name":"cleaning_up"})).await;
@@ -648,11 +745,44 @@ impl App {
     }
 
     async fn disconnect(&mut self) -> io::Result<()> {
-        self.close_radio().await?;
+        let direct = self
+            .live
+            .as_ref()
+            .is_some_and(|link| link.network == Network::P2p);
+        if let Err(error) = self.close_radio().await {
+            // The supervisor reports NotConnected even after a clean teardown
+            // caused by loss of the original WLAN. Keep the UI alive only if
+            // neither the secondary interface nor its ownership record remains.
+            if !direct
+                || error.kind() != io::ErrorKind::NotConnected
+                || !group_released(
+                    Path::new("/sys/class/net/p2p0"),
+                    Path::new("/var/run/peer-connection-kindle-group"),
+                )
+            {
+                return Err(error);
+            }
+            self.error(&error).await?;
+        }
         self.event("idle", json!({})).await
     }
 
     async fn close_radio(&mut self) -> io::Result<()> {
+        self.record("outcome_unknown");
+        self.tasks.cancel_worker();
+        if let Some(t) = self.tasks.busy_offer.take() {
+            self.tasks.recent_dirty = true;
+            let _ = store::append(t, "outcome_unknown");
+        }
+        if self.tasks.warning.take().is_some() {
+            self.tasks.confirmed = false;
+            self.tasks.detach();
+            self.event(
+                "export_error",
+                json!({"reset":true,"message":"连接已断开，请重新分享"}),
+            )
+            .await?;
+        }
         let connector = self.connecting.take();
         if let Some(connector) = &connector {
             connector.cancel();
@@ -686,5 +816,149 @@ impl App {
             }
             tokio::time::sleep(TICK).await;
         }
+    }
+}
+
+fn group_released(interface: &Path, lease: &Path) -> bool {
+    [interface, lease].iter().all(|path| {
+        std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Real on-device service and SQLite, with a fresh identity under a
+    /// private temporary directory. No radio discovery, enrollment or UI.
+    #[test]
+    #[ignore]
+    fn device_idle_service() {
+        use rustix::net;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        use std::thread;
+        let cwd = std::env::current_dir().unwrap();
+        assert!(
+            cwd.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("mercury-test.")
+        );
+        assert_eq!(HOME, ".");
+        std::fs::write("mock-overlay","#!/bin/sh\n[ \"$1\" = --managed ] || exit 1\necho started >> watch.log\nprintf 1\nexec sleep 60\n").unwrap();
+        std::fs::set_permissions("mock-overlay", std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create("runtime")
+            .unwrap();
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        rt.block_on(async {
+            let server = Server::start(Path::new(HOME)).unwrap();
+            store::init().unwrap();
+            store::set_overlay(false).unwrap();
+            assert!(!store::overlay_enabled().unwrap());
+            let mut app = App::open(server, rt.clone(), 0).unwrap();
+            let ui = tokio::task::spawn_blocking(move || {
+                let addr = net::SocketAddrUnix::new(cwd.join("mercury.sock")).unwrap();
+                for lap in 0..2 {
+                    // This test client shares the service process. Match the GTK
+                    // client's CLOEXEC so the spawned watcher cannot keep it open.
+                    let fd = net::socket_with(
+                        net::AddressFamily::UNIX,
+                        net::SocketType::SEQPACKET,
+                        net::SocketFlags::CLOEXEC,
+                        None,
+                    )
+                    .unwrap();
+                    net::connect(&fd, &addr).unwrap();
+                    let request = |id, op| {
+                        let req = json!({"v":1,"gen":0,"id":id,"op":op}).to_string();
+                        net::send(&fd, req.as_bytes(), net::SendFlags::empty()).unwrap();
+                    };
+                    let expect = |what: &str| {
+                        let began = Instant::now();
+                        let mut buf = [0u8; 512];
+                        loop {
+                            match net::recv(&fd, &mut buf[..], net::RecvFlags::DONTWAIT) {
+                                Ok((n, _)) => {
+                                    let packet =
+                                        serde_json::from_slice::<Value>(&buf[..n]).unwrap();
+                                    assert_eq!(packet["event"], what);
+                                    break packet;
+                                }
+                                Err(rustix::io::Errno::AGAIN)
+                                    if began.elapsed() < Duration::from_secs(3) =>
+                                {
+                                    thread::sleep(Duration::from_millis(10))
+                                }
+                                other => panic!("missing {what}: {other:?}"),
+                            }
+                        }
+                    };
+                    request(1, "hello");
+                    expect("hello");
+                    expect("idle");
+                    assert_eq!(expect("overlay")["enabled"], lap == 1);
+                    expect("recent");
+                    let toggle =
+                        json!({"v":1,"gen":0,"id":2,"op":"overlay","enabled":lap==0}).to_string();
+                    net::send(&fd, toggle.as_bytes(), net::SendFlags::empty()).unwrap();
+                    expect("ack");
+                    if lap == 1 {
+                        let button = expect("overlay");
+                        assert_eq!(button["enabled"], false);
+                        assert_eq!(button["starting"], false);
+                        assert_eq!(
+                            std::fs::read_to_string("watch.log")
+                                .unwrap()
+                                .lines()
+                                .count(),
+                            1
+                        );
+                        request(3, "shutdown");
+                        expect("ack");
+                    } else {
+                        assert_eq!(expect("overlay")["starting"], true);
+                        assert_eq!(expect("overlay")["enabled"], true);
+                        drop(fd);
+                        thread::sleep(Duration::from_secs(2));
+                        for line in std::fs::read_to_string("/proc/self/status")
+                            .unwrap()
+                            .lines()
+                            .filter(|s| s.starts_with("VmRSS:"))
+                        {
+                            println!("detached test process {line}");
+                        }
+                    }
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(13), app.drive())
+                .await
+                .unwrap()
+                .unwrap();
+            ui.await.unwrap();
+            assert!(app.scan.is_none() && app.transfer.is_none());
+            assert!(!store::overlay_enabled().unwrap());
+            app.cleanup().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn lost_group_requires_confirmed_cleanup_before_returning_to_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let interface = dir.path().join("p2p0");
+        let lease = dir.path().join("lease");
+        assert!(group_released(&interface, &lease));
+        std::fs::create_dir(&lease).unwrap();
+        assert!(!group_released(&interface, &lease));
+        std::fs::remove_dir(&lease).unwrap();
+        std::os::unix::fs::symlink("missing", &interface).unwrap();
+        assert!(!group_released(&interface, &lease));
     }
 }

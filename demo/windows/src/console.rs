@@ -18,6 +18,17 @@ fn checked(success: i32) -> io::Result<()> {
         .ok_or_else(io::Error::last_os_error)
 }
 
+pub fn attach_parent() {
+    // A release GUI executable attaches only for explicitly requested diagnostic commands.
+    unsafe {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+pub fn cancel() {
+    INTERRUPTED.store(true, Ordering::Release);
+}
+
 pub fn cancelled() -> bool {
     INTERRUPTED.load(Ordering::Acquire)
 }
@@ -90,8 +101,9 @@ impl Drop for Mode {
 }
 
 pub struct Console {
-    input: Mode,
-    output: Mode,
+    input: Option<Mode>,
+    output: Option<Mode>,
+    gui: Option<crate::gui::Bridge>,
     editing: Zeroizing<Vec<u16>>,
     prompt: &'static str,
     masked: bool,
@@ -100,6 +112,17 @@ pub struct Console {
 
 impl Console {
     pub fn open() -> io::Result<Self> {
+        if let Some(gui) = crate::gui::take_bridge() {
+            return Ok(Self {
+                input: None,
+                output: None,
+                gui: Some(gui),
+                editing: Zeroizing::default(),
+                prompt: "> ",
+                masked: false,
+                secret: None,
+            });
+        }
         let input = Mode::change(STD_INPUT_HANDLE, |mode| {
             (mode | ENABLE_PROCESSED_INPUT | ENABLE_EXTENDED_FLAGS)
                 & !(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT | ENABLE_QUICK_EDIT_MODE)
@@ -108,8 +131,9 @@ impl Console {
             mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING
         })?;
         let console = Self {
-            input,
-            output,
+            input: Some(input),
+            output: Some(output),
+            gui: None,
             editing: Zeroizing::default(),
             prompt: "> ",
             masked: false,
@@ -124,6 +148,9 @@ impl Console {
     }
 
     fn redraw_with(&self, print: impl FnOnce(&mut io::StderrLock<'_>)) {
+        if self.gui.is_some() {
+            return;
+        }
         let mut status = io::stderr().lock();
         let _ = status.write_all(ERASE.as_bytes());
         print(&mut status);
@@ -144,7 +171,10 @@ impl Console {
     fn visible_units(&self) -> usize {
         let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
         // SAFETY: output is a valid standard output handle and info has the SDK layout.
-        if unsafe { GetConsoleScreenBufferInfo(self.output.handle(), &raw mut info) } != 0 {
+        if unsafe {
+            GetConsoleScreenBufferInfo(self.output.as_ref().unwrap().handle(), &raw mut info)
+        } != 0
+        {
             let width = usize::try_from(info.dwSize.X).unwrap_or(80);
             // Reserve space for the prompt and allow two columns per UTF-16 unit.
             (width.saturating_sub(self.prompt.len() + 2) / 2).max(1)
@@ -154,34 +184,34 @@ impl Console {
     }
 
     pub fn status(&self, message: &str) {
+        if let Some(gui) = &self.gui {
+            gui.emit(crate::gui::Event::Status(message.to_owned()));
+            return;
+        }
         self.redraw_with(|status| {
             let _ = writeln!(status, "{message}");
-        });
-    }
-
-    pub fn received(&self, message: &str) {
-        self.redraw_with(|status| {
-            let _ = status.flush();
-            let mut output = io::stdout().lock();
-            let _ = writeln!(output, "{message}");
-            let _ = output.flush();
         });
     }
 
     pub fn reveal(&mut self, code: &[u8; 6]) -> io::Result<()> {
         let code = std::str::from_utf8(code).map_err(io::Error::other)?;
         self.secret = Some(Zeroizing::new(code.to_owned()));
+        self.event(crate::gui::Event::PairCode(code.to_owned()));
         self.redraw();
         Ok(())
     }
 
     pub fn clear_secret(&mut self) {
         if self.secret.take().is_some() {
+            self.event(crate::gui::Event::PairCode(String::new()));
             self.redraw();
         }
     }
 
     pub fn poll(&mut self, timeout: Duration) -> io::Result<Option<String>> {
+        if let Some(gui) = &self.gui {
+            return gui.poll(timeout);
+        }
         let deadline = Instant::now() + timeout;
         for _ in 0..128 {
             if cancelled() {
@@ -190,7 +220,9 @@ impl Console {
             let wait = deadline.saturating_duration_since(Instant::now());
             let milliseconds = wait.as_millis().min(1000) as u32;
             // SAFETY: the borrowed standard console input handle is waitable.
-            match unsafe { WaitForSingleObject(self.input.handle(), milliseconds) } {
+            match unsafe {
+                WaitForSingleObject(self.input.as_ref().unwrap().handle(), milliseconds)
+            } {
                 WAIT_OBJECT_0 => {}
                 WAIT_FAILED => return Err(io::Error::last_os_error()),
                 _ => return Ok(None),
@@ -199,7 +231,12 @@ impl Console {
             let mut count = 0;
             // SAFETY: record is one writable INPUT_RECORD. No other thread reads console input.
             checked(unsafe {
-                ReadConsoleInputW(self.input.handle(), &raw mut record, 1, &raw mut count)
+                ReadConsoleInputW(
+                    self.input.as_ref().unwrap().handle(),
+                    &raw mut record,
+                    1,
+                    &raw mut count,
+                )
             })?;
             if count != 1 || u32::from(record.EventType) != KEY_EVENT {
                 continue;
@@ -263,6 +300,7 @@ impl Console {
         deadline: Instant,
         cancelled: &dyn Fn() -> bool,
     ) -> io::Result<Zeroizing<String>> {
+        self.event(crate::gui::Event::Prompt(label.to_owned(), masked));
         let prev = std::mem::replace(&mut self.prompt, label);
         self.editing.zeroize();
         self.masked = masked;
@@ -285,12 +323,26 @@ impl Console {
         self.masked = false;
         self.prompt = prev;
         self.redraw();
+        self.event(crate::gui::Event::Prompt(String::new(), false));
         answer
+    }
+
+    pub fn is_gui(&self) -> bool {
+        self.gui.is_some()
+    }
+
+    pub fn event(&self, event: crate::gui::Event) {
+        if let Some(gui) = &self.gui {
+            gui.emit(event);
+        }
     }
 }
 
 impl Drop for Console {
     fn drop(&mut self) {
+        if self.gui.is_some() {
+            return;
+        }
         let mut status = io::stderr().lock();
         let _ = status.write_all(ERASE.as_bytes());
         let _ = status.flush();

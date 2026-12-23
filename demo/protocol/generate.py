@@ -101,17 +101,20 @@ vectors = []
 
 
 def add(valid, op, **extra):
-    vectors.append(dict(valid=valid, json=json.dumps(dict(v=1, op=op, **extra), ensure_ascii=False, separators=(",", ":"))))
+    vectors.append(dict(valid=valid, json=json.dumps(dict(v=2, op=op, **extra), ensure_ascii=False, separators=(",", ":"))))
 
 
-add(True, "demo.hello", platform="kindle", network="lan", seen="1234abcd")
-add(True, "text.send", id=ticket, body="你好 🌿\nhello")
+add(True, "mercury.hello", platform="kindle", network="lan", seen="1234abcd")
+add(True, "mercury.hello", platform="kindle", network="auto")
+add(False, "mercury.hello", platform="windows", network="auto", seen="00000000")
+add(False, "mercury.hello", platform="android", network="lan")
+add(False, "text.send", id=ticket, body="你好 🌿\nhello")
 add(True, "file.offer", id=ticket, name="演示.pdf", kind="pdf", size=104857600, sha256="a"*64)
 add(True, "file.progress", id=ticket, bytes=0)
 add(True, "file.status", id=ticket)
 add(True, "file.cancel", id=ticket)
 add(True, "idle")
-add(False, "demo.hello", platform="ios", network="lan", seen="1234abcd")
+add(False, "mercury.hello", platform="ios", network="lan", seen="1234abcd")
 add(False, "text.send", id=ticket, body="")
 add(False, "text.send", id=ticket, body="x\0y")
 add(False, "text.send", id=ticket.upper(), body="a")
@@ -120,6 +123,13 @@ add(False, "idle", secret="x")
 add(False, "file.progress", id=ticket, bytes=1.5)
 add(False, "file.status", id=[ticket])
 add(False, "unknown")
-for s in ['{"v":1,"v":1,"op":"idle"}','{"v":1,"op":"idle","op":"idle"}','{"v":2,"op":"idle"}','{"v":1,"op":"idle"}{}','[]','\ufeff{"v":1,"op":"idle"}']:
+for s in ['{"v":2,"v":2,"op":"idle"}','{"v":2,"op":"idle","op":"idle"}','{"v":0,"op":"idle"}','{"v":2,"op":"idle"}{}','[]','\ufeff{"v":2,"op":"idle"}']:
     vectors.append(dict(valid=False,json=s))
+vectors.append(dict(valid=False,json='{"v":1,"op":"demo.hello","platform":"kindle","network":"lan","seen":"1234abcd"}'))
+for kind, name, size, valid in [
+    ("pdf", "demo.pdf", 2**30, True), ("pdf", "demo.pdf", 2**30 + 1, False),
+    ("file", "movie.mp4", 2**33, True), ("file", "empty", 0, True),
+    ("epub", "x.epub", 22, False),
+]:
+    add(valid, "file.offer", id=ticket, name=name, kind=kind, size=size, sha256="a"*64)
 (base / "messages.json").write_text(json.dumps(vectors, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

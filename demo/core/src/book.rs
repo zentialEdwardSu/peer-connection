@@ -1,11 +1,10 @@
-//! Bounded container checks for book-v1. No content is decompressed or executed.
+//! Mercury file policy. General transfers preserve arbitrary file bytes.
 use crate::{
     Offer,
     wire::{MAX, Result, hex_id},
 };
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
     fs::File,
     io::{Read, Seek, SeekFrom},
 };
@@ -24,7 +23,7 @@ fn invisible(c: char) -> bool {
         '\u{fff9}'..='\u{fffb}'|'\u{110bd}'|'\u{110cd}'|'\u{13430}'..='\u{1343f}'|'\u{1bca0}'..='\u{1bca3}'|
         '\u{1d173}'..='\u{1d17a}'|'\u{e0001}'|'\u{e0020}'..='\u{e007f}')
 }
-fn safe(name: &str) -> Result<()> {
+fn safe(name: &str, kindle: bool) -> Result<()> {
     let unsafe_char = |c: char| invisible(c) || "\\/:*?\"<>|".contains(c);
     if name.is_empty()
         || name.len() > 180
@@ -49,6 +48,9 @@ fn safe(name: &str) -> Result<()> {
             .is_some_and(|n| matches!(n.as_bytes(), [b'1'..=b'9']))
     }) {
         return Err(UNSAFE);
+    }
+    if !kindle {
+        return Ok(());
     }
     for part in name.rsplit_once('.').map_or("", |p| p.0).split('.').skip(1) {
         if matches!(
@@ -83,34 +85,46 @@ fn safe(name: &str) -> Result<()> {
     Ok(())
 }
 
+pub const KINDLE_LIMIT: u64 = 1 << 30;
+
+pub(crate) fn safe_name(name: &str, kindle: bool) -> Result<()> {
+    safe(name, kindle)?;
+    safe(&name.nfc().map(|c| c.0).collect::<String>(), kindle)?;
+    safe(&name.nfkc().map(|c| c.0).collect::<String>(), kindle)
+}
+
 pub fn kind(name: &str) -> Result<&'static str> {
-    safe(name)?;
-    safe(&name.nfc().map(|c| c.0).collect::<String>())?;
-    safe(&name.nfkc().map(|c| c.0).collect::<String>())?;
-    match name
-        .rsplit_once('.')
-        .map(|(_, e)| e.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("pdf") => Ok("pdf"),
-        Some("epub") => Ok("epub"),
-        Some("mobi") => Ok("mobi"),
-        Some("azw3") => Ok("azw3"),
-        _ => Err(UNSUPPORTED),
+    safe_name(name, true)?;
+    let ext = name.rsplit_once('.').ok_or(UNSUPPORTED)?.1;
+    [
+        "pdf", "txt", "mobi", "prc", "azw", "azw1", "azw3", "kfx", "azw8", "azw4", "tpz", "pobi",
+        "kdf", "yj",
+    ]
+    .into_iter()
+    .find(|k| k.eq_ignore_ascii_case(ext))
+    .ok_or(UNSUPPORTED)
+}
+
+pub(crate) fn check_offer(name: &str, k: &str, size: u64, kindle: bool) -> Result<()> {
+    if size > if kindle { KINDLE_LIMIT } else { MAX } {
+        return Err("too_large");
+    }
+    if kindle {
+        check(size > 0 && kind(name)? == k)
+    } else {
+        safe_name(name, false)?;
+        check(k == "file")
     }
 }
 
-pub(crate) fn canonical(name: &str) -> Result<String> {
-    let k = kind(name)?;
-    let stem = name
-        .rsplit_once('.')
-        .unwrap()
-        .0
-        .nfc()
-        .map(|c| c.0)
-        .collect::<String>();
-    let out = format!("{stem}.{k}");
-    kind(&out)?;
+pub(crate) fn canonical(name: &str, kindle: bool) -> Result<String> {
+    let mut out = name.nfc().map(|c| c.0).collect::<String>();
+    if kindle {
+        let k = kind(&out)?;
+        out.truncate(out.len() - k.len());
+        out.push_str(k);
+    }
+    safe_name(&out, kindle)?;
     Ok(out)
 }
 fn check(condition: bool) -> Result<()> {
@@ -152,8 +166,14 @@ pub(crate) fn header(k: &str, b: &[u8]) -> Result<()> {
                 ..
             ]
         ),
-        "epub" => b.starts_with(b"PK\x03\x04"),
-        "mobi" | "azw3" => b.get(60..68) == Some(b"BOOKMOBI"),
+        "file" => true,
+        "txt" => !b.contains(&0) || b.starts_with(&[0xff, 0xfe]) || b.starts_with(&[0xfe, 0xff]),
+        "kfx" | "yj" => b.starts_with(b"CONT"),
+        "kdf" => b.starts_with(b"SQLite format 3\0"),
+        "tpz" | "azw1" => b.starts_with(b"TPZ0"),
+        "mobi" | "prc" | "azw" | "azw3" | "azw4" | "azw8" | "pobi" => {
+            b.get(60..68) == Some(b"BOOKMOBI")
+        }
         _ => false,
     })
 }
@@ -202,7 +222,11 @@ fn palm(f: &mut File, n: u64, k: &str) -> Result<()> {
             && &head[16..20] == b"MOBI"
             && length >= 116
             && length <= end.saturating_sub(start + 16)
-            && be(&head, 36) == if k == "mobi" { 6 } else { 8 },
+            && match k {
+                "mobi" => be(&head, 36) == 6,
+                "azw3" => be(&head, 36) == 8,
+                _ => matches!(be(&head, 36), 6 | 8),
+            },
     )?;
     if length >= 164 {
         check(read(f, (start + 172) as u64, 8)? == [0; 8])?;
@@ -237,138 +261,22 @@ fn palm(f: &mut File, n: u64, k: &str) -> Result<()> {
     Ok(())
 }
 
-fn u16le(data: &[u8], p: usize) -> usize {
-    u16::from_le_bytes([data[p], data[p + 1]]) as usize
-}
-fn u32le(data: &[u8], p: usize) -> u64 {
-    u32::from_le_bytes(data[p..p + 4].try_into().unwrap()).into()
-}
-fn extras(mut data: &[u8]) -> Result<()> {
-    while !data.is_empty() {
-        check(data.len() >= 4 && !matches!(u16le(data, 0), 1 | 0x7075 | 0x9901 | 0x756e))?;
-        data = data.get(4 + u16le(data, 2)..).ok_or(UNSUPPORTED)?;
-    }
-    Ok(())
-}
-fn zip_path(path: &str) -> bool {
-    !path.contains(['\\', ':'])
-        && !path.chars().any(invisible)
-        && !path
-            .strip_suffix('/')
-            .unwrap_or(path)
-            .split('/')
-            .any(|s| matches!(s, "" | "." | ".."))
-}
-fn epub(f: &mut File, n: u64) -> Result<()> {
-    let tail = read(f, n.saturating_sub(65557), n.min(65557) as usize)?;
-    let i = tail
-        .windows(22)
-        .enumerate()
-        .rev()
-        .find(|(i, w)| w.starts_with(b"PK\x05\x06") && i + 22 + u16le(w, 20) == tail.len())
-        .map(|(i, _)| i)
-        .ok_or(UNSUPPORTED)?;
-    let e = &tail[i..];
-    check(e.len() >= 22 && e.len() == 22 + u16le(e, 20) && u32le(e, 4) == 0)?;
-    let entries = u16le(e, 10);
-    let size = u32le(e, 12);
-    let directory = u32le(e, 16);
-    check(
-        entries == u16le(e, 8)
-            && (3..=4096).contains(&entries)
-            && size <= 4 * 1024 * 1024
-            && directory + size + e.len() as u64 == n,
-    )?;
-    let mut names = HashSet::new();
-    let mut ranges = vec![];
-    let mut total = 0;
-    let (mut container, mut package) = (false, false);
-    let mut cur = directory;
-    for _ in 0..entries {
-        let d = read(f, cur, 46)?;
-        let flags = u16le(&d, 8);
-        let method = u16le(&d, 10);
-        let packed = u32le(&d, 20);
-        let unpacked = u32le(&d, 24);
-        let name_len = u16le(&d, 28);
-        let extra = u16le(&d, 30);
-        let at = u32le(&d, 42);
-        let mode = u16le(&d, 40) & 0xf000;
-        total += unpacked;
-        check(
-            d.starts_with(b"PK\x01\x02")
-                && matches!(method, 0 | 8)
-                && flags & !(if method == 0 { 0x800 } else { 0x806 }) == 0
-                && (method != 0 || packed == unpacked)
-                && u16le(&d, 34) == 0
-                && u16le(&d, 38) & 0x400 == 0
-                && (unpacked == 0 || packed != 0)
-                && total <= 512 * 1024 * 1024
-                && (1..=4096).contains(&name_len)
-                && at < directory,
-        )?;
-        cur += 46 + (name_len + extra + u16le(&d, 32)) as u64;
-        check(cur <= directory + size)?;
-        let name = read(f, cur - (name_len + extra + u16le(&d, 32)) as u64, name_len)?;
-        extras(&read(f, cur - (extra + u16le(&d, 32)) as u64, extra)?)?;
-        let path = std::str::from_utf8(&name).map_err(|_| UNSUPPORTED)?;
-        let norm = path.nfkc().map(|c| c.0).collect::<String>();
-        let folder = path.ends_with('/');
-        check(
-            zip_path(path)
-                && zip_path(&norm)
-                && path.matches('/').count() == norm.matches('/').count()
-                && (mode == 0 || mode == if folder { 0x4000 } else { 0x8000 })
-                && (!folder || unpacked == 0)
-                && names.insert(path.nfc().map(|c| c.0).collect::<String>()),
-        )?;
-        if unpacked > 0 && packed > 0 {
-            container |= path == "META-INF/container.xml";
-            package |= path.ends_with(".opf");
-        }
-        let local = read(f, at, 30)?;
-        let local_extra = u16le(&local, 28);
-        let body = at + 30 + (name_len + local_extra) as u64;
-        check(
-            local.starts_with(b"PK\x03\x04")
-                && local[4..28] == d[6..30]
-                && body + packed <= directory
-                && read(f, at + 30, name_len)? == name,
-        )?;
-        extras(&read(f, at + 30 + name_len as u64, local_extra)?)?;
-        if at == 0 {
-            check(
-                path == "mimetype"
-                    && method == 0
-                    && local_extra == 0
-                    && packed == 20
-                    && u32le(&d, 16) == 0x2cab616f
-                    && read(f, body, 20)? == b"application/epub+zip",
-            )?;
-        }
-        ranges.push((at, body + packed));
-    }
-    ranges.sort_unstable();
-    let mut end = 0;
-    for (start, next) in ranges {
-        check(start == end)?;
-        end = next;
-    }
-    check(end == directory && cur == directory + size && container && package)
-}
 pub fn validate(name: &str, file: &mut File) -> Result<Offer> {
-    let k = kind(name)?;
+    validate_for(name, file, true)
+}
+pub fn validate_for(name: &str, file: &mut File, kindle: bool) -> Result<Offer> {
+    let k = if kindle { kind(name)? } else { "file" };
     let meta = file.metadata().map_err(|_| "io")?;
     let size = meta.len();
-    if size > MAX {
-        return Err("too_large");
-    }
-    check(meta.is_file() && size != 0)?;
-    header(k, &read(file, 0, size.min(78) as usize)?)?;
-    match k {
-        "pdf" => pdf(file, size)?,
-        "epub" => epub(file, size)?,
-        _ => palm(file, size, k)?,
+    check_offer(name, k, size, kindle)?;
+    check(meta.is_file())?;
+    if kindle {
+        header(k, &read(file, 0, size.min(78) as usize)?)?;
+        match k {
+            "pdf" => pdf(file, size)?,
+            "mobi" | "azw3" | "prc" | "azw" | "azw4" | "azw8" | "pobi" => palm(file, size, k)?,
+            _ => {}
+        }
     }
     file.rewind().map_err(|_| "io")?;
     let mut digest = Sha256::new();
@@ -412,6 +320,31 @@ fn shared_books() {
         )
         .map(|b| b.kind)
         .unwrap_or_else(str::to_owned);
-        assert_eq!(actual, case["result"], "{case}");
+        let name = case["name"].as_str().unwrap().to_ascii_lowercase();
+        if name.ends_with(".epub") {
+            assert!(kind(&name).is_err());
+        } else if name == "x.txt" || name == "x.kfx" {
+            assert!(kind(&name).is_ok());
+        } else {
+            assert_eq!(actual, case["result"], "{case}");
+        }
     }
+}
+
+#[test]
+fn route_policy() {
+    assert_eq!(check_offer("raw", "file", 0, false), Ok(()));
+    assert_eq!(check_offer("movie.mov", "file", 1 << 34, false), Ok(()));
+    assert_eq!(check_offer("a.txt", "txt", KINDLE_LIMIT, true), Ok(()));
+    assert_eq!(
+        check_offer("a.txt", "txt", KINDLE_LIMIT + 1, true),
+        Err("too_large")
+    );
+    for n in ["a.epub", "a.txt", "x.kfx", "a.sh.pdf"] {
+        assert!(check_offer(n, "file", 1, true).is_err());
+    }
+    assert_eq!(check_offer("a.txt", "txt", 0, true), Err(UNSUPPORTED));
+    assert!(check_offer("../file", "file", 2, false).is_err());
+    assert!(check_offer("CON.txt", "file", 1, false).is_err());
+    assert_eq!(kind("a.PRC"), Ok("prc"));
 }

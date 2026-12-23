@@ -32,7 +32,7 @@ struct App {
 
 pub struct Failure {
     code: u8,
-    message: String,
+    pub(crate) message: String,
 }
 
 impl Failure {
@@ -60,8 +60,9 @@ impl Failure {
     pub fn discovery_cleanup(_: io::Error) -> Self {
         Self::new(7, "BLE discovery stop could not be confirmed.")
     }
-    fn runtime(error: Error) -> Self {
+    pub(crate) fn runtime(error: Error) -> Self {
         match error {
+            Error::Cancelled => Self::cancelled(),
             Error::Timeout | Error::Disconnected => {
                 Self::new(5, "The connection timed out or was lost.")
             }
@@ -93,7 +94,7 @@ pub fn run() -> ExitCode {
     }
 }
 
-fn execute(args: args::Args) -> Result<()> {
+pub(crate) fn execute(args: args::Args) -> Result<()> {
     match args.command {
         Command::Help => {
             println!("{}", args::USAGE);
@@ -110,11 +111,15 @@ fn execute(args: args::Args) -> Result<()> {
             .map_err(|_| Failure::new(4, "Cannot open protected identity or trust store."))
     };
     if let Command::Peers(command) = args.command {
-        return peers(&open()?, command);
+        return peers(&open()?, &state, command);
     }
-    let path = state::dll_path()
-        .map_err(|_| Failure::new(3, "Missing notelink_windows.dll next to peer-demo.exe."))?;
-    let platform = if matches!(args.command, Command::Connect(_)) {
+    let path = state::dll_path().map_err(|_| {
+        Failure::new(
+            3,
+            format!("Missing {} next to peer-demo.exe.", state::WINDOWS_DLL),
+        )
+    })?;
+    let platform = if matches!(args.command, Command::Connect(_) | Command::Automatic) {
         WindowsPlatform::load_for_ble_handoff(path)
     } else {
         WindowsPlatform::load(path)
@@ -130,19 +135,22 @@ fn execute(args: args::Args) -> Result<()> {
         println!("WLAN {outcome} · {}", guid_string(guid));
         return Ok(());
     }
-    let Command::Connect(options) = args.command else {
-        unreachable!()
-    };
-    App {
+    let app = App {
         executor: tokio::runtime::Runtime::new()?,
         runtime: open()?,
         state,
         platform,
+    };
+    match args.command {
+        Command::Connect(options) => app.connect(options),
+        Command::Automatic => {
+            crate::automatic::run(app.executor, app.runtime, app.state, app.platform)
+        }
+        _ => unreachable!(),
     }
-    .connect(options)
 }
 
-fn peers(runtime: &PeerRuntime, command: Peers) -> Result<()> {
+fn peers(runtime: &PeerRuntime, state: &State, command: Peers) -> Result<()> {
     let peers = runtime.paired_peers();
     let show = |id, resume: bool| {
         let status = if resume { "ready" } else { "unavailable" };
@@ -172,6 +180,7 @@ fn peers(runtime: &PeerRuntime, command: Peers) -> Result<()> {
         tokio::runtime::Runtime::new()?
             .block_on(runtime.revoke(id))
             .map_err(Failure::runtime)?;
+        forget_settings(state.root(), &hex(id))?;
         console.status("Peer forgotten on this account.");
     } else {
         show(id, resume);
@@ -181,9 +190,12 @@ fn peers(runtime: &PeerRuntime, command: Peers) -> Result<()> {
 
 impl App {
     fn connect(&self, options: Connect) -> Result<()> {
-        let inbox = state::downloads()
+        let inbox = self
+            .state
+            .inbox()
             .map_err(|_| Failure::new(6, "The Downloads\\PeerDemo folder is unavailable."))?;
         let mut console = Console::open()?;
+        console.event(crate::gui::Event::Inbox(inbox.clone()));
         if options.network == Network::P2p
             && let Some(pending) = self.state.pending(&self.platform)?
         {
@@ -204,8 +216,11 @@ impl App {
         let _monitor = route.monitor(&self.executor);
         let ble = self.platform.ble()?;
         let mut station = None;
+        let settings = crate::settings::Devices::load(self.state.root())?;
         let mut discovery = Discovery {
+            settings: &settings,
             network: options.network,
+            d3: options.d3,
             runtime: &self.runtime,
             terminal: &mut console,
             numbers: Numbers::default(),
@@ -216,7 +231,7 @@ impl App {
                 Route::P2p(_) => None,
             },
         };
-        let selection = loop {
+        let mut selection = loop {
             match discovery.run()? {
                 Action::Exit => return Ok(()),
                 Action::Selected(selection) => break selection,
@@ -244,6 +259,31 @@ impl App {
         };
 
         let role = selection.ble.role();
+        if let Route::P2p(adapter) = &route
+            && selection.ble.hint().group_owner().is_some()
+        {
+            // Read before either creating the group or switching a station.
+            // No association (or no access to BSS data) means no preference.
+            let uplink = peer_platform_windows::windows_uplink_mhz(adapter.guid)
+                .ok()
+                .flatten()
+                .and_then(|mhz| u16::try_from(mhz).ok())
+                .filter(|mhz| (1..=7115).contains(mhz));
+            if let Some(mhz) = uplink {
+                console.status(&format!("D3 BLE · original Windows WLAN {mhz} MHz"));
+            } else {
+                console.status("D3 BLE · no Windows WLAN frequency available");
+            }
+            if role == BleRole::Central {
+                self.runtime.prepare_direct_initiator(
+                    &mut selection.ble,
+                    u32::from(uplink.unwrap_or_default()),
+                )?;
+                selection.ble.request_owner_uplink();
+            } else {
+                selection.ble.set_uplink_hint(uplink.unwrap_or_default());
+            }
+        }
         let station = station.filter(|_| role == BleRole::Central);
         let authorized = match route.authorize(&self.platform, &self.state, role, station.as_ref())
         {
@@ -271,7 +311,9 @@ impl App {
         let (session, closed) = match opened {
             Ok(link) => {
                 config.disrupted = station.as_ref().is_some_and(Station::disrupted);
-                let result = self.executor.block_on(chat(&mut console, &link, config));
+                let result =
+                    self.executor
+                        .block_on(chat(&mut console, &link, config, self.state.root()));
                 console.status("Closing the connection and checking wireless cleanup.");
                 (result, self.executor.block_on(link.shutdown()).is_ok())
             }
@@ -342,15 +384,16 @@ impl App {
     }
 }
 
-async fn chat(
+pub(crate) async fn chat(
     console: &mut Console,
     link: &HandoffSession,
     config: demo_core::Config,
+    root: &std::path::Path,
 ) -> Result<()> {
     let mut session = demo_core::Session::start(link.peer().clone(), config)
         .await
         .map_err(|_| Failure::new(4, "Application handshake failed."))?;
-    let result = shell::run(&mut session, link.info(), console).await;
+    let result = shell::run(&mut session, link.info(), console, root).await;
     session.shutdown().await;
     result
 }
@@ -377,4 +420,69 @@ fn deferred<'a>(terminal: &'a Mutex<&mut Console>, side: BleRole) -> PairingInvi
             SpakeInvitation::new(&pin, remaining()).map_err(io::Error::other)
         }
     }))
+}
+
+fn forget_settings(root: &std::path::Path, id: &str) -> Result<()> {
+    let mut devices = crate::settings::Devices::load(root)?;
+    devices.0.remove(id);
+    devices.save(root)?;
+    Ok(())
+}
+
+pub(crate) fn paired_devices() -> Result<Vec<(String, crate::settings::Device)>> {
+    let state = State::open(None)?;
+    let runtime = PeerRuntime::open_protected(state.runtime(), &WindowsKeyProtection)
+        .map_err(|_| Failure::new(4, "Cannot open paired devices."))?;
+    let mut settings = crate::settings::Devices::load(state.root())?;
+    Ok(runtime
+        .paired_peers()
+        .into_iter()
+        .map(|(id, _)| {
+            let key = hex(id);
+            let entry = settings.0.remove(&key).unwrap_or_default();
+            (key, entry)
+        })
+        .collect())
+}
+pub(crate) fn edit_device(
+    id: &str,
+    alias: Option<&str>,
+    automatic: Option<bool>,
+    revoke: bool,
+) -> Result<()> {
+    let state = State::open(None)?;
+    let runtime = PeerRuntime::open_protected(state.runtime(), &WindowsKeyProtection)
+        .map_err(|_| Failure::new(4, "Cannot open paired devices."))?;
+    let peer = runtime
+        .paired_peers()
+        .into_iter()
+        .map(|(peer, _)| peer)
+        .find(|peer| hex(peer) == id)
+        .ok_or_else(|| Failure::new(4, "Device is no longer paired."))?;
+    if revoke {
+        tokio::runtime::Runtime::new()?
+            .block_on(runtime.revoke(peer))
+            .map_err(Failure::runtime)?;
+        return forget_settings(state.root(), id);
+    }
+    let mut settings = crate::settings::Devices::load(state.root())?;
+    let device = settings.0.entry(id.to_owned()).or_default();
+    if let Some(alias) = alias {
+        device.alias = crate::presentation::plain(alias.trim());
+    }
+    if let Some(automatic) = automatic {
+        device.automatic = automatic;
+    }
+    settings.save(state.root())?;
+    Ok(())
+}
+
+pub(crate) fn inbox_path() -> Result<std::path::PathBuf> {
+    let state = State::open(None)?;
+    Ok(state.inbox()?)
+}
+pub(crate) fn configure_inbox(path: &std::path::Path) -> Result<()> {
+    let state = State::open(None)?;
+    state.set_inbox(path)?;
+    Ok(())
 }

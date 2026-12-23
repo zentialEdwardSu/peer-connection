@@ -17,6 +17,9 @@ typedef struct _GtkTextView GtkTextView;
 typedef struct _GtkTextBuffer GtkTextBuffer;
 typedef struct _GtkProgressBar GtkProgressBar;
 typedef struct _GdkDisplay GdkDisplay;
+typedef struct _GdkWindow GdkWindow;
+typedef struct _cairo cairo_t;
+typedef struct { int x,y,width,height; } GtkAllocation;
 typedef struct _GIOChannel GIOChannel;
 typedef struct _GClosure GClosure;
 typedef int gboolean;
@@ -28,7 +31,7 @@ typedef gboolean (*GIOFunc)(GIOChannel *, int, void *);
 typedef void (*GClosureNotify)(void *, GClosure *);
 
 enum { GTK_WINDOW_TOPLEVEL = 0, G_IO_IN = 1, G_IO_ERR = 8, G_IO_HUP = 16,
-       G_IO_NVAL = 32, UI_WIDTH = 1200, UI_HEIGHT = 1550 };
+       G_IO_NVAL = 32 };
 
 #define GLIB_FUNCTIONS(X) \
     X(GIOChannel *, g_io_channel_unix_new, (int)) \
@@ -42,6 +45,8 @@ enum { GTK_WINDOW_TOPLEVEL = 0, G_IO_IN = 1, G_IO_ERR = 8, G_IO_HUP = 16,
     X(gulong, g_signal_connect_data, (void *, const char *, GCallback, void *, GClosureNotify, int))
 
 #define GDK_FUNCTIONS(X) \
+    X(cairo_t *, gdk_cairo_create, (GdkWindow *)) \
+    X(gboolean, gdk_event_get_coords, (void *, double *, double *)) \
     X(GdkDisplay *, gdk_display_get_default, (void)) \
     X(const char *, gdk_display_get_name, (GdkDisplay *))
 
@@ -74,6 +79,14 @@ enum { GTK_WINDOW_TOPLEVEL = 0, G_IO_IN = 1, G_IO_ERR = 8, G_IO_HUP = 16,
     X(void, gtk_progress_bar_set_fraction, (GtkProgressBar *, double)) \
     X(GtkWidget *, gtk_button_new_with_label, (const char *)) \
     X(const char *, gtk_button_get_label, (GtkButton *)) \
+    X(GtkWidget *, gtk_drawing_area_new, (void)) \
+    X(GdkWindow *, gtk_widget_get_window, (GtkWidget *)) \
+    X(void, gtk_widget_get_allocation, (GtkWidget *, GtkAllocation *)) \
+    X(void, gtk_widget_show, (GtkWidget *)) \
+    X(void, gtk_widget_hide, (GtkWidget *)) \
+    X(void, gtk_widget_add_events, (GtkWidget *, int)) \
+    X(void, gtk_widget_set_name, (GtkWidget *, const char *)) \
+    X(void, gtk_rc_parse_string, (const char *)) \
     X(void, gtk_widget_show_all, (GtkWidget *)) \
     X(void, gtk_widget_queue_draw_area, (GtkWidget *, int, int, int, int)) \
     X(void, gtk_widget_destroy, (GtkWidget *)) \

@@ -1,38 +1,35 @@
-# 近传 · Peer Transfer Demo 0.2.0
+# Mercury 1.0.1 preview
 
-Send text and books between two nearby devices. Start both clients, choose **LAN** on a shared network or **P2P** for Wi-Fi Direct, and pick the peer from the live list. Enable Bluetooth and Wi-Fi on both devices. BLE carries discovery and handoff. File bytes travel over the authenticated IP session.
+Transfer files between Windows, Android and Kindle using the peer-connection SDK. Enable Bluetooth and Wi-Fi on both devices. The SDK combines nearby discovery with reachable local networks. File bytes travel over the authenticated IP connection. All participating applications need [Mercury v2](protocol/README.md).
 
 ## First transfer
 
-1. On Windows 11 keep `peer-demo.exe` and `notelink_windows.dll` from the same build together. Update both files together for Wi-Fi Direct ABI v3. In PowerShell run `.\peer-demo.exe connect --network lan` from the staged Windows directory.
-2. On Android install the signed debug APK, open **近传** and allow the requested nearby device permissions. Select LAN and pick the computer. In the Windows console accept the incoming number. Check the devices in front of you and enter the six digits shown by the host, including leading zeros. Previously paired devices can reconnect without a code.
-3. In the console send `text Hello`, then `file "C:\Books\Example.pdf"` with a real file path. Accept on Android within 60 seconds. Wait for a saved confirmation and check **Downloads → PeerDemo**. Use the Android document picker to send a book back. Check the Windows Downloads known folder under `PeerDemo\`.
-4. Try `cancel` during another transfer, then send text to check the session remains usable. End with `quit`. Wait for the network cleanup result before closing the console.
-5. To use the Kindle, install the staged KPM v2 package, launch **近传** from the library and choose the same network as the other device. Select the other device on the Kindle, accept there on the host and enter its code on the Kindle. The book browser starts at `/mnt/us/documents`. Received books go into its `PeerDemo/` subdirectory.
+1. Extract `Mercury-Windows-x64-1.0.0.zip` and open `Mercury.exe` with both DLLs beside it. Open the device list. The bundled PowerShell installer is optional.
+2. Install `Mercury-Android-1.0.0-debug.apk` on a compatible Android device and allow the requested nearby-device permissions. Select the PC on the phone. Check the device, approve the connection on the host, and enter its six digits on the joining device. Previously verified peers can resume without a code.
+3. Select a file, confirm the recipient, and accept on the other end. Wait for the saved receipt. On Android look under Downloads/Mercury. The Windows inbox action opens the destination. Repeat in the opposite direction.
+4. For Kindle, install the [single Mercury KPM package](kindle/README.md). Select the Windows or Android device from the reader. The file browser starts at `/mnt/us/documents` and received files appear in `Mercury/` beneath it. The built-in share button hands whole notebooks and marked documents to the same UI.
 
 ## Connection roles
 
-The SDK reads platform and mode from the dynamic D1 UUID. A device name or hint is not proof of identity. Devices select roles automatically. The central initiates the authenticated session. Either party can send once connected.
+Mercury opens one [SDK device picker](../docs/multi-medium.md). A device can acquire several paths during one scan. The picker prefers reachable LAN, then considers Wi-Fi Direct if both systems support it and the LAN is unavailable. An authorization denial, cancelled operation or authentication error ends that attempt. The apps expose the device, the pairing request and its availability. A discovery match is a hint. Only the authenticated identity can authorize automatic receipt.
 
-| Pair | LAN central → host | P2P client → group owner |
-| --- | --- | --- |
-| Windows and Android | Android → Windows | Windows station → Android |
-| Kindle and Windows | Kindle → Windows | Kindle → Windows |
-| Kindle and Android | Kindle → Android | Kindle → Android |
+Choose a device on one side and approve the request on the other. Pairing shows the six digits on one screen and requests them on the other. Already paired devices can resume. Allow required system permissions. Windows must request consent if joining a group would replace the active WLAN. Kindle requires an active stock Wi-Fi connection and protects it while using a secondary interface. On Kindle, select the phone or PC on the reader when using Bluetooth discovery.
 
-Kindle scans only. Windows and Android can also issue directed invitations when the selected device needs to initiate. Use the current list after a refresh. If the Windows station recovery and consent check restarts discovery, select the current phone row again.
+All three graphical clients use the reciprocal automatic hello. Either side can send once connected. The Windows CLI retains explicit LAN and P2P modes to diagnose matching explicit-mode endpoints. Use automatic mode to test the current apps.
 
 ## Windows CLI
 
 ```powershell
-.\peer-demo.exe devices
-.\peer-demo.exe peers
-.\peer-demo.exe peers show --peer <64-hex-id>
-.\peer-demo.exe peers forget --peer <64-hex-id>
-.\peer-demo.exe connect --network lan --interface <IPv4/prefix> --port 0
-.\peer-demo.exe connect --network p2p --adapter <GUID> --timeout-ms 60000
-.\peer-demo.exe recover --adapter <GUID>
-.\peer-demo.exe connect --network p2p --mode recover --adapter <GUID>
+.\Mercury.exe devices
+.\Mercury.exe peers
+.\Mercury.exe peers show --peer <64-hex-id>
+.\Mercury.exe peers forget --peer <64-hex-id>
+.\Mercury.exe connect --network auto
+.\Mercury.exe connect --network lan --interface <IPv4/prefix> --port 0
+.\Mercury.exe connect --network p2p --adapter <GUID> --timeout-ms 60000
+.\Mercury.exe connect --network p2p --adapter <GUID> --discovery d1
+.\Mercury.exe recover --adapter <GUID>
+.\Mercury.exe connect --network p2p --mode recover --adapter <GUID>
 ```
 
 Replace angle-bracket placeholders. When several interfaces match, run `devices` and pass `--interface` for LAN or `--adapter` for P2P. The timeout range is 5,000–120,000 ms. Joining Android as a legacy station may interrupt your existing WLAN. The CLI requests confirmation before switching an active adapter. `--allow-uplink-change false` forbids switching and `true` still requests confirmation. If cleanup cannot be confirmed, run recovery as the same Windows user with the original adapter GUID and state directory. A network you changed yourself takes precedence.
@@ -40,49 +37,43 @@ Replace angle-bracket placeholders. When several interfaces match, run `devices`
 | Where | Commands |
 | --- | --- |
 | Discovery | `list`, `select N`, `accept N`, `reject N`, `back`, `quit` |
-| Session | `text <message>`, `file "<path>"`, `accept N`, `reject N`, `status`, `cancel`, `quit` |
+| Session | `file "<path>"`, `accept N`, `reject N`, `status`, `cancel`, `quit` |
 
-Use `text` for a single line and `status` for the current connection. The peers commands read the SDK’s paired IDs and resume status directly. The demo no longer reads or updates `peers.bin`.
+Use `status` for the current connection. The peers commands read the SDK’s paired IDs and resume status directly. The demo no longer reads or updates `peers.bin`.
 
 Use Ctrl+C for orderly interruption. Exit codes include 0 success, 2 arguments, 3 interface or permissions, 4 trust, 5 timeout or lost connection, 6 transfer failure, 7 cleanup unconfirmed, 8 user network change and 130 interruption. The default private directory is `%LOCALAPPDATA%\PeerConnectionDemo\runtime\`. Keep its DPAPI-protected state with the same account. The `peers` commands use DPAPI directly and can run without the DLL. Keep the DLL next to the executable for `connect` and `recover`. `--state-dir` selects an alternate private directory.
 
 ## Android
 
-The app ID is `com.betterhv.peer.transferdemo`. Use the debug APK for hardware tests. The release APK needs signing before installation. The app requests BLE scan, advertise and connect rights, Wi-Fi and location access for P2P and notification access as appropriate. Keep location services enabled where required by the Wi-Fi stack. The P2P advanced group label is optional and accepts 1–13 letters, digits, underscores or hyphens.
-
-The verification screen protects the PIN from screen capture. Use the paired devices dialog to inspect a full ID, rename a local entry or forget it. A connected-device foreground service owns the session. Its partial wake lock is scoped to active book transfers. Pick a document through the system picker. Accepted books are verified before clearing MediaStore's pending flag in `Download/PeerDemo/`. Use the export action to save another copy.
+The existing application ID `io.peerconnection.transferdemo` is preserved. In-place updates require a matching signing certificate. The preview is debug-signed. The app uses the system document picker, share intents, a connected-device foreground service, and a private history database. Discover devices in the foreground. Allow the discovery permissions requested by the system, including location on systems where the Wi-Fi stack requires it.
 
 ## Kindle Scribe 2024
 
-Use firmware 5.20.3 with Véra and KPM v2 already set up. Install `peer-transfer-demo_0.2.0_kindlehf.kpkg` through KPM. The installer creates the library scriptlet `近传.sh`. Launching a second time requests focus for the existing window. No SSH session is required. Compose attempts the system keyboard and provides an in-page ASCII keyboard. Exit from the UI before uninstalling. Pairing data and books are retained. See [Kindle build and lifecycle](kindle/README.md) and [local IPC](kindle/agent/IPC.md).
-
-When P2P would use a different channel, the original Wi-Fi gateway must answer the agent's bound ICMP checks. A missing or stale heartbeat ends the attempt. Keep the original network available throughout testing.
+Target firmware 5.20.3 with Véra and KPM v2. The GTK window reconnects to the background service via [local IPC](kindle/agent/IPC.md). Close the window to stop public discovery. An established session can still receive offers. Fresh background discovery and resume across deep sleep require further hardware testing.
 
 ## File limits and trust
 
-Each session accepts one book at a time plus interleaved text of up to 8192 UTF-8 bytes per message. Only PDF, EPUB, standalone MOBI v6 and standalone AZW3/KF8 v8 qualify, from 1 byte through 100 MiB. Validation can reject files a reader would open. Use trusted books and review the filename and size before accepting. See the [wire protocol](protocol/README.md) and [container limits](protocol/book-v1/README.md).
+There is one active file per session. General transfers support arbitrary content subject to safe basenames, platform capabilities and available storage. Kindle routes require a supported stock document type and 1 through 1,073,741,824 bytes. EPUB can be transferred between Windows and Android. See the [wire protocol](protocol/README.md) and [container checks](protocol/book-v1/README.md). Only accept files from trusted devices.
 
-## Build and check offline
+## Build and check
 
-Run from the repository root with the pinned Rust toolchain, cached crates, the Phase 1 production SDK outputs and installed platform toolchains. The independent workspace uses its own lockfile. Run these checks on both Windows and Linux.
-
-```text
-cargo fmt --manifest-path demo/Cargo.toml --all -- --check
-cargo clippy --manifest-path demo/Cargo.toml --locked --offline --workspace --all-targets -- -D warnings
-cargo test --manifest-path demo/Cargo.toml --locked --offline --workspace
-```
-
-Windows x64 with MSVC, JDK 17 or compatible, Android SDK 37 and the cached Gradle wrapper and dependencies are required for the following PowerShell commands. The Android project uses the production AAR at `bindings/android/build/outputs/aar/peer-android-release.aar`. The Gradle wrapper is shared with the binding. Its build is separate.
+Run from the SDK repository root with the pinned Rust toolchain and cached dependencies. The independent demo workspace has its own lockfile.
 
 ```powershell
-$env:CARGO_TARGET_DIR = "$PWD\target\demo-phase234\win-build"
-cargo build --manifest-path demo/Cargo.toml --locked --offline --release -p peer-demo
-New-Item -ItemType Directory -Force target/demo/windows, target/demo/android
-Copy-Item "$env:CARGO_TARGET_DIR\release\peer-demo.exe" target/demo/windows/
-Copy-Item target/native/win32-x86-64/notelink_windows.dll target/demo/windows/
-.\bindings\android\gradlew.bat -p demo/android --offline :app:testDebugUnitTest :app:testReleaseUnitTest :app:assembleDebug :app:assembleRelease
-Copy-Item demo/android/app/build/outputs/apk/debug/app-debug.apk target/demo/android/peer-transfer-demo-debug.apk
-Copy-Item demo/android/app/build/outputs/apk/release/app-release-unsigned.apk target/demo/android/peer-transfer-demo-release-unsigned.apk
+cargo test --manifest-path demo/Cargo.toml --locked --offline -p demo-core -p peer-demo
+cargo test --manifest-path demo/Cargo.toml --release --offline -p demo-core --test loopback kindle_size_boundaries -- --ignored
+cargo build --manifest-path demo/Cargo.toml --release --offline -p peer-demo
+powershell -NoProfile -ExecutionPolicy Bypass -File demo/windows/build-release.ps1
 ```
 
-Build all three Kindle executables and the archive per the [Linux instructions](kindle/README.md). Then run `python demo/verify-stage.py` to check the eight staged files and print their SHA-256 values. Hardware checks must still exercise actual radio handoff, network recovery, Android permissions, GTK symbols, keyboard, focus and physical file publication.
+The large loopback test needs several GiB of temporary disk space. The Windows app expects the matching native SDK DLL. See the [Kindle build instructions](kindle/README.md) for the ARM binaries. For Android use JDK 17, Gradle 9.7.1, SDK 37, Build Tools 36 and the release SDK at `bindings/android/build/outputs/aar/peer-android-release.aar`. The following paths match the local layout used for this preview.
+
+```powershell
+$env:ANDROID_HOME=(Resolve-Path target/p2p-android-sdk).Path
+$env:ANDROID_SDK_ROOT=$env:ANDROID_HOME
+$cache=(Resolve-Path bindings/android/build/gradle-user-home).Path
+gradle -p demo/android --offline -g $cache '-Pkotlin.incremental=false' :app:assembleDebug :app:testDebugUnitTest
+Copy-Item demo/android/app/build/outputs/apk/debug/app-debug.apk demo/target/Mercury-Android-1.0.0-debug.apk
+```
+
+`python demo/verify-stage.py` compares the three local preview artifacts, Windows SDK DLL, Android AAR, KPM scripts and payloads. Hardware acceptance still covers radio handoff, recovery, Android permissions, touch, suspend and wakeup.

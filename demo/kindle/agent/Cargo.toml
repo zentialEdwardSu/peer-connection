@@ -12,8 +12,7 @@ peer-runtime = { path = "../../../crates/peer-runtime" }
 rustix = { version = "1", features = ["fs", "net"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "net", "io-util", "process", "rt-multi-thread", "signal", "sync", "time"] }
 zeroize = "1"
 
-[target.'cfg(target_os = "linux")'.dev-dependencies]
 tempfile = "3"

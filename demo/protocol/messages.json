@@ -1,83 +1,95 @@
 [
   {
     "valid": true,
-    "json": "{\"v\":1,\"op\":\"demo.hello\",\"platform\":\"kindle\",\"network\":\"lan\",\"seen\":\"1234abcd\"}"
+    "json": "{\"v\":2,\"op\":\"mercury.hello\",\"platform\":\"kindle\",\"network\":\"lan\",\"seen\":\"1234abcd\"}"
   },
   {
     "valid": true,
-    "json": "{\"v\":1,\"op\":\"text.send\",\"id\":\"00112233445566778899aabbccddeeff\",\"body\":\"你好 🌿\\nhello\"}"
+    "json": "{\"v\":2,\"op\":\"mercury.hello\",\"platform\":\"kindle\",\"network\":\"auto\"}"
+  },
+  {
+    "valid": false,
+    "json": "{\"v\":2,\"op\":\"mercury.hello\",\"platform\":\"windows\",\"network\":\"auto\",\"seen\":\"00000000\"}"
+  },
+  {
+    "valid": false,
+    "json": "{\"v\":2,\"op\":\"mercury.hello\",\"platform\":\"android\",\"network\":\"lan\"}"
+  },
+  {
+    "valid": false,
+    "json": "{\"v\":2,\"op\":\"text.send\",\"id\":\"00112233445566778899aabbccddeeff\",\"body\":\"你好 🌿\\nhello\"}"
   },
   {
     "valid": true,
-    "json": "{\"v\":1,\"op\":\"file.offer\",\"id\":\"00112233445566778899aabbccddeeff\",\"name\":\"演示.pdf\",\"kind\":\"pdf\",\"size\":104857600,\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+    "json": "{\"v\":2,\"op\":\"file.offer\",\"id\":\"00112233445566778899aabbccddeeff\",\"name\":\"演示.pdf\",\"kind\":\"pdf\",\"size\":104857600,\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
   },
   {
     "valid": true,
-    "json": "{\"v\":1,\"op\":\"file.progress\",\"id\":\"00112233445566778899aabbccddeeff\",\"bytes\":0}"
+    "json": "{\"v\":2,\"op\":\"file.progress\",\"id\":\"00112233445566778899aabbccddeeff\",\"bytes\":0}"
   },
   {
     "valid": true,
-    "json": "{\"v\":1,\"op\":\"file.status\",\"id\":\"00112233445566778899aabbccddeeff\"}"
+    "json": "{\"v\":2,\"op\":\"file.status\",\"id\":\"00112233445566778899aabbccddeeff\"}"
   },
   {
     "valid": true,
-    "json": "{\"v\":1,\"op\":\"file.cancel\",\"id\":\"00112233445566778899aabbccddeeff\"}"
+    "json": "{\"v\":2,\"op\":\"file.cancel\",\"id\":\"00112233445566778899aabbccddeeff\"}"
   },
   {
     "valid": true,
-    "json": "{\"v\":1,\"op\":\"idle\"}"
-  },
-  {
-    "valid": false,
-    "json": "{\"v\":1,\"op\":\"demo.hello\",\"platform\":\"ios\",\"network\":\"lan\",\"seen\":\"1234abcd\"}"
-  },
-  {
-    "valid": false,
-    "json": "{\"v\":1,\"op\":\"text.send\",\"id\":\"00112233445566778899aabbccddeeff\",\"body\":\"\"}"
-  },
-  {
-    "valid": false,
-    "json": "{\"v\":1,\"op\":\"text.send\",\"id\":\"00112233445566778899aabbccddeeff\",\"body\":\"x\\u0000y\"}"
-  },
-  {
-    "valid": false,
-    "json": "{\"v\":1,\"op\":\"text.send\",\"id\":\"00112233445566778899AABBCCDDEEFF\",\"body\":\"a\"}"
-  },
-  {
-    "valid": false,
-    "json": "{\"v\":1,\"op\":\"text.send\",\"id\":\"00112233445566778899aabbccddeeff\",\"body\":1}"
-  },
-  {
-    "valid": false,
-    "json": "{\"v\":1,\"op\":\"idle\",\"secret\":\"x\"}"
-  },
-  {
-    "valid": false,
-    "json": "{\"v\":1,\"op\":\"file.progress\",\"id\":\"00112233445566778899aabbccddeeff\",\"bytes\":1.5}"
-  },
-  {
-    "valid": false,
-    "json": "{\"v\":1,\"op\":\"file.status\",\"id\":[\"00112233445566778899aabbccddeeff\"]}"
-  },
-  {
-    "valid": false,
-    "json": "{\"v\":1,\"op\":\"unknown\"}"
-  },
-  {
-    "valid": false,
-    "json": "{\"v\":1,\"v\":1,\"op\":\"idle\"}"
-  },
-  {
-    "valid": false,
-    "json": "{\"v\":1,\"op\":\"idle\",\"op\":\"idle\"}"
-  },
-  {
-    "valid": false,
     "json": "{\"v\":2,\"op\":\"idle\"}"
   },
   {
     "valid": false,
-    "json": "{\"v\":1,\"op\":\"idle\"}{}"
+    "json": "{\"v\":2,\"op\":\"mercury.hello\",\"platform\":\"ios\",\"network\":\"lan\",\"seen\":\"1234abcd\"}"
+  },
+  {
+    "valid": false,
+    "json": "{\"v\":2,\"op\":\"text.send\",\"id\":\"00112233445566778899aabbccddeeff\",\"body\":\"\"}"
+  },
+  {
+    "valid": false,
+    "json": "{\"v\":2,\"op\":\"text.send\",\"id\":\"00112233445566778899aabbccddeeff\",\"body\":\"x\\u0000y\"}"
+  },
+  {
+    "valid": false,
+    "json": "{\"v\":2,\"op\":\"text.send\",\"id\":\"00112233445566778899AABBCCDDEEFF\",\"body\":\"a\"}"
+  },
+  {
+    "valid": false,
+    "json": "{\"v\":2,\"op\":\"text.send\",\"id\":\"00112233445566778899aabbccddeeff\",\"body\":1}"
+  },
+  {
+    "valid": false,
+    "json": "{\"v\":2,\"op\":\"idle\",\"secret\":\"x\"}"
+  },
+  {
+    "valid": false,
+    "json": "{\"v\":2,\"op\":\"file.progress\",\"id\":\"00112233445566778899aabbccddeeff\",\"bytes\":1.5}"
+  },
+  {
+    "valid": false,
+    "json": "{\"v\":2,\"op\":\"file.status\",\"id\":[\"00112233445566778899aabbccddeeff\"]}"
+  },
+  {
+    "valid": false,
+    "json": "{\"v\":2,\"op\":\"unknown\"}"
+  },
+  {
+    "valid": false,
+    "json": "{\"v\":2,\"v\":2,\"op\":\"idle\"}"
+  },
+  {
+    "valid": false,
+    "json": "{\"v\":2,\"op\":\"idle\",\"op\":\"idle\"}"
+  },
+  {
+    "valid": false,
+    "json": "{\"v\":0,\"op\":\"idle\"}"
+  },
+  {
+    "valid": false,
+    "json": "{\"v\":2,\"op\":\"idle\"}{}"
   },
   {
     "valid": false,
@@ -85,6 +97,30 @@
   },
   {
     "valid": false,
-    "json": "﻿{\"v\":1,\"op\":\"idle\"}"
+    "json": "﻿{\"v\":2,\"op\":\"idle\"}"
+  },
+  {
+    "valid": false,
+    "json": "{\"v\":1,\"op\":\"demo.hello\",\"platform\":\"kindle\",\"network\":\"lan\",\"seen\":\"1234abcd\"}"
+  },
+  {
+    "valid": true,
+    "json": "{\"v\":2,\"op\":\"file.offer\",\"id\":\"00112233445566778899aabbccddeeff\",\"name\":\"demo.pdf\",\"kind\":\"pdf\",\"size\":1073741824,\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+  },
+  {
+    "valid": false,
+    "json": "{\"v\":2,\"op\":\"file.offer\",\"id\":\"00112233445566778899aabbccddeeff\",\"name\":\"demo.pdf\",\"kind\":\"pdf\",\"size\":1073741825,\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+  },
+  {
+    "valid": true,
+    "json": "{\"v\":2,\"op\":\"file.offer\",\"id\":\"00112233445566778899aabbccddeeff\",\"name\":\"movie.mp4\",\"kind\":\"file\",\"size\":8589934592,\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+  },
+  {
+    "valid": true,
+    "json": "{\"v\":2,\"op\":\"file.offer\",\"id\":\"00112233445566778899aabbccddeeff\",\"name\":\"empty\",\"kind\":\"file\",\"size\":0,\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+  },
+  {
+    "valid": false,
+    "json": "{\"v\":2,\"op\":\"file.offer\",\"id\":\"00112233445566778899aabbccddeeff\",\"name\":\"x.epub\",\"kind\":\"epub\",\"size\":22,\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
   }
 ]

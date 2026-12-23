@@ -6,15 +6,15 @@ plugins {
 }
 
 android {
-    namespace = "com.betterhv.peer.transferdemo"
+    namespace = "io.peerconnection.transferdemo"
     compileSdk = 37
 
     defaultConfig {
-        applicationId = "com.betterhv.peer.transferdemo"
+        applicationId = "io.peerconnection.transferdemo"
         minSdk = 29
         targetSdk = 36
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = 3
+        versionName = "1.0.0"
         ndk.abiFilters.addAll(listOf("arm64-v8a", "x86_64"))
     }
 

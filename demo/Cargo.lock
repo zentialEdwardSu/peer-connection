@@ -504,13 +504,14 @@ dependencies = [
 
 [[package]]
 name = "peer-demo"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "demo-core",
  "hex",
  "peer-platform",
  "peer-platform-windows",
  "peer-runtime",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
@@ -572,6 +573,7 @@ version = "0.1.0"
 dependencies = [
  "peer-platform",
  "socket2",
+ "tokio",
  "windows",
  "windows-sys 0.61.2",
  "zeroize",
@@ -606,10 +608,12 @@ dependencies = [
  "peer-proto",
  "peer-quic",
  "peer-security",
+ "ring",
  "rustls",
  "tempfile",
  "tokio",
  "tokio-rustls",
+ "zeroize",
 ]
 
 [[package]]

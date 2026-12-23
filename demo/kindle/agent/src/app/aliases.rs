@@ -48,6 +48,26 @@ impl Aliases {
             .unwrap_or_else(|| id[..12].to_owned())
     }
 
+    // Called only after the authenticated application handshake. A display
+    // name never participates in authorization or automatic acceptance.
+    pub fn remember_platform(
+        &mut self,
+        path: &Path,
+        peer: PeerId,
+        platform: &str,
+    ) -> io::Result<()> {
+        let id = format(peer);
+        if self.0.contains_key(&id) {
+            return Ok(());
+        }
+        let name = if self.0.values().any(|other| other == platform) {
+            format!("{} {}", platform, &id[..6])
+        } else {
+            platform.to_owned()
+        };
+        self.update(path, peer, Some(name))
+    }
+
     pub fn update(&mut self, path: &Path, peer: PeerId, name: Option<String>) -> io::Result<()> {
         let mut updated = self.0.clone();
         let id = format(peer);
@@ -103,4 +123,21 @@ pub(super) fn parse(text: &str) -> Option<PeerId> {
         *byte = u8::from_str_radix(&text[offset * 2..][..2], 16).ok()?;
     }
     Some(id)
+}
+
+#[test]
+fn names_survive_reconnect_and_keep_the_user_alias() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("aliases.json");
+    let mut names = Aliases::default();
+    names.remember_platform(&path, [1; 32], "Windows").unwrap();
+    names.remember_platform(&path, [2; 32], "Windows").unwrap();
+    assert_eq!(names.name([1; 32]), "Windows");
+    assert_ne!(names.name([2; 32]), "Windows");
+    names.update(&path, [1; 32], Some("书房".into())).unwrap();
+    let mut restored = Aliases::load(&path).unwrap();
+    restored
+        .remember_platform(&path, [1; 32], "Windows")
+        .unwrap();
+    assert_eq!(restored.name([1; 32]), "书房");
 }

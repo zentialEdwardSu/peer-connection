@@ -64,7 +64,7 @@ pub fn source(path: &Path) -> Result<(String, File)> {
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or("unsafe_name")?;
-    book::kind(name)?;
+    book::safe_name(name, false)?;
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -128,7 +128,11 @@ pub(crate) fn stage(c: &Config, offer: &Offer) -> Result<NamedTempFile> {
             return Err("unsafe_name");
         }
     }
-    let space = offer.size * if c.kindle { 2 } else { 1 } + 8 * 1024 * 1024;
+    let space = offer
+        .size
+        .checked_mul(if c.kindle { 2 } else { 1 })
+        .and_then(|n| n.checked_add(8 * 1024 * 1024))
+        .ok_or("no_space")?;
     if available(&c.inbox)? < space {
         return Err("no_space");
     }
@@ -147,7 +151,7 @@ pub(crate) fn publish(
     commit: &Commit,
 ) -> Result<PathBuf> {
     commit.check()?;
-    let verified = book::validate(&offer.name, tmp.as_file_mut())?;
+    let verified = book::validate_for(&offer.name, tmp.as_file_mut(), c.kindle_route())?;
     if verified.size != offer.size {
         return Err("length");
     }
@@ -155,17 +159,17 @@ pub(crate) fn publish(
         return Err("hash");
     }
     tmp.as_file().sync_all().map_err(|_| "io")?;
-    let name = book::canonical(&offer.name)?;
-    let (stem, ext) = name.rsplit_once('.').unwrap();
+    let name = book::canonical(&offer.name, c.kindle_route())?;
+    let (stem, ext) = name.split_at(name.rfind('.').unwrap_or(name.len()));
     plain(&c.inbox)?;
     for i in 0..10000 {
         commit.check()?;
         let candidate = if i == 0 {
             name.clone()
         } else {
-            format!("{stem} ({i}).{ext}")
+            format!("{stem} ({i}){ext}")
         };
-        book::kind(&candidate)?;
+        book::safe_name(&candidate, c.kindle_route())?;
         let dest = c.inbox.join(candidate);
         if c.kindle {
             let mut options = OpenOptions::new();

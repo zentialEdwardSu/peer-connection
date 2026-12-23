@@ -8,7 +8,7 @@ use std::fmt;
 
 pub(crate) type Result<T> = std::result::Result<T, &'static str>;
 pub(crate) const BAD: &str = "bad_request";
-pub(crate) const MAX: u64 = 104_857_600;
+pub(crate) const MAX: u64 = i64::MAX as u64;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Offer {
@@ -35,7 +35,7 @@ struct Flat;
 impl<'de> Visitor<'de> for Flat {
     type Value = Value;
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str("a flat v1 object")
+        f.write_str("a flat Mercury v2 object")
     }
     fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> std::result::Result<Value, A::Error> {
         let mut out = Map::new();
@@ -56,7 +56,7 @@ pub(crate) fn parse(raw: &[u8]) -> Result<Value> {
     let mut reader = serde_json::Deserializer::from_slice(raw);
     let obj = serde::Deserializer::deserialize_map(&mut reader, Flat).map_err(|_| BAD)?;
     reader.end().map_err(|_| BAD)?;
-    if obj["v"] != 1 {
+    if obj["v"] != 2 {
         return Err("version");
     }
     Ok(obj)
@@ -73,18 +73,9 @@ fn shape(v: &Value, keys: &[&str]) -> Result<()> {
         Ok(())
     }
 }
-pub(crate) fn text(body: &str) -> Result<()> {
-    if body.len() > 8192 {
-        return Err("too_large");
-    }
-    if body.is_empty() || body.contains('\0') {
-        return Err(BAD);
-    }
-    Ok(())
-}
 fn platform(v: &Value) -> Result<()> {
     if !matches!(field(v, "platform")?, "android" | "windows" | "kindle")
-        || !matches!(field(v, "network")?, "lan" | "p2p")
+        || !matches!(field(v, "network")?, "auto" | "lan" | "p2p")
     {
         return Err(BAD);
     }
@@ -92,31 +83,30 @@ fn platform(v: &Value) -> Result<()> {
 }
 pub(crate) fn request(v: &Value) -> Result<()> {
     let op = field(v, "op")?;
-    if !matches!(op, "idle" | "demo.hello") && !is_hex(field(v, "id")?, 32) {
+    if !matches!(op, "idle" | "mercury.hello") && !is_hex(field(v, "id")?, 32) {
         return Err(BAD);
     }
     match op {
-        "demo.hello" => {
-            shape(v, &["v", "op", "platform", "network", "seen"])?;
+        "mercury.hello" => {
             platform(v)?;
-            if !is_hex(field(v, "seen")?, 8) {
-                return Err(BAD);
+            if v["network"] == "auto" {
+                shape(v, &["v", "op", "platform", "network"])?;
+            } else {
+                shape(v, &["v", "op", "platform", "network", "seen"])?;
+                if !is_hex(field(v, "seen")?, 8) {
+                    return Err(BAD);
+                }
             }
         }
         "idle" => shape(v, &["v", "op"])?,
-        "text.send" => {
-            shape(v, &["v", "op", "id", "body"])?;
-            text(field(v, "body")?)?;
-        }
         "file.offer" => {
             shape(v, &["v", "op", "id", "name", "kind", "size", "sha256"])?;
             let size = v["size"].as_u64().ok_or(BAD)?;
             if size > MAX {
                 return Err("too_large");
             }
-            if size == 0 || book::kind(field(v, "name")?)? != field(v, "kind")? {
-                return Err(book::UNSUPPORTED);
-            }
+            let kind = field(v, "kind")?;
+            book::check_offer(field(v, "name")?, kind, size, kind != "file")?;
             if !is_hex(field(v, "sha256")?, 64) {
                 return Err(BAD);
             }
@@ -167,15 +157,15 @@ pub(crate) fn response(raw: &[u8], req: &Value) -> Result<Value> {
         return Err(error(&v)?);
     }
     match field(req, "op")? {
-        "demo.hello" => {
+        "mercury.hello" => {
             shape(&v, &["v", "ok", "network", "platform"])?;
             platform(&v)?;
         }
-        "text.send" | "file.offer" => shape(&v, &["v", "ok", "id"])?,
+        "file.offer" => shape(&v, &["v", "ok", "id"])?,
         "file.status" | "file.cancel" => match field(&v, "state")? {
             "saved" => {
                 shape(&v, &["v", "ok", "id", "state", "size", "sha256"])?;
-                if !is_hex(field(&v, "sha256")?, 64) || !matches!(v["size"].as_u64(), Some(1..=MAX))
+                if !is_hex(field(&v, "sha256")?, 64) || !matches!(v["size"].as_u64(), Some(0..=MAX))
                 {
                     return Err(BAD);
                 }
@@ -192,10 +182,10 @@ pub(crate) fn response(raw: &[u8], req: &Value) -> Result<Value> {
     Ok(v)
 }
 pub(crate) fn ok(id: &str) -> Value {
-    json!({"v":1,"id":id,"ok":true})
+    json!({"v":2,"id":id,"ok":true})
 }
 pub(crate) fn fail(id: &str, reason: &str) -> Value {
-    let mut v = json!({"v":1,"ok":false,"error":reason});
+    let mut v = json!({"v":2,"ok":false,"error":reason});
     if is_hex(id, 32) {
         v["id"] = id.into()
     }
@@ -220,6 +210,4 @@ fn shared_protocol() {
     }
     assert!(parse(&[0xff]).is_err());
     assert!(parse(&[b' '; 32769]).is_err());
-    assert!(text(&"a".repeat(8192)).is_ok());
-    assert!(text(&"界".repeat(2731)).is_err());
 }

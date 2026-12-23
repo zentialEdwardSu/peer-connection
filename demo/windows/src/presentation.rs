@@ -11,13 +11,6 @@ pub fn plain(value: &str) -> String {
         .collect()
 }
 
-pub fn received_text(body: &str) -> String {
-    body.split('\n')
-        .map(|line| format!("Peer | {}", plain(line)))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 #[derive(Debug, Eq, PartialEq)]
 pub enum DiscoveryCommand {
     List,
@@ -41,8 +34,7 @@ pub fn discovery_command(line: &str) -> Option<DiscoveryCommand> {
 }
 
 #[derive(Debug, Eq, PartialEq)]
-pub enum SessionCommand<'a> {
-    Text(&'a str),
+pub enum SessionCommand {
     File(PathBuf),
     Accept(u64),
     Reject(u64),
@@ -51,10 +43,7 @@ pub enum SessionCommand<'a> {
     Quit,
 }
 
-pub fn session_command(line: &str) -> Option<SessionCommand<'_>> {
-    if let Some(text) = line.strip_prefix("text ") {
-        return Some(SessionCommand::Text(text));
-    }
+pub fn session_command(line: &str) -> Option<SessionCommand> {
     if let Some(path) = line.strip_prefix("file ") {
         let path = path.trim();
         let quoted = path.strip_prefix('"').and_then(|p| p.strip_suffix('"'))?;
@@ -84,11 +73,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn treats_text_and_local_file_paths_as_data() {
-        assert_eq!(
-            session_command("text   hello  "),
-            Some(SessionCommand::Text("  hello  "))
-        );
+    fn treats_local_file_paths_as_data() {
         assert_eq!(
             session_command(r#"file "D:\Books\文档 book.pdf""#),
             Some(SessionCommand::File(PathBuf::from(
@@ -96,19 +81,11 @@ mod tests {
             )))
         );
         assert_eq!(session_command(r#"file "a.pdf" ; foo"#), None);
-        assert_eq!(session_command("text \0"), Some(SessionCommand::Text("\0")));
+        assert_eq!(session_command("text hello"), None);
         assert_eq!(
             discovery_command("select 12"),
             Some(DiscoveryCommand::Select(12))
         );
         assert_eq!(discovery_command("select +12"), None);
-    }
-
-    #[test]
-    fn received_text_cannot_create_terminal_commands_or_prompts() {
-        assert_eq!(
-            received_text("a\x1b[2J\r\n> reject 4\u{202e}"),
-            "Peer | a[2J\nPeer | > reject 4"
-        );
     }
 }

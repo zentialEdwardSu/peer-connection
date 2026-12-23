@@ -1,197 +1,118 @@
+//! Keep one foreground SDK picker. A row can gain or lose paths without
+//! changing its UI handle. Only authenticated sessions can authorize files.
+use super::connection::runtime_error;
+use peer_platform::{BleDriver, BleRole, D1Authentication};
+use peer_platform_kindle::{KindleWlanAddress, SupervisedKindleGroupDriver};
+use peer_runtime::{
+    Device, Discovery, DiscoveryEvent, LocalInterfaceLease, PeerRuntime, PeerSdk,
+    bootstrap::{SpakeInvitation, WifiDirectOptions},
+};
 use std::{
     io,
-    sync::Arc,
-    time::{Duration, Instant},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
 };
 
-use peer_platform::{
-    BleCandidate, BleDiscovery, BleDriver, BleEvent, BleGeneration, CandidateId, D1Authentication,
-    D1CandidateMatches, D1Hint,
-};
-use peer_platform_kindle::KindleWlanAddress;
-use peer_runtime::{PeerId, PeerRuntime};
-
-use crate::ipc::Network;
-
-const STALE: Duration = Duration::from_secs(8);
-const EXPIRE: Duration = Duration::from_secs(15);
-const MAX_ROWS: usize = 32;
-
+type Prompt =
+    Box<dyn Fn(BleRole, Instant, &dyn Fn() -> bool) -> io::Result<SpakeInvitation> + Send + Sync>;
 pub(super) struct Scan {
-    pub radio: BleDiscovery,
-    pub generation: BleGeneration,
-    pub network: Network,
-    pub address: KindleWlanAddress,
-    pub rows: Vec<Row>,
-    previous_scan: Vec<Row>,
-    began: Instant,
+    pub sdk: PeerSdk,
+    pub events: Discovery,
+    pub rows: Vec<Device>,
+    pub lan: Arc<dyn LocalInterfaceLease>,
+    pub cancelled: Arc<AtomicBool>,
+    pub prompt: Arc<OnceLock<Prompt>>,
 }
-
-#[derive(Clone, Copy)]
-pub(super) struct Row {
-    pub id: CandidateId,
-    pub hint: D1Hint,
-    pub rssi: Option<i16>,
-    pub auth: Option<Auth>,
-    matches: D1CandidateMatches,
-    seen: Instant,
-    dimmed: bool,
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(super) enum Auth {
-    Pair,
-    Resume(PeerId),
-}
-
 impl Scan {
-    pub fn start(
-        driver: Arc<dyn BleDriver>,
-        generation: u64,
-        network: Network,
-        previous_scan: Vec<Row>,
-    ) -> io::Result<Self> {
-        let generation = BleGeneration(generation);
+    pub async fn start(ble: Arc<dyn BleDriver>, runtime: PeerRuntime) -> io::Result<Self> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = cancelled.clone();
+        let (address, lan, driver) = tokio::task::spawn_blocking(move || {
+            let addr = KindleWlanAddress::current()?;
+            let lan = addr.lease()?;
+            let driver =
+                SupervisedKindleGroupDriver::new(addr, move || flag.load(Ordering::Acquire));
+            Ok::<_, io::Error>((addr, lan, driver))
+        })
+        .await
+        .map_err(io::Error::other)??;
+        // If the station cannot be supervised, ordinary LAN discovery is still
+        // useful. Never authorize a group that could replace the stock WLAN.
+        let sdk = match driver {
+            Ok(driver) => {
+                let mhz = driver.uplink_frequency_mhz();
+                PeerSdk::automatic(
+                    runtime,
+                    ble,
+                    lan.clone(),
+                    address.prefix,
+                    WifiDirectOptions::new(Arc::new(driver)),
+                )
+                .with_channel_planning(Some(mhz), &[])
+                .map_err(runtime_error)?
+            }
+            Err(_) => PeerSdk::lan(runtime, lan.clone(), address.prefix),
+        };
+        let prompt: Arc<OnceLock<Prompt>> = Arc::default();
+        let hook = prompt.clone();
+        let mut sdk = sdk.with_pairing(move |role, deadline, stop| {
+            hook.get().ok_or(io::ErrorKind::PermissionDenied)?(role, deadline, stop)
+        });
+        let events = sdk.discover().await.map_err(runtime_error)?;
         Ok(Self {
-            generation,
-            network,
-            address: KindleWlanAddress::current()?,
+            sdk,
+            events,
             rows: Vec::new(),
-            previous_scan,
-            radio: BleDiscovery::start(driver, generation, None)?,
-            began: Instant::now(),
+            lan,
+            cancelled,
+            prompt,
         })
     }
 
-    pub fn poll(&mut self) -> io::Result<Option<BleEvent>> {
-        self.radio.next_event(Duration::ZERO)
-    }
-
-    pub fn round_expired(&self) -> bool {
-        self.began.elapsed() >= Duration::from_secs(29)
-    }
-
-    // A hardware scan lasts less than one maximum D1 page rotation. Carry recent
-    // match evidence across an automatic restart, without carrying selectable handles.
-    pub fn take_match_history(&mut self) -> Vec<Row> {
-        self.rows.retain(|row| row.seen.elapsed() < EXPIRE);
-        std::mem::take(&mut self.rows)
-    }
-
-    pub fn found(
-        &mut self,
-        runtime: &PeerRuntime,
-        candidate: BleCandidate,
-    ) -> io::Result<Option<Row>> {
-        let Some(hint) = self.radio.candidate_hint(self.generation, candidate.id) else {
-            self.rows.retain(|row| row.id != candidate.id);
-            return Ok(None);
-        };
-        if hint.is_p2p() != (self.network == Network::P2p)
-            || !hint.can_accept()
-            || hint.directed_target().is_some()
-        {
-            self.rows.retain(|row| row.id != candidate.id);
-            return Ok(None);
-        }
-        let now = Instant::now();
-        let previous = self
-            .rows
-            .iter()
-            .find(|row| row.id == candidate.id && row.matches.same_round(hint));
-        let previous = previous.or_else(|| {
-            self.previous_scan
-                .iter()
-                .find(|row| row.seen.elapsed() < EXPIRE && row.matches.same_round(hint))
-        });
-        let current = runtime.discovery_matches(hint)?;
-        let matches =
-            D1CandidateMatches::observe(previous.map(|row| row.matches), hint, &current, now);
-        let row = Row {
-            id: candidate.id,
-            hint,
-            rssi: candidate.rssi,
-            auth: auth(matches, now),
-            matches,
-            seen: now,
-            dimmed: false,
-        };
-        if let Some(previous) = self.rows.iter_mut().find(|previous| previous.id == row.id) {
-            *previous = row;
-        } else if self.rows.len() < MAX_ROWS {
-            self.rows.push(row);
-        } else {
-            return Ok(None);
-        }
-        Ok(Some(row))
-    }
-
-    pub fn expire(&mut self) -> (Vec<Row>, Vec<CandidateId>) {
-        let now = Instant::now();
-        let mut changed = Vec::new();
-        let mut removed = Vec::new();
-        self.rows.retain_mut(|row| {
-            let age = now.saturating_duration_since(row.seen);
-            if age >= EXPIRE {
-                removed.push(row.id);
-                return false;
+    pub fn apply(&mut self, event: DiscoveryEvent) -> Option<(u64, Option<Device>)> {
+        match event {
+            DiscoveryEvent::Upsert(dev) => {
+                if let Some(old) = self.rows.iter_mut().find(|d| d.id() == dev.id()) {
+                    let previous = std::mem::replace(old, dev);
+                    if previous.authentication() == dev.authentication()
+                        && previous.incoming() == dev.incoming()
+                        && previous.short_code() == dev.short_code()
+                        && previous.possible_peer() == dev.possible_peer()
+                    {
+                        return None;
+                    }
+                } else if self.rows.len() < 32 {
+                    self.rows.push(dev);
+                } else {
+                    return None;
+                }
+                Some((dev.id().1, Some(dev)))
             }
-            let dimmed = age >= STALE;
-            let auth = auth(row.matches, now);
-            if dimmed != row.dimmed || auth != row.auth {
-                row.dimmed = dimmed;
-                row.auth = auth;
-                changed.push(*row);
+            DiscoveryEvent::Removed(key) | DiscoveryEvent::Merged { from: key, .. } => {
+                let index = self.rows.iter().position(|d| d.id() == key)?;
+                self.rows.remove(index);
+                Some((key.1, None))
             }
-            true
-        });
-        (changed, removed)
+        }
     }
-
-    pub fn select(&self, id: u64) -> io::Result<(Row, Auth)> {
-        let row = self
-            .rows
+    pub fn select(&self, id: u64) -> io::Result<Device> {
+        self.rows
             .iter()
-            .find(|row| row.id.0 == id && row.enabled())
-            .ok_or(io::ErrorKind::NotFound)?;
-        Ok((*row, row.auth.expect("enabled row is authorized")))
+            .copied()
+            .find(|d| d.id().1 == id && enabled(*d))
+            .ok_or(io::ErrorKind::NotFound.into())
     }
-
-    pub fn close(mut self) -> io::Result<()> {
-        self.radio.shutdown()
-    }
-
-    pub fn clear_match_history(&mut self) {
-        self.previous_scan.clear();
+    pub async fn close(mut self) -> io::Result<()> {
+        self.cancelled.store(true, Ordering::Release);
+        self.sdk.stop_discovery().await.map_err(runtime_error)
     }
 }
-
-fn auth(matches: D1CandidateMatches, now: Instant) -> Option<Auth> {
-    match matches.authentication(now) {
-        D1Authentication::Pair => Some(Auth::Pair),
-        D1Authentication::Resume(peer) => Some(Auth::Resume(peer)),
-        D1Authentication::Wait | D1Authentication::Unavailable => None,
-    }
-}
-
-impl Row {
-    pub fn platform(self) -> &'static str {
-        if self.hint.is_android() {
-            "android"
-        } else {
-            "windows"
-        }
-    }
-
-    pub fn nonce(self) -> [u8; 4] {
-        self.hint.nonce()
-    }
-
-    pub fn short_mark(self) -> [u8; 2] {
-        self.hint.short_nonce().to_be_bytes()
-    }
-
-    pub fn enabled(self) -> bool {
-        self.auth.is_some() && self.seen.elapsed() < STALE
-    }
+pub(super) fn enabled(d: Device) -> bool {
+    matches!(
+        d.authentication(),
+        D1Authentication::Pair | D1Authentication::Resume(_)
+    )
 }

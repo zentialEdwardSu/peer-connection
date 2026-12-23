@@ -33,6 +33,20 @@ export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUSTFLAGS='-C target-feature=
 
 cargo build --manifest-path demo/Cargo.toml --locked --offline --release --target "$target" -p peer-demo-kindle
 install -m 755 "$CARGO_TARGET_DIR/$target/release/peer-demo-kindle" "$stage/peer-demo-kindle"
+kfx_manifest=${MERCURY_KFX_MANIFEST:-}
+if [[ -z "$kfx_manifest" ]]; then
+    kfx_manifest="$repo/../KS_share/kfxlib/Cargo.toml"
+fi
+[[ -f "$kfx_manifest" ]] || { echo "Set MERCURY_KFX_MANIFEST to the export tool's Cargo.toml" >&2; exit 1; }
+cargo build --manifest-path "$kfx_manifest" --locked --offline --release --target "$target"
+install -m 755 "$CARGO_TARGET_DIR/$target/release/mercury-kfx" "$stage/mercury-kfx"
+jxr_dir=${MERCURY_JXR_DIR:-"$(dirname -- "$kfx_manifest")/../jxr"}
+install -m 755 "$jxr_dir/mercury-jxr" "$stage/mercury-jxr"
+for file in LICENSE.jxrlib LICENSE.musl LICENSE.zig; do
+    install -m 644 "$jxr_dir/$file" "$stage/$file"
+done
+share_dir=${MERCURY_SHARE_DIR:-"$(dirname -- "$kfx_manifest")/.."}
+python3 "$share_dir/build.py" floating --output "$stage/ks-share"
 ZIG="$DEMO_KINDLE_ZIG" sh native/kindle/build-helper.sh "$CARGO_TARGET_DIR/helper"
 install -m 755 "$CARGO_TARGET_DIR/helper/peer-kindle-ble-helper" "$stage/peer-kindle-ble-helper"
 python3 demo/kindle/package/build-package.py --bin-dir "$stage" --verify-agent

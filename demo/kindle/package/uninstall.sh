@@ -11,22 +11,15 @@ trap 'exit 1' HUP INT TERM
 
 if [ -e "$app" ] || [ -L "$app" ]; then
     owned || fail 'installation directory has unknown ownership'
-    if [ -e "$lock" ] || [ -L "$lock" ]; then
-        pid=$(ui_pid) || fail 'existing launch lock could not be verified'
-        kill -TERM "$pid"
-        for attempt in 1 2 3 4 5 6 7 8 9 10; do
-            [ -e "$lock" ] || break
-            sleep 1
-        done
-        [ ! -e "$lock" ] || fail 'application shutdown could not be confirmed'
-    fi
-    for name in $payload .owner; do
+    stop_ui
+    current_payload=$(installed_payload) || fail 'installation contains unrelated files'
+    for name in $current_payload .owner; do
         plain_file "$app/$name" || fail 'installed payload has uncertain ownership'
     done
-    [ "$(sort_files)" = "$(printf '%s\n' .owner $payload | LC_ALL=C sort)" ] || \
-        fail 'installation contains unrelated files'
-    for name in $payload .owner; do rm -- "$app/$name"; done
+    stop_service
+    for name in $current_payload .owner; do rm -- "$app/$name"; done
     rmdir -- "$app"
 fi
 if own_shortcut; then rm -- "$shortcut"; fi
-printf '%s\n' 'Removed Peer Transfer Demo executables. Private pairing state and books were retained.'
+if own_legacy_shortcut; then rm -- "$old_shortcut"; fi
+printf '%s\n' 'Removed Mercury executables. Private pairing state and books were retained.'

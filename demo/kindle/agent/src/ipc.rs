@@ -1,8 +1,4 @@
-use std::{
-    io,
-    os::fd::{FromRawFd, OwnedFd},
-    time::Duration,
-};
+use std::{io, os::fd::OwnedFd, time::Duration};
 
 use rustix::{fs, io::FdFlags, net};
 use serde::Deserialize;
@@ -11,7 +7,6 @@ use tokio::io::unix::AsyncFd;
 use zeroize::{Zeroize, Zeroizing};
 
 const LIMIT: usize = 32_768;
-const APP_FD: libc::c_int = 3;
 
 pub struct Ipc(AsyncFd<OwnedFd>);
 
@@ -61,10 +56,15 @@ impl Drop for Pin {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Op {
     Hello {},
-    Discover { network: Network },
+    Discover {},
     Select { row: u64 },
     Pin { code: Pin },
-    Text { text: String },
+    History { page: usize },
+    ClearHistory {},
+    AutoReceive { peer: String, enabled: bool },
+    Overlay { enabled: bool },
+    SendExport { mode: Option<String> },
+    ConfirmExport { allow: bool },
     Browse { page: usize },
     OpenDir { row: u64 },
     Up {},
@@ -80,21 +80,6 @@ pub enum Op {
 }
 
 impl Ipc {
-    pub fn inherited() -> io::Result<Self> {
-        if std::env::args_os().skip(1).collect::<Vec<_>>() != ["3"] {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "expected IPC descriptor",
-            ));
-        }
-        // The launcher passes exactly this descriptor. Verify it is open before taking ownership.
-        if unsafe { libc::fcntl(APP_FD, libc::F_GETFD) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let fd = unsafe { OwnedFd::from_raw_fd(APP_FD) };
-        Self::open(fd)
-    }
-
     fn open(fd: OwnedFd) -> io::Result<Self> {
         if net::sockopt::socket_domain(&fd)? != net::AddressFamily::UNIX
             || net::sockopt::socket_type(&fd)? != net::SocketType::SEQPACKET
@@ -176,6 +161,96 @@ fn decode(bytes: &[u8]) -> io::Result<Request> {
     Ok(request)
 }
 
+// The agent owns the private listener, never a GTK process. A detached or
+// stalled UI must not tear down an authenticated peer or an in-progress save.
+pub struct Server {
+    _lock: std::fs::File,
+    listener: AsyncFd<OwnedFd>,
+    client: Option<Ipc>,
+    broken: std::cell::Cell<bool>,
+    pub ready: bool,
+}
+impl Server {
+    pub fn start(home: &std::path::Path) -> io::Result<Self> {
+        use std::fs as disk;
+        use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+        let meta = disk::symlink_metadata(home)?;
+        if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let lock = disk::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .custom_flags(libc::O_NOFOLLOW)
+            .mode(0o600)
+            .open(home.join("service.lock"))?;
+        fs::flock(&lock, fs::FlockOperation::NonBlockingLockExclusive)?;
+        let path = home.join("mercury.sock");
+        match disk::symlink_metadata(&path) {
+            Ok(m) if m.file_type().is_socket() => disk::remove_file(&path)?,
+            Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
+        let socket = net::socket_with(
+            net::AddressFamily::UNIX,
+            net::SocketType::SEQPACKET,
+            net::SocketFlags::CLOEXEC | net::SocketFlags::NONBLOCK,
+            None,
+        )?;
+        net::bind(&socket, &net::SocketAddrUnix::new(&path)?)?;
+        disk::set_permissions(path, disk::Permissions::from_mode(0o600))?;
+        net::listen(&socket, 2)?;
+        Ok(Self {
+            _lock: lock,
+            listener: unsafe { AsyncFd::register(socket)? },
+            client: None,
+            broken: false.into(),
+            ready: false,
+        })
+    }
+
+    pub fn detach(&mut self) {
+        self.client = None;
+        self.broken.set(false);
+        self.ready = false;
+    }
+
+    pub async fn recv(&mut self) -> io::Result<Request> {
+        if self.broken.get() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        while self.client.is_none() {
+            let mut ready = self.listener.readable().await?;
+            if let Ok(fd) = ready.try_io(|fd| {
+                net::accept_with(
+                    fd.get_ref(),
+                    net::SocketFlags::CLOEXEC | net::SocketFlags::NONBLOCK,
+                )
+                .map_err(io::Error::from)
+            }) {
+                let fd = fd?;
+                if net::sockopt::socket_peercred(&fd)?.uid.as_raw() != unsafe { libc::geteuid() } {
+                    continue;
+                }
+                self.client = Some(Ipc::open(fd)?);
+            }
+        }
+        self.client.as_ref().unwrap().recv().await
+    }
+    pub async fn event(&self, generation: u64, event: &str, fields: Value) -> io::Result<()> {
+        if self.ready
+            && !self.broken.get()
+            && let Some(client) = &self.client
+            && client.event(generation, event, fields).await.is_err()
+        {
+            self.broken.set(true);
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,7 +261,22 @@ mod tests {
         let request = decode(pin).unwrap();
         assert_eq!(request.generation, 41);
         assert!(matches!(request.op, Op::Pin { code } if code.value() == "012345"));
+        assert!(matches!(
+            decode(br#"{"v":1,"gen":0,"id":3,"op":"discover"}"#)
+                .unwrap()
+                .op,
+            Op::Discover {}
+        ));
+        assert!(matches!(
+            decode(br#"{"v":1,"gen":0,"id":4,"op":"overlay","enabled":true}"#)
+                .unwrap()
+                .op,
+            Op::Overlay { enabled: true }
+        ));
         for invalid in [
+            r#"{"v":1,"gen":0,"id":4,"op":"overlay","enabled":true,"path":"other"}"#,
+            r#"{"v":1,"gen":0,"id":4,"op":"overlay","enabled":1}"#,
+            r#"{"v":1,"gen":0,"id":4,"op":"discover","network":"lan"}"#,
             r#"{"v":2,"gen":0,"id":1,"op":"hello"}"#,
             r#"{"v":1,"gen":0,"id":0,"op":"hello"}"#,
             r#"{"v":1,"gen":0,"id":1,"op":"send_book","row":1,"path":"x"}"#,
@@ -197,6 +287,38 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn private_service_can_detach_and_reattach() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut server = Server::start(tmp.path()).unwrap();
+        assert!(Server::start(tmp.path()).is_err());
+        let addr = net::SocketAddrUnix::new(tmp.path().join("mercury.sock")).unwrap();
+        for _ in 0..2 {
+            let fd =
+                net::socket(net::AddressFamily::UNIX, net::SocketType::SEQPACKET, None).unwrap();
+            net::connect(&fd, &addr).unwrap();
+            net::send(
+                &fd,
+                br#"{"v":1,"gen":0,"id":1,"op":"hello"}"#,
+                net::SendFlags::empty(),
+            )
+            .unwrap();
+            assert!(matches!(server.recv().await.unwrap().op, Op::Hello {}));
+            server.ready = true;
+            server.event(12, "hello", json!({})).await.unwrap();
+            let mut buf = [0u8; 200];
+            let (n, _) = net::recv(&fd, &mut buf[..], net::RecvFlags::empty()).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&buf[..n]).unwrap()["gen"],
+                12
+            );
+            drop(fd);
+            assert!(server.recv().await.is_err());
+            server.detach();
+        }
+    }
     #[tokio::test]
     async fn rejects_truncation_and_keeps_packet_boundaries() {
         let (a, b) = net::socketpair(

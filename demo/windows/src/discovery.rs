@@ -68,7 +68,9 @@ struct Incoming {
 }
 
 pub struct Discovery<'a> {
+    pub settings: &'a crate::settings::Devices,
     pub network: Network,
+    pub d3: bool,
     pub runtime: &'a PeerRuntime,
     pub terminal: &'a mut Console,
     pub numbers: Numbers,
@@ -80,8 +82,16 @@ pub struct Discovery<'a> {
 impl Discovery<'_> {
     pub fn run(&mut self) -> Result<Action> {
         let runtime = self.runtime;
+        let d3 = self.d3;
         let flags = D1Hint::connectable_flags(false, self.network == Network::P2p);
         let make_hint = |nonce, page, target| {
+            if d3 {
+                // WinRT manages the GO channel. This adapter is not authorized
+                // for a station join just because it is also scanning.
+                return runtime
+                    .direct_owner_hint(false, false)
+                    .map_err(Failure::authentication_io);
+            }
             runtime
                 .discovery_hint(flags, nonce, page, target)
                 .map_err(Failure::authentication_io)
@@ -137,8 +147,27 @@ impl Discovery<'_> {
                         )?;
                     }
                     Ok(Some(BleEvent::LinkReady {
-                        generation, link, ..
+                        generation,
+                        mut link,
+                        ..
                     })) => {
+                        if d3 {
+                            let Ok(Some((selected, _))) =
+                                active.nearby_request(Duration::from_secs(5))
+                            else {
+                                self.reset_advertiser(&mut active, hint)?;
+                                self.status("Missing or invalid D3 request. Discovery resumed.");
+                                continue;
+                            };
+                            link = selected;
+                            if let Some(mhz) = active.incoming_uplink_mhz() {
+                                self.status(&format!("D3 BLE · peer WLAN hint {mhz} MHz · system-selected group channel"));
+                            } else {
+                                self.status(
+                                    "D3 BLE · peer WLAN unknown · system-selected group channel",
+                                );
+                            }
+                        }
                         let row = self.numbers.row();
                         incoming = Some(Incoming {
                             row,
@@ -188,7 +217,7 @@ impl Discovery<'_> {
                     continue;
                 }
                 if invite_expired
-                    || pages > 1 && now.duration_since(page_since) >= D1Hint::PAGE_INTERVAL
+                    || !d3 && pages > 1 && now.duration_since(page_since) >= D1Hint::PAGE_INTERVAL
                 {
                     page = if invite_expired {
                         0
@@ -201,6 +230,21 @@ impl Discovery<'_> {
                 }
             }
 
+            self.terminal.event(crate::gui::Event::Devices(
+                rows.iter()
+                    .map(|row| {
+                        (
+                            row.number,
+                            self.row_label(row, &rows),
+                            matches!(
+                                row.matches.authentication(Instant::now()),
+                                Authentication::Resume(_) | Authentication::Pair
+                            ),
+                        )
+                    })
+                    .collect(),
+                incoming.map(|row| row.row),
+            ));
             let wait = if incoming.is_some() {
                 POLL
             } else {
@@ -272,8 +316,8 @@ impl Discovery<'_> {
                             continue;
                         }
                     };
-                    if self.network == Network::P2p {
-                        if !self.station_ready {
+                    if self.network == Network::P2p || !row.hint.is_android() {
+                        if self.network == Network::P2p && !self.station_ready {
                             active.shutdown().map_err(Failure::discovery_cleanup)?;
                             return Ok(Action::PrepareStation);
                         }
@@ -283,7 +327,11 @@ impl Discovery<'_> {
                         return Ok(Action::Selected(Selection {
                             ble,
                             peer,
-                            remote: Some("android"),
+                            remote: Some(if row.hint.is_android() {
+                                "android"
+                            } else {
+                                "windows"
+                            }),
                         }));
                     }
                     let remote = row.hint.short_nonce();
@@ -383,6 +431,14 @@ impl Discovery<'_> {
     }
 
     fn print_row(&self, entry: &Row, rows: &[Row]) {
+        self.status(&format!(
+            "  {}  {}",
+            entry.number,
+            self.row_label(entry, rows)
+        ));
+    }
+
+    fn row_label(&self, entry: &Row, rows: &[Row]) -> String {
         let short = entry.hint.short_nonce();
         let mark = if shared_marker(short, rows) {
             encode_upper(entry.hint.nonce())
@@ -394,13 +450,32 @@ impl Discovery<'_> {
         } else {
             ""
         };
+        let auth = entry.matches.authentication(Instant::now());
+        if let Authentication::Resume(peer) = auth {
+            let identity = hex::encode(peer);
+            if let Some(device) = self.settings.0.get(&identity) {
+                return if self.terminal.is_gui() {
+                    device.name(&identity)
+                } else {
+                    format!("{} · {}", device.name(&identity), &identity[..8])
+                };
+            }
+        }
+        if self.terminal.is_gui() {
+            return match auth {
+                Authentication::Resume(_) => format!("已配对设备 {mark}"),
+                Authentication::Pair => format!("附近设备 {mark}"),
+                Authentication::Wait => format!("正在识别 {mark}"),
+                Authentication::Unavailable => format!("无法配对 {mark}"),
+            };
+        }
         let action = match entry.matches.authentication(Instant::now()) {
             Authentication::Resume(_) => "possibly paired device · reconnect",
             Authentication::Pair => "nearby device · first pairing",
             Authentication::Wait => "nearby device · identifying",
             Authentication::Unavailable => "nearby device · no safe authentication option",
         };
-        self.status(&format!("  {}  {mark}  {action}{invite}", entry.number));
+        format!("{mark}  {action}{invite}")
     }
 
     fn status(&self, message: &str) {
@@ -425,7 +500,10 @@ fn shared_marker(short: u16, rows: &[Row]) -> bool {
 }
 
 fn eligible(hint: D1Hint, local: D1Hint, network: Network) -> bool {
-    hint.is_android()
+    // D2 uses the SDK picker protocol, not this demo's manual invitation.
+    (hint.bytes()[0] == 0xd1 || hint.group_owner().is_some())
+        && hint.nonce() != local.nonce()
+        && (hint.is_android() || hint.can_accept())
         && hint.is_p2p() == (network == Network::P2p)
         && (network == Network::Lan || hint.can_accept())
         && hint
@@ -450,7 +528,8 @@ mod tests {
 
     #[test]
     fn routes_android_via_the_fixed_direction_and_checks_directed_nonce() {
-        let local = hint(PAIR | PERIPHERAL, [0, 0]);
+        let local =
+            D1Hint::decode([0xd1, PAIR | PERIPHERAL, 1, 2, 0x12, 0x34, 0, 0, 0, 0]).unwrap();
         assert!(eligible(hint(1 | PAIR, [0, 0]), local, Network::Lan,));
         assert!(!eligible(hint(1 | 2 | PAIR, [0, 0]), local, Network::P2p,));
         assert!(eligible(
@@ -468,5 +547,17 @@ mod tests {
             local,
             Network::Lan,
         ));
+    }
+
+    #[test]
+    fn windows_peer_must_offer_a_compatible_route_and_cannot_be_self() {
+        let lan = hint(PAIR | PERIPHERAL, [0, 0]);
+        let other = D1Hint::decode([0xd1, PAIR | PERIPHERAL, 9, 2, 3, 4, 0, 0, 0, 0]).unwrap();
+        let owner = D1Hint::decode([0xd3, 0x9e, 9, 2, 3, 4, 0, 0, 1, 1]).unwrap();
+        assert!(eligible(other, lan, Network::Lan));
+        assert!(eligible(owner, lan, Network::P2p));
+        assert!(!eligible(lan, lan, Network::Lan));
+        assert!(!eligible(owner, lan, Network::Lan));
+        assert!(!eligible(other, lan, Network::P2p));
     }
 }

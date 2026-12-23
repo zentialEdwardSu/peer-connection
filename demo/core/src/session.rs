@@ -21,7 +21,7 @@ use tokio::{
 };
 
 mod transfer;
-const PIPE: &str = "demo.file.v1/";
+const PIPE: &str = "mercury.file.v2/";
 const SECOND: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
@@ -36,7 +36,6 @@ pub struct Config {
     pub disrupted: bool,
 }
 pub enum Command {
-    Text(String),
     File(PathBuf),
     Handle(String, File),
     Accept(String),
@@ -45,8 +44,6 @@ pub enum Command {
 }
 #[derive(Debug)]
 pub enum Update {
-    Text(String),
-    Delivered(String),
     Offer(Offer),
     Progress { id: String, bytes: u64, size: u64 },
     Saved(PathBuf),
@@ -62,6 +59,11 @@ pub struct Session {
     stop: watch::Sender<bool>,
     task: Option<JoinHandle<()>>,
 }
+impl Config {
+    pub fn kindle_route(&self) -> bool {
+        self.kindle || self.platform == "kindle" || self.remote.as_deref() == Some("kindle")
+    }
+}
 impl Session {
     pub async fn start(peer: ConnectedPeer, config: Config) -> io::Result<Self> {
         let remote = timeout(5 * SECOND, hello(&peer, &config))
@@ -71,6 +73,8 @@ impl Session {
         let (commands, rx) = mpsc::channel(32);
         let (tx, updates) = mpsc::channel(32);
         let (stop, stopping) = watch::channel(false);
+        let mut config = config;
+        config.remote = Some(remote.clone());
         let app = Arc::new(App {
             peer,
             c: config,
@@ -90,9 +94,6 @@ impl Session {
         &self.remote
     }
     pub fn command(&self, command: Command) -> io::Result<()> {
-        if let Command::Text(s) = &command {
-            wire::text(s).map_err(io::Error::other)?;
-        }
         self.commands
             .try_send(command)
             .map_err(|_| io::Error::other("busy"))
@@ -133,16 +134,64 @@ fn roles(c: &Config, remote: &str) -> bool {
     matches!(
         (a, b, c.network.as_str()),
         ("kindle", "android" | "windows", "lan" | "p2p")
+            | ("windows", "windows", "lan" | "p2p")
             | ("android", "windows", "lan")
             | ("windows", "android", "p2p")
     )
 }
+// SDK nearby authenticates the discovery-round binding before this exchange.
+// Both peers issue a call and service the reciprocal call concurrently. Neither
+// app needs the transport role, the initial carrier or a fabricated BLE nonce.
+async fn nearby_hello(peer: &ConnectedPeer, c: &Config) -> Result<String> {
+    let claims = |v: &Value| -> Result<String> {
+        let platform = wire::field(v, "platform")?;
+        if v["network"] != "auto"
+            || c.remote
+                .as_deref()
+                .is_some_and(|expected| platform != expected)
+            || (c.platform == "kindle" && platform == "kindle")
+        {
+            return Err("mismatch");
+        }
+        Ok(platform.to_owned())
+    };
+    let request = json!({"v":2,"op":"mercury.hello","platform":c.platform,"network":"auto"});
+    let incoming = async {
+        let Some(Event::Call(call)) = peer.next_event().await else {
+            return Err("bad_request");
+        };
+        let advertised = wire::parse(call.payload()).and_then(|v| {
+            wire::request(&v)?;
+            if v["op"] != "mercury.hello" {
+                return Err("mismatch");
+            }
+            claims(&v)
+        });
+        let reply_data = match &advertised {
+            Ok(_) => json!({"v":2,"ok":true,"platform":c.platform,"network":"auto"}),
+            Err(reason) => wire::fail("", reason),
+        };
+        call.reply(wire::bytes(&reply_data)?)
+            .await
+            .map_err(|_| "io")?;
+        advertised
+    };
+    let (answer, remote) = tokio::try_join!(rpc(peer, request, 5), incoming)?;
+    if claims(&answer)? != remote {
+        return Err("mismatch");
+    }
+    Ok(remote)
+}
+
 async fn hello(peer: &ConnectedPeer, c: &Config) -> Result<String> {
+    if c.network == "auto" {
+        return nearby_hello(peer, c).await;
+    }
     let nonce = hex::encode(c.nonce);
     if c.central {
         let v = rpc(
             peer,
-            json!({"v":1,"op":"demo.hello","platform":c.platform,"network":c.network,"seen":nonce}),
+            json!({"v":2,"op":"mercury.hello","platform":c.platform,"network":c.network,"seen":nonce}),
             5,
         )
         .await?;
@@ -158,7 +207,7 @@ async fn hello(peer: &ConnectedPeer, c: &Config) -> Result<String> {
         let remote = wire::parse(call.payload()).and_then(|v| {
             wire::request(&v)?;
             let r = wire::field(&v, "platform")?;
-            if v["op"] != "demo.hello"
+            if v["op"] != "mercury.hello"
                 || v["network"] != c.network
                 || v["seen"] != nonce
                 || !roles(c, r)
@@ -170,7 +219,7 @@ async fn hello(peer: &ConnectedPeer, c: &Config) -> Result<String> {
         reply(
             call,
             match remote.as_ref() {
-                Ok(_) => json!({"v":1,"ok":true,"platform":c.platform,"network":c.network}),
+                Ok(_) => json!({"v":2,"ok":true,"platform":c.platform,"network":c.network}),
                 Err(e) => wire::fail("", e),
             },
         )
@@ -179,10 +228,8 @@ async fn hello(peer: &ConnectedPeer, c: &Config) -> Result<String> {
     }
 }
 
-type DigestId = [u8; 32];
 struct Record {
     id: String,
-    digest: DigestId,
     status: Value,
     when: Instant,
 }
@@ -205,17 +252,16 @@ struct Ledger {
 fn terminal(o: &Offer, result: Result<()>) -> Value {
     match result {
         Ok(()) => {
-            json!({"v":1,"ok":true,"id":o.id,"state":"saved","size":o.size,"sha256":o.sha256})
+            json!({"v":2,"ok":true,"id":o.id,"state":"saved","size":o.size,"sha256":o.sha256})
         }
-        Err("cancelled") => json!({"v":1,"ok":true,"id":o.id,"state":"cancelled"}),
-        Err(e) => json!({"v":1,"ok":true,"id":o.id,"state":"failed","error":e}),
+        Err("cancelled") => json!({"v":2,"ok":true,"id":o.id,"state":"cancelled"}),
+        Err(e) => json!({"v":2,"ok":true,"id":o.id,"state":"failed","error":e}),
     }
 }
 impl Ledger {
-    fn record(&mut self, id: &str, digest: DigestId, status: Value) {
+    fn record(&mut self, id: &str, status: Value) {
         self.history.push_back(Record {
             id: id.into(),
-            digest,
             status,
             when: Instant::now(),
         });
@@ -271,7 +317,7 @@ impl Ledger {
                 {
                     return terminal(o, Ok(()));
                 }
-                return json!({"v":1,"ok":true,"id":id,"state":"cancelled"});
+                return json!({"v":2,"ok":true,"id":id,"state":"cancelled"});
             }
             if slot.offer.is_some() {
                 let state = if slot.verifying {
@@ -279,7 +325,7 @@ impl Ledger {
                 } else {
                     "receiving"
                 };
-                return json!({"v":1,"ok":true,"id":id,"state":state});
+                return json!({"v":2,"ok":true,"id":id,"state":state});
             }
         }
         self.find(id)
@@ -316,14 +362,13 @@ impl App {
         let mut activity = Instant::now();
         let mut keep = activity;
         let mut violations = 0;
-        let mut texts = 0;
+
         loop {
             tokio::select! {
                 _ = stop.changed() => break,
                 Some(result) = jobs.join_next(), if !jobs.is_empty() => {
                     match result {
-                        Ok(true) => texts -= 1,
-                        Ok(false) => {},
+                        Ok(_) => {},
                         Err(_) => break,
                     }
                 }
@@ -332,15 +377,15 @@ impl App {
                         activity = Instant::now();
                     }
                     let limit = if self.c.disrupted { 120 } else { 300 };
-                    if activity.elapsed() >= SECOND * limit {
+                    if (!self.c.kindle_route() || self.c.disrupted) && activity.elapsed() >= SECOND * limit {
                         self.error("idle_timeout");
                         break;
                     }
-                    if self.c.central && keep.elapsed() >= 10 * SECOND {
+                    if (self.c.central || self.c.network == "auto") && keep.elapsed() >= 10 * SECOND {
                         keep = Instant::now();
                         let p = self.peer.clone();
                         jobs.spawn(async move {
-                            let idle = br#"{"v":1,"op":"idle"}"#.to_vec();
+                            let idle = br#"{"v":2,"op":"idle"}"#.to_vec();
                             let _ = timeout(5 * SECOND, p.notify(idle)).await;
                             false
                         });
@@ -350,7 +395,7 @@ impl App {
                     let Some(cmd) = cmd else { break };
                     activity = Instant::now();
                     let file_command = matches!(cmd, Command::Accept(_) | Command::File(_) | Command::Handle(..));
-                    if let Err(e) = self.command(cmd, &mut jobs, &mut texts) {
+                    if let Err(e) = self.command(cmd, &mut jobs) {
                         if file_command && self.ledger().active.is_none() {
                             self.update(Update::TransferError(e.into()));
                         } else {
@@ -434,7 +479,7 @@ impl App {
         let v = wire::parse(raw)?;
         wire::request(&v)?;
         match wire::field(&v, "op")? {
-            "idle" if !self.c.central => Ok(()),
+            "idle" if !self.c.central || self.c.network == "auto" => Ok(()),
             "file.progress" => {
                 let mut state = self.ledger();
                 if let Some(s) = state

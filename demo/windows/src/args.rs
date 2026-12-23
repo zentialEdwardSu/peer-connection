@@ -2,7 +2,7 @@ use hex::FromHex;
 pub use hex::encode as hex;
 use std::{collections::BTreeMap, net::Ipv4Addr, path::PathBuf, time::Duration};
 
-pub const USAGE: &str = "Usage:\n  peer-demo devices\n  peer-demo peers [show|forget --peer <64-hex-id>]\n  peer-demo connect --network lan|p2p [--interface IPv4/prefix] [--adapter GUID]\n                    [--port 0..65535] [--allow-uplink-change true|false] [--timeout-ms 5000..120000]\n  peer-demo recover --adapter GUID\n  peer-demo connect --network p2p --mode recover --adapter GUID\n  Add --state-dir <path> to select a different private state directory.";
+pub const USAGE: &str = "Usage:\n  peer-demo devices\n  peer-demo peers [show|forget --peer <64-hex-id>]\n  peer-demo connect --network auto\n  peer-demo connect --network lan|p2p [--interface IPv4/prefix] [--adapter GUID] [--discovery d3|d1]\n                    [--port 0..65535] [--allow-uplink-change true|false] [--timeout-ms 5000..120000]\n  peer-demo recover --adapter GUID\n  peer-demo connect --network p2p --mode recover --adapter GUID\n  Add --state-dir <path> to select a different private state directory.";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Network {
@@ -22,6 +22,7 @@ impl Network {
 #[derive(Debug, Eq, PartialEq)]
 pub struct Connect {
     pub network: Network,
+    pub d3: bool,
     pub interface: Option<(Ipv4Addr, u8)>,
     pub adapter: Option<[u8; 16]>,
     pub port: u16,
@@ -42,6 +43,7 @@ pub enum Command {
     Devices,
     Peers(Peers),
     Connect(Connect),
+    Automatic,
     Recover([u8; 16]),
 }
 
@@ -76,6 +78,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, &'static st
         ["peers", "show", "--peer", id] => Command::Peers(Peers::Show(peer_id(id)?)),
         ["peers", "forget", "--peer", id] => Command::Peers(Peers::Forget(peer_id(id)?)),
         ["recover", "--adapter", id] => Command::Recover(guid(id)?),
+        ["connect", "--network", "auto"] => Command::Automatic,
         ["connect", flags @ ..] => connect(flags)?,
         _ => return Err("unrecognized command or arguments"),
     };
@@ -100,6 +103,11 @@ fn connect(flags: &[&str]) -> Result<Command, &'static str> {
             _ => Err("recovery mode requires --network p2p --adapter GUID"),
         };
     }
+    let d3 = match (network, opts.remove("--discovery")) {
+        (Network::P2p, None | Some("d3")) => true,
+        (_, None) | (Network::P2p, Some("d1")) => false,
+        _ => return Err("--discovery d3|d1 requires --network p2p"),
+    };
     let interface = opts.remove("--interface").map(subnet).transpose()?;
     let allow_uplink_change = opts
         .remove("--allow-uplink-change")
@@ -120,6 +128,7 @@ fn connect(flags: &[&str]) -> Result<Command, &'static str> {
     }
     Ok(Command::Connect(Connect {
         network,
+        d3,
         interface,
         adapter,
         port,
@@ -181,6 +190,48 @@ mod tests {
 
     fn parse_words(words: &str) -> Result<Args, &'static str> {
         parse(words.split_whitespace().map(str::to_owned))
+    }
+
+    #[test]
+    fn automatic_network_preserves_forced_diagnostic_routes() {
+        assert_eq!(
+            parse_words("connect --network auto").unwrap().command,
+            Command::Automatic
+        );
+        assert!(parse_words("connect --network auto --allow-uplink-change true").is_err());
+        assert!(matches!(
+            parse_words("connect --network lan").unwrap().command,
+            Command::Connect(Connect {
+                network: Network::Lan,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_words("connect --network p2p").unwrap().command,
+            Command::Connect(Connect {
+                network: Network::P2p,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn p2p_defaults_to_d3_and_retains_legacy_discovery() {
+        for (suffix, expected) in [
+            ("", true),
+            (" --discovery d3", true),
+            (" --discovery d1", false),
+        ] {
+            let Command::Connect(options) = parse_words(&format!("connect --network p2p{suffix}"))
+                .unwrap()
+                .command
+            else {
+                panic!()
+            };
+            assert_eq!(options.d3, expected);
+        }
+        assert!(parse_words("connect --network lan --discovery d3").is_err());
+        assert!(parse_words("connect --network p2p --discovery d2").is_err());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "peer-demo"
-version.workspace = true
+version = "1.0.0"
 edition.workspace = true
 
 [dependencies]
@@ -12,6 +12,7 @@ peer-platform = { path = "../../crates/peer-platform" }
 peer-platform-windows = { path = "../../platform/windows" }
 peer-runtime = { path = "../../crates/peer-runtime" }
 serde_json = "1"
+serde = { version = "1", features = ["derive"] }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 zeroize = "1"
@@ -23,6 +24,15 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Console",
     "Win32_System_Threading",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_System_SystemServices",
+    "Win32_System_Time",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
 ] }
 
 [lints.clippy]

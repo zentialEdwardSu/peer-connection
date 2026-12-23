@@ -1,10 +1,16 @@
 {
   "manifest_version": 2,
   "id": "peer-transfer-demo",
-  "name": "近传",
+  "name": "Mercury",
   "author": "Peer Connection contributors",
-  "description": "Local text and ebook transfer for Kindle Scribe 2024.",
-  "version": [0, 2, 0],
+  "description": "File transfers, PDF export and the share panel button for Kindle Scribe 2024.",
+  "version": [
+    1,
+    0,
+    1
+  ],
   "dependencies": [],
-  "supported_platforms": ["kindlehf"]
+  "supported_platforms": [
+    "kindlehf"
+  ]
 }

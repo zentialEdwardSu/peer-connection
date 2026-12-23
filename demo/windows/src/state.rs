@@ -282,6 +282,37 @@ impl State {
         })
     }
 
+    pub fn inbox(&self) -> io::Result<PathBuf> {
+        let path = self.root.join("mercury-inbox.json");
+        match fs::read(path) {
+            Ok(bytes) => {
+                let inbox: PathBuf = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+                if !inbox.is_absolute() {
+                    return Err(denied());
+                }
+                pin(&inbox, 0)?;
+                Ok(inbox)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => downloads(),
+            Err(error) => Err(error),
+        }
+    }
+    pub fn set_inbox(&self, inbox: &Path) -> io::Result<()> {
+        if !inbox.is_absolute() {
+            return Err(denied());
+        }
+        pin(inbox, 0)?;
+        let mut temp = tempfile::NamedTempFile::new_in(&self.root)?;
+        serde_json::to_writer(&mut temp, inbox).map_err(io::Error::other)?;
+        temp.as_file().sync_all()?;
+        temp.persist(self.root.join("mercury-inbox.json"))
+            .map_err(|e| e.error)?;
+        Ok(())
+    }
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn runtime(&self) -> PathBuf {
         self.root.join("runtime")
     }
@@ -380,12 +411,11 @@ pub fn downloads() -> io::Result<PathBuf> {
     Ok(inbox)
 }
 
+pub const WINDOWS_DLL: &str = "peer_connection_windows.dll";
+
 pub fn dll_path() -> io::Result<PathBuf> {
     let executable = std::env::current_exe()?;
-    let path = executable
-        .parent()
-        .ok_or_else(denied)?
-        .join("notelink_windows.dll");
+    let path = executable.parent().ok_or_else(denied)?.join(WINDOWS_DLL);
     open_checked(&path, OpenOptions::new().read(true), false)?;
     Ok(path)
 }
@@ -393,6 +423,21 @@ pub fn dll_path() -> io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn receive_directory_preference_survives_reopen() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("state");
+        let inbox = temp.path().join("inbox");
+        fs::create_dir(&inbox).unwrap();
+        let state = State::open(Some(root.clone())).unwrap();
+        state.set_inbox(&inbox).unwrap();
+        assert_eq!(state.inbox().unwrap(), inbox);
+        drop(state);
+        let state = State::open(Some(root)).unwrap();
+        assert_eq!(state.inbox().unwrap(), inbox);
+        assert!(state.set_inbox(Path::new("relative")).is_err());
+    }
 
     #[test]
     fn private_state_is_created_reopened_and_has_one_writer() {

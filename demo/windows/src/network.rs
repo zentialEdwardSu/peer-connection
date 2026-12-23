@@ -10,8 +10,8 @@ use peer_platform::{
 };
 use peer_platform_windows::{
     LegacyStaOutcome, WindowsLocalInterface, WindowsPhysicalAdapter, WindowsPlatform,
-    WindowsWireless, WindowsWlanState, WirelessPolicy, windows_local_interfaces,
-    windows_physical_adapters, windows_ready_wlan_interfaces,
+    WindowsWireless, WindowsWlanState, WirelessPolicy, windows_ipv4_gateways,
+    windows_local_interfaces, windows_physical_adapters, windows_ready_wlan_interfaces,
 };
 use peer_runtime::bootstrap::{ConnectionRoute, P2pClientMode, WifiDirectOptions};
 use std::{
@@ -121,16 +121,42 @@ fn choose<T>(
     values: impl Iterator<Item = T>,
     describe: fn(&T) -> String,
 ) -> Result<T> {
-    let mut values = values;
-    let item = values
-        .next()
-        .ok_or_else(|| Failure::new(3, "No matching interface. Run peer-demo devices."))?;
-    if values.next().is_some() {
+    let values: Vec<_> = values.collect();
+    if values.is_empty() {
+        return Err(Failure::new(
+            3,
+            "No matching interface. Run peer-demo devices.",
+        ));
+    }
+    let index = if values.len() == 1 {
+        0
+    } else if console.is_gui() {
+        let options = values
+            .iter()
+            .enumerate()
+            .map(|(i, value)| format!("{}: {}", i + 1, describe(value)))
+            .collect::<Vec<_>>();
+        console.status(&options.join("\n"));
+        let answer = console.ask(
+            "Choose interface number",
+            false,
+            Instant::now() + Duration::from_secs(60),
+            &console::cancelled,
+        )?;
+        let index = answer
+            .parse::<usize>()
+            .ok()
+            .and_then(|i| i.checked_sub(1))
+            .filter(|i| *i < values.len())
+            .ok_or_else(|| Failure::new(3, "Invalid interface"))?;
+        index
+    } else {
         return Err(Failure::new(
             3,
             "Multiple interfaces. Run peer-demo devices and specify --interface or --adapter.",
         ));
-    }
+    };
+    let item = values.into_iter().nth(index).unwrap();
     console.status(&format!("{kind} · {}", describe(&item)));
     Ok(item)
 }
@@ -156,6 +182,11 @@ pub fn devices() -> Result<()> {
     for adapter in windows_physical_adapters()? {
         let kind = if adapter.is_wifi { "Wi-Fi" } else { "Adapter" };
         println!("{kind} {}", describe_adapter(&adapter));
+        if adapter.is_wifi
+            && let Ok(Some(mhz)) = peer_platform_windows::windows_uplink_mhz(adapter.guid)
+        {
+            println!("  WLAN {mhz} MHz");
+        }
     }
     Ok(())
 }
@@ -203,7 +234,7 @@ pub fn recover(
 pub struct Station {
     driver: Arc<WindowsWireless>,
     consent: bool,
-    adapter: [u8; 16],
+    pub(crate) adapter: [u8; 16],
 }
 
 impl Station {
@@ -243,6 +274,13 @@ impl Station {
         Self::new(platform, adapter.guid, associated)
     }
 
+    pub(crate) fn options(&self) -> WifiDirectOptions {
+        let mut options = WifiDirectOptions::new(self.driver.clone());
+        options.client_mode = Some(P2pClientMode::LegacySta {
+            allow_uplink_change: self.consent,
+        });
+        options
+    }
     pub fn disrupted(&self) -> bool {
         self.driver.legacy_sta_status().uplink_changed == Some(true)
     }
@@ -271,4 +309,58 @@ impl Station {
             .map_err(|_| Failure::recovery(adapter))?;
         result
     }
+}
+
+/// Select an existing hardware LAN using Windows' route cost, or the first
+/// reachable physical interface when no default gateway is configured.
+pub fn automatic_lan() -> Option<SelectedLan> {
+    let physical = windows_physical_adapters().ok()?;
+    let eligible = |i: &WindowsLocalInterface| {
+        i.kind == PathKind::Lan
+            && !i.address.is_link_local()
+            && (1..=32).contains(&i.prefix_len())
+            && physical.iter().any(|a| a.index == i.index)
+    };
+    let gateways = windows_ipv4_gateways()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|g| g.interface);
+    let other = lan_interfaces().ok()?.collect::<Vec<_>>();
+    gateways
+        .chain(other)
+        .filter(eligible)
+        .find_map(|interface| {
+            let prefix = interface.prefix_len();
+            interface
+                .open()
+                .ok()
+                .map(|lease| SelectedLan { lease, prefix })
+        })
+}
+/// Prefer an idle hardware Wi-Fi adapter, avoiding a WLAN interruption when possible.
+pub fn automatic_adapter() -> Option<WindowsPhysicalAdapter> {
+    let states = windows_ready_wlan_interfaces().ok()?;
+    let mut devices: Vec<_> = windows_physical_adapters()
+        .ok()?
+        .into_iter()
+        .filter(|adapter| adapter.is_wifi && states.contains_key(&adapter.guid))
+        .collect();
+    devices.sort_by_key(|adapter| {
+        (
+            states[&adapter.guid] == WindowsWlanState::Connected,
+            adapter.index,
+        )
+    });
+    devices.into_iter().next()
+}
+pub fn automatic_go(
+    platform: &WindowsPlatform,
+    adapter: &WindowsPhysicalAdapter,
+) -> Result<WifiDirectOptions> {
+    Ok(WifiDirectOptions::new(Arc::new(driver(
+        platform,
+        adapter.guid,
+        WifiRole::P2pGo,
+        false,
+    )?)))
 }
