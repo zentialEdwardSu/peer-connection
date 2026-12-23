@@ -482,6 +482,41 @@ macro_rules! jni {
     };
 }
 
+// Kotlin and Rust hosts share the same protected runtime, callback registry and teardown.
+fn open_scope(
+    vm: jni::JavaVM,
+    adapter: jni::objects::GlobalRef,
+    directory: String,
+    flags: jint,
+    consent: Option<Box<crate::android::RustConsent>>,
+) -> JResult<(Handle, Scope)> {
+    let id = next()?;
+    let platform = Arc::new(AndroidPlatform::new(
+        vm,
+        adapter,
+        id,
+        flags,
+        flags & DUAL_DISCOVERY_FLAG != 0,
+        consent,
+    ));
+    let runtime = PeerRuntime::open_protected(directory, platform.as_ref())?;
+    let app = Arc::new(App {
+        platform,
+        slot: AttemptScope::default(),
+        pending: Mutex::default(),
+        discovery_active: AtomicBool::default(),
+    });
+    let scope = Scope { app, runtime };
+    lock(entries()).insert(
+        id,
+        Entry {
+            owner: id,
+            resource: Resource::Scope(scope.clone()),
+        },
+    );
+    Ok((id, scope))
+}
+
 jni!(
     Java_io_peerconnection_android_NativeBridge_open(
         directory: JString<'_>,
@@ -491,28 +526,13 @@ jni!(
     0,
     |env| {
         let directory = string(env, &directory)?;
-        let id = next()?;
-        let platform = Arc::new(AndroidPlatform::new(
+        let (id, _) = open_scope(
             env.get_java_vm()?,
             env.new_global_ref(adapter)?,
-            id,
+            directory,
             flags,
-            flags & DUAL_DISCOVERY_FLAG != 0,
-        ));
-        let runtime = PeerRuntime::open_protected(directory, platform.as_ref())?;
-        let app = Arc::new(App {
-            platform,
-            slot: AttemptScope::default(),
-            pending: Mutex::default(),
-            discovery_active: AtomicBool::default(),
-        });
-        lock(entries()).insert(
-            id,
-            Entry {
-                owner: id,
-                resource: Resource::Scope(Scope { app, runtime }),
-            },
-        );
+            None,
+        )?;
         Ok(id)
     }
 );
@@ -1615,3 +1635,6 @@ mod nearby;
 
 #[path = "jni_api/live_handoff.rs"]
 mod live_handoff;
+
+mod embedded;
+pub use embedded::{AndroidContext, AndroidRoutes, AndroidSdk};

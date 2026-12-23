@@ -1,9 +1,15 @@
 package io.peerconnection.android
 
+import android.Manifest
+import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
 import android.content.Context
+import android.content.pm.PackageManager
+import android.location.LocationManager
 import android.os.SystemClock
+import java.io.File
+import java.net.Inet4Address
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -37,6 +43,65 @@ internal class AndroidPlatform(
   goNetworkNameLabel: GoNetworkNameLabel? = null,
   private val handoffRoutes: AndroidHandoffRoutes? = null,
 ) : AutoCloseable {
+  companion object {
+    private const val PRESERVE_UPLINK = 4
+    private const val DUAL_DISCOVERY = 16
+
+    fun nearby(
+      context: Context,
+      wrappingKeyAlias: String,
+      goNetworkNameLabel: String?,
+      consent: suspend (WirelessApproval) -> Boolean,
+    ): AndroidPlatform {
+      require(wrappingKeyAlias.isNotBlank())
+      val routes = AndroidHandoffRoutes(context.applicationContext)
+      return AndroidPlatform(context, consent, AndroidIdentityProtection(wrappingKeyAlias),
+        preserveUplink = true, awaitRadioStop = true, unsubscribeOnDisconnect = true,
+        uplinkPreserved = routes::preserved, goNetworkNameLabel = goNetworkNameLabel?.let(::GoNetworkNameLabel),
+        handoffRoutes = routes)
+    }
+
+    @JvmStatic fun forRust(context: Context, library: String): AndroidPlatform {
+      NativeLibrary.load(library)
+      // The Rust driver obtains consent directly from its caller.
+      return nearby(context, DEFAULT_WRAPPING_KEY_ALIAS, null) { false }
+    }
+  }
+
+  fun handoffEnvironment() = AndroidHandoffEnvironment(this, checkNotNull(handoffRoutes))
+
+  fun nearbyFlags(verifiedRoles: Int): Int =
+    (verifiedRoles and (AndroidWifiRole.GROUP_OWNER.capabilityFlag or handoffClientFlags())) or PRESERVE_UPLINK or DUAL_DISCOVERY
+
+  fun rustFlags(verifiedRoles: Int): Int = nearbyFlags(
+    if (context.packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_DIRECT)) verifiedRoles else 0
+  )
+
+  fun identityDirectory(name: String): String {
+    require(name.isNotBlank() && name != "." && name != ".." && '/' !in name && '\\' !in name)
+    return File(context.noBackupFilesDir, name).absolutePath
+  }
+
+  @SuppressLint("MissingPermission")
+  fun nearbySources(): Int {
+    val bleReady = runCatching {
+      TransportPermissions.nearbyRuntimePermissions(context).none {
+        (it.startsWith("android.permission.BLUETOOTH_") || it == Manifest.permission.ACCESS_FINE_LOCATION) &&
+          context.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
+      } && rfcommAdapter()?.isEnabled == true &&
+        context.getSystemService(LocationManager::class.java)?.isLocationEnabled == true
+    }.getOrDefault(false)
+    if (!bleReady) return 0
+    return if (TransportPermissions.hasAllHostPermissions(context) && TransportPermissions.hasAllClientPermissions(context)) 3 else 1
+  }
+
+  fun nearbyLan(): NativeNearbyLan? {
+    if (TransportPermissions.missingLocalNetworkPermissions(context).isNotEmpty()) return null
+    NativeNearbyLan.open(context, null)?.let { return it }
+    val active = AndroidNetworkInfoProvider(context).current().endpoint?.address as? Inet4Address ?: return null
+    return NativeNearbyLan.open(context, active)
+  }
+
   private data class Request(val id: Long, val generation: Long)
 
   private val context = context.applicationContext

@@ -1,7 +1,23 @@
 package io.peerconnection.android
 
+// A Kotlin client loads the standalone library. A Rust host already links the
+// JNI exports into its own library. Never mix two handle tables in one process.
+internal object NativeLibrary {
+  private var loaded: String? = null
+
+  @Synchronized fun load(name: String? = null) {
+    val library = name ?: loaded ?: "peer_platform_android"
+    require(library.isNotBlank() && '/' !in library && '\\' !in library)
+    if (loaded == null) {
+      System.loadLibrary(library)
+      loaded = library
+    }
+    check(loaded == library) { "The Android SDK is already bound to another native library" }
+  }
+}
+
 internal object NativeBridge {
-  init { System.loadLibrary("peer_platform_android") }
+  init { NativeLibrary.load() }
 
   @JvmStatic external fun open(directory: String, platform: AndroidPlatform, flags: Int): Long
   @JvmStatic external fun close(handle: Long)

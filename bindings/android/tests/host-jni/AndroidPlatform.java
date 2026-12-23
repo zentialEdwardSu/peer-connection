@@ -17,7 +17,9 @@ public final class AndroidPlatform {
     public void bleStartDiscovery(long handle, long generation, int role, byte[] hint) {
         bleHandle = handle;
         if (role == 0 && hint == null) discoveryScan = generation;
-        else if (role == 1 && hint != null && hint.length == 10) discoveryAdvertisement = generation;
+        // A nameless D2 advertisement includes the SDK's clear-name byte.
+        else if (role == 1 && hint != null && (hint.length == 10 ||
+                (hint.length == 11 && hint[0] == (byte) 0xd2 && hint[10] == 0))) discoveryAdvertisement = generation;
         else throw new AssertionError("invalid discovery leg");
         NativeBridge.bleEvent(handle, generation, 0, 0, null, null, 0, 0);
     }

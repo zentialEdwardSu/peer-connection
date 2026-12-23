@@ -22,6 +22,7 @@ use peer_platform::{
 
 use crate::sockets;
 
+pub(crate) type RustConsent = dyn Fn(&WirelessAttempt, WifiRole) -> bool + Send + Sync;
 pub(crate) type Request = (u64, u64);
 pub(crate) const DUAL_DISCOVERY_FLAG: i32 = 16;
 pub(crate) const LEGACY_BLE_FLAG: i32 = 32;
@@ -41,6 +42,7 @@ pub struct AndroidPlatform {
     handle: i64,
     wifi: WifiCapabilities,
     approval: Mutex<HashMap<Request, SyncSender<bool>>>,
+    rust_consent: Option<Box<RustConsent>>,
     pending: Mutex<HashMap<Request, Pending>>,
     active: Arc<Mutex<HashMap<Request, LeaseLoss>>>,
     ble: Arc<BleQueue>,
@@ -299,6 +301,7 @@ impl AndroidPlatform {
         handle: i64,
         flags: i32,
         await_radio_stop: bool,
+        rust_consent: Option<Box<RustConsent>>,
     ) -> Self {
         let roles = [
             (1, WifiRole::P2pGo),
@@ -319,6 +322,7 @@ impl AndroidPlatform {
                 ..WifiCapabilities::default()
             },
             approval: Mutex::default(),
+            rust_consent,
             pending: Mutex::default(),
             active: Arc::default(),
             ble: Arc::default(),
@@ -336,7 +340,7 @@ impl AndroidPlatform {
         }
     }
 
-    fn java<T>(
+    pub(crate) fn java<T>(
         &self,
         operation: impl FnOnce(&mut JNIEnv<'_>, &JObject<'static>) -> jni::errors::Result<T>,
     ) -> io::Result<T> {
@@ -567,6 +571,16 @@ impl AndroidPlatform {
     }
 
     fn approval(&self, plan: &WirelessPlan, attempt: &WirelessAttempt) -> io::Result<bool> {
+        if let Some(consent) = &self.rust_consent {
+            attempt.check()?;
+            if !consent(attempt, plan.role) {
+                return Ok(false);
+            }
+            attempt.check()?;
+            self.open()?;
+            return self
+                .java(|env, java| env.call_method(java, "wirelessPermitted", "()Z", &[])?.z());
+        }
         let role = role_id(plan.role)?;
         let request = (attempt.request_id(), attempt.generation());
         let (sender, rx) = mpsc::sync_channel(1);

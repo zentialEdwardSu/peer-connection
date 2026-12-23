@@ -118,8 +118,8 @@ impl Drop for Callback {
     }
 }
 
-struct NearbyRoute {
-    lease: Arc<LanLease>,
+pub(super) struct NearbyRoute {
+    pub(super) lease: Arc<LanLease>,
     monitor: Arc<Callback>,
     token: jlong,
 }
@@ -129,6 +129,65 @@ static MONITORS: std::sync::LazyLock<Mutex<Monitors>> = std::sync::LazyLock::new
 static NEXT_MONITOR: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
 
 impl NearbyRoute {
+    fn watch(
+        monitor: Arc<Callback>,
+        source: Ipv4Addr,
+        index: u32,
+        network: u64,
+    ) -> io::Result<Arc<Self>> {
+        let route = Arc::new(Self {
+            lease: Arc::new(LanLease::new(source, index, network, LeaseLoss::default())),
+            monitor,
+            token: NEXT_MONITOR.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        });
+        route.start()?;
+        Ok(route)
+    }
+
+    pub(super) fn current(
+        platform: &crate::AndroidPlatform,
+    ) -> io::Result<Option<(Arc<Self>, u8)>> {
+        let monitor = platform.java(|env, adapter| {
+            let watcher = env
+                .call_method(
+                    adapter,
+                    "nearbyLan",
+                    "()Lio/peerconnection/android/NativeNearbyLan;",
+                    &[],
+                )?
+                .l()?;
+            Callback::new(env, &watcher)
+        })?;
+        let Some(monitor) = monitor else {
+            return Ok(None);
+        };
+        let (source, prefix, index, network) =
+            with_env(&monitor.vm, "read nearby network", |env| {
+                let watcher = monitor.java.as_obj();
+                let source =
+                    JByteArray::from(env.call_method(watcher, "source", "()[B", &[])?.l()?);
+                Ok((
+                    env.convert_byte_array(&source)?,
+                    env.call_method(watcher, "prefix", "()I", &[])?.i()?,
+                    env.call_method(watcher, "index", "()I", &[])?.i()?,
+                    env.call_method(watcher, "network", "()J", &[])?.j()?,
+                ))
+            })?;
+        let source: [u8; 4] = source
+            .try_into()
+            .map_err(|_| invalid("nearby LAN requires IPv4"))?;
+        if !(1..=32).contains(&prefix) || index <= 0 || network == 0 {
+            return Err(invalid("invalid Android LAN route"));
+        }
+        let route = Self::watch(
+            monitor,
+            source.into(),
+            u32::try_from(index).map_err(message)?,
+            as_u64(network),
+        )?;
+        Ok(Some((route, u8::try_from(prefix).map_err(message)?)))
+    }
+
     fn start(&self) -> io::Result<()> {
         lock(&MONITORS).insert(self.token, Arc::downgrade(&self.lease));
         let available = with_env(&self.monitor.vm, "bind nearby network", |env| {
@@ -227,7 +286,7 @@ fn discovery(handle: Handle) -> io::Result<(Handle, Arc<NearbyDiscovery>)> {
     }
 }
 
-struct BluetoothConfig {
+pub(super) struct BluetoothConfig {
     service: RfcommService,
     local: Option<BluetoothAddress>,
     remote: Option<RfcommEndpoint>,
@@ -280,7 +339,7 @@ impl BluetoothConfig {
         })
     }
 
-    fn runtime(&self, scope: &Scope) -> PeerRuntime {
+    pub(super) fn runtime(&self, scope: &Scope) -> PeerRuntime {
         let Ok(mut provider) = scope.app.platform.rfcomm() else {
             // Keep the session extension available when Classic is unavailable.
             return scope.runtime.with_session_paths(SessionPaths::default());
@@ -315,7 +374,7 @@ jni!(
     0,
     |env| {
         start_nearby(
-            env, handle, ble, udp, source, prefix, index, network, watcher, pairing, bluetooth,
+            env, handle, ble, udp, &source, prefix, index, network, &watcher, &pairing, &bluetooth,
             timeout, None, true,
         )
     }
@@ -352,13 +411,13 @@ jni!(
             handle,
             ble,
             udp,
-            source,
+            &source,
             prefix,
             index,
             network,
-            watcher,
-            pairing,
-            bluetooth,
+            &watcher,
+            &pairing,
+            &bluetooth,
             timeout,
             name.as_deref(),
             foreground != 0,
@@ -372,13 +431,13 @@ fn start_nearby(
     handle: jlong,
     ble: jboolean,
     udp: jboolean,
-    source: JByteArray<'_>,
+    source: &JByteArray<'_>,
     prefix: jint,
     index: jint,
     network: jlong,
-    watcher: JObject<'_>,
-    pairing: JObject<'_>,
-    bluetooth: JByteArray<'_>,
+    watcher: &JObject<'_>,
+    pairing: &JObject<'_>,
+    bluetooth: &JByteArray<'_>,
     timeout: jlong,
     device_name: Option<&str>,
     foreground: bool,
@@ -398,35 +457,28 @@ fn start_nearby(
     let bluetooth = if bluetooth.is_null() {
         BluetoothConfig::default()
     } else {
-        BluetoothConfig::parse(&bytes(env, &bluetooth, 45)?)?
+        BluetoothConfig::parse(&bytes(env, bluetooth, 45)?)?
     };
     let runtime = bluetooth.runtime(&scope);
-    let pairing = Callback::new(env, &pairing)?;
+    let pairing = Callback::new(env, pairing)?;
     let route = if source.is_null() {
         None
     } else {
-        let source: [u8; 4] = bytes(env, &source, 4)?
+        let source: [u8; 4] = bytes(env, source, 4)?
             .try_into()
             .map_err(|_| invalid("nearby LAN requires IPv4"))?;
         let monitor =
-            Callback::new(env, &watcher)?.ok_or_else(|| invalid("nearby LAN watcher required"))?;
-        Some(Arc::new(NearbyRoute {
-            lease: Arc::new(LanLease::new(
-                Ipv4Addr::from(source),
-                u32::try_from(index)?,
-                as_u64(network),
-                LeaseLoss::default(),
-            )),
+            Callback::new(env, watcher)?.ok_or_else(|| invalid("nearby LAN watcher required"))?;
+        if !(1..=32).contains(&prefix) {
+            return Err(invalid("invalid nearby IPv4 prefix length").into());
+        }
+        Some(NearbyRoute::watch(
             monitor,
-            token: NEXT_MONITOR.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-        }))
+            source.into(),
+            u32::try_from(index)?,
+            as_u64(network),
+        )?)
     };
-    if route.is_some() && !(1..=32).contains(&prefix) {
-        return Err(invalid("invalid nearby IPv4 prefix length").into());
-    }
-    if let Some(route) = route.as_ref() {
-        route.start()?;
-    }
     let platform = &scope.app.platform;
     let admission = if options.ble {
         Some(RadioAdmission::acquire(&scope.app)?)

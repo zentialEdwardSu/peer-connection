@@ -171,6 +171,11 @@ internal class NativeNearbyLan private constructor(manager: ConnectivityManager,
     token.get().takeIf { it != 0L }?.let(NativeBridge::nearbyLanLost)
   }
 
+  fun source(): ByteArray = route.source.address
+  fun prefix(): Int = route.prefix
+  fun index(): Int = route.index
+  fun network(): Long = route.network.networkHandle
+
   fun bind(id: Long): Boolean {
     token.set(id)
     return !lost.get() && !closed.get()

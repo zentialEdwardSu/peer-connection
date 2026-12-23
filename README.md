@@ -89,6 +89,8 @@ The [V5 performance audit](docs/v5-protocol-performance-audit.zh-CN.md#4-分平�
 
 ## Rust SDK
 
+Android apps with their own Rust library can [embed the Android platform](platform/android/README.md) to open a protected runtime and obtain SDK-managed LAN, BLE and Wi-Fi Direct adapters. Kotlin-only clients can continue using `AndroidPeerSdk.open`.
+
 For nearby devices, configure the authorized network and available radio once.
 `PeerSdk::lan` works on a PC without Bluetooth. Add `with_ble_factory` for lazy
 radio startup or use `PeerSdk::automatic` with a driver, LAN and Wi-Fi Direct.
@@ -264,6 +266,6 @@ To run JVM tests on an SDK-only host, use the command below in PowerShell. In Ba
 .\gradlew.bat '-Ppeer.android.skipNative' testDebugUnitTest testReleaseUnitTest
 ```
 
-A host app targeting Android 17 (API 37) or above must declare `android.permission.ACCESS_LOCAL_NETWORK` in its own manifest for raw LAN sockets. Use `TransportPermissions.missingLocalNetworkPermissions(context)` to decide when to request it. [Android local network permissions](https://developer.android.com/privacy-and-security/local-network-permission)
+The AAR declares `android.permission.ACCESS_LOCAL_NETWORK`. Apps targeting Android 17 (API 37) or higher should check `TransportPermissions.missingLocalNetworkPermissions(context)` and request missing permissions before using LAN sockets. For a lower target SDK, remove that declaration from the merged manifest with `tools:node="remove"` and do not request it at runtime. See [Android local network permissions](https://developer.android.com/privacy-and-security/local-network-permission)
 
 The `hostJniSmoke` Gradle task runs the compiled Kotlin bridge against the desktop Rust shared library under `-Xcheck:jni`. Its test adapter exercises pairing, reconnect, calls, and pipes without an Android device.

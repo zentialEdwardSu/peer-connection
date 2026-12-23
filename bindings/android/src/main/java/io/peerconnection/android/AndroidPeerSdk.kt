@@ -264,7 +264,6 @@ class AndroidPeerSdk private constructor(
 
   companion object {
     private val wirelessRequestIds = AtomicLong()
-    private const val DUAL_DISCOVERY = 16
     private const val LEGACY_BLE = 32
 
     private fun defaultDirectory(context: Context): File {
@@ -309,16 +308,11 @@ class AndroidPeerSdk private constructor(
       goNetworkNameLabel: String?,
       consent: suspend (WirelessApproval) -> Boolean = { false },
     ): AndroidPeerSdk = ownedIo {
-      require(wrappingKeyAlias.isNotBlank())
-      val routes = AndroidHandoffRoutes(context.applicationContext)
-      val adapter = AndroidPlatform(context, consent, AndroidIdentityProtection(wrappingKeyAlias),
-        preserveUplink = true, awaitRadioStop = true, unsubscribeOnDisconnect = true,
-        uplinkPreserved = routes::preserved, goNetworkNameLabel = goNetworkNameLabel?.let(::GoNetworkNameLabel),
-        handoffRoutes = routes)
+      val adapter = AndroidPlatform.nearby(context, wrappingKeyAlias, goNetworkNameLabel, consent)
       try {
         val configured = verifiedWifiRoles.fold(0) { mask, role -> mask or role.capabilityFlag }
-        val flags = (configured and (AndroidWifiRole.GROUP_OWNER.capabilityFlag or adapter.handoffClientFlags())) or 4 or DUAL_DISCOVERY or LEGACY_BLE
-        AndroidPeerSdk(NativeBridge.open((directory ?: defaultDirectory(context)).absolutePath, adapter, flags), AndroidHandoffEnvironment(adapter, routes),
+        val flags = adapter.nearbyFlags(configured) or LEGACY_BLE
+        AndroidPeerSdk(NativeBridge.open((directory ?: defaultDirectory(context)).absolutePath, adapter, flags), adapter.handoffEnvironment(),
           context.applicationContext, flags and AndroidWifiRole.GROUP_CLIENT.capabilityFlag != 0)
       } catch (failure: Throwable) {
         adapter.close()
