@@ -48,6 +48,11 @@ impl KindleWlanAddress {
             .into_iter()
             .find(|i| i.name == WLAN && i.is_up && !i.is_loopback)
             .ok_or(io::ErrorKind::NotConnected)?;
+        // On Scribe the old DHCP address can outlive the association.
+        // Don't bind discovery or start a gateway probe on a dead link.
+        if std::fs::read_to_string("/sys/class/net/wlan0/carrier")?.trim() != "1" {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
         let mut addresses = interface
             .addresses
             .iter()

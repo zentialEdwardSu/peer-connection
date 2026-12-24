@@ -43,6 +43,10 @@ if [ "$*" = 'phy phy2 info' ]; then
     exit
 fi
 if [ "$3" = scan ]; then echo "$*" >> "$MOCK/scans"; exit; fi
+if [ "$2" = wlan0 ] && [ -e "$MOCK/offline" ]; then
+    if [ -e "$MOCK/unknown" ]; then exit 1; fi
+    echo 'Not connected.'; exit
+fi
 echo 'Connected to 02:00:00:00:00:01'
 echo ' SSID: test'
 if [ "$2" = wlan0 ]; then echo " freq: $(cat "$MOCK/uplink")"
@@ -60,11 +64,11 @@ echo "$*" >> "$MOCK/ip.log"
 case "$*" in
   '-4 route get 192.168.49.1 from 192.168.49.25')
     test -e "$MOCK/route" && echo "192.168.49.1 dev p2p0 src 192.168.49.25";;
-  '-4 route get '*) echo "$4 via 10.0.0.1 dev wlan0";;
+  '-4 route get '*) test ! -e "$MOCK/offline" || exit 2; echo "$4 via 10.0.0.1 dev wlan0";;
   '-4 route show table all match '*)
     if [ -e "$MOCK/overlap" ]; then echo '192.168.49.0/24 dev wlan0'; fi;;
-  '-4 route show default') echo 'default via 10.0.0.1 dev wlan0';;
-  '-4 addr show dev wlan0') echo ' inet 10.0.0.2/24';;
+  '-4 route show default') if [ ! -e "$MOCK/offline" ]; then echo 'default via 10.0.0.1 dev wlan0'; fi;;
+  '-4 addr show dev wlan0') if [ ! -e "$MOCK/offline" ]; then echo ' inet 10.0.0.2/24'; fi;;
   '-4 addr show dev p2p0') if [ -e "$MOCK/address" ]; then echo ' inet 192.168.49.25/32'; fi;;
   'addr add '*) touch "$MOCK/address";;
   'addr del '*) rm "$MOCK/address";;
@@ -130,6 +134,45 @@ ip=192.168.49.25 interface=p2p0 /bin/sh "$GROUP_DIR/dhcp.sh" bound
             start_new_session=start_new_session,
             env=dict(os.environ, MOCK=str(self.root), PATH=f"{self.root}/bin:{os.environ['PATH']}"),
         )
+
+    def offline(self):
+        self.file("offline", "")
+        self.file("sys/class/net/wlan0/carrier", "0")
+
+    def test_standalone_uses_only_group_address_and_route(self):
+        self.offline()
+        for channel in ("auto", "5200"):
+            with self.subTest(channel=channel), self.launch("--lease-only", channel, "standalone") as proc:
+                self.lease_ready(proc, 5200)
+                proc.stdin.write("close\n")
+                proc.stdin.flush()
+                self.assertEqual(proc.wait(timeout=8), 0, proc.stderr.read())
+            self.assert_clean_lease()
+            self.assertFalse((self.root / "scans").exists())
+            (self.root / "radio").unlink()
+            (self.root / "ip.log").unlink()
+
+    def test_standalone_rejects_connected_unknown_and_overlapping_routes(self):
+        for case in ("connected", "unknown", "overlap", "restricted"):
+            if case != "connected":
+                self.offline()
+            mark = self.file(case, "")
+            channel = "5260" if case == "restricted" else "5200"
+            with self.subTest(case=case), self.launch("--preflight", channel, "standalone") as proc:
+                proc.communicate(timeout=5)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertFalse((self.root / "radio").exists())
+            mark.unlink()
+
+    def test_initial_association_mid_lease_releases_only_secondary(self):
+        self.offline()
+        with self.launch("--lease-only", "5200", "standalone") as proc:
+            self.lease_ready(proc, 5200)
+            (self.root / "offline").unlink()
+            self.file("sys/class/net/wlan0/carrier", "1")
+            self.assertNotEqual(proc.wait(timeout=8), 0)
+            self.assertEqual(proc.stdout.read(), "lost\n")
+        self.assert_clean_lease()
 
     def test_rejects_cross_channel_before_enabling_role(self):
         with self.run_group("2437", "local") as proc:

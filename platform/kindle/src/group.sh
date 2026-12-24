@@ -12,18 +12,28 @@ fail() { echo "kindle-group: $*" >&2; exit 1; }
 link() { timeout 2 iw dev "$1" link; }
 frequency() { awk '/^[[:space:]]*freq:/{print $2}'; }
 station() {
-    link wlan0 | awk '/^Connected to /{print $3} /^[[:space:]]*(SSID|freq):/{print}'
-    cat /sys/class/net/wlan0/ifindex /sys/class/net/wlan0/phy80211/index /sys/class/net/wlan0/carrier
-    timeout 2 ip -4 addr show dev wlan0 | awk '/inet /{print $2}'
+    status=$(link wlan0) || return 1
+    if test "$control" = standalone; then
+        test "$status" = 'Not connected.' && test "$(cat /sys/class/net/wlan0/carrier)" = 0 || return 1
+    fi
+    printf '%s\n' "$status" | awk '/^Connected to /{print $3} /^[[:space:]]*(SSID|freq):/{print}'
+    cat /sys/class/net/wlan0/ifindex /sys/class/net/wlan0/phy80211/index /sys/class/net/wlan0/carrier || return 1
+    addresses=$(timeout 2 ip -4 addr show dev wlan0) || return 1
+    printf '%s\n' "$addresses" | awk '/inet /{print $2}'
     timeout 2 ip -4 route show default
 }
 test "$(cat /sys/module/wlan_drv_gen4m/srcversion)" = 533BB7E5866E52F63B9ACCB &&
     test "$(cat /sys/module/wmt_chrdev_wifi/srcversion)" = ED7CC50C45AD8ACC036F7E3 &&
     grep -q 'com.lab126.eink.pisco.os' /etc/version.txt &&
     grep -q '5\.20\.3\([^0-9.]\|$\)' /etc/prettyversion.txt || fail "unverified Scribe firmware"
-base=$(station)
+base=$(station) || fail "cannot confirm original WLAN state"
 uplink_mhz=$(printf '%s\n' "$base" | frequency)
-test -n "$uplink_mhz" || fail "original WLAN frequency unavailable"
+if test "$control" = standalone; then
+    test "$mode" != legacy && test "$mhz" != same || fail "standalone requires a group channel"
+else
+    test -n "$uplink_mhz" || fail "original WLAN frequency unavailable"
+    test "$(cat /sys/class/net/wlan0/carrier)" = 1 || fail "original WLAN unavailable"
+fi
 if test "$mhz" = same; then mhz=$uplink_mhz; fi
 phy=$(cat /sys/class/net/wlan0/phy80211/index) || fail "original WLAN PHY unavailable"
 channels=$(timeout 3 iw phy "phy$phy" info) || fail "cannot read WLAN channel table"
@@ -37,16 +47,15 @@ test -n "$eligible" || fail "no eligible group frequency on phy$phy"
 if test "$mhz" = auto; then
     frequencies=$eligible
     scan=$eligible
-    if allows "$uplink_mhz"; then scan=$uplink_mhz; fi
+    if test -n "$uplink_mhz" && allows "$uplink_mhz"; then scan=$uplink_mhz; fi
 else
     allows "$mhz" || fail "group frequency $mhz MHz unavailable or restricted on phy$phy"
     frequencies=$mhz
     scan=$mhz
 fi
-if test "$mhz" != "$uplink_mhz" && test "$control" != heartbeat; then
+if test -n "$uplink_mhz" && test "$mhz" != "$uplink_mhz" && test "$control" != heartbeat; then
     fail "cross-channel operation requires a heartbeat on the original WLAN connection"
 fi
-test "$(cat /sys/class/net/wlan0/carrier)" = 1 || fail "original WLAN unavailable"
 original_wlan_ifindex=$(cat /sys/class/net/wlan0/ifindex)
 # Only admit addresses outside every existing connected/subnet or host route.
 # A default via a router is expected before the group has its own host route.
@@ -68,6 +77,11 @@ available_ip() {
         { for (i=1; i<NF; i++) if ($i=="via" && $(i+1)==address) found=1 }
         END { exit !found }'; then
         return 1
+    fi
+    # With no uplink there may be no route at all. The all-tables check
+    # above still excludes every non-default route, including local hosts.
+    if test "$control" = standalone && test -z "$defaults" && test -z "$routes"; then
+        return 0
     fi
     lookup=$(timeout 2 ip -4 route get "$address") || return 1
     case "$(printf '%s\n' "$lookup" | head -1)" in *" via "*) ;; *) return 1;; esac
@@ -359,7 +373,7 @@ while ! associated; do
     remaining=$((remaining-1)); usleep 250000
 done
 mhz=$observed
-if test "$mhz" != "$uplink_mhz"; then
+if test -n "$uplink_mhz" && test "$mhz" != "$uplink_mhz"; then
     # This firmware stops delivering group traffic after joining across channels.
     # A passive scan confined to the group's channel gives p2p0 airtime during
     # this explicit foreground lease. The same-channel path needs no scans.

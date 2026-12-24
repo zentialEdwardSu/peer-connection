@@ -22,6 +22,7 @@ use super::{
 pub struct KindleGroupDriver {
     channel: GroupChannel,
     heartbeat: Option<Heartbeat>,
+    standalone: bool,
 }
 
 impl Default for KindleGroupDriver {
@@ -29,6 +30,7 @@ impl Default for KindleGroupDriver {
         Self {
             channel: GroupChannel::Same,
             heartbeat: None,
+            standalone: false,
         }
     }
 }
@@ -40,6 +42,19 @@ impl KindleGroupDriver {
         Self {
             channel,
             heartbeat: None,
+            standalone: false,
+        }
+    }
+
+    /// Join a peer's group only while the system station is unassociated.
+    /// Recheck the station before every radio change. Never fall back to
+    /// this mode when supervision of a connected station fails.
+    #[must_use]
+    pub const fn standalone() -> Self {
+        Self {
+            channel: GroupChannel::Auto,
+            heartbeat: None,
+            standalone: true,
         }
     }
 
@@ -110,7 +125,9 @@ impl KindleGroupDriver {
             .arg(mode)
             .arg(target.owner.to_string())
             .arg(target.channel.argument())
-            .arg(if self.heartbeat.is_some() {
+            .arg(if self.standalone {
+                "standalone"
+            } else if self.heartbeat.is_some() {
                 "heartbeat"
             } else {
                 "local"
