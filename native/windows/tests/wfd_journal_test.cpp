@@ -1,11 +1,26 @@
 #include <iostream>
+#include <stdexcept>
 
 // Exercise the private journal without exporting test hooks from the DLL.
 #include "../pt_wfd_platform.cpp"
 
 namespace pt {
+void verifyExplicitOwner(const std::wstring& sid) {
+    PrivateSecurity security(sid);
+    PSID owner = nullptr;
+    BOOL defaulted = FALSE;
+    if (!GetSecurityDescriptorOwner(security.attributes.lpSecurityDescriptor, &owner, &defaulted) ||
+        !owner || defaulted)
+        throw std::runtime_error("Journal security descriptor has no explicit owner");
+    PWSTR name = nullptr;
+    if (!ConvertSidToStringSidW(owner, &name)) throw osError(GetLastError());
+    const std::unique_ptr<wchar_t, decltype(&LocalFree)> guard(name, LocalFree);
+    if (sid != name) throw std::runtime_error("Journal owner differs from the current user");
+}
+
 void verifyJournal() {
     const auto sid = userSid();
+    verifyExplicitOwner(sid);
     const auto key = nonce();
     const auto root = std::filesystem::current_path();
     const auto path = root / L"peer-connection-wireless" / (key + L".state");
@@ -95,6 +110,13 @@ int main() {
         pt::verifyJournal();
         std::cout << "Production journal reopen, interrupted replacement and cleanup PASS\n";
         return 0;
+    } catch (const pt::Error& error) {
+        std::cerr << "Production journal verification failed: status=" << error.status
+                  << " native=" << error.native << '\n';
+        return 1;
+    } catch (const std::exception& error) {
+        std::cerr << "Production journal verification failed: " << error.what() << '\n';
+        return 1;
     } catch (...) {
         std::cerr << "Production journal verification failed\n";
         return 1;

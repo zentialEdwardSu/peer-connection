@@ -143,7 +143,9 @@ std::wstring userSid() {
 
 struct PrivateSecurity {
     explicit PrivateSecurity(const std::wstring& sid) {
-        const auto sddl = L"D:P(A;;GA;;;" + sid + L")";
+        // An elevated token can default ownership to the Administrators group.
+        // The journal requires both the owner and the protected ACL to match the user.
+        const auto sddl = L"O:" + sid + L"D:P(A;;GA;;;" + sid + L")";
         if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
             sddl.c_str(), SDDL_REVISION_1, &attributes.lpSecurityDescriptor, nullptr)) throw osError(GetLastError());
     }
