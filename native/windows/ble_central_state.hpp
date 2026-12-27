@@ -41,6 +41,12 @@ struct watcher_stop {
         confirmed = true;
         aborted = !requested || !success;
     }
+
+    // An aborted watcher cannot establish a link. Once WinRT reports a terminal
+    // state and the worker has released its resources, a new scan may start.
+    bool released(bool resources_released, bool start_called) const {
+        return resources_released && (!start_called || confirmed);
+    }
 };
 
 struct att_link {

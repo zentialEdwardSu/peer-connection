@@ -57,6 +57,7 @@ static void test_layout_and_uuid(void)
     kindle_beacon_result_t result;
 
     make_scan_record(record);
+    CHECK(!kindle_beacon_may_be_dynamic(record, size));
     CHECK(kindle_beacon_parse(record, size, &result));
     static const uint8_t expected_address[] = {0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6};
     CHECK(memcmp(result.address, expected_address, sizeof(expected_address)) == 0);
@@ -102,6 +103,15 @@ static void test_dynamic_uuid(void)
     struct kindle_beacon_ad ad;
     for (size_t i = 0; i < sizeof d2_uuid; ++i)
         result.payload[2 + i] = d2_uuid[sizeof d2_uuid - 1 - i];
+    uint8_t raw[KINDLE_BEACON_RECORD_MIN_SIZE] = {0};
+    set_payload_len(raw, 18);
+    memcpy(raw + KINDLE_BEACON_PAYLOAD_OFFSET, result.payload, 18);
+    CHECK(kindle_beacon_may_be_dynamic(raw, sizeof raw));
+    CHECK(!kindle_beacon_may_be_dynamic(raw, sizeof raw - 1));
+    set_payload_len(raw, 17);
+    CHECK(!kindle_beacon_may_be_dynamic(raw, sizeof raw));
+    set_payload_len(raw, UINT16_MAX);
+    CHECK(!kindle_beacon_may_be_dynamic(raw, sizeof raw));
     kindle_beacon_describe(&result, d2_uuid, &ad);
     CHECK(ad.has_dynamic_hint && !ad.ambiguous_dynamic_hint && ad.matched_target);
     CHECK(memcmp(ad.dynamic_uuid, d2_uuid, sizeof d2_uuid) == 0);
@@ -125,6 +135,10 @@ static void test_dynamic_uuid(void)
     result.payload_len = 21;
     result.payload[0] = 20;
     memcpy(result.payload + 18, "PC1", 3);
+    set_payload_len(raw, 24);
+    memcpy(raw + KINDLE_BEACON_PAYLOAD_OFFSET, "\x02\x01\x06", 3);
+    memcpy(raw + KINDLE_BEACON_PAYLOAD_OFFSET + 3, result.payload, 21);
+    CHECK(kindle_beacon_may_be_dynamic(raw, sizeof raw));
     kindle_beacon_describe(&result, NULL, &ad);
     CHECK(ad.has_dynamic_hint && !ad.ambiguous_dynamic_hint);
     CHECK(memcmp(ad.dynamic_uuid, d2_uuid, sizeof d2_uuid) == 0);

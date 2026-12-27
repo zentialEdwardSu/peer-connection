@@ -6,7 +6,7 @@ use std::{
 
 use peer_platform::{BleGeneration, BleLinkId, CandidateId, D1Hint};
 
-use super::{Device, DiscoveryEvent, DiscoveryName, PeerId, Source, lan};
+use super::{Device, DiscoveryEvent, DiscoveryName, Incoming, PeerId, Source, lan};
 use crate::discovery::{MAX_CANDIDATES, nearby_peer_hint};
 
 const PATH_TTL: Duration = super::PICKER_PATH_TTL;
@@ -26,6 +26,7 @@ pub(super) enum Path {
         name_available: bool,
     },
     IncomingBle {
+        temporary: bool,
         generation: BleGeneration,
         link: BleLinkId,
         round: RoundId,
@@ -84,6 +85,23 @@ impl Path {
 
     pub(super) const fn incoming(self) -> bool {
         matches!(self, Self::IncomingBle { .. } | Self::IncomingLan(_))
+    }
+
+    pub(super) const fn temporary(self) -> bool {
+        matches!(
+            self,
+            Self::IncomingBle {
+                temporary: true,
+                ..
+            } | Self::IncomingLan(lan::Request {
+                commitment: Some(_),
+                ..
+            })
+        )
+    }
+
+    pub(super) fn paired(self) -> bool {
+        self.evidence().peer.is_some()
     }
 
     const fn usable(self) -> bool {
@@ -231,7 +249,7 @@ impl Row {
         let mut device = Device {
             round,
             row: id,
-            incoming: false,
+            incoming: None,
             ready: false,
             short_code: self
                 .evidence
@@ -243,13 +261,20 @@ impl Row {
             sources: [false; 2],
             display_name: None,
             remote_round: self.evidence.round,
+            remote_tag: self.evidence.tag,
         };
         let mut observed_signal = None;
         let mut named_lan = None;
         let mut named_ble = None;
         for &(path, seen) in &self.paths {
             device.ready |= self.selectable(path, previously_pinned);
-            device.incoming |= path.incoming() && self.selectable(path, previously_pinned);
+            if path.incoming() && self.selectable(path, previously_pinned) {
+                if path.temporary() {
+                    device.incoming = Some(Incoming::Temporary);
+                } else {
+                    device.incoming.get_or_insert(Incoming::Ordinary);
+                }
+            }
             device.sources[path.source() as usize] = true;
             match path {
                 Path::Ble {
@@ -590,6 +615,7 @@ mod tests {
 
     fn incoming(claimed: PeerId) -> Path {
         Path::IncomingLan(lan::Request {
+            commitment: None,
             source: "127.0.0.2:54879".parse().unwrap(),
             client: REMOTE,
             peer_hint: nearby_peer_hint(claimed, REMOTE),
@@ -599,6 +625,7 @@ mod tests {
 
     fn incoming_ble(peer: Option<PeerId>) -> Path {
         Path::IncomingBle {
+            temporary: false,
             generation: BleGeneration(2),
             link: BleLinkId(34),
             round: REMOTE,
@@ -615,6 +642,16 @@ mod tests {
             DiscoveryEvent::Upsert(device) => device,
             event => panic!("unexpected {event:?}"),
         }
+    }
+
+    #[test]
+    fn a_live_peer_hint_matches_across_unpaired_lan_discovery() {
+        let mut rows = Rows::new(7);
+        rows.observe(lan("127.0.0.2:44222", None, [9; 32]), Instant::now());
+        let row = upsert(&mut rows);
+        assert!(row.advertises_peer([9; 32]));
+        assert!(!row.advertises_peer([8; 32]));
+        assert_eq!(row.authentication(), peer_platform::D1Authentication::Pair);
     }
 
     #[test]
@@ -655,7 +692,7 @@ mod tests {
                 now + Duration::from_millis(2),
             );
             rows.observe(ble(1, None), now + Duration::from_millis(3));
-            assert!(rows.events.is_empty());
+            assert_eq!(rows.events, std::collections::VecDeque::new());
             rows.remove_source(Source::Udp);
             let remaining = upsert(&mut rows);
             assert_eq!(remaining.id(), first.id());

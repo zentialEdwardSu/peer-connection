@@ -246,6 +246,73 @@ enum LinkEvent {
 }
 
 impl RecordLink<'_, '_> {
+    // Temporary numeric comparison occurs between the two standard Hello
+    // messages and SPAKE2. The three typed flights each fit two minimum-MTU
+    // ATT values. They cannot be decoded as secure-channel fragments.
+    pub(super) fn temporary_compare(
+        &mut self,
+        initiator: bool,
+        context: &[u8],
+        deadline: Instant,
+    ) -> io::Result<crate::temporary::Comparison> {
+        let exchange = crate::temporary::Exchange::new()?;
+        let remote = if initiator {
+            self.send_temporary(1, crate::temporary::commitment(&exchange.public), deadline)?;
+            let peer = self.receive_temporary(2, deadline)?;
+            self.send_temporary(3, exchange.public, deadline)?;
+            peer
+        } else {
+            let expected = self.receive_temporary(1, deadline)?;
+            self.send_temporary(2, exchange.public, deadline)?;
+            let peer = self.receive_temporary(3, deadline)?;
+            if crate::temporary::commitment(&peer) != expected {
+                return Err(invalid("temporary commitment mismatch"));
+            }
+            peer
+        };
+        exchange.compare(initiator, remote, context)
+    }
+
+    fn send_temporary(&mut self, step: u8, bytes: [u8; 32], deadline: Instant) -> io::Result<()> {
+        for (part, payload) in [0u8, 1].into_iter().zip(bytes.as_chunks::<16>().0) {
+            self.activity
+                .remaining(deadline, "temporary invitation timed out")?;
+            let mut value = [0u8; 20];
+            value[..4].copy_from_slice(&[b'T', b'I', step, part]);
+            value[4..].copy_from_slice(payload);
+            platform(
+                self.activity
+                    .ble
+                    .send(self.activity.generation, self.link, &value),
+                "temporary invitation write failed",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn receive_temporary(&mut self, step: u8, deadline: Instant) -> io::Result<[u8; 32]> {
+        let mut bytes = [0u8; 32];
+        for (part, payload) in [0u8, 1].into_iter().zip(bytes.as_chunks_mut::<16>().0) {
+            loop {
+                let event = self
+                    .activity
+                    .next(deadline, "temporary invitation timed out")?;
+                match self.link_event(event)? {
+                    LinkEvent::Ignored => {}
+                    LinkEvent::Closed => return Err(closed("temporary invitation disconnected")),
+                    LinkEvent::Data(value) => {
+                        if value.len() != 20 || value[..4] != [b'T', b'I', step, part] {
+                            return Err(invalid("unexpected temporary invitation fragment"));
+                        }
+                        payload.copy_from_slice(&value[4..]);
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(bytes)
+    }
+
     pub(super) fn send_flight(
         &mut self,
         kind: bootstrap::RecordKind,

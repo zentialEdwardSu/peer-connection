@@ -91,13 +91,16 @@ impl DiscoveryName {
         }
         let mut value = Self {
             bytes: [0; Self::MAX_BYTES],
-            len: bytes.len() as u8,
+            len: u8::try_from(bytes.len()).map_err(|_| DiscoveryError)?,
         };
         value.bytes[..bytes.len()].copy_from_slice(bytes);
         Ok(value)
     }
 
     /// The original UTF-8 text.
+    ///
+    /// # Panics
+    /// Panics only if the private buffer no longer contains the UTF-8 validated by `new`.
     #[must_use]
     pub fn as_str(&self) -> &str {
         std::str::from_utf8(&self.bytes[..usize::from(self.len)]).expect("validated discovery name")
@@ -145,6 +148,37 @@ pub enum NearbyDiscovery {
         server: [u8; 8],
         /// Rotating hint for the initiating device's identity.
         peer_hint: [u8; 16],
+    },
+    /// A one-connection invitation carrying the initiator's key commitment.
+    TemporaryInvite {
+        /// Initiating round.
+        client: [u8; 8],
+        /// Selected advertising round.
+        server: [u8; 8],
+        /// Initiator's rotating identity hint.
+        peer_hint: [u8; 16],
+        /// Commitment to the initiating ephemeral public key.
+        commitment: [u8; 32],
+    },
+    /// Temporary comparison response from the selected receiver.
+    TemporaryResponse {
+        /// Initiating round.
+        client: [u8; 8],
+        /// Selected advertising round.
+        server: [u8; 8],
+        /// Listener dedicated to this invitation.
+        port: NonZeroU16,
+        /// Fresh public key for this one comparison.
+        public: [u8; 32],
+    },
+    /// Reveal the initiator's committed comparison key.
+    TemporaryReveal {
+        /// Initiating round.
+        client: [u8; 8],
+        /// Selected advertising round.
+        server: [u8; 8],
+        /// Initiator's ephemeral public key.
+        public: [u8; 32],
     },
     /// A selected receiver is ready for the sender to start authentication.
     Ready {
@@ -225,6 +259,40 @@ impl NearbyDiscovery {
                 out.extend_from_slice(&client);
                 out.extend_from_slice(&server);
             }
+            Self::TemporaryInvite {
+                client,
+                server,
+                peer_hint,
+                commitment,
+            } => {
+                out.push(7);
+                out.extend_from_slice(&client);
+                out.extend_from_slice(&server);
+                out.extend_from_slice(&peer_hint);
+                out.extend_from_slice(&commitment);
+            }
+            Self::TemporaryResponse {
+                client,
+                server,
+                port,
+                public,
+            } => {
+                out.push(8);
+                out.extend_from_slice(&client);
+                out.extend_from_slice(&server);
+                out.extend_from_slice(&port.get().to_be_bytes());
+                out.extend_from_slice(&public);
+            }
+            Self::TemporaryReveal {
+                client,
+                server,
+                public,
+            } => {
+                out.push(9);
+                out.extend_from_slice(&client);
+                out.extend_from_slice(&server);
+                out.extend_from_slice(&public);
+            }
         }
         out
     }
@@ -281,6 +349,24 @@ impl NearbyDiscovery {
                 client: id(&payload[..8])?,
                 server: id(&payload[8..])?,
             }),
+            (7, 64) => Ok(Self::TemporaryInvite {
+                client: id(&payload[..8])?,
+                server: id(&payload[8..16])?,
+                peer_hint: field(&payload[16..32])?,
+                commitment: field(&payload[32..])?,
+            }),
+            (8, 50) => Ok(Self::TemporaryResponse {
+                client: id(&payload[..8])?,
+                server: id(&payload[8..16])?,
+                port: NonZeroU16::new(u16::from_be_bytes(field(&payload[16..18])?))
+                    .ok_or(DiscoveryError)?,
+                public: field(&payload[18..])?,
+            }),
+            (9, 48) => Ok(Self::TemporaryReveal {
+                client: id(&payload[..8])?,
+                server: id(&payload[8..16])?,
+                public: field(&payload[16..])?,
+            }),
             _ => Err(DiscoveryError),
         }
     }
@@ -329,7 +415,26 @@ mod nearby_tests {
             ]
             .concat(),
         );
-        for packet in [probe, offer, request, ready, pending] {
+        let invite = NearbyDiscovery::TemporaryInvite {
+            client: [1; 8],
+            server: [2; 8],
+            peer_hint: [3; 16],
+            commitment: [4; 32],
+        };
+        let response = NearbyDiscovery::TemporaryResponse {
+            client: [1; 8],
+            server: [2; 8],
+            port: NonZeroU16::new(48199).unwrap(),
+            public: [5; 32],
+        };
+        let reveal = NearbyDiscovery::TemporaryReveal {
+            client: [1; 8],
+            server: [2; 8],
+            public: [6; 32],
+        };
+        for packet in [
+            probe, offer, request, ready, pending, invite, response, reveal,
+        ] {
             let mut wire = packet.encode();
             assert_eq!(NearbyDiscovery::decode(&wire), Ok(packet));
             for len in 0..wire.len() {

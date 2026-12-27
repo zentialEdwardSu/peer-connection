@@ -1479,7 +1479,7 @@ fn selected_wifi_direct_recovers_after_lease_loss(backup: PathKind) {
     };
     let central = runtime(fixture.devices.central.runtime());
     let peripheral = runtime(fixture.devices.peripheral.runtime());
-    for pairing in [true, false] {
+    for (pairing, temporary) in [(true, false), (false, false), (false, true)] {
         let mut radio = Duplex::new(247, Fault::None);
         if backup == PathKind::Bluetooth {
             radio.rfcomm = Some(Arc::new(BondedRfcomm::new()));
@@ -1545,12 +1545,39 @@ fn selected_wifi_direct_recovers_after_lease_loss(backup: PathKind) {
         let owner = fixture.owner.allocated.lock().unwrap().clone().unwrap();
         assert!(!lease.socket.loss.is_lost());
         assert!(!owner.socket.loss.is_lost());
-        fixture.devices.executor.block_on(check_physical_lease_loss(
-            client, server, &lease, &owner, backup,
-        ));
+        if temporary {
+            fixture
+                .devices
+                .executor
+                .block_on(check_temporary_lease_loss(client, server, &lease));
+            assert!(
+                central.is_pinned(peripheral.peer_id()) && peripheral.is_pinned(central.peer_id())
+            );
+        } else {
+            fixture.devices.executor.block_on(check_physical_lease_loss(
+                client, server, &lease, &owner, backup,
+            ));
+        }
         P2pFixture::assert_closed(&fixture.client);
         P2pFixture::assert_closed(&fixture.owner);
     }
+}
+
+async fn check_temporary_lease_loss(
+    client: HandoffSession,
+    server: HandoffSession,
+    lease: &GroupLease,
+) {
+    client.end_on_disconnect();
+    server.end_on_disconnect();
+    live_call(&client, &server).await;
+    lease.socket.loss.mark_lost();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(client.wait_closed(), server.wait_closed());
+    })
+    .await
+    .unwrap();
+    shutdown_live_pair(client, server).await;
 }
 
 async fn check_physical_lease_loss(
@@ -1567,6 +1594,7 @@ async fn check_physical_lease_loss(
         while client.path_kind() != backup
             || server.path_kind() != backup
             || lease.closes.load(Ordering::Acquire) == 0
+            || owner.closes.load(Ordering::Acquire) == 0
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -1575,6 +1603,7 @@ async fn check_physical_lease_loss(
     .unwrap();
     live_call(&client, &server).await;
     assert_eq!(lease.closes.load(Ordering::Acquire), 1);
+    assert_eq!(owner.closes.load(Ordering::Acquire), 1);
     shutdown_live_pair(client, server).await;
     assert!(owner.socket.loss.is_lost());
     assert_eq!(owner.closes.load(Ordering::Acquire), 1);
@@ -1907,6 +1936,90 @@ fn nearby_pair_and_resume(planning: bool) {
         assert!(radio.stopped(0) && radio.stopped(1));
         P2pFixture::assert_closed(&fixture.client);
         P2pFixture::assert_closed(&fixture.owner);
+    }
+}
+
+#[test]
+fn temporary_ble_confirms_before_direct_and_never_enables_resume() {
+    let fixture = P2pFixture::new(Some(5745));
+    let central = fixture.devices.central.runtime();
+    let peripheral = fixture.devices.peripheral.runtime();
+    for (approve, caller_owns) in [(false, false), (true, false), (true, true)] {
+        let codes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let radio = Arc::new(Duplex::new(23, Fault::None));
+        let make = |side, runtime: &PeerRuntime| {
+            let shown = codes.clone();
+            let owns = (side == 0) == caller_owns;
+            let mut wifi = WifiDirectOptions::new(if owns {
+                fixture.owner.clone()
+            } else {
+                fixture.client.clone()
+            });
+            wifi.client_mode = Some(P2pClientMode::LegacySta {
+                allow_uplink_change: false,
+            });
+            wifi.preferred_frequency_mhz = owns.then_some(5220);
+            let sdk = crate::PeerSdk::new(
+                runtime.clone(),
+                Arc::new(Driver {
+                    duplex: radio.clone(),
+                    side,
+                }),
+                ConnectionRoute::WifiDirect(wifi.clone()),
+            )
+            .with_timeout(Duration::from_secs(8))
+            .with_pairing(|_, _, _| panic!("manual pairing invoked"))
+            .with_temporary_confirmation(move |role, digits, _, _| {
+                assert_eq!(role == BleRole::Central, side == 0);
+                shown.lock().unwrap().push((role, digits));
+                Ok(approve || role == BleRole::Central)
+            });
+            if !caller_owns {
+                sdk
+            } else if owns {
+                sdk.prefer_wifi_direct_owner()
+            } else {
+                sdk.with_wifi_direct_role_authorizer(move |_, role, _| {
+                    assert_eq!(role, crate::DirectRole::Client);
+                    std::future::ready(Ok(wifi.clone()))
+                })
+            }
+        };
+        let mut caller = make(0, central);
+        let mut host = make(1, peripheral);
+        fixture.devices.executor.block_on(async {
+            tokio::time::timeout(Duration::from_secs(12), async {
+                let connect = async {
+                    let device = caller.discover().await.unwrap().next().await.unwrap();
+                    caller.connect_temporary(device).await
+                };
+                let accept = async {
+                    let mut picker = host.discover().await.unwrap();
+                    let device = picker.next().await.unwrap();
+                    assert!(device.incoming() && device.temporary_invitation());
+                    picker.connect_temporary(device).await
+                };
+                let (tx, rx) = tokio::join!(connect, accept);
+                if approve {
+                    let (tx, rx) = (tx.unwrap(), rx.unwrap());
+                    live_call(&tx, &rx).await;
+                    live_call(&rx, &tx).await;
+                    shutdown_live_pair(tx, rx).await;
+                } else {
+                    assert!(tx.is_err() && rx.is_err());
+                    assert_eq!(fixture.owner.preparations.load(Ordering::Acquire), 0);
+                    assert_eq!(fixture.client.preparations.load(Ordering::Acquire), 0);
+                }
+            })
+            .await
+            .unwrap();
+        });
+        let shown = codes.lock().unwrap();
+        assert_eq!(shown.len(), 2);
+        assert_eq!(shown[0].1, shown[1].1);
+        assert_ne!(shown[0].0, shown[1].0);
+        assert!(radio.stopped(0) && radio.stopped(1));
+        assert!(central.paired_peers().is_empty() && peripheral.paired_peers().is_empty());
     }
 }
 

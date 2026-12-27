@@ -34,11 +34,12 @@ constexpr auto stop_timeout = 2250ms;
 constexpr auto watcher_poll = 10ms;
 constexpr auto write_timeout = 2s;
 constexpr auto connect_timeout = 20s;
-void trace_step(const char* phase) {
+bool tracing() {
     wchar_t value[2]{};
-    if (GetEnvironmentVariableW(L"PEER_BLE_TRACE", value, 2)==1 && value[0]==L'1') {
-        std::fprintf(stderr, "BLE %s\n",phase);
-    }
+    return GetEnvironmentVariableW(L"PEER_BLE_TRACE", value, 2) == 1 && value[0] == L'1';
+}
+void trace_step(const char* phase) {
+    if (tracing()) std::fprintf(stderr, "BLE %s\n", phase);
 }
 std::atomic<uint64_t> next_candidate{0};
 std::atomic<uint64_t> next_link{0};
@@ -119,6 +120,8 @@ struct central::state : std::enable_shared_from_this<state> {
     bool clean = false;
     watcher_stop watcher_status;
     bool scanning = false;
+    bool received = false;
+    bool matched = false;
     bool disconnect_pending = false;
     att_link att;
     candidate_table<address> candidates;
@@ -163,6 +166,11 @@ struct central::state : std::enable_shared_from_this<state> {
                 if (!self) return;
                 std::lock_guard lock(self->mutex);
                 if (self->retired || !self->scanning || self->target) return;
+                if (self->discovery && !self->received) {
+                    self->received = true;
+                    trace_step("discovery watcher delivered its first Received callback");
+                    self->changed.notify_all();
+                }
                 const address observed{args.BluetoothAddress(), args.BluetoothAddressType()};
                 if (observed.value == 0) return;
                 if (self->discovery) {
@@ -171,6 +179,12 @@ struct central::state : std::enable_shared_from_this<state> {
                     if (!hint) return;
                     const auto connectable = args.AdvertisementType() == BluetoothLEAdvertisementType::ScanResponse
                         ? connectability::unknown : args.IsConnectable() ? connectability::yes : connectability::no;
+                    if (!self->matched) {
+                        self->matched = true;
+                        trace_step(connectable == connectability::yes ? "first matching discovery packet is connectable" :
+                            connectable == connectability::no ? "first matching discovery packet is non-connectable" :
+                            "first matching discovery packet is a scan response");
+                    }
                     if (const auto update = self->dynamic_candidates.observe(observed,
                             {*hint, args.RawSignalStrengthInDBm(), connectable, std::move(name)}, clock_type::now(),
                             [] { return ++next_candidate; })) {
@@ -182,6 +196,14 @@ struct central::state : std::enable_shared_from_this<state> {
                 const auto service_matches = std::find(uuids.begin(), uuids.end(), service_uuid) != uuids.end();
                 if (const auto id = self->candidates.observe(service_matches, observed, [] { return ++next_candidate; }))
                     self->emit({candidate, id, {}});
+            } catch (const hresult_error& error) {
+                // An invalid advertisement belongs to this event alone. The
+                // Stopped callback still handles actual radio transitions.
+                if (error.code() == E_INVALIDARG || error.code() == E_BOUNDS) return;
+                if (auto self = weak.lock()) {
+                    std::lock_guard lock(self->mutex);
+                    self->emit({failed, 0, {}});
+                }
             } catch (...) {
                 if (auto self = weak.lock()) {
                     std::lock_guard lock(self->mutex);
@@ -195,7 +217,14 @@ struct central::state : std::enable_shared_from_this<state> {
             scanning = true;
         }
         start_called = true;
-        watcher.Start();
+        try {
+            watcher.Start();
+        } catch (...) {
+            // With the radio disabled Start may reject synchronously without
+            // ever leaving Created. No Stopped callback exists in this case.
+            if (watcher.Status() == WatcherStatus::Created) start_called = false;
+            throw;
+        }
         const auto deadline = clock_type::now() + startup_timeout;
         std::unique_lock lock(mutex);
         for (;;) {
@@ -382,7 +411,14 @@ struct central::state : std::enable_shared_from_this<state> {
     void run_session() {
         start_watcher();
         std::unique_lock lock(mutex);
-        changed.wait(lock, [&] { return retired || watcher_status.aborted || target; });
+        const auto done = [&] { return retired || watcher_status.aborted || target; };
+        // Started only confirms registration with WinRT. Log a silent watcher
+        // without treating a quiet room as a failure or interrupting advertising.
+        if (discovery && tracing() &&
+                !changed.wait_for(lock, 8s, [&] { return done() || received; })) {
+            trace_step("discovery watcher Started but no WinRT Received callback in 8s");
+        }
+        changed.wait(lock, done);
         if (retired) return;
         require(!watcher_status.aborted && target.has_value());
         const auto selected = *target;
@@ -437,8 +473,7 @@ struct central::state : std::enable_shared_from_this<state> {
             try { release_link(); } catch (...) { released = false; }
             {
                 std::lock_guard lock(mutex);
-                cleaned = released && (!discovery || !start_called ||
-                    (watcher_status.confirmed && !watcher_status.aborted));
+                cleaned = watcher_status.released(released, discovery && start_called);
             }
             uninit_apartment();
         } catch (...) {}

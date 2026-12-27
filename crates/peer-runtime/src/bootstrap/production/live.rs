@@ -37,6 +37,8 @@ pub type InvitationProvider<'a> =
 
 /// How to supply a single-use SPAKE2 invitation for this handoff.
 pub enum Invitation<'a> {
+    /// Numeric comparison, accepted exclusively in an isolated temporary scope.
+    Temporary(Arc<crate::temporary::Confirm>),
     /// An existing invitation obtained privately before starting BLE.
     Ready(SpakeInvitation),
     /// Obtain input or generate and display an invitation after the Hello exchange.
@@ -60,6 +62,7 @@ impl Invitation<'_> {
         };
         check()?;
         let invitation = match self {
+            Self::Temporary(_) => return Err(invalid("missing temporary comparison")),
             Self::Ready(invitation) => invitation,
             Self::Deferred(provide) => provide(deadline, cancelled)
                 .map_err(|error| io::Error::new(error.kind(), "pairing invitation unavailable"))?,
@@ -303,6 +306,7 @@ pub struct HandoffSession {
     session: VerificationSession,
     info: HandoffInfo,
     cleanup: tokio::task::JoinHandle<Result<(), Error>>,
+    single_path: Option<tokio::sync::watch::Sender<bool>>,
 }
 
 impl std::ops::Deref for HandoffSession {
@@ -317,6 +321,7 @@ impl HandoffSession {
         peer: ConnectedPeer,
         role: BleRole,
         cleanup: tokio::task::JoinHandle<Result<(), Error>>,
+        single_path: Option<tokio::sync::watch::Sender<bool>>,
     ) -> Self {
         let info = HandoffInfo {
             peer_id: peer.peer_id(),
@@ -330,6 +335,16 @@ impl HandoffSession {
             session: VerificationSession::new(peer),
             info,
             cleanup,
+            single_path,
+        }
+    }
+
+    /// Irreversibly stop automatic path replacement for this connection. Use
+    /// when already-paired devices agree to a temporary session. A lost path
+    /// closes the session even when its normal recovery budget has time left.
+    pub fn end_on_disconnect(&self) {
+        if let Some(single_path) = &self.single_path {
+            single_path.send_replace(true);
         }
     }
 
@@ -404,6 +419,33 @@ pub(super) struct LiveAttempt<'a> {
     pub(super) cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
+fn validate_selected_peer(
+    runtime: &PeerRuntime,
+    ble: &SelectedBle,
+    peer: Option<PeerId>,
+    invitation: Option<&Invitation<'_>>,
+) -> Result<(), Error> {
+    let incoming = ble.role() == BleRole::Peripheral;
+    let hint = ble.hint();
+    if !incoming && runtime.discovery_matches(hint)?.as_slice() != peer.as_slice() {
+        return Err(Error::UntrustedPeer);
+    }
+    if peer.is_some() && hint.bytes()[1] & ADVERTISES_RESUME == 0 {
+        return Err(Error::Protocol(
+            "selected BLE service has resumption disabled",
+        ));
+    }
+    if peer.is_none() && (!incoming || ble.caller_group()) {
+        if !hint.can_pair() {
+            return Err(Error::Protocol("selected BLE service has pairing disabled"));
+        }
+        if invitation.is_none() {
+            return Err(Error::InvitationUnavailable);
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn establish(
     executor: super::Executor<'_>,
     ble: &SelectedBle,
@@ -442,22 +484,7 @@ pub(super) fn establish(
     runtime.check_route()?;
     let trust_epoch = runtime.trust_epoch();
     let capabilities = hint.bytes()[1];
-    if !incoming && runtime.discovery_matches(hint)?.as_slice() != peer.as_slice() {
-        return Err(Error::UntrustedPeer);
-    }
-    if peer.is_some() && capabilities & ADVERTISES_RESUME == 0 {
-        return Err(Error::Protocol(
-            "selected BLE service has resumption disabled",
-        ));
-    }
-    if peer.is_none() && (!incoming || ble.caller_group()) {
-        if !hint.can_pair() {
-            return Err(Error::Protocol("selected BLE service has pairing disabled"));
-        }
-        if invitation.is_none() {
-            return Err(Error::InvitationUnavailable);
-        }
-    }
+    validate_selected_peer(runtime, ble, peer, invitation.as_ref())?;
     let expected = peer
         .map(|id| TrustSnapshot::capture_at(runtime, id, trust_epoch).map(|trust| (trust, id)))
         .transpose()?;
@@ -538,7 +565,7 @@ fn promote_handoff(
     let peer = handoff.session.peer().clone();
     let upgrade = async {
         let mut host = host.map(|h| *h);
-        if role == BleRole::Peripheral && host.is_none() {
+        if !runtime.is_temporary() && role == BleRole::Peripheral && host.is_none() {
             // A one-shot first-pair listener is gone. Try to reclaim the same
             // endpoint for pinned redials. Other routes remain independently usable.
             if let Ok(replacement) = runtime.host_pinned(endpoint, peer.peer_id(), true).await {
@@ -572,14 +599,16 @@ fn promote_handoff(
         }
     };
     session.info.frequency_mhz = frequency;
-    // The continuity tunnel now owns and closes the physical connection. Keep
-    // only a handle to await its shutdown before releasing the network.
+    // The peer may leave the group without the owner's adapter reporting
+    // network loss. Release the owned group once the original transport ends,
+    // even if the logical session continues over a separate route.
     let original = handoff.session.into_peer();
     let mut cleanup = session.cleanup;
     session.cleanup = executor.handle().spawn(async move {
         let completed = tokio::select! {
             result = &mut cleanup => Some(result),
             () = runtime.route_lost() => None,
+            () = original.wait_closed(), if runtime.wireless_lease().is_some() => None,
         };
         original.wait_closed().await;
         drop(original);
@@ -719,7 +748,29 @@ impl HandshakeContext<'_> {
             first,
         )?;
         let input_deadline = self.deadline.min(Instant::now() + INVITATION_BUDGET);
-        let invitation = invitation.acquire(input_deadline, self.cancelled)?;
+        let invitation = match invitation {
+            Invitation::Temporary(confirm) if self.runtime.is_temporary() => {
+                let (first, second) = if self.responder {
+                    (&remote, &local)
+                } else {
+                    (&local, &remote)
+                };
+                let mut context = b"BLE".to_vec();
+                context.extend_from_slice(&first.encode());
+                context.extend_from_slice(&second.encode());
+                let comparison =
+                    link.temporary_compare(!self.responder, &context, input_deadline)?;
+                let role = if self.incoming {
+                    BleRole::Peripheral
+                } else {
+                    BleRole::Central
+                };
+                comparison.confirm(&*confirm, role, input_deadline, self.cancelled)?
+            }
+            Invitation::Temporary(_) => return Err(auth("temporary trust scope required")),
+            _ if self.runtime.is_temporary() => return Err(auth("temporary comparison required")),
+            invitation => invitation.acquire(input_deadline, self.cancelled)?,
+        };
         let point = if self.responder {
             // The first point signals that the central has finished taking user input.
             Some(link.receive_flight(RecordKind::SpakePointA, input_deadline)?)

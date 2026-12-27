@@ -127,17 +127,26 @@ impl NoisePin {
                 next.pop_front();
             }
             next.push_back(init_hash);
-            let path = replay_path(&self.store.0.path);
-            let mut bytes = REPLAY_MAGIC.to_vec();
-            for hash in &next {
-                bytes.extend_from_slice(hash);
+            let path = self
+                .store
+                .0
+                .disk
+                .as_ref()
+                .map(|disk| replay_path(&disk.path));
+            if let Some(path) = &path {
+                let mut bytes = REPLAY_MAGIC.to_vec();
+                for hash in &next {
+                    bytes.extend_from_slice(hash);
+                }
+                super::write_temp(path, &bytes)
+                    .map_err(Error::Io)?
+                    .persist(path)
+                    .map_err(|err| Error::Io(err.error))?;
             }
-            super::write_temp(&path, &bytes)
-                .map_err(Error::Io)?
-                .persist(&path)
-                .map_err(|err| Error::Io(err.error))?;
             *confirmed = next;
-            super::sync_parent(&path).map_err(Error::CommittedNotSynced)?;
+            if let Some(path) = &path {
+                super::sync_parent(path).map_err(Error::CommittedNotSynced)?;
+            }
             if let Some(bucket) = self
                 .store
                 .0

@@ -19,7 +19,9 @@ fn picker_token_reuse_is_limited_to_active_rounds_and_recent_refreshes() {
     lock(picker_tokens())
         .get_mut(&runtime.peer_id())
         .unwrap()
-        .last_active = std::time::Instant::now() - crate::nearby::PICKER_PATH_TTL;
+        .last_active = std::time::Instant::now()
+        .checked_sub(crate::nearby::PICKER_PATH_TTL)
+        .unwrap();
     let next = runtime.nearby_picker_id().unwrap();
     assert!(next.expires > expires);
 }
@@ -45,6 +47,36 @@ fn nearby_pairing_checks_both_discovery_fields_against_the_authenticated_identit
 
 fn runtime(parent: &Path, name: &str) -> PeerRuntime {
     PeerRuntime::open(parent.join(name)).unwrap()
+}
+
+#[tokio::test]
+async fn temporary_trust_is_private_and_respects_local_tls_settings() {
+    let directory = tempfile::tempdir().unwrap();
+    let policy = TlsPolicy {
+        prefer_server: !TlsPolicy::default().prefer_server,
+        ..TlsPolicy::default()
+    };
+    let original = runtime(directory.path(), "original")
+        .with_tls_policy(policy)
+        .unwrap();
+    let other = runtime(directory.path(), "other");
+    let mut host = other.host("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let invite = host.open_invitation().unwrap();
+    let client = original.client();
+    let (local, remote) =
+        tokio::join!(client.pair(host.local_addr(), invite.code()), host.accept());
+    local.unwrap().close();
+    remote.unwrap().close();
+    let pins = directory.path().join("original").join("pins");
+    let before = std::fs::read(&pins).unwrap();
+    let isolated = original.temporary_scope().unwrap();
+    assert!(isolated.is_temporary());
+    assert_eq!(isolated.2.tls_policy, policy);
+    assert_eq!(isolated.peer_id(), original.peer_id());
+    assert_eq!(isolated.paired_peers(), Vec::new());
+    assert!(!isolated.revoke(other.peer_id()).await.unwrap());
+    assert!(original.is_pinned(other.peer_id()));
+    assert_eq!(std::fs::read(pins).unwrap(), before);
 }
 
 #[tokio::test]

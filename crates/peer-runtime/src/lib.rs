@@ -5,6 +5,7 @@ mod continuity;
 mod discovery;
 mod nearby;
 mod session;
+mod temporary;
 mod transfer;
 mod transport;
 mod wireless;

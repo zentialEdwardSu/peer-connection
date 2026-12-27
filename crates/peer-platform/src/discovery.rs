@@ -636,8 +636,9 @@ impl BleDiscovery {
             return Err(stale());
         }
         self.incoming_uplink = uplink;
-        self.caller_group = preface.starts_with(b"PCO2");
-        self.reply_requested = preface.starts_with(b"P3") && preface[2] & 0x80 != 0;
+        self.caller_group = preface.starts_with(b"PCO2") || preface.starts_with(b"TCO2");
+        self.reply_requested =
+            (preface.starts_with(b"P3") || preface.starts_with(b"T3")) && preface[2] & 0x80 != 0;
         Ok(())
     }
 
@@ -681,7 +682,8 @@ impl BleDiscovery {
                         }
                         self.incoming = Some((link, mtu));
                         self.incoming_round = Some(remote);
-                        self.caller_group = bytes.starts_with(b"PCO2");
+                        self.caller_group =
+                            bytes.starts_with(b"PCO2") || bytes.starts_with(b"TCO2");
                         self.incoming_uplink = uplink;
                         self.reply_requested = hint.group_owner().is_some() && bytes[2] & 0x80 != 0;
                         return Ok(Some((link, remote)));
@@ -839,9 +841,9 @@ impl Drop for BleDiscovery {
 fn parse_preface(bytes: &[u8], hint: D1Hint) -> io::Result<([u8; 8], Option<u16>)> {
     let local = hint.round_id().ok_or_else(stale)?;
     let frequency = match (hint.group_owner(), bytes) {
-        (None, [b'P', b'C', b'R', b'2', ..]) => None,
-        (None, [b'P', b'C', b'O', b'2', ..]) if hint.accepts_caller_group() => None,
-        (Some(_), [b'P', b'3', hi, lo, ..]) => {
+        (None, [b'P' | b'T', b'C', b'R', b'2', ..]) => None,
+        (None, [b'P' | b'T', b'C', b'O', b'2', ..]) if hint.accepts_caller_group() => None,
+        (Some(_), [b'P' | b'T', b'3', hi, lo, ..]) => {
             let mhz = u16::from_be_bytes([*hi & 0x7f, *lo]);
             (mhz != 0).then_some(mhz)
         }
@@ -861,6 +863,7 @@ fn request_id(bytes: &[u8], local: [u8; 8]) -> io::Result<[u8; 8]> {
 
 /// One-shot handoff of a single active generation. Does not permit restarting the driver.
 pub struct SelectedBle {
+    temporary: bool,
     driver: Arc<dyn BleDriver>,
     generation: BleGeneration,
     hint: D1Hint,
@@ -877,6 +880,12 @@ pub struct SelectedBle {
     stopped: OnceLock<StopResult>,
 }
 impl SelectedBle {
+    /// Mark a nearby outgoing preface as an invitation to a temporary session.
+    /// The marker only selects a UI prompt. It conveys no trust or consent.
+    pub fn request_temporary(&mut self) {
+        self.temporary = true;
+    }
+
     /// Request a group hosted by this outgoing caller. Send before the first GATT event.
     ///
     /// # Errors
@@ -953,6 +962,7 @@ impl SelectedBle {
         first: Option<BleEvent>,
     ) -> Self {
         Self {
+            temporary: false,
             driver: driver.clone(),
             generation,
             hint,
@@ -1084,6 +1094,9 @@ impl BleDriver for SelectedBle {
                 }
             } else {
                 request[..4].copy_from_slice(if self.caller_group { b"PCO2" } else { b"PCR2" });
+            }
+            if self.temporary {
+                request[0] = b'T';
             }
             request[4..12].copy_from_slice(&initiator);
             request[12..].copy_from_slice(&self.hint.round_id().ok_or_else(stale)?);

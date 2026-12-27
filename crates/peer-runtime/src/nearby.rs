@@ -40,6 +40,7 @@ type Authorizer = dyn Fn(DeviceId, DirectRole, Instant) -> Approval + Send + Syn
 type Prompt =
     dyn Fn(BleRole, Instant, &dyn Fn() -> bool) -> io::Result<SpakeInvitation> + Send + Sync;
 type DriverFactory = dyn Fn() -> io::Result<Arc<dyn BleDriver>> + Send + Sync;
+type DiscoveryStatus = dyn Fn(&'static str, bool, String) + Send + Sync;
 type RfcommProviderSlot = Arc<OnceLock<Arc<dyn peer_platform::bluetooth::RfcommProvider>>>;
 static GENERATION: AtomicU64 = AtomicU64::new(1);
 pub(crate) const PICKER_PATH_TTL: Duration = Duration::from_secs(15);
@@ -110,12 +111,18 @@ impl Default for DiscoveryOptions {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct DeviceId(u64, u64);
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Incoming {
+    Ordinary,
+    Temporary,
+}
+
 /// An observed device row. Discovery hints never prove identity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Device {
     round: u64,
     row: u64,
-    incoming: bool,
+    incoming: Option<Incoming>,
     ready: bool,
     short_code: Option<u16>,
     direct: bool,
@@ -124,6 +131,7 @@ pub struct Device {
     sources: [bool; 2],
     display_name: Option<DiscoveryName>,
     remote_round: Option<[u8; 8]>,
+    remote_tag: Option<[u8; 16]>,
 }
 
 impl Device {
@@ -136,6 +144,16 @@ impl Device {
     #[must_use]
     pub const fn device_id(&self) -> DeviceId {
         DeviceId(self.round, self.row)
+    }
+
+    /// Check whether this discovery row advertises the given live peer.
+    /// For display deduplication only. These public hints never authorize
+    /// a connection or a transfer, and may be absent on BLE-only rows.
+    #[must_use]
+    pub fn advertises_peer(&self, peer: PeerId) -> bool {
+        self.remote_round
+            .zip(self.remote_tag)
+            .is_some_and(|(round, tag)| crate::discovery::nearby_peer_hint(peer, round) == tag)
     }
 
     /// First two bytes of the advertised random round identifier for display as four hex digits.
@@ -159,7 +177,14 @@ impl Device {
     /// Whether this is an incoming connection request awaiting acceptance.
     #[must_use]
     pub const fn incoming(&self) -> bool {
-        self.incoming
+        self.incoming.is_some()
+    }
+
+    /// A nearby peer requested a one-connection invitation. This flag is
+    /// unauthenticated and must never be used to skip user confirmation.
+    #[must_use]
+    pub const fn temporary_invitation(&self) -> bool {
+        matches!(self.incoming, Some(Incoming::Temporary))
     }
 
     /// Whether this row includes an offer for Wi-Fi Direct.
@@ -219,6 +244,8 @@ pub use crate::bootstrap::HandoffSession as Connection;
 
 /// Nearby connections on explicitly authorized platform routes.
 pub struct PeerSdk {
+    discovery_status: Option<Arc<DiscoveryStatus>>,
+    temporary: Option<Arc<crate::temporary::Confirm>>,
     runtime: PeerRuntime,
     driver: Option<Arc<DriverFactory>>,
     route: ConnectionRoute,
@@ -253,6 +280,8 @@ impl PeerSdk {
     #[must_use]
     pub fn with_optional_ble(runtime: PeerRuntime, route: ConnectionRoute) -> Self {
         Self {
+            discovery_status: None,
+            temporary: None,
             runtime,
             driver: None,
             route,
@@ -428,6 +457,19 @@ impl PeerSdk {
         self
     }
 
+    /// Observe initial availability, failures and recovery for each enabled
+    /// source ("lan" or "ble") even while the other source remains healthy.
+    /// The reason is empty for available sources. Called synchronously when
+    /// starting a round or polling the picker, so the observer must not block.
+    #[must_use]
+    pub fn with_discovery_status(
+        mut self,
+        observer: impl Fn(&'static str, bool, String) + Send + Sync + 'static,
+    ) -> Self {
+        self.discovery_status = Some(Arc::new(observer));
+        self
+    }
+
     /// Supply a private invitation when establishing a new pair.
     /// The prompt runs on a blocking worker and must respect deadline and cancellation.
     #[must_use]
@@ -439,6 +481,23 @@ impl PeerSdk {
         + 'static,
     ) -> Self {
         self.prompt = Some(Arc::new(prompt));
+        self
+    }
+
+    /// Enable single-connection invitations. Return true only after local
+    /// approval. The central sends the invitation and the peripheral accepts.
+    /// Comparing the digits on both devices authenticates this first contact.
+    /// Without comparison the remote device identity remains unverified.
+    /// The callback must honor the deadline and cancellation.
+    #[must_use]
+    pub fn with_temporary_confirmation(
+        mut self,
+        confirm: impl Fn(BleRole, String, Instant, &dyn Fn() -> bool) -> io::Result<bool>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.temporary = Some(Arc::new(confirm));
         self
     }
 
@@ -492,6 +551,8 @@ impl PeerSdk {
         }
         self.options = options;
         Ok(Discovery(Self {
+            discovery_status: self.discovery_status.clone(),
+            temporary: self.temporary.clone(),
             runtime: self.runtime.clone(),
             driver: self.driver.clone(),
             route: self.route.clone(),
@@ -523,6 +584,9 @@ impl PeerSdk {
     /// # Errors
     /// Reports expired selections, authorization failure, timeout, or handoff failure.
     pub async fn connect(&mut self, device: Device) -> Result<Connection, Error> {
+        if device.temporary_invitation() {
+            return Err(Error::UntrustedPeer);
+        }
         self.connect_by_id(device.id()).await
     }
 
@@ -530,9 +594,31 @@ impl PeerSdk {
     ///
     /// # Errors
     /// Reports expired selections, authorization failure, timeout, or handoff failure.
-    pub async fn connect_by_id(
+    pub async fn connect_by_id(&mut self, id: (u64, u64)) -> Result<Connection, Error> {
+        self.connect_selected(id, None).await
+    }
+
+    /// Invite an unpaired device or accept its explicit temporary invitation.
+    /// Neither endpoint writes a pin or establishes a resumption listener.
+    ///
+    /// # Errors
+    /// Rejects pinned devices, background prompts, mode changes, or failed proofs.
+    pub async fn connect_temporary(&mut self, device: Device) -> Result<Connection, Error> {
+        if !self.foreground
+            || device.possible_peer().is_some()
+            || (device.incoming() && !device.temporary_invitation())
+        {
+            return Err(Error::UntrustedPeer);
+        }
+        let confirm = self.temporary.clone().ok_or(Error::InvitationUnavailable)?;
+        self.connect_selected(device.id(), Some((confirm, device.incoming())))
+            .await
+    }
+
+    async fn connect_selected(
         &mut self,
         (round_id, row_id): (u64, u64),
+        invitation: Option<(Arc<crate::temporary::Confirm>, bool)>,
     ) -> Result<Connection, Error> {
         let active = self.round.clone().ok_or(Error::Disconnected)?;
         let mut slot = active.control().await;
@@ -540,63 +626,49 @@ impl PeerSdk {
         let deadline = Instant::now()
             .checked_add(self.timeout)
             .ok_or(Error::Timeout)?;
-        let (lan_path, mut ble_path) = round.lan_first(round_id, row_id, deadline).await?;
+        let (mut lan_path, mut ble_path) = round.lan_first(round_id, row_id, deadline).await?;
+        let accepting = matches!(&invitation, Some((_, true)));
+        let temporary = invitation.map(|(confirm, _)| confirm);
+        let isolated = temporary.is_some();
+        if accepting
+            && ![lan_path, ble_path]
+                .into_iter()
+                .flatten()
+                .any(Path::temporary)
+        {
+            // An expired invitation cannot silently turn into an outgoing call.
+            return Err(Error::Disconnected);
+        }
+        for path in [lan_path, ble_path].into_iter().flatten() {
+            if (path.incoming() && path.temporary() != temporary.is_some())
+                || (temporary.is_some() && path.paired())
+            {
+                return Err(Error::UntrustedPeer);
+            }
+        }
+        if isolated {
+            if ble_path.is_some_and(Path::temporary) {
+                lan_path = None;
+            } else if lan_path.is_some_and(Path::temporary) {
+                ble_path = None;
+            }
+        }
         let mut round = slot.take().ok_or(Error::Disconnected)?;
         let mut handshake = None;
         let operation = Box::pin(async {
             if let Some(path) = lan_path
-                && (path.incoming()
-                    || !matches!(ble_path, Some(Path::IncomingBle { direct: false, .. })))
+                && let Some(connection) = self
+                    .try_lan(
+                        &mut round,
+                        row_id,
+                        path,
+                        &mut ble_path,
+                        temporary.as_ref(),
+                        deadline,
+                    )
+                    .await?
             {
-                let lan = round
-                    .lan
-                    .as_ref()
-                    .ok_or(Error::Disconnected)?
-                    .select(path)
-                    .await;
-                match lan {
-                    Ok(lan) => {
-                        round.drain();
-                        let incoming = round
-                            .rows
-                            .paths(row_id)
-                            .into_iter()
-                            .find(|path| matches!(path, Path::IncomingBle { .. }));
-                        if incoming.is_some() && !path.incoming() {
-                            ble_path = incoming;
-                        }
-                        if path.incoming()
-                            || !matches!(ble_path, Some(Path::IncomingBle { direct: false, .. }))
-                        {
-                            // Do not spend a TCP admission slot merely to test reachability.
-                            // Once a prompt starts, never start a second pairing flow.
-                            let prompted = Arc::new(AtomicBool::new(false));
-                            let prompt = self.prompt.clone().map(|prompt| {
-                                let flag = prompted.clone();
-                                Arc::new(move |role, until, stop: &dyn Fn() -> bool| {
-                                    flag.store(true, Ordering::Release);
-                                    prompt(role, until, stop)
-                                }) as Arc<Prompt>
-                            });
-                            let fallback = ble_path.is_some() && matches!(path, Path::Lan(_));
-                            let committed = AtomicBool::new(false);
-                            let result = lan
-                                .connect(path, fallback, &committed, prompt, deadline)
-                                .await;
-                            if !fallback
-                                || committed.load(Ordering::Acquire)
-                                || prompted.load(Ordering::Acquire)
-                                || !result.as_ref().is_err_and(retryable_lan_failure)
-                            {
-                                return result;
-                            }
-                        }
-                    }
-                    Err(error) if ble_path.is_none() || !retryable_lan_failure(&error) => {
-                        return Err(error);
-                    }
-                    Err(_) => {}
-                }
+                return Ok(connection);
             }
             let path = ble_path.ok_or(Error::Disconnected)?;
             if let Some(lan) = round.lan.take() {
@@ -611,7 +683,7 @@ impl PeerSdk {
                 .ok_or(Error::Disconnected)?
                 .select(path)
                 .await?;
-            handshake = Some(self.connect_ble(selected, path, route, deadline)?);
+            handshake = Some(self.connect_ble(selected, path, route, deadline, temporary)?);
             let (_, result) = handshake.as_mut().ok_or(Error::Disconnected)?;
             result.await.map_err(|_| Error::Disconnected)?
         });
@@ -626,8 +698,83 @@ impl PeerSdk {
             }
         }
         let stopped = round.stop().await;
-        cleanup.and(stopped)?;
-        result.map_err(|_| Error::Timeout)?
+        if let Err(error) = cleanup.and(stopped) {
+            if let Ok(Ok(connection)) = result {
+                connection.shutdown().await?;
+            }
+            return Err(error);
+        }
+        let connection = result.map_err(|_| Error::Timeout)??;
+        // A concurrent durable pairing may have completed since selection.
+        // Never present that identity as an unpaired temporary connection.
+        if isolated && self.runtime.is_pinned(connection.info().peer_id) {
+            connection.shutdown().await?;
+            return Err(Error::UntrustedPeer);
+        }
+        Ok(connection)
+    }
+
+    // None allows a BLE attempt. Rejecting or failing an established invitation
+    // must never start another consent flow or trigger a network change.
+    async fn try_lan(
+        &self,
+        round: &mut Round,
+        row_id: u64,
+        path: Path,
+        ble_path: &mut Option<Path>,
+        temporary: Option<&Arc<crate::temporary::Confirm>>,
+        deadline: Instant,
+    ) -> Result<Option<Connection>, Error> {
+        let use_incoming_ble = |ble: Option<Path>| {
+            !path.incoming() && matches!(ble, Some(Path::IncomingBle { direct: false, .. }))
+        };
+        if use_incoming_ble(*ble_path) {
+            return Ok(None);
+        }
+        let source = round.lan.as_ref().ok_or(Error::Disconnected)?;
+        let lan = match source.select(path).await {
+            Ok(lan) => lan,
+            Err(error) if ble_path.is_some() && retryable_lan_failure(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        round.drain();
+        if !path.incoming()
+            && let Some(incoming) = round.rows.paths(row_id).into_iter().find(|candidate| {
+                matches!(candidate, Path::IncomingBle { .. })
+                    && candidate.temporary() == temporary.is_some()
+            })
+        {
+            *ble_path = Some(incoming);
+            if use_incoming_ble(*ble_path) {
+                return Ok(None);
+            }
+        }
+        let fallback = ble_path.is_some() && matches!(path, Path::Lan(_));
+        let committed = AtomicBool::new(false);
+        let prompted = Arc::new(AtomicBool::new(false));
+        let result = if let Some(confirm) = temporary {
+            lan.connect_temporary(path, fallback, &committed, confirm.clone(), deadline)
+                .await
+        } else {
+            let prompt = self.prompt.clone().map(|prompt| {
+                let flag = prompted.clone();
+                Arc::new(move |role, until, stop: &dyn Fn() -> bool| {
+                    flag.store(true, Ordering::Release);
+                    prompt(role, until, stop)
+                }) as Arc<Prompt>
+            });
+            lan.connect(path, fallback, &committed, prompt, deadline)
+                .await
+        };
+        if fallback
+            && !committed.load(Ordering::Acquire)
+            && !prompted.load(Ordering::Acquire)
+            && result.as_ref().is_err_and(retryable_lan_failure)
+        {
+            Ok(None)
+        } else {
+            result.map(Some)
+        }
     }
 
     async fn ble_route(
@@ -673,14 +820,15 @@ impl PeerSdk {
 
     fn connect_ble(
         &self,
-        selected: peer_platform::SelectedBle,
+        mut selected: peer_platform::SelectedBle,
         path: Path,
         route: ConnectionRoute,
         deadline: Instant,
+        temporary: Option<Arc<crate::temporary::Confirm>>,
     ) -> Result<Handshake, Error> {
         let handle = tokio::runtime::Handle::current();
         let direct = selected.hint().is_p2p();
-        let runtime = match (&self.route, direct) {
+        let mut runtime = match (&self.route, direct) {
             (ConnectionRoute::Lan { interface, prefix }, true) => {
                 self.runtime.with_picker_lan(interface.clone(), *prefix)
             }
@@ -693,7 +841,16 @@ impl PeerSdk {
         if let Path::Ble { peer, .. } | Path::IncomingBle { peer, .. } = path {
             options.peer = peer;
         }
-        if options.peer.is_none()
+        if let Some(confirm) = temporary {
+            if options.peer.is_some() {
+                return Err(Error::UntrustedPeer);
+            }
+            if selected.role() == BleRole::Central {
+                selected.request_temporary();
+            }
+            runtime = runtime.temporary_scope()?;
+            options.invitation = Some(PairingInvitation::Temporary(confirm));
+        } else if options.peer.is_none()
             && let Some(prompt) = self.prompt.clone()
         {
             let role = selected.role();
@@ -770,6 +927,10 @@ impl SourceEvents {
     }
 
     fn notify(&self, notice: Notice) {
+        // Keep room for source transitions even under a burst of sightings.
+        if matches!(notice, Notice::Path(path) if !path.incoming()) && self.notice.capacity() <= 4 {
+            return;
+        }
         if !self.cancelled() {
             let _ = self.notice.try_send(notice);
         }
@@ -816,6 +977,7 @@ struct Round {
     ble_cancel: Arc<AtomicBool>,
     lan: Option<lan::SourceTask>,
     notices: mpsc::Receiver<Notice>,
+    discovery_status: Option<Arc<DiscoveryStatus>>,
     ble_failure: Option<String>,
     lan_failure: Option<String>,
     reported_failure: bool,
@@ -908,6 +1070,7 @@ impl Round {
             lan: None,
             notices,
             ble_failure: None,
+            discovery_status: sdk.discovery_status.clone(),
             lan_failure: None,
             reported_failure: false,
             delivered: HashSet::new(),
@@ -927,20 +1090,26 @@ impl Round {
                         route: sdk.route.clone(),
                         fallback: sdk.direct.clone().filter(|_| sdk.authorize.is_none()),
                         channels: sdk.channels.clone(),
-                        accept_caller_group: sdk.accept_caller_group,
-                        prefer_owner: sdk.prefer_owner
-                            && sdk.authorize.is_none()
-                            && sdk.channels.is_none(),
-                        automatic: sdk.direct.is_some() || sdk.authorize.is_some(),
+                        policy: ble::RoutePolicy {
+                            accept_caller_group: sdk.accept_caller_group,
+                            prefer_owner: sdk.prefer_owner
+                                && sdk.authorize.is_none()
+                                && sdk.channels.is_none(),
+                            automatic: sdk.direct.is_some() || sdk.authorize.is_some(),
+                        },
                         udp: options.udp,
-                        pair: sdk.foreground && sdk.prompt.is_some(),
+                        pair: sdk.foreground && (sdk.prompt.is_some() || sdk.temporary.is_some()),
+                        temporary: sdk.foreground && sdk.temporary.is_some(),
                         name: sdk.device_name,
                         id: token,
                         rfcomm: rfcomm.clone(),
                     },
                 ));
             } else {
-                round.ble_failure = Some("BLE adapter unavailable".into());
+                round.handle(Notice::Failed(
+                    Source::Ble,
+                    "BLE adapter unavailable".into(),
+                ));
             }
         }
         if options.udp {
@@ -952,7 +1121,8 @@ impl Round {
                         prefix: *prefix,
                         target: sdk.target,
                         id: token,
-                        pair: sdk.foreground && sdk.prompt.is_some(),
+                        pair: sdk.foreground && (sdk.prompt.is_some() || sdk.temporary.is_some()),
+                        temporary: sdk.foreground && sdk.temporary.is_some(),
                         name: sdk.device_name,
                         rfcomm,
                     },
@@ -963,7 +1133,10 @@ impl Round {
                     },
                 ));
             } else {
-                round.lan_failure = Some("authorized LAN interface unavailable".into());
+                round.handle(Notice::Failed(
+                    Source::Udp,
+                    "authorized LAN interface unavailable".into(),
+                ));
             }
         }
         Ok(round)
@@ -989,22 +1162,30 @@ impl Round {
             Notice::Lost(path) => self.rows.remove_path(path),
             Notice::Hidden(path) => self.rows.hide_source(path),
             Notice::Path(path) => self.rows.observe(path, Instant::now()),
-            Notice::Ready(Source::Ble) => {
-                self.ble_failure = None;
-                self.reported_failure = false;
-            }
-            Notice::Ready(Source::Udp) => {
-                self.lan_failure = None;
+            Notice::Ready(source) => {
+                self.source_status(source, None);
                 self.reported_failure = false;
             }
             Notice::Failed(source, reason) => {
                 self.rows.remove_source(source);
-                match source {
-                    Source::Ble => self.ble_failure = Some(reason),
-                    Source::Udp => self.lan_failure = Some(reason),
-                }
+                self.source_status(source, Some(reason));
             }
         }
+    }
+
+    fn source_status(&mut self, source: Source, reason: Option<String>) {
+        let (name, previous) = match source {
+            Source::Ble => ("ble", &mut self.ble_failure),
+            Source::Udp => ("lan", &mut self.lan_failure),
+        };
+        // A failed driver retries every second. Report the same cause once.
+        if reason.is_some() && *previous == reason {
+            return;
+        }
+        if let Some(observer) = &self.discovery_status {
+            observer(name, reason.is_none(), reason.clone().unwrap_or_default());
+        }
+        *previous = reason;
     }
 
     fn drain(&mut self) {
@@ -1104,6 +1285,14 @@ impl Discovery {
     /// Reports stale rows, authorization and connection failures.
     pub async fn connect(mut self, device: Device) -> Result<Connection, Error> {
         self.0.connect(device).await
+    }
+
+    /// Consume this picker to invite or accept a single temporary connection.
+    ///
+    /// # Errors
+    /// Reports stale selections, declined confirmation or failed authentication.
+    pub async fn connect_temporary(mut self, device: Device) -> Result<Connection, Error> {
+        self.0.connect_temporary(device).await
     }
 
     /// Stop this picker and wait for its workers.

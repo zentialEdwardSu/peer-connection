@@ -35,6 +35,25 @@ static int32_t read_signed_le32(const uint8_t *source)
     return (int32_t)bits;
 }
 
+/* ACE supplies 128-bit UUIDs in little-endian advertising byte order. */
+static const uint8_t dynamic_suffix[] = {0x52, 0x94, 0x91, 0x7a, 0x6f, 0xd3};
+
+bool kindle_beacon_may_be_dynamic(const void *record, size_t record_size)
+{
+    if (record == NULL || record_size < KINDLE_BEACON_RECORD_MIN_SIZE)
+        return false;
+    const uint8_t *bytes = record;
+    size_t length = read_le16(bytes + KINDLE_BEACON_PAYLOAD_LEN_OFFSET);
+    if (length > KINDLE_BEACON_PAYLOAD_CAP)
+        return false;
+    const uint8_t *payload = bytes + KINDLE_BEACON_PAYLOAD_OFFSET;
+    for (size_t end = 18; end <= length; ++end) {
+        if (!memcmp(payload + end - sizeof dynamic_suffix, dynamic_suffix, sizeof dynamic_suffix))
+            return true;
+    }
+    return false;
+}
+
 static bool describe_uuid(struct kindle_beacon_ad *ad, const uint8_t *data, size_t width,
                           const uint8_t *target_uuid, bool list, const uint8_t *name, size_t name_len)
 {
@@ -44,14 +63,14 @@ static bool describe_uuid(struct kindle_beacon_ad *ad, const uint8_t *data, size
     for (size_t i = 0; i < width; ++i)
         uuid[end - i - 1] = data[i];
     /* Dynamic discovery uses a complete UUID list or named service-data scan response. */
-    static const uint8_t prefix[] = {0xd3, 0x6f, 0x7a, 0x91, 0x94, 0x52};
     const uint8_t version = uuid[6];
     const bool valid_version_flags =
         (version == 0xd1 && !(uuid[7] & 0x80)) ||
         (version == 0xd2 && !(uuid[7] & 0xc0) &&
          (!(uuid[7] & 0x20) || (uuid[7] & 0x12) == 0x12)) ||
         (version == 0xd3 && (uuid[7] & 0x92) == 0x92);
-    if ((list || name_len != 0) && width == 16 && !memcmp(uuid, prefix, sizeof prefix) &&
+    if ((list || name_len != 0) && width == 16 &&
+        !memcmp(data + width - sizeof dynamic_suffix, dynamic_suffix, sizeof dynamic_suffix) &&
         valid_version_flags &&
         (uuid[7] & 0x0c) && read_le32(uuid + 8) != 0) {
         if (ad->has_dynamic_hint && memcmp(uuid, ad->dynamic_uuid, sizeof uuid))

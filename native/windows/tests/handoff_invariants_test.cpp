@@ -23,6 +23,13 @@ void central() {
     nl_ble::watcher_stop unexpectedlyStopped;
     unexpectedlyStopped.stopped(true);
     check(unexpectedlyStopped.confirmed && unexpectedlyStopped.aborted);
+    check(unexpectedlyStopped.released(true, true));
+    check(!unexpectedlyStopped.released(false, true));
+    nl_ble::watcher_stop radioOff;
+    check(radioOff.released(true, false));
+    check(!radioOff.released(true, true));
+    radioOff.stopped(false);
+    check(radioOff.aborted && radioOff.released(true, true));
     nl_ble::watcher_stop intentionalStop;
     intentionalStop.requested = true;
     check(!intentionalStop.confirmed);

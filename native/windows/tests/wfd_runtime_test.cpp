@@ -654,6 +654,14 @@ void verifyDirectOperations() {
 }
 
 int main(int argc, char** argv) {
+    using namespace std::chrono_literals;
+    require(retryStationRestore(StaAction::Restore, StaConnection::Disconnected, true, 1, 2s) &&
+            !retryStationRestore(StaAction::Restore, StaConnection::Disconnected, true, 1, 1999ms) &&
+            !retryStationRestore(StaAction::Restore, StaConnection::Disconnected, true, 2, 3s) &&
+            !retryStationRestore(StaAction::Restore, StaConnection::Other, true, 1, 3s) &&
+            !retryStationRestore(StaAction::UserOverride, StaConnection::Disconnected, true, 1, 3s) &&
+            !retryStationRestore(StaAction::Restore, StaConnection::Disconnected, false, 1, 3s),
+            "retry a queued restore only once on a verified idle adapter");
     if (argc == 2 && std::string_view(argv[1]) == "--strict-sta") {
         verifyLegacyStaPolicy();
         verifyStrictStaPolicy();

@@ -185,11 +185,15 @@ impl Identity {
 }
 
 struct Database {
-    path: PathBuf,
-    _lock: File,
+    disk: Option<DiskStore>,
     pins: Mutex<PinRecords>,
     confirmed_inits: Mutex<VecDeque<[u8; 32]>>,
     noise_attempts: Mutex<BTreeMap<Option<PeerId>, noise_psk::AttemptWindow>>,
+}
+
+struct DiskStore {
+    path: PathBuf,
+    _lock: File,
 }
 
 #[derive(Clone, Default)]
@@ -252,6 +256,18 @@ pub struct FirstPinSnapshot {
 }
 
 impl PinStore {
+    /// Isolated trust scope for a single temporary connection. The store has
+    /// no filesystem path and cannot modify device trust or replay state.
+    #[must_use]
+    pub fn temporary() -> Self {
+        Self(Arc::new(Database {
+            disk: None,
+            pins: Mutex::default(),
+            confirmed_inits: Mutex::default(),
+            noise_attempts: Mutex::default(),
+        }))
+    }
+
     /// Capture the revision that a first pin commit must still observe.
     ///
     /// # Errors
@@ -363,8 +379,7 @@ impl PinStore {
         }
         let confirmed = noise_psk::load_replays(&path)?;
         Ok(Self(Arc::new(Database {
-            path,
-            _lock: lock,
+            disk: Some(DiskStore { path, _lock: lock }),
             pins: Mutex::new(pins),
             confirmed_inits: Mutex::new(confirmed),
             noise_attempts: Mutex::default(),
@@ -429,6 +444,11 @@ impl PinStore {
         if next.entries.len() > PIN_LIMIT {
             return Err(Error::InvalidStore.into());
         }
+        let Some(DiskStore { path, .. }) = &self.0.disk else {
+            next.discovery = None;
+            *pins = next;
+            return Ok(true);
+        };
         let mut bytes =
             Vec::with_capacity(PIN_MAGIC_V2.len() + 8 + next.entries.len() * PIN_RECORD_LEN);
         bytes.extend_from_slice(PIN_MAGIC_V2);
@@ -436,13 +456,13 @@ impl PinStore {
         for (peer, pin) in &next.entries {
             pin.encode(peer, &mut bytes);
         }
-        write_temp(&self.0.path, &bytes)
+        write_temp(path, &bytes)
             .map_err(Error::Io)?
-            .persist(&self.0.path)
+            .persist(path)
             .map_err(|error| Error::Io(error.error))?;
         next.discovery = None;
         *pins = next;
-        sync_parent(&self.0.path).map_err(Error::CommittedNotSynced)?;
+        sync_parent(path).map_err(Error::CommittedNotSynced)?;
         Ok(true)
     }
 }

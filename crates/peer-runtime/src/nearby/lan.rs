@@ -27,6 +27,8 @@ use crate::{
     random,
 };
 
+mod temporary;
+
 pub(super) const PORT: u16 = 44195;
 type RoundId = [u8; 8];
 type Tag = [u8; 16];
@@ -45,6 +47,7 @@ pub(super) struct Offer {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Request {
+    pub(super) commitment: Option<[u8; 32]>,
     pub(super) source: SocketAddr,
     pub(super) client: RoundId,
     pub(super) peer_hint: Tag,
@@ -107,6 +110,7 @@ impl Network {
 }
 
 pub(super) struct Config {
+    pub(super) temporary: bool,
     pub(super) runtime: PeerRuntime,
     pub(super) interface: Arc<dyn LocalInterfaceLease>,
     pub(super) prefix: u8,
@@ -185,6 +189,7 @@ impl SourceTask {
 }
 
 pub(super) struct Active {
+    temporary: bool,
     runtime: PeerRuntime,
     network: Network,
     host: Host,
@@ -196,7 +201,7 @@ pub(super) struct Active {
     seeker: ProbeSocket,
     listen: UdpSocket,
     next_probe: time::Instant,
-    requests: HashMap<(SocketAddr, RoundId), (Tag, Instant)>,
+    requests: HashMap<(SocketAddr, RoundId), (Request, Instant)>,
     response_budget: (Instant, u8),
     packet: Vec<u8>,
 }
@@ -231,6 +236,7 @@ impl Active {
         let listen = UdpSocket::from_std(listener)?;
         let seeker = ProbeSocket::from_socket(UdpSocket::from_std(seeker)?, network.responder)?;
         Ok(Self {
+            temporary: config.temporary,
             runtime,
             network,
             host,
@@ -265,8 +271,13 @@ impl Active {
                 let Some((len, source)) = receive_datagram(received)? else { return Ok(()); };
                 if self.network.allows(source) {
                     match Packet::decode(&self.packet[..len]) {
-                        Ok(Packet::Connect { client, server, peer_hint }) => {
-                            if let Some(request) = self.request(source, client, server, peer_hint) {
+                        Ok(packet @ (Packet::Connect { client, server, peer_hint } |
+                            Packet::TemporaryInvite { client, server, peer_hint, .. })) => {
+                            let commitment = match packet {
+                                Packet::TemporaryInvite { commitment, .. } => Some(commitment),
+                                _ => None,
+                            };
+                            if let Some(request) = self.request(source, client, server, peer_hint, commitment) {
                                 events.notify(Notice::Path(Path::IncomingLan(request)));
                                 if self.admit_response() {
                                     let pending = Packet::Pending { client, server }.encode();
@@ -361,6 +372,7 @@ impl Active {
         client: RoundId,
         server: RoundId,
         peer_hint: Tag,
+        commitment: Option<[u8; 32]>,
     ) -> Option<Request> {
         if !self.network.allows(source) || server != self.id || client == self.id {
             return None;
@@ -368,11 +380,9 @@ impl Active {
         self.requests
             .retain(|_, (_, seen)| seen.elapsed() < Duration::from_secs(15));
         let key = (source, client);
-        if self
-            .requests
-            .get(&key)
-            .is_some_and(|(tag, _)| *tag != peer_hint)
-        {
+        if self.requests.get(&key).is_some_and(|(previous, _)| {
+            previous.peer_hint != peer_hint || previous.commitment != commitment
+        }) {
             return None;
         }
         if !self.requests.contains_key(&key)
@@ -387,16 +397,20 @@ impl Active {
             return None;
         }
         let peer = match_pin(&self.runtime, client, peer_hint).ok()?;
-        if peer.is_none() && !self.pair {
+        if (peer.is_none() && !self.pair)
+            || (commitment.is_some() && (peer.is_some() || !self.temporary))
+        {
             return None;
         }
-        self.requests.insert(key, (peer_hint, Instant::now()));
-        Some(Request {
+        let request = Request {
+            commitment,
             source,
             client,
             peer_hint,
             peer,
-        })
+        };
+        self.requests.insert(key, (request, Instant::now()));
+        Some(request)
     }
 
     fn live(&self, path: Path) -> bool {
@@ -405,8 +419,8 @@ impl Active {
             Path::IncomingLan(request) => self
                 .requests
                 .get(&(request.source, request.client))
-                .is_some_and(|(hint, seen)| {
-                    *hint == request.peer_hint && seen.elapsed() < Duration::from_secs(15)
+                .is_some_and(|(stored, seen)| {
+                    *stored == request && seen.elapsed() < Duration::from_secs(15)
                 }),
             _ => false,
         }
@@ -444,7 +458,7 @@ impl Active {
                             if let Ok(Packet::Connect { client: other, server: addressed, peer_hint }) = Packet::decode(&self.packet[..len])
                                 && other == server
                                 && peer_hint == offer.peer_hint
-                                && let Some(request) = self.request(source, other, addressed, peer_hint)
+                                && let Some(request) = self.request(source, other, addressed, peer_hint, None)
                             {
                                 let local_yields = offer.peer.map_or(client > server, |peer| self.runtime.peer_id() > peer);
                                 if local_yields {
@@ -504,7 +518,7 @@ impl Active {
     }
 
     async fn accept(
-        mut self,
+        self,
         request: Request,
         prompt: Option<Arc<Prompt>>,
         deadline: Instant,
@@ -524,6 +538,19 @@ impl Active {
                 request.peer_hint,
             )?;
         }
+        let expected = Packet::Connect {
+            client: request.client,
+            server: self.id,
+            peer_hint: request.peer_hint,
+        };
+        self.accept_ready(request, expected).await
+    }
+
+    async fn accept_ready(
+        mut self,
+        request: Request,
+        expected: Packet,
+    ) -> Result<Connection, Error> {
         let ready = Packet::Ready {
             client: request.client,
             server: self.id,
@@ -546,9 +573,8 @@ impl Active {
                 }
                 received = self.listen.recv_from(&mut self.packet) => {
                     let Some((len, source)) = receive_datagram(received)? else { continue; };
-                    if source == request.source && Packet::decode(&self.packet[..len]) == Ok(Packet::Connect {
-                        client: request.client, server: self.id, peer_hint: request.peer_hint,
-                    }) && self.admit_response() {
+                    if source == request.source && Packet::decode(&self.packet[..len]) == Ok(expected)
+                        && self.admit_response() {
                         self.listen.send_to(&ready, request.source).await?;
                     }
                 }

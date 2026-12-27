@@ -30,21 +30,18 @@ impl Radio {
         let join = tokio::task::spawn_blocking(move || {
             while !events.cancelled() {
                 let result = match Active::start(factory.as_ref(), &events, &config) {
-                    Ok(mut active) => {
-                        events.notify(Notice::Ready(Source::Ble));
-                        loop {
-                            if events.cancelled() {
-                                return active.radio.shutdown().map_err(Into::into);
-                            }
-                            if let Ok((path, reply)) = commands.try_recv() {
-                                let _ = reply.send(active.select(path, &config));
-                                return Ok(());
-                            }
-                            if let Err(error) = active.poll(&events, &config) {
-                                break error;
-                            }
+                    Ok(mut active) => loop {
+                        if events.cancelled() {
+                            return active.radio.shutdown().map_err(Into::into);
                         }
-                    }
+                        if let Ok((path, reply)) = commands.try_recv() {
+                            let _ = reply.send(active.select(path, &config));
+                            return Ok(());
+                        }
+                        if let Err(error) = active.poll(&events, &config) {
+                            break error;
+                        }
+                    },
                     Err(error) => error,
                 };
                 events.notify(Notice::Failed(Source::Ble, format!("BLE: {result}")));
@@ -76,16 +73,21 @@ impl Radio {
     }
 }
 
+pub(super) struct RoutePolicy {
+    pub(super) automatic: bool,
+    pub(super) accept_caller_group: bool,
+    pub(super) prefer_owner: bool,
+}
+
 pub(super) struct Config {
     pub(super) runtime: PeerRuntime,
     pub(super) route: crate::bootstrap::ConnectionRoute,
     pub(super) fallback: Option<crate::bootstrap::WifiDirectOptions>,
     pub(super) channels: Option<super::channel::Channels>,
-    pub(super) automatic: bool,
-    pub(super) accept_caller_group: bool,
-    pub(super) prefer_owner: bool,
+    pub(super) policy: RoutePolicy,
     pub(super) udp: bool,
     pub(super) pair: bool,
+    pub(super) temporary: bool,
     pub(super) name: Option<DiscoveryName>,
     pub(super) id: [u8; 8],
     pub(super) rfcomm: super::RfcommProviderSlot,
@@ -93,6 +95,7 @@ pub(super) struct Config {
 
 struct Active {
     radio: BleDiscovery,
+    ready: bool,
     advertising: Option<D1Hint>,
     direct_filter: Option<bool>,
     incoming: HashMap<BleLinkId, Incoming>,
@@ -131,7 +134,8 @@ impl Active {
             crate::bootstrap::ConnectionRoute::Lan { interface, .. } => {
                 // A local association doesn't prove the peer shares this LAN.
                 // UDP advertises the LAN route with the same round identifier.
-                config.automatic && (config.udp || interface.is_lost() || config.channels.is_some())
+                config.policy.automatic
+                    && (config.udp || interface.is_lost() || config.channels.is_some())
             }
         };
         if direct && let Some(options) = &config.fallback {
@@ -145,7 +149,7 @@ impl Active {
         let hint = if advertise {
             let flags =
                 D1Hint::connectable_flags(false, direct) & if config.pair { u8::MAX } else { !4 };
-            let flags = if direct && config.accept_caller_group {
+            let flags = if direct && config.policy.accept_caller_group {
                 flags | 0x20
             } else {
                 flags
@@ -178,8 +182,9 @@ impl Active {
         };
         Ok(Self {
             radio,
+            ready: false,
             advertising: hint,
-            direct_filter: (!config.automatic).then_some(direct),
+            direct_filter: (!config.policy.automatic).then_some(direct),
             incoming: HashMap::new(),
         })
     }
@@ -226,7 +231,38 @@ impl Active {
         });
     }
 
-    fn poll(&mut self, events: &SourceEvents, config: &Config) -> Result<(), Error> {
+    fn next(&mut self, events: &SourceEvents) -> Result<Option<BleEvent>, Error> {
+        let event = self.radio.next_nearby_event(Duration::from_millis(100))?;
+        // A driver accepting the start request does not mean the radio has
+        // started. In particular Android can still report scan throttling.
+        match &event {
+            Some(
+                BleEvent::Started {
+                    state: BleStartState::Ready,
+                    ..
+                }
+                | BleEvent::CandidateFound { .. }
+                | BleEvent::LinkReady { .. },
+            ) if !self.ready => {
+                self.ready = true;
+                events.notify(Notice::Ready(Source::Ble));
+            }
+            Some(BleEvent::Failed {
+                link: None, reason, ..
+            }) => return Err(io::Error::other(format!("discovery failed: {reason:?}")).into()),
+            Some(BleEvent::Stopped { .. }) => {
+                return Err(io::Error::other("discovery stopped").into());
+            }
+            Some(BleEvent::Started {
+                state: BleStartState::ReadyWithoutHint,
+                ..
+            }) => return Err(io::Error::other("advertisement hint unavailable").into()),
+            _ => {}
+        }
+        Ok(event)
+    }
+
+    fn expire_requests(&mut self, events: &SourceEvents) {
         let now = Instant::now();
         self.incoming.retain(|&link, entry| {
             if entry.deadline > now {
@@ -238,7 +274,11 @@ impl Active {
             }
             false
         });
-        match self.radio.next_nearby_event(Duration::from_millis(100))? {
+    }
+
+    fn poll(&mut self, events: &SourceEvents, config: &Config) -> Result<(), Error> {
+        self.expire_requests(events);
+        match self.next(events)? {
             Some(BleEvent::CandidateFound {
                 generation,
                 candidate,
@@ -297,19 +337,23 @@ impl Active {
                 } else if let Ok((round, uplink_mhz)) = self.radio.nearby_request_hint(&bytes) {
                     let hint = self.advertising.ok_or(Error::Disconnected)?;
                     let (peer, ready) = config.authentication(round, hint);
-                    if peer.is_none() && !config.pair {
+                    let temporary = bytes.starts_with(b"T");
+                    if (peer.is_none() && !config.pair)
+                        || (temporary && (!config.temporary || peer.is_some()))
+                    {
                         self.incoming.remove(&link);
                         self.radio.dismiss_nearby(link);
                         return Ok(());
                     }
                     let path = Path::IncomingBle {
+                        temporary,
                         generation,
                         link,
                         round,
                         uplink_mhz,
                         peer,
                         direct: hint.is_p2p(),
-                        caller_group: bytes.starts_with(b"PCO2"),
+                        caller_group: bytes.starts_with(b"PCO2") || bytes.starts_with(b"TCO2"),
                         ready,
                     };
                     entry.preface = bytes;
@@ -321,14 +365,6 @@ impl Active {
                     self.radio.dismiss_nearby(link);
                 }
             }
-            Some(
-                BleEvent::Failed { .. }
-                | BleEvent::Stopped { .. }
-                | BleEvent::Started {
-                    state: BleStartState::ReadyWithoutHint,
-                    ..
-                },
-            ) => return Err(Error::Disconnected),
             _ => {}
         }
         Ok(())
@@ -410,14 +446,13 @@ impl Active {
 
 impl Config {
     fn can_offer_group(&self) -> bool {
-        if !self.prefer_owner {
+        if !self.policy.prefer_owner {
             return false;
         }
-        let options = match (&self.fallback, &self.route) {
-            (Some(options), _) | (None, crate::bootstrap::ConnectionRoute::WifiDirect(options)) => {
-                options
-            }
-            _ => return false,
+        let ((Some(options), _) | (None, crate::bootstrap::ConnectionRoute::WifiDirect(options))) =
+            (&self.fallback, &self.route)
+        else {
+            return false;
         };
         let caps = options.driver.capabilities();
         caps.can_keep_uplink && caps.roles.contains(&peer_platform::WifiRole::P2pGo)

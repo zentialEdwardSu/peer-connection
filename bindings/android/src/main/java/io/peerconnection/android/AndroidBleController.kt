@@ -11,7 +11,6 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -90,18 +89,6 @@ internal class AndroidBleController(
   }
 
   private suspend fun scan(session: Session) {
-    // Android throttles scan starts across SDK instances in the same app.
-    while (true) {
-      if (!synchronized(lock) { isActive(session) }) return
-      val wait = synchronized(scanGate) {
-        val now = SystemClock.elapsedRealtime()
-        val remaining = nextScanStart - now
-        if (remaining <= 0) nextScanStart = now + SCAN_SPACING_MS
-        remaining
-      }
-      if (wait <= 0) break
-      delay(wait)
-    }
     scanner.scan(
       dynamic = session.dynamic,
       onStarted = { synchronized(lock) { emit(session, STARTED) } },
@@ -367,9 +354,6 @@ internal class AndroidBleController(
   }
 
   private companion object {
-    val scanGate = Any()
-    var nextScanStart = 0L
-    const val SCAN_SPACING_MS = 6_500L
     const val MISSING_RSSI = Int.MIN_VALUE
     const val STARTED = 0
     const val CANDIDATE = 1

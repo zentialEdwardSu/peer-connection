@@ -7,11 +7,51 @@ import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.os.ParcelUuid
+import android.os.SystemClock
 import java.util.UUID
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
+
+/** One rolling budget for every scanner in the process, including rapid picker restarts. */
+internal class BleScanBudget {
+  private val starts = ArrayDeque<Long>()
+  private var retryAt = 0L
+
+  @Synchronized
+  fun reserve(now: Long): Long {
+    while (starts.isNotEmpty() && now - starts.first() >= WINDOW_MS) starts.removeFirst()
+    val available = if (starts.size >= 5) maxOf(retryAt, starts.first() + WINDOW_MS) else retryAt
+    if (now < available) return available - now
+    starts.addLast(now)
+    return 0
+  }
+
+  @Synchronized
+  fun failed(errorCode: Int, now: Long) {
+    // Android can count starts made outside this SDK, including before process restart.
+    if (errorCode == ScanCallback.SCAN_FAILED_SCANNING_TOO_FREQUENTLY) retryAt = now + WINDOW_MS
+  }
+
+  private companion object {
+    const val WINDOW_MS = 30_500L
+  }
+}
+
+private val scanBudget = BleScanBudget()
+
+private suspend fun awaitScanStart() {
+  while (true) {
+    currentCoroutineContext().ensureActive()
+    val wait = scanBudget.reserve(SystemClock.elapsedRealtime())
+    if (wait == 0L) return
+    delay(wait)
+  }
+}
 
 data class DiscoveredBlePeer(
   val address: String,
@@ -61,14 +101,17 @@ class BleReceiverScanner(context: Context, private val profile: BleProfileConfig
         results.forEach(::accept)
       }
       override fun onScanFailed(errorCode: Int) {
+        scanBudget.failed(errorCode, SystemClock.elapsedRealtime())
         changed.close(IllegalStateException("BLE scan failed: $errorCode"))
       }
     }
     val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
     // Do application-level filtering. Some Android BLE controllers do not
     // merge scan responses when hardware ScanFilter entries are present.
-    scanner.startScan(null, settings, callback)
     val deadline = System.nanoTime() + timeoutMillis.coerceIn(1_000L, 60_000L) * 1_000_000L
+    withTimeoutOrNull(timeoutMillis.coerceIn(1_000L, 60_000L)) { awaitScanStart() }
+      ?: return emptyList<DiscoveredBlePeer>().also(onUpdate)
+    scanner.startScan(null, settings, callback)
     try {
       while (true) {
         val remainingMillis = ((deadline - System.nanoTime()).coerceAtLeast(0L) / 1_000_000L)
@@ -109,15 +152,19 @@ class BleReceiverScanner(context: Context, private val profile: BleProfileConfig
       override fun onScanResult(callbackType: Int, result: ScanResult) = accept(result)
       override fun onBatchScanResults(results: MutableList<ScanResult>) = results.forEach(::accept)
       override fun onScanFailed(errorCode: Int) {
+        scanBudget.failed(errorCode, SystemClock.elapsedRealtime())
         found.completeExceptionally(IllegalStateException("BLE scan failed: $errorCode"))
       }
     }
     val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
-    scanner.startScan(null, settings, callback)
-    return try {
-      withTimeoutOrNull(timeoutMillis.coerceIn(1_000L, 60_000L)) { found.await() }
-    } finally {
-      runCatching { scanner.stopScan(callback) }
+    return withTimeoutOrNull(timeoutMillis.coerceIn(1_000L, 60_000L)) {
+      awaitScanStart()
+      scanner.startScan(null, settings, callback)
+      try {
+        found.await()
+      } finally {
+        runCatching { scanner.stopScan(callback) }
+      }
     }
   }
 
@@ -159,10 +206,12 @@ class BleReceiverScanner(context: Context, private val profile: BleProfileConfig
       }
 
       override fun onScanFailed(errorCode: Int) {
+        scanBudget.failed(errorCode, SystemClock.elapsedRealtime())
         failed.completeExceptionally(BleLinkException("BLE scan failed: $errorCode"))
       }
     }
     val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
+    awaitScanStart()
     try {
       scanner.startScan(null, settings, callback)
       if (!failed.isCompleted) onStarted()

@@ -169,6 +169,7 @@ static struct scan_ring control_ring = {
 /* Odd generations accept callbacks. Each scan invalidates an earlier producer. */
 static atomic_uint scan_generation;
 static atomic_bool collect_records;
+static atomic_bool dynamic_scan;
 static atomic_uint dropped_events;
 
 static void push_scan_event(aceBT_scanInstanceHandle scan, uint32_t state,
@@ -179,6 +180,12 @@ static void push_scan_event(aceBT_scanInstanceHandle scan, uint32_t state,
         return;
     struct scan_ring *ring = is_record ? &record_ring : &control_ring;
     if (is_record && !atomic_load_explicit(&collect_records, memory_order_acquire))
+        return;
+    /* Crowded rooms may deliver more unrelated advertisements than the
+       bounded queue can hold before the first poll. Keep control events and
+       the strict parser on the consumer side unchanged. */
+    if (is_record && atomic_load_explicit(&dynamic_scan, memory_order_relaxed) &&
+        !kindle_beacon_may_be_dynamic(record, KINDLE_BEACON_RECORD_MIN_SIZE))
         return;
     if (atomic_flag_test_and_set_explicit(&ring->producer, memory_order_acquire)) {
         atomic_fetch_add_explicit(&dropped_events, 1, memory_order_relaxed);
@@ -263,13 +270,14 @@ static bool discard_scan_events(struct scan_ring *ring)
     return true;
 }
 
-static bool reset_scan_queues(struct ace_runtime *runtime)
+static bool reset_scan_queues(struct ace_runtime *runtime, bool dynamic)
 {
     if (!discard_scan_events(&record_ring) || !discard_scan_events(&control_ring)) {
         ace_fail(runtime, "previous ACE scan callback still active");
         return false;
     }
     atomic_store_explicit(&dropped_events, 0, memory_order_relaxed);
+    atomic_store_explicit(&dynamic_scan, dynamic, memory_order_relaxed);
     atomic_store_explicit(&collect_records, true, memory_order_relaxed);
     atomic_fetch_add_explicit(&scan_generation, 1, memory_order_release);
     return true;
@@ -436,7 +444,7 @@ bool ace_scan(struct ace_runtime *runtime, const struct ace_scan_options *option
         ace_fail(runtime, "ACE scan deadline reached before start");
         return false;
     }
-    if (!reset_scan_queues(runtime))
+    if (!reset_scan_queues(runtime, options->dynamic_d1))
         return false;
     result->start_accepted = runtime->api->scan_start(runtime->session, ACE_BT_SCAN_MODE_DEFAULT,
                                                      &progress.handle) == 0;

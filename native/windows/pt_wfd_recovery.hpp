@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pt_wfd_types.hpp"
+#include <chrono>
 #include <optional>
 #include <utility>
 #include <string_view>
@@ -37,6 +38,14 @@ struct Intent {
 };
 
 enum class StaConnection { Unknown, Original, Disconnected, Owned, Other };
+
+// An accepted WlanConnect only queues the request. The adapter may still be
+// settling after a group disappears. Allow a single retry on stable idle.
+inline bool retryStationRestore(StaAction action, StaConnection current, bool strict,
+                                unsigned attempts, std::chrono::steady_clock::duration idle) {
+    return strict && attempts == 1 && action == StaAction::Restore &&
+        current == StaConnection::Disconnected && idle >= std::chrono::seconds(2);
+}
 
 inline StaAdmission staAdmission(StaConnection connection, bool allowDisruption, bool restorable) {
     if (connection == StaConnection::Disconnected) return StaAdmission::Idle;

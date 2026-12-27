@@ -96,6 +96,7 @@ impl LocalInterfaceLease for Loopback {
 #[derive(Default)]
 struct Radio {
     pending: Mutex<Option<BleGeneration>>,
+    fail_start: bool,
     stops: AtomicUsize,
     selected: AtomicUsize,
     legacy: bool,
@@ -199,6 +200,13 @@ impl BleDriver for Radio {
 
     fn next_event(&self, timeout: Duration) -> io::Result<Option<BleEvent>> {
         if let Some(generation) = self.pending.lock().unwrap().take() {
+            if self.fail_start {
+                return Ok(Some(BleEvent::Failed {
+                    generation,
+                    link: None,
+                    reason: peer_platform::BleFailure::Unavailable,
+                }));
+            }
             return Ok(Some(BleEvent::CandidateFound {
                 generation,
                 candidate: BleCandidate {
@@ -274,6 +282,79 @@ fn d2_hint(peer: peer_runtime::PeerId) -> D1Hint {
     bytes[2..6].copy_from_slice(&salt);
     bytes[6..].copy_from_slice(&mac.sign().as_ref()[..4]);
     D1Hint::decode(bytes).unwrap()
+}
+
+#[tokio::test]
+async fn temporary_lan_compares_both_sides_and_never_persists_a_pin() {
+    let port = unused_port();
+    let left = tempfile::tempdir().unwrap();
+    let right = tempfile::tempdir().unwrap();
+    let left_runtime = PeerRuntime::open(left.path()).unwrap();
+    let right_runtime = PeerRuntime::open(right.path()).unwrap();
+    let displayed = Arc::new(Mutex::new(Vec::new()));
+    let make = |runtime: &PeerRuntime, local, remote| {
+        let shown = displayed.clone();
+        PeerSdk::lan(runtime.clone(), Loopback::new(local, None), 8)
+            .with_udp_discovery_target(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, remote), port))
+            .with_pairing(|_, _, _| panic!("temporary must not enter manual pairing"))
+            .with_temporary_confirmation(move |role, digits, _, cancelled| {
+                assert!(!cancelled());
+                shown.lock().unwrap().push((role, digits));
+                Ok(true)
+            })
+    };
+    let (mut a, mut b) = (make(&left_runtime, 72, 73), make(&right_runtime, 73, 72));
+    let options = DiscoveryOptions {
+        ble: false,
+        udp: true,
+    };
+    let mut sender = a.discover_with_options(options).await.unwrap();
+    let mut receiver = b.discover_with_options(options).await.unwrap();
+    let (tx, rx) = within(Box::pin(async {
+        tokio::join!(
+            async {
+                let device = sender.next().await.unwrap();
+                assert!(!device.temporary_invitation());
+                sender.connect_temporary(device).await.unwrap()
+            },
+            async {
+                loop {
+                    if let peer_runtime::DiscoveryEvent::Upsert(device) =
+                        receiver.next_event().await.unwrap()
+                        && device.incoming()
+                    {
+                        assert!(device.temporary_invitation());
+                        assert!(matches!(
+                            b.connect(device).await,
+                            Err(peer_runtime::Error::UntrustedPeer)
+                        ));
+                        break receiver.connect_temporary(device).await.unwrap();
+                    }
+                }
+            }
+        )
+    }))
+    .await;
+    assert_eq!(tx.info().peer_id, right_runtime.peer_id());
+    assert_eq!(rx.info().peer_id, left_runtime.peer_id());
+    {
+        let codes = displayed.lock().unwrap();
+        assert_eq!(codes.len(), 2);
+        assert_ne!(codes[0].0, codes[1].0);
+        assert_eq!(codes[0].1, codes[1].1);
+        assert_eq!(codes[0].1.len(), 6);
+    }
+    tx.notify(vec![42]).await.unwrap();
+    assert!(matches!(within(rx.next_event()).await, Some(Event::Notification(n)) if n == [42]));
+    for (local, dir) in [(&left_runtime, left.path()), (&right_runtime, right.path())] {
+        assert_eq!(local.paired_peers().len(), 0);
+        assert!(!dir.join("pins").exists());
+    }
+    tx.close().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), rx.wait_closed())
+        .await
+        .unwrap();
+    rx.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -384,7 +465,7 @@ async fn foreground_and_name_changes_refresh_one_remote_lan_row() {
     );
     assert!(a_hidden.is_err() && b_hidden.is_err());
     b.set_foreground(true).await.unwrap();
-    let _foreground = b.discover_with_options(options).await.unwrap();
+    let foreground = b.discover_with_options(options).await.unwrap();
     let original = within(async {
         loop {
             if let DiscoveryEvent::Upsert(device) = picker_a.next_event().await.unwrap()
@@ -396,7 +477,7 @@ async fn foreground_and_name_changes_refresh_one_remote_lan_row() {
     })
     .await;
     b.set_device_name(Some("更新后的阅读器")).await.unwrap();
-    let _renamed = b.discover_with_options(options).await.unwrap();
+    let renamed = b.discover_with_options(options).await.unwrap();
     let changed = within(async {
         loop {
             if let DiscoveryEvent::Upsert(device) = picker_a.next_event().await.unwrap()
@@ -413,8 +494,8 @@ async fn foreground_and_name_changes_refresh_one_remote_lan_row() {
     // the bounded nearby identity so the remote picker cannot show two rows.
     b.stop_discovery().await.unwrap();
     drop(picker_b);
-    drop(_foreground);
-    drop(_renamed);
+    drop(foreground);
+    drop(renamed);
     drop(b);
     let mut b = make(right.path(), 22, 21)
         .with_device_name("重建后的阅读器")
@@ -931,15 +1012,61 @@ async fn late_incoming_offer_cannot_change_the_authorized_role() {
 }
 
 #[tokio::test]
+async fn ble_async_start_failure_is_visible_while_lan_works() {
+    let directory = tempfile::tempdir().unwrap();
+    let updates = Arc::new(Mutex::new(Vec::new()));
+    let mut sdk = PeerSdk::lan(
+        PeerRuntime::open(directory.path()).unwrap(),
+        Loopback::new(20, None),
+        8,
+    )
+    .with_ble_factory(|| {
+        Ok(Arc::new(Radio {
+            fail_start: true,
+            ..Radio::default()
+        }))
+    })
+    .with_udp_discovery_target(SocketAddrV4::new(
+        Ipv4Addr::new(127, 0, 0, 19),
+        unused_port(),
+    ))
+    .with_discovery_status({
+        let updates = updates.clone();
+        move |source, available, reason| updates.lock().unwrap().push((source, available, reason))
+    });
+    let mut picker = sdk.discover().await.unwrap();
+    // More than one retry must not produce false recovery notifications.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1300), picker.next_event())
+            .await
+            .is_err()
+    );
+    sdk.stop_discovery().await.unwrap();
+    let observed = updates.lock().unwrap();
+    assert!(observed.contains(&("lan", true, String::new())));
+    assert!(
+        observed
+            .iter()
+            .any(|(source, ok, reason)| *source == "ble" && !ok && reason.contains("Unavailable"))
+    );
+    assert_eq!(observed.len(), 2);
+}
+
+#[tokio::test]
 async fn permission_recovery_restarts_ble_and_old_round_selection_expires() {
     let directory = tempfile::tempdir().unwrap();
     let radio = Arc::new(Radio::default());
     let attempts = Arc::new(AtomicUsize::new(0));
+    let updates = Arc::new(Mutex::new(Vec::new()));
     let mut sdk = PeerSdk::lan(
         PeerRuntime::open(directory.path()).unwrap(),
         Loopback::new(9, None),
         8,
     )
+    .with_discovery_status({
+        let updates = updates.clone();
+        move |source, available, reason| updates.lock().unwrap().push((source, available, reason))
+    })
     .with_ble_factory({
         let attempts = attempts.clone();
         move || {
@@ -963,6 +1090,13 @@ async fn permission_recovery_restarts_ble_and_old_round_selection_expires() {
     assert!(failure.to_string().contains("mock BLE permission"));
     let old = within(picker.next()).await.unwrap();
     assert_eq!(attempts.load(Ordering::Acquire), 2);
+    {
+        let observed = updates.lock().unwrap();
+        assert_eq!(observed.len(), 2);
+        assert_eq!((observed[0].0, observed[0].1), ("ble", false));
+        assert!(observed[0].2.contains("mock BLE permission"));
+        assert_eq!(observed[1], ("ble", true, String::new()));
+    }
 
     sdk.stop_discovery().await.unwrap();
     let current = within(sdk.discover_with_options(ble).await.unwrap().next())

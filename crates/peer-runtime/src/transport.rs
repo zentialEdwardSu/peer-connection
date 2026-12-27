@@ -79,6 +79,7 @@ pub(crate) fn nearby_id_matches(peer: PeerId, id: [u8; 8]) -> bool {
 }
 
 struct State {
+    temporary: bool,
     compact: bool,
     identity: Identity,
     pins: PinStore,
@@ -407,18 +408,44 @@ impl PeerRuntime {
         load_identity: impl FnOnce(&Path) -> Result<Identity, peer_security::Error>,
     ) -> Result<Self, Error> {
         private_directory(directory)?;
-        let (epoch, _) = watch::channel(0);
         let identity = load_identity(&directory.join("identity"))?;
         let pins = PinStore::open(&directory.join("pins"))?;
+        Self::from_keys(identity, pins, compact, None)
+    }
+
+    pub(crate) fn temporary_scope(&self) -> Result<Self, Error> {
+        let mut runtime = Self::from_keys(
+            self.0.identity.clone(),
+            PinStore::temporary(),
+            self.0.compact,
+            Some(&self.2),
+        )?;
+        runtime.1 = self.1.clone();
+        Ok(runtime)
+    }
+
+    pub(crate) fn is_temporary(&self) -> bool {
+        self.0.temporary
+    }
+
+    fn from_keys(
+        identity: Identity,
+        pins: PinStore,
+        compact: bool,
+        temporary_parent: Option<&TransportConfig>,
+    ) -> Result<Self, Error> {
+        let (epoch, _) = watch::channel(0);
         let config = TransportConfig::new(
             &identity,
             &pins,
-            TlsPolicy::default(),
+            temporary_parent.map_or_else(TlsPolicy::default, |config| config.tls_policy),
             #[cfg(feature = "quic")]
-            peer_quic::Config::local(compact),
+            temporary_parent
+                .map_or_else(|| peer_quic::Config::local(compact), |config| config.quic),
         )?;
         Ok(Self(
             Arc::new(State {
+                temporary: temporary_parent.is_some(),
                 compact,
                 identity,
                 pins,
@@ -558,6 +585,7 @@ impl PeerRuntime {
     // path lifetime elapses. Reuse the rotating hint for a bounded epoch so the
     // old and new BLE/LAN observations still correlate, including across SDK clones.
     pub(crate) fn nearby_picker_id(&self) -> io::Result<PickerToken> {
+        use std::collections::hash_map::Entry;
         let peer = self.peer_id();
         let mut tokens = lock(picker_tokens());
         let now = std::time::Instant::now();
@@ -567,18 +595,15 @@ impl PeerRuntime {
                     || now.duration_since(token.last_active) < crate::nearby::PICKER_PATH_TTL)
         };
         tokens.retain(|_, token| reusable(token));
-        if !tokens.contains_key(&peer) {
-            tokens.insert(
-                peer,
-                PickerTokenState {
-                    id: self.nearby_id()?,
-                    expires: now + std::time::Duration::from_secs(120),
-                    last_active: now,
-                    owners: 0,
-                },
-            );
-        }
-        let token = tokens.get_mut(&peer).expect("picker token assigned");
+        let token = match tokens.entry(peer) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(PickerTokenState {
+                id: self.nearby_id()?,
+                expires: now + std::time::Duration::from_secs(120),
+                last_active: now,
+                owners: 0,
+            }),
+        };
         token.owners += 1;
         Ok(PickerToken {
             peer,

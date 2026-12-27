@@ -1064,7 +1064,7 @@ private:
         auto deadline = Clock::now() + cleanupBudget;
         auto last = StaConnection::Unknown;
         auto since = Clock::now();
-        bool issued = false;
+        unsigned issued = 0;
         for (;;) {
             const auto current = stationConnection(intent);
             if (current != last) { last = current; since = Clock::now(); }
@@ -1082,7 +1082,8 @@ private:
             if (action == StaAction::UserOverride) return StaOutcome::UserOverride;
             if (action == StaAction::Complete)
                 return intent.previous.empty() ? StaOutcome::PreviouslyDisconnected : StaOutcome::Restored;
-            if (!issued && action != StaAction::Wait) {
+            if ((!issued && action != StaAction::Wait) ||
+                retryStationRestore(action, current, intent.strict.has_value(), issued, Clock::now() - since)) {
                 if (action == StaAction::MissingProfile) {
                     staOutcome_ = StaOutcome::RestoreFailed;
                     throw staError(Approval, StaOriginalUnsafe);
@@ -1104,8 +1105,8 @@ private:
                     staOutcome_ = StaOutcome::RestoreFailed;
                     throw osError(status);
                 }
-                issued = true;
-                deadline = Clock::now() + cleanupBudget;
+                if (++issued == 1) deadline = Clock::now() + cleanupBudget;
+                since = Clock::now();
             }
             if (Clock::now() >= deadline) {
                 if (issued) staOutcome_ = StaOutcome::RestoreFailed;

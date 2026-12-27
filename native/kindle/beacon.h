@@ -42,6 +42,9 @@ struct kindle_beacon_ad {
 
 extern const uint8_t kindle_bootstrap_service_uuid[16];
 
+/* Cheap prefilter for the dynamic discovery queue. A match still requires parsing. */
+bool kindle_beacon_may_be_dynamic(const void *record, size_t record_size);
+
 /*
  * Parse one length-delimited ARM32 little-endian observation. On success all
  * fields are owned by result. On failure result is left alone.

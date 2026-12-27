@@ -62,6 +62,7 @@ struct ipc_state {
     bool dynamic_d1;
     uint8_t services[ACE_SCAN_CANDIDATE_CAP][16];
     double reported_ms[ACE_SCAN_CANDIDATE_CAP];
+    bool reported_name[ACE_SCAN_CANDIDATE_CAP];
     unsigned int reported_count[ACE_SCAN_CANDIDATE_CAP];
     size_t candidate_count;
     aceBT_bdAddr_t candidates[ACE_SCAN_CANDIDATE_CAP];
@@ -290,8 +291,12 @@ static bool on_scan_progress(const struct ace_scan_result *scan, void *context)
         if (ipc->dynamic_d1) {
             ipc->reported_count[i] = candidate->seen_count;
             if (i < ipc->candidate_count && !memcmp(ipc->services[i], ad.dynamic_uuid, 16) &&
+                (ipc->reported_name[i] || ad.dynamic_name_len == 0) &&
                 now - ipc->reported_ms[i] < 2000)
                 continue;
+            /* A name can arrive in a separate scan response after the UUID.
+               Publish that first name immediately even on a quiet radio. */
+            ipc->reported_name[i] = ad.dynamic_name_len != 0;
             ipc->reported_ms[i] = now;
             memcpy(ipc->services[i], ad.dynamic_uuid, 16);
             service_size = 10;

@@ -187,6 +187,13 @@ pub struct AndroidRoutes<'a> {
 }
 
 impl AndroidRoutes<'_> {
+    /// Release the discovery radio slot but retain network-loss notifications
+    /// until the consumer of the connected route drops the returned guard.
+    #[must_use]
+    pub fn into_lan_monitor(self) -> impl Send + 'static + use<> {
+        self.lan
+    }
+
     /// An Android Network-bound interface and its IPv4 prefix length.
     #[must_use]
     pub fn lan(&self) -> Option<(Arc<dyn LocalInterfaceLease>, u8)> {

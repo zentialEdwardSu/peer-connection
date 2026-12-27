@@ -272,6 +272,22 @@ impl PeerRuntime {
         binding: &[u8],
         remote: Option<SocketAddr>,
     ) -> Result<HandoffSession, Error> {
+        if self.is_temporary() {
+            // Keep the physical connection only. Replacing a lost path would
+            // extend consent past the lifetime of the original invitation.
+            if !self.is_pinned(peer.peer_id()) || !self.matches_route(&peer) {
+                return Err(Error::UntrustedPeer);
+            }
+            if let Some(host) = host {
+                host.shutdown().await?;
+            }
+            let session = peer.clone();
+            let cleanup = tokio::spawn(async move {
+                session.wait_closed().await;
+                Ok(())
+            });
+            return Ok(HandoffSession::managed(peer, role, cleanup, None));
+        }
         let side = match role {
             BleRole::Central => Side::Client(remote),
             BleRole::Peripheral => Side::Server(host, None),
@@ -329,11 +345,24 @@ impl PeerRuntime {
             key,
             route,
         };
+        let (single_path, mut restricted) = watch::channel(false);
         let cleanup = tokio::spawn(async move {
             let mut listeners = JoinSet::new();
-            tokio::select! {
-                () = session.wait_closed() => {},
-                () = supervisor.run(work, &mut listeners) => {},
+            let stop_recovery = tokio::select! {
+                biased;
+                Ok(_) = restricted.wait_for(|fixed| *fixed) => true,
+                () = session.wait_closed() => false,
+                () = supervisor.run(work, &mut listeners) => false,
+            };
+            if stop_recovery {
+                // Dropping the supervisor future cancels pending dials. Stop
+                // replacement listeners too, but leave the current path alive.
+                listeners.shutdown().await;
+                let mut state = supervisor.controller.subscribe();
+                tokio::select! {
+                    _ = state.wait_for(|status| !matches!(status, PathState::Active(_))) => {},
+                    () = session.wait_closed() => {},
+                }
             }
             supervisor.controller.shutdown();
             listeners.shutdown().await;
@@ -345,7 +374,12 @@ impl PeerRuntime {
         } else {
             BleRole::Peripheral
         };
-        Ok(HandoffSession::managed(logical, role, cleanup))
+        Ok(HandoffSession::managed(
+            logical,
+            role,
+            cleanup,
+            Some(single_path),
+        ))
     }
 }
 

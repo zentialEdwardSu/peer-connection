@@ -242,7 +242,8 @@ static void send_scan_results(void)
     beacon_callbacks->scan_results_cb(&scan_token, &packet);
     if (scenario("scan-other"))
         return;
-    if (scenario("scan-cap")) {
+    if (scenario("scan-cap") || scenario("ipc-d3")) {
+        /* More unrelated beacons than the bounded callback queue can hold. */
         for (unsigned i = 0; i < 70; ++i) {
             packet.bdaddr[5] = (uint8_t)i;
             beacon_callbacks->scan_results_cb(&scan_token, &packet);
