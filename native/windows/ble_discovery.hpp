@@ -17,7 +17,10 @@ constexpr uint16_t discovery_prefix2 = 0x9452;
 inline std::optional<discovery_hint> decode_discovery_hint(std::span<const uint8_t> bytes) {
     if (bytes.size() != discovery_hint{}.size()) return std::nullopt;
     const auto version = bytes[0];
-    if (version != 0xd1 && version != 0xd2 && version != 0xd3) return std::nullopt;
+    if (version != 0xd1 && version != 0xd2 && version != 0xd3 && version != 0xd4) return std::nullopt;
+    if (version == 0xd4 && ((bytes[1] & 0x90) != 0x10 ||
+            ((bytes[1] & 0x40) && (bytes[1] & 0x22)) ||
+            ((bytes[1] & 0x20) && !(bytes[1] & 0x02)))) return std::nullopt;
     if (version == 0xd3 && (bytes[1] & 0x92) != 0x92) return std::nullopt;
     if (version == 0xd2 && (bytes[1] & 0x20) && (bytes[1] & 0x12) != 0x12) return std::nullopt;
     const uint8_t reserved = version == 0xd2 ? 0xc0 : (version == 0xd1 ? 0x80 : 0);

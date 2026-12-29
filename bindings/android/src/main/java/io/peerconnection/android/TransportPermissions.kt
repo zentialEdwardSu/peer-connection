@@ -35,6 +35,28 @@ object TransportPermissions {
     if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.NEARBY_WIFI_DEVICES)
   }.toTypedArray()
 
+  /** Runtime permissions for Classic Inquiry and SDP with Android's public Bluetooth APIs. */
+  fun classicDiscoveryRuntimePermissions(): Array<String> = if (Build.VERSION.SDK_INT >= 31) {
+    arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
+  } else {
+    arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+  }
+
+  /** Permissions used for BLE discovery, advertising, and GATT. */
+  fun bleDiscoveryRuntimePermissions(): Array<String> = if (Build.VERSION.SDK_INT >= 31) {
+    classicDiscoveryRuntimePermissions() + Manifest.permission.BLUETOOTH_ADVERTISE
+  } else {
+    classicDiscoveryRuntimePermissions()
+  }
+
+  /** Permissions for listening and optionally asking Android to make the radio discoverable. */
+  fun classicHostRuntimePermissions(discoverable: Boolean = false): Array<String> = buildList {
+    if (Build.VERSION.SDK_INT >= 31) {
+      add(Manifest.permission.BLUETOOTH_CONNECT)
+      if (discoverable) add(Manifest.permission.BLUETOOTH_ADVERTISE)
+    }
+  }.toTypedArray()
+
   /** Permissions for discovery in both Bluetooth roles and on the local network. */
   fun nearbyRuntimePermissions(context: Context): Array<String> =
     (clientRuntimePermissions() + hostRuntimePermissions() + localNetworkRuntimePermissions(context)).distinct().toTypedArray()

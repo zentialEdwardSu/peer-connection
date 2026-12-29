@@ -2,7 +2,7 @@ use std::{io, sync::Arc, time::Duration};
 
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    time::{sleep, timeout},
+    time::timeout,
 };
 
 use super::{BoxPath, Shared, WINDOW, protocol_error};
@@ -19,8 +19,6 @@ const CHUNK: usize = 8 * 1024;
 const BATCH: usize = 4;
 const ACK_THRESHOLD: u64 = 32 * 1024;
 const ACK_DELAY: Duration = Duration::from_millis(8);
-const HEARTBEAT: Duration = Duration::from_secs(2);
-const STALL: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Ack {
@@ -114,16 +112,31 @@ impl WirePath {
 
     pub(super) async fn run(self, shared: Arc<Shared>) -> io::Result<()> {
         let (read, write) = tokio::io::split(self.path);
+        let reader = read_records(read, &shared);
+        tokio::pin!(reader);
         tokio::select! {
-            result = read_records(read, &shared) => result,
-            result = write_records(write, &shared, self.local, self.remote) => result,
+            result = &mut reader => result,
+            result = write_records(write, &shared, self.local, self.remote) => {
+                result?;
+                // A successful writer return means a local CLOSE was queued.
+                // Keep the tunnel alive until the peer closes or drive's
+                // bounded close grace elapses. A pipe flush may finish before
+                // the physical socket has drained the queued record.
+                let _ = reader.await;
+                Ok(())
+            }
         }
     }
 }
 
 async fn read_records(mut read: impl AsyncRead + Unpin, shared: &Shared) -> io::Result<()> {
     let mut data = vec![0; CHUNK];
-    while timeout(STALL, read_record(&mut read, shared, &mut data)).await?? {
+    while timeout(
+        shared.timing.stall,
+        read_record(&mut read, shared, &mut data),
+    )
+    .await??
+    {
         tokio::task::consume_budget().await;
     }
     Ok(())
@@ -163,6 +176,7 @@ async fn write_records(
     let mut fin_sent = remote.fin;
     let mut record = Vec::with_capacity((DATA_HEADER + CHUNK) * BATCH + ACK_LEN);
     let mut ack_due = None;
+    let mut heartbeat_due = Instant::now() + shared.timing.heartbeat;
     loop {
         record.clear();
         let closing = {
@@ -223,12 +237,14 @@ async fn write_records(
             tokio::select! {
                 () = shared.changed.notified() => (),
                 () = tokio::time::sleep_until(ack_due.unwrap_or_else(Instant::now)), if ack_due.is_some() => (),
-                () = sleep(HEARTBEAT) => {
-                    timeout(STALL, send(&mut write, &local.encode(ACK))).await??;
+                () = tokio::time::sleep_until(heartbeat_due) => {
+                    heartbeat_due = Instant::now() + shared.timing.heartbeat;
+                    timeout(shared.timing.stall, send(&mut write, &local.encode(ACK))).await??;
                 }
             }
         } else {
-            timeout(STALL, send(&mut write, &record)).await??;
+            timeout(shared.timing.stall, send(&mut write, &record)).await??;
+            heartbeat_due = Instant::now() + shared.timing.heartbeat;
             let writer = {
                 let mut state = shared.lock();
                 if sent > state.flushed {

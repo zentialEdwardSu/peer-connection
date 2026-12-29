@@ -1,12 +1,12 @@
 package io.peerconnection.android
 
-import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.location.LocationManager
+import android.os.Build
 import android.os.SystemClock
 import java.io.File
 import java.net.Inet4Address
@@ -61,6 +61,12 @@ internal class AndroidPlatform(
         handoffRoutes = routes)
     }
 
+    fun bluetoothOnly(context: Context, wrappingKeyAlias: String): AndroidPlatform {
+      require(wrappingKeyAlias.isNotBlank())
+      return AndroidPlatform(context, { false }, AndroidIdentityProtection(wrappingKeyAlias),
+        awaitRadioStop = true, unsubscribeOnDisconnect = true)
+    }
+
     @JvmStatic fun forRust(context: Context, library: String): AndroidPlatform {
       NativeLibrary.load(library)
       // The Rust driver obtains consent directly from its caller.
@@ -70,8 +76,12 @@ internal class AndroidPlatform(
 
   fun handoffEnvironment() = AndroidHandoffEnvironment(this, checkNotNull(handoffRoutes))
 
-  fun nearbyFlags(verifiedRoles: Int): Int =
-    (verifiedRoles and (AndroidWifiRole.GROUP_OWNER.capabilityFlag or handoffClientFlags())) or PRESERVE_UPLINK or DUAL_DISCOVERY
+  fun nearbyFlags(verifiedRoles: Int): Int {
+    val owner = verifiedRoles and AndroidWifiRole.GROUP_OWNER.capabilityFlag
+    val clients = verifiedRoles and handoffClientFlagsMask
+    val verifiedClients = if (clients == 0) 0 else clients and handoffClientFlags(clients)
+    return owner or verifiedClients or PRESERVE_UPLINK or DUAL_DISCOVERY
+  }
 
   fun rustFlags(verifiedRoles: Int): Int = nearbyFlags(
     if (context.packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_DIRECT)) verifiedRoles else 0
@@ -85,14 +95,20 @@ internal class AndroidPlatform(
   @SuppressLint("MissingPermission")
   fun nearbySources(): Int {
     val bleReady = runCatching {
-      TransportPermissions.nearbyRuntimePermissions(context).none {
-        (it.startsWith("android.permission.BLUETOOTH_") || it == Manifest.permission.ACCESS_FINE_LOCATION) &&
-          context.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
-      } && rfcommAdapter()?.isEnabled == true &&
-        context.getSystemService(LocationManager::class.java)?.isLocationEnabled == true
+      TransportPermissions.bleDiscoveryRuntimePermissions()
+        .all { context.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED } &&
+        rfcommAdapter()?.isEnabled == true &&
+        (Build.VERSION.SDK_INT >= 31 || context.getSystemService(LocationManager::class.java)?.isLocationEnabled == true)
     }.getOrDefault(false)
-    if (!bleReady) return 0
-    return if (TransportPermissions.hasAllHostPermissions(context) && TransportPermissions.hasAllClientPermissions(context)) 3 else 1
+    val classicReady = runCatching {
+      TransportPermissions.classicDiscoveryRuntimePermissions()
+        .all { context.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED } &&
+        rfcommAdapter()?.isEnabled == true
+    }.getOrDefault(false)
+    val classic = if (classicReady) 4 else 0
+    if (!bleReady) return classic
+    val direct = TransportPermissions.hasAllHostPermissions(context) && TransportPermissions.hasAllClientPermissions(context)
+    return classic or if (direct) 3 else 1
   }
 
   fun nearbyLan(): NativeNearbyLan? {
@@ -116,6 +132,11 @@ internal class AndroidPlatform(
 
   fun rfcommAdapter(): BluetoothAdapter? = context.getSystemService(BluetoothManager::class.java)?.adapter
 
+  fun classicInquiry(service: java.util.UUID): NativeClassicInquiry {
+    val adapter = rfcommAdapter() ?: throw java.io.IOException("Classic Bluetooth adapter unavailable")
+    return NativeClassicInquiry(context, adapter, service)
+  }
+
   fun bleStart(handle: Long, generation: Long, role: Int, hint: ByteArray?) =
     ble.start(handle, generation, AndroidBleRole.entries[role], hint)
 
@@ -130,9 +151,14 @@ internal class AndroidPlatform(
 
   fun wirelessPermitted() = backend.hasPermission()
 
-  fun handoffClientFlags(): Int =
-    (if (backend.supportsGroupClient()) AndroidWifiRole.GROUP_CLIENT.capabilityFlag else 0) or
-      (if (backend.supportsLocalOnlyConcurrency()) AndroidWifiRole.STATION.capabilityFlag else 0)
+  private val handoffClientFlagsMask = AndroidWifiRole.GROUP_CLIENT.capabilityFlag or AndroidWifiRole.STATION.capabilityFlag
+
+  private fun handoffClientFlags(roles: Int): Int {
+    val group = AndroidWifiRole.GROUP_CLIENT.capabilityFlag
+    val station = AndroidWifiRole.STATION.capabilityFlag
+    return (if (roles and group != 0 && backend.supportsGroupClient()) group else 0) or
+      (if (roles and station != 0 && backend.supportsLocalOnlyConcurrency()) station else 0)
+  }
 
   fun requestApproval(handle: Long, id: Long, generation: Long, role: Int) {
     launchRequest(approvals, Request(id, generation)) {

@@ -61,6 +61,50 @@ pub const DEFAULT_SERVICE: RfcommService = [
     0x88, 0xb1, 0xe8, 0x5f, 0x46, 0x36, 0x4d, 0x45, 0x8b, 0xf1, 0x14, 0x88, 0x27, 0xe9, 0x44, 0x0e,
 ];
 
+/// Dedicated SDP service for application pairing on platforms supporting unbonded peers.
+/// This UUID is never used by the system-paired service.
+pub const APPLICATION_SERVICE: RfcommService =
+    0xc3a52106_0991_40d1_9e4c_0c049e7c7d35_u128.to_be_bytes();
+
+/// Local, explicit choice of Bluetooth connection policy. Both policies require
+/// SDK identity authentication and end-to-end TLS before admitting application data.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum BluetoothPairingMode {
+    /// Require OS-authenticated and encrypted RFCOMM in addition to SDK trust.
+    #[default]
+    System,
+    /// Use a separate service for devices the OS allows to communicate without
+    /// a system bond. Treat the underlying byte stream as untrusted.
+    Application,
+}
+
+impl BluetoothPairingMode {
+    /// SDP UUID for this policy, also carried in authenticated GATT offers.
+    #[must_use]
+    pub const fn default_service(self) -> RfcommService {
+        match self {
+            Self::System => DEFAULT_SERVICE,
+            Self::Application => APPLICATION_SERVICE,
+        }
+    }
+
+    /// Check the service before starting a listener, inquiry, or dial. A remote
+    /// advertisement can never opt the local application into another mode.
+    ///
+    /// # Errors
+    /// Rejects the nil service and conflicting service/mode combinations.
+    pub fn validate_service(self, service: RfcommService) -> io::Result<()> {
+        validate_service(service)?;
+        if (service == APPLICATION_SERVICE) != (self == Self::Application) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "RFCOMM service does not match the selected Bluetooth pairing mode",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Endpoint obtained through authenticated configuration or control-plane exchange.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RfcommEndpoint {
@@ -95,7 +139,24 @@ pub type BoxBluetoothStream = Box<dyn ReliableBluetoothStream>;
 /// Cancellable operation driven on the caller's Tokio runtime.
 pub type RfcommFuture<'a, T> = Pin<Box<dyn Future<Output = io::Result<T>> + Send + 'a>>;
 
-/// Owned SDP registration and secure RFCOMM listener.
+/// A Classic radio exposing the requested service according to SDP.
+/// Neither the address nor the optional display name authenticates an SDK peer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClassicDevice {
+    /// Address obtained from Classic inquiry, with the service found on that radio.
+    pub endpoint: RfcommEndpoint,
+    /// Friendly name supplied by the OS, when available.
+    pub name: Option<String>,
+}
+
+/// One explicitly requested Classic inquiry. Drop it to stop collecting results.
+/// Implementations must not turn on system discoverability without consent.
+pub trait ClassicInquiry: Send {
+    /// Wait for the next service, or return `None` at the end of this inquiry.
+    fn next(&mut self) -> RfcommFuture<'_, Option<ClassicDevice>>;
+}
+
+/// Owned SDP registration and RFCOMM listener for the provider's selected mode.
 pub trait RfcommListener: Send + Sync {
     /// Address that peers can dial, if the OS or authorized host configuration supplies it.
     fn local_address(&self) -> Option<BluetoothAddress>;
@@ -108,22 +169,46 @@ pub trait RfcommListener: Send + Sync {
             service: self.service(),
         })
     }
-    /// Accepts a socket with OS link authentication and encryption. Implementations may
-    /// close the registration when a pending accept is cancelled.
+    /// Accepts a stream with the listener's link policy. Implementations may close
+    /// the registration when a pending accept is cancelled.
     fn accept(&self) -> RfcommFuture<'_, BoxBluetoothStream>;
 }
 
-/// OS adapter for secure, SDP-based RFCOMM. Bluetooth pairing may involve system UI.
+/// OS adapter for SDP-based RFCOMM. The SDK authenticates the stream independently.
 pub trait RfcommProvider: Send + Sync {
+    /// A provider has one fixed local policy. Existing providers require an
+    /// authenticated OS link and never opt into application pairing implicitly.
+    fn pairing_mode(&self) -> BluetoothPairingMode {
+        BluetoothPairingMode::System
+    }
+
+    /// Whether a listener can supply a local Classic address for an authenticated
+    /// endpoint offer. Devices with an OS-hidden address can still dial a peer
+    /// or publish a service that other devices locate using Classic inquiry.
+    fn can_offer_endpoint(&self) -> bool {
+        true
+    }
+
+    /// Start Classic inquiry and filter by the given SDP service. Adapters may
+    /// support connecting to known endpoints without supporting discovery.
+    fn inquire(&self, _service: RfcommService) -> RfcommFuture<'_, Box<dyn ClassicInquiry>> {
+        Box::pin(async {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Classic inquiry is unavailable on this adapter",
+            ))
+        })
+    }
+
     /// Check an existing system bond without initiating a pairing prompt.
-    /// An adapter without this capability cannot auto-dial an advertised address.
+    /// In system mode an adapter without this capability cannot automatically redial.
     fn is_bonded(&self, _address: BluetoothAddress) -> RfcommFuture<'_, bool> {
         Box::pin(async { Ok(false) })
     }
 
     /// Allocates a channel and registers its service with SDP until the listener is dropped.
     fn listen(&self, service: RfcommService) -> RfcommFuture<'_, Box<dyn RfcommListener>>;
-    /// Resolves the service with SDP and connects with OS link authentication and encryption.
+    /// Resolves the service with SDP and connects under the selected link policy.
     fn dial(&self, endpoint: RfcommEndpoint) -> RfcommFuture<'_, BoxBluetoothStream>;
 }
 
@@ -144,7 +229,8 @@ pub trait BlockingRfcommSocket: Send + Sync + 'static {
 }
 
 const BLOCK_SIZE: usize = 16 * 1024;
-type ReadTask = JoinHandle<io::Result<Vec<u8>>>;
+type ReadTask = JoinHandle<io::Result<(Vec<u8>, usize)>>;
+type WriteTask = JoinHandle<io::Result<Vec<u8>>>;
 
 /// Tokio adapter with one bounded read and write in flight. Dropping it closes the OS socket.
 /// Flushing waits for physical writes to complete. Shutdown disables further local writes;
@@ -153,9 +239,11 @@ pub struct BufferedRfcommStream {
     socket: Arc<dyn BlockingRfcommSocket>,
     reading: Option<ReadTask>,
     pending: Vec<u8>,
+    available: usize,
     offset: usize,
     eof: bool,
-    writing: Option<JoinHandle<io::Result<()>>>,
+    writing: Option<WriteTask>,
+    write_buffer: Vec<u8>,
     write_closed: bool,
     write_error: Option<io::ErrorKind>,
 }
@@ -168,9 +256,11 @@ impl BufferedRfcommStream {
             socket,
             reading: None,
             pending: Vec::new(),
+            available: 0,
             offset: 0,
             eof: false,
             writing: None,
+            write_buffer: Vec::new(),
             write_closed: false,
             write_error: None,
         }
@@ -192,11 +282,15 @@ impl AsyncRead for BufferedRfcommStream {
         if self.eof || buffer.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        if self.offset == self.pending.len() && self.reading.is_none() {
+        if self.offset == self.available && self.reading.is_none() {
             let socket = self.socket.clone();
             let mut bytes = std::mem::take(&mut self.pending);
-            bytes.resize(buffer.remaining().min(BLOCK_SIZE), 0);
+            // Read any available bytes in one OS call, even for a small TLS
+            // header. Preserve the remainder for the next caller and reuse
+            // the initialized allocation across short RFCOMM packets.
+            bytes.resize(BLOCK_SIZE, 0);
             self.offset = 0;
+            self.available = 0;
             self.reading = Some(tokio::task::spawn_blocking(move || {
                 let count = socket.read(&mut bytes)?;
                 if count > bytes.len() {
@@ -205,17 +299,18 @@ impl AsyncRead for BufferedRfcommStream {
                         "invalid RFCOMM read length",
                     ));
                 }
-                bytes.truncate(count);
-                Ok(bytes)
+                Ok((bytes, count))
             }));
         }
         if let Some(task) = self.reading.as_mut() {
             let result = ready!(Pin::new(task).poll(cx));
             self.reading = None;
-            self.pending = result.map_err(io::Error::other)??;
-            self.eof = self.pending.is_empty();
+            let (bytes, count) = result.map_err(io::Error::other)??;
+            self.pending = bytes;
+            self.available = count;
+            self.eof = count == 0;
         }
-        let count = (self.pending.len() - self.offset).min(buffer.remaining());
+        let count = (self.available - self.offset).min(buffer.remaining());
         buffer.put_slice(&self.pending[self.offset..self.offset + count]);
         self.offset += count;
         Poll::Ready(Ok(()))
@@ -236,10 +331,13 @@ impl AsyncWrite for BufferedRfcommStream {
             return Poll::Ready(Ok(0));
         }
         let count = buffer.len().min(BLOCK_SIZE);
-        let bytes = buffer[..count].to_vec();
+        let mut bytes = std::mem::take(&mut self.write_buffer);
+        bytes.clear();
+        bytes.extend_from_slice(&buffer[..count]);
         let socket = self.socket.clone();
         self.writing = Some(tokio::task::spawn_blocking(move || {
-            socket.write_all(&bytes)
+            socket.write_all(&bytes)?;
+            Ok(bytes)
         }));
         Poll::Ready(Ok(count))
     }
@@ -253,9 +351,12 @@ impl AsyncWrite for BufferedRfcommStream {
                 .map_err(io::Error::other)
                 .and_then(std::convert::identity);
             self.writing = None;
-            if let Err(error) = result {
-                self.write_error = Some(error.kind());
-                return Poll::Ready(Err(error));
+            match result {
+                Ok(bytes) => self.write_buffer = bytes,
+                Err(error) => {
+                    self.write_error = Some(error.kind());
+                    return Poll::Ready(Err(error));
+                }
             }
         }
         Poll::Ready(Ok(()))
@@ -277,6 +378,22 @@ mod tests {
         time::Duration,
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn application_service_is_reserved_and_system_is_the_default() {
+        use BluetoothPairingMode::{Application, System};
+        assert_eq!(BluetoothPairingMode::default(), System);
+        assert_eq!(System.default_service(), DEFAULT_SERVICE);
+        assert_eq!(Application.default_service(), APPLICATION_SERVICE);
+        for mode in [System, Application] {
+            mode.validate_service(mode.default_service()).unwrap();
+            assert!(mode.validate_service([0; 16]).is_err());
+        }
+        System.validate_service([7; 16]).unwrap();
+        assert!(Application.validate_service([7; 16]).is_err());
+        assert!(Application.validate_service(DEFAULT_SERVICE).is_err());
+        assert!(System.validate_service(APPLICATION_SERVICE).is_err());
+    }
 
     struct MockSocket {
         incoming: Mutex<mpsc::Receiver<Vec<u8>>>,
@@ -364,6 +481,15 @@ mod tests {
             assert_eq!(first, [1, 2]);
             assert_eq!(stream.read_u8().await.unwrap(), 3);
             reads.recv_timeout(Duration::from_secs(1)).unwrap();
+
+            // A one-byte read must not force a second native read for the rest.
+            producer.send(vec![0x44; 1024]).unwrap();
+            assert_eq!(stream.read_u8().await.unwrap(), 0x44);
+            let mut packet = [0; 1023];
+            stream.read_exact(&mut packet).await.unwrap();
+            assert_eq!(packet, [0x44; 1023]);
+            reads.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert!(reads.try_recv().is_err());
 
             release_writer.send(()).unwrap();
             stream.flush().await.unwrap();

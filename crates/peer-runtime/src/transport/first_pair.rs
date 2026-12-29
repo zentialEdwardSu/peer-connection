@@ -1,4 +1,4 @@
-//! Dedicated TCP promotion for a single production SPAKE2 handoff.
+//! Dedicated TCP or RFCOMM promotion for a single production SPAKE2 handoff.
 
 use std::{
     io,
@@ -112,6 +112,18 @@ impl FirstPair {
         endpoint: SocketAddr,
         pending: PendingBootstrap,
     ) -> Result<ConnectedPeer, Error> {
+        let runtime = self.runtime.clone();
+        self.dial_stream(runtime.1.connect(endpoint), pending).await
+    }
+
+    pub(crate) async fn dial_stream<S>(
+        self,
+        socket: impl Future<Output = io::Result<S>>,
+        pending: PendingBootstrap,
+    ) -> Result<ConnectedPeer, Error>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         pending.validate_pair(self.epoch).map_err(proof_error)?;
         let peer = pending.peer_id();
         self.runtime.0.pins.check_first_pin(&self.snapshot, peer)?;
@@ -122,7 +134,7 @@ impl FirstPair {
             let config = pending
                 .client_config(&runtime.0.identity, epoch)
                 .map_err(proof_error)?;
-            let mut socket = runtime.1.connect(endpoint).await?;
+            let mut socket = socket.await?;
             socket.write_all(FIRST_PAIR).await?;
             socket.write_all(&pending.handoff_id()).await?;
             let mut tls = TlsConnector::from(config)
@@ -167,6 +179,24 @@ impl FirstPair {
         listener: FirstPairListener,
         pending: PendingBootstrap,
     ) -> Result<ConnectedPeer, Error> {
+        self.accept_stream(
+            || async { listener.0.accept().await.map(|(stream, _)| stream) },
+            pending,
+            ATTEMPT_BUDGET,
+        )
+        .await
+    }
+
+    pub(crate) async fn accept_stream<S, F>(
+        self,
+        accept: impl Fn() -> F,
+        pending: PendingBootstrap,
+        attempt_budget: Duration,
+    ) -> Result<ConnectedPeer, Error>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        F: Future<Output = io::Result<S>>,
+    {
         pending.validate_pair(self.epoch).map_err(proof_error)?;
         let peer = pending.peer_id();
         self.runtime.0.pins.check_first_pin(&self.snapshot, peer)?;
@@ -178,34 +208,35 @@ impl FirstPair {
                 .server_config(&runtime.0.identity, epoch)
                 .map_err(proof_error)?;
             let acceptor = TlsAcceptor::from(config);
-            // Only one preface, TLS handshake and proof check runs at a time.
-            let (mut tls, tag) = loop {
-                let (mut socket, _) = listener.0.accept().await?;
-                let attempt = async {
-                    let mut preface = [0; FIRST_PAIR.len()];
-                    socket.read_exact(&mut preface).await?;
-                    if preface != *FIRST_PAIR {
-                        return Err(Error::Protocol("unexpected first BLE pairing preface"));
+            let expected = pending.handoff_id();
+            let (mut tls, tag) = super::first_authenticated(
+                accept,
+                attempt_budget,
+                |mut socket| {
+                    let acceptor = acceptor.clone();
+                    async move {
+                        let mut preface = [0; FIRST_PAIR.len()];
+                        socket.read_exact(&mut preface).await?;
+                        if preface != *FIRST_PAIR {
+                            return Err(Error::Protocol("unexpected first BLE pairing preface"));
+                        }
+                        let mut handoff = [0; 16];
+                        socket.read_exact(&mut handoff).await?;
+                        if handoff != expected {
+                            return Err(Error::Protocol("unexpected first BLE pairing handoff"));
+                        }
+                        let mut tls = acceptor.accept(socket).await?;
+                        let tag = read_tag(&mut tls).await?;
+                        Ok((tls, tag))
                     }
-                    let mut handoff = [0; 16];
-                    socket.read_exact(&mut handoff).await?;
-                    if handoff != pending.handoff_id() {
-                        return Err(Error::Protocol("unexpected first BLE pairing handoff"));
-                    }
-                    let mut tls = acceptor.accept(socket).await?;
-                    let tag = read_tag(&mut tls).await?;
+                },
+                |(tls, tag)| {
                     pending
-                        .check_client_tag(epoch, tls.get_ref().1, &tag)
-                        .map_err(proof_error)?;
-                    Ok((tls, tag))
-                };
-                if let Ok(Ok(authenticated)) =
-                    timeout_at(deadline.min(Instant::now() + ATTEMPT_BUDGET), attempt).await
-                {
-                    break authenticated;
-                }
-            };
-            drop(listener);
+                        .check_client_tag(epoch, tls.get_ref().1, tag)
+                        .is_ok()
+                },
+            )
+            .await?;
             let proof = pending
                 .into_server_tls_proof(epoch, tls.get_ref().1)
                 .map_err(proof_error)?;

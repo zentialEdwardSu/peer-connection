@@ -9,8 +9,8 @@ use std::{
 };
 
 use peer_platform::bluetooth::{
-    BluetoothAddress, BoxBluetoothStream, DEFAULT_SERVICE, RfcommEndpoint, RfcommFuture,
-    RfcommListener, RfcommProvider, RfcommService,
+    BluetoothAddress, BluetoothPairingMode, BoxBluetoothStream, DEFAULT_SERVICE, RfcommEndpoint,
+    RfcommFuture, RfcommListener, RfcommProvider, RfcommService,
 };
 use peer_platform::{
     BleDiscovery, BleEvent, BleRole, D1Hint, LeaseLoss, LocalInterfaceLease, PathKind, SelectedBle,
@@ -18,6 +18,7 @@ use peer_platform::{
 };
 use socket2::{Domain, Protocol, Type};
 
+mod bluetooth;
 mod radio;
 use super::attempts::{Verification, verify, verify_pair};
 use super::p2p::{verify_p2p_pair, verify_p2p_resume};
@@ -171,6 +172,9 @@ impl Pair {
                 .await
                 .unwrap();
             let endpoint = armed.local_addr().unwrap();
+            // Neither a truncated preamble nor a silent connection consumes the arm.
+            drop(tokio::net::TcpStream::connect(endpoint).await.unwrap());
+            let _silent = tokio::net::TcpStream::connect(endpoint).await.unwrap();
             let client = client.client();
             let (server, client) = tokio::join!(
                 armed.provision(),
@@ -431,15 +435,23 @@ fn live_lan_rejects_a_d2_token_for_a_different_authenticated_advertiser() {
 }
 
 #[derive(Clone)]
-struct BondedRfcomm {
+struct TestRfcomm {
+    mode: BluetoothPairingMode,
+    dials: Arc<AtomicUsize>,
     incoming: Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<tokio::io::DuplexStream>>>,
     outgoing: tokio::sync::mpsc::Sender<tokio::io::DuplexStream>,
 }
 
-impl BondedRfcomm {
+impl TestRfcomm {
     fn new() -> Self {
+        Self::with_mode(BluetoothPairingMode::System)
+    }
+
+    fn with_mode(mode: BluetoothPairingMode) -> Self {
         let (outgoing, incoming) = tokio::sync::mpsc::channel(1);
         Self {
+            mode,
+            dials: Arc::default(),
             incoming: Arc::new(tokio::sync::Mutex::new(incoming)),
             outgoing,
         }
@@ -450,14 +462,27 @@ impl BondedRfcomm {
     }
 }
 
-impl RfcommProvider for BondedRfcomm {
+impl RfcommProvider for TestRfcomm {
+    fn pairing_mode(&self) -> BluetoothPairingMode {
+        self.mode
+    }
+
+    fn inquire(
+        &self,
+        service: RfcommService,
+    ) -> RfcommFuture<'_, Box<dyn peer_platform::bluetooth::ClassicInquiry>> {
+        bluetooth::inquiry(service)
+    }
+
     fn is_bonded(&self, address: BluetoothAddress) -> RfcommFuture<'_, bool> {
-        Box::pin(async move { Ok(address == Self::address()) })
+        Box::pin(async move {
+            Ok(self.mode == BluetoothPairingMode::System && address == Self::address())
+        })
     }
 
     fn listen(&self, service: RfcommService) -> RfcommFuture<'_, Box<dyn RfcommListener>> {
         Box::pin(async move {
-            assert_eq!(service, DEFAULT_SERVICE);
+            assert_eq!(service, self.mode.default_service());
             Ok(Box::new(self.clone()) as Box<dyn RfcommListener>)
         })
     }
@@ -465,7 +490,8 @@ impl RfcommProvider for BondedRfcomm {
     fn dial(&self, endpoint: RfcommEndpoint) -> RfcommFuture<'_, BoxBluetoothStream> {
         Box::pin(async move {
             assert_eq!(endpoint.address, Self::address());
-            assert_eq!(endpoint.service, DEFAULT_SERVICE);
+            assert_eq!(endpoint.service, self.mode.default_service());
+            self.dials.fetch_add(1, Ordering::SeqCst);
             let (local, remote) = tokio::io::duplex(1021);
             self.outgoing
                 .send(remote)
@@ -476,13 +502,13 @@ impl RfcommProvider for BondedRfcomm {
     }
 }
 
-impl RfcommListener for BondedRfcomm {
+impl RfcommListener for TestRfcomm {
     fn local_address(&self) -> Option<BluetoothAddress> {
         Some(Self::address())
     }
 
     fn service(&self) -> RfcommService {
-        DEFAULT_SERVICE
+        self.mode.default_service()
     }
 
     fn accept(&self) -> RfcommFuture<'_, BoxBluetoothStream> {
@@ -1457,32 +1483,31 @@ fn selected_wifi_direct_pairs_resumes_and_recovers_over_lan_after_lease_loss() {
 }
 
 #[test]
-fn selected_wifi_direct_recovers_over_bonded_rfcomm_without_path_configuration() {
+fn selected_wifi_direct_recovers_over_authorized_bonded_rfcomm() {
     selected_wifi_direct_recovers_after_lease_loss(PathKind::Bluetooth);
 }
 
 fn selected_wifi_direct_recovers_after_lease_loss(backup: PathKind) {
     let fixture = P2pFixture::new(Some(5745));
     let runtime = |rt: &PeerRuntime| {
+        let mut paths =
+            crate::SessionPaths::default().with_fallbacks(vec![crate::LinkSelection::new(backup)]);
         if backup == PathKind::Lan {
-            rt.with_session_paths(
-                crate::SessionPaths::default()
-                    .with_interface(
-                        fixture.devices.central_lease.clone(),
-                        fixture.devices.peripheral.source(),
-                    )
-                    .unwrap(),
-            )
-        } else {
-            rt.clone()
+            paths = paths
+                .with_interface(
+                    fixture.devices.central_lease.clone(),
+                    fixture.devices.peripheral.source(),
+                )
+                .unwrap();
         }
+        rt.with_session_paths(paths)
     };
     let central = runtime(fixture.devices.central.runtime());
     let peripheral = runtime(fixture.devices.peripheral.runtime());
     for (pairing, temporary) in [(true, false), (false, false), (false, true)] {
         let mut radio = Duplex::new(247, Fault::None);
         if backup == PathKind::Bluetooth {
-            radio.rfcomm = Some(Arc::new(BondedRfcomm::new()));
+            radio.rfcomm = Some(Arc::new(TestRfcomm::new()));
         }
         let radio = Arc::new(radio);
         let hint = peripheral
@@ -1784,6 +1809,42 @@ fn p2p_legacy_sta_rejects_unverified_route_and_releases_it_before_returning() {
         assert!(lease.socket.loss.is_lost());
         assert_eq!(lease.socket.observations.sockets.load(Ordering::Acquire), 0);
         P2pFixture::assert_closed(&p2p.owner);
+    }
+}
+
+#[test]
+fn failed_lease_close_preserves_error_and_allows_retry() {
+    let mut fixture = P2pFixture::new(Some(5745));
+    Arc::get_mut(&mut fixture.owner).unwrap().close_fails = true;
+    let attempt =
+        peer_platform::WirelessAttempt::new(1, 1, Instant::now() + Duration::from_secs(4));
+    let route = fixture
+        .devices
+        .executor
+        .block_on(p2p::prepare_group_owner(
+            fixture.devices.peripheral.runtime(),
+            fixture.owner.clone(),
+            attempt,
+            Some(5220),
+        ))
+        .unwrap();
+    for count in 1..=2 {
+        assert_eq!(
+            route.close_owned_wireless().unwrap_err().to_string(),
+            "simulated restore failure"
+        );
+        assert_eq!(
+            fixture
+                .owner
+                .allocated
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .closes
+                .load(Ordering::Acquire),
+            count
+        );
     }
 }
 

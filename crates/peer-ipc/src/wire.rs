@@ -11,24 +11,31 @@ const TAG_LEN: usize = 32;
 const FRAME_HEADER_LEN: usize = 5;
 const MAGIC: &[u8; 4] = b"PCIP";
 const ROLES: [Role; 3] = Role::ALL;
-const COMMANDS: [Command; 16] = [
-    Command::Probe,
-    Command::Status,
-    Command::Discover,
-    Command::Invite,
-    Command::Pair,
-    Command::Connect,
-    Command::Direct,
-    Command::Disconnect,
-    Command::Unpair,
-    Command::Shutdown,
-    Command::Pipe,
-    Command::HotspotStatus,
-    Command::HotspotStart,
-    Command::HotspotStop,
-    Command::P2pList,
-    Command::P2pJoin,
-];
+impl TryFrom<u8> for Command {
+    type Error = io::Error;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            1 => Ok(Self::Probe),
+            2 => Ok(Self::Status),
+            3 => Ok(Self::Discover),
+            5 => Ok(Self::Invite),
+            6 => Ok(Self::Pair),
+            7 => Ok(Self::Connect),
+            8 => Ok(Self::Direct),
+            9 => Ok(Self::Disconnect),
+            10 => Ok(Self::Unpair),
+            11 => Ok(Self::Shutdown),
+            12 => Ok(Self::Pipe),
+            13 => Ok(Self::HotspotStatus),
+            14 => Ok(Self::HotspotStart),
+            15 => Ok(Self::HotspotStop),
+            16 => Ok(Self::P2pList),
+            17 => Ok(Self::P2pJoin),
+            _ => Err(invalid("unknown IPC command")),
+        }
+    }
+}
 
 pub(crate) struct Transcript {
     hello: [u8; HELLO_LEN],
@@ -96,11 +103,7 @@ pub(crate) async fn read_request(
     transcript.verify(key, b"client", &[], &[], &proof)?;
 
     let header = read_header(stream).await?;
-    let command = COMMANDS
-        .iter()
-        .copied()
-        .find(|command| *command as u8 == header[0])
-        .ok_or_else(|| invalid("unknown IPC command"))?;
+    let command = Command::try_from(header[0])?;
     if role != command.role() {
         return Err(denied());
     }

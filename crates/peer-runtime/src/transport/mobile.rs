@@ -4,15 +4,21 @@ use std::{
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     task::{Context, Poll},
     time::Duration,
 };
 
-use peer_core::{LinkRoute, Role};
+mod live;
+#[cfg(doctest)]
+#[doc = include_str!("../../../../docs/session-mobility.md")]
+struct MobilityExamples;
+use peer_core::{Carrier, LinkRoute, Role};
 use peer_platform::{
     BleRole, LocalInterfaceLease, PathKind,
-    bluetooth::{BluetoothAddress, RfcommEndpoint, RfcommProvider, RfcommService},
+    bluetooth::{
+        APPLICATION_SERVICE, BluetoothAddress, RfcommEndpoint, RfcommProvider, RfcommService,
+    },
 };
 use ring::{digest, hmac};
 use tokio::{
@@ -27,7 +33,7 @@ use super::{
     rfcomm::BluetoothHost,
 };
 use crate::{
-    Event, Pipe,
+    Event, LinkSelection, Pipe,
     bootstrap::HandoffSession,
     continuity::{self, Controller, PathState},
     session,
@@ -41,7 +47,7 @@ const ADDR_START: usize = 55 + MAX_EXTRA * 7;
 const HELLO_SIZE: usize = ADDR_START + 6;
 const HANDSHAKE: Duration = Duration::from_secs(10);
 const RETRY: Duration = Duration::from_millis(300);
-const UPGRADE: Duration = Duration::from_secs(5);
+
 const TCP: u8 = 1;
 const QUIC: u8 = 2;
 const RFCOMM: u8 = 4;
@@ -55,6 +61,9 @@ const IP: u8 = if cfg!(feature = "quic") {
 /// when the peer also advertises it over an authenticated channel.
 #[derive(Clone)]
 pub struct SessionPaths {
+    // Allocated afresh per logical session. Never share endpoint consent across peers.
+    application_peer: Arc<OnceLock<RfcommEndpoint>>,
+    session_service: Option<RfcommService>,
     automatic_bluetooth: bool,
     interfaces: Vec<(Arc<dyn LocalInterfaceLease>, RemoteIp)>,
     bluetooth: Option<(
@@ -63,6 +72,9 @@ pub struct SessionPaths {
         Option<RfcommEndpoint>,
     )>,
     recovery: Duration,
+    timing: continuity::Timing,
+    bluetooth_only: bool,
+    fallbacks: Vec<LinkSelection>,
 }
 
 #[derive(Clone, Copy)]
@@ -93,15 +105,132 @@ pub(super) type Options = SessionPaths;
 impl Default for SessionPaths {
     fn default() -> Self {
         Self {
+            application_peer: Arc::default(),
+            session_service: None,
             automatic_bluetooth: true,
             interfaces: Vec::new(),
             bluetooth: None,
             recovery: Duration::from_secs(30),
+            timing: continuity::Timing::default(),
+            bluetooth_only: false,
+            fallbacks: Vec::new(),
         }
     }
 }
 
 impl SessionPaths {
+    fn bind_service(&mut self, service: RfcommService) -> Result<(), Error> {
+        if self.session_service.is_some_and(|old| old != service) {
+            return Err(Error::Protocol(
+                "cannot change RFCOMM service during a session",
+            ));
+        }
+        self.session_service = Some(service);
+        Ok(())
+    }
+
+    fn validate_radio(&mut self) -> Result<(), Error> {
+        if let Some((provider, service, endpoint)) = &self.bluetooth {
+            provider.pairing_mode().validate_service(*service)?;
+            if endpoint.is_some_and(|endpoint| {
+                endpoint.service != *service
+                    || *service == APPLICATION_SERVICE
+                        && self
+                            .application_peer
+                            .get()
+                            .is_some_and(|old| *old != endpoint)
+            }) {
+                return Err(Error::UntrustedPeer);
+            }
+            self.bind_service(*service)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_radio_request(
+        &self,
+        service: RfcommService,
+        target: Option<RfcommEndpoint>,
+    ) -> Result<(), Error> {
+        if let Some((provider, configured, approved)) = &self.bluetooth {
+            provider.pairing_mode().validate_service(*configured)?;
+            if *configured != service || target.zip(*approved).is_some_and(|(a, b)| a != b) {
+                return Err(Error::UntrustedPeer);
+            }
+        } else if !self.automatic_bluetooth {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
+        }
+        Ok(())
+    }
+
+    /// A direct Wi-Fi handoff can return to the picker's authorized LAN.
+    /// A narrower explicit peer allow-list always takes precedence.
+    #[must_use]
+    pub fn with_picker_lan(mut self, interface: Arc<dyn LocalInterfaceLease>, prefix: u8) -> Self {
+        let IpAddr::V4(local) = interface.local_addr() else {
+            return self;
+        };
+
+        if self.bluetooth_only
+            || !(1..=31).contains(&prefix)
+            || interface.path_kind() != PathKind::Lan
+            || local.is_unspecified()
+            || local.is_broadcast()
+            || local.is_multicast()
+            || interface.is_lost()
+            || self.interfaces.len() >= MAX_EXTRA
+            || self.interfaces.iter().any(|(other, _)| {
+                other.local_addr() == interface.local_addr()
+                    && other.interface_index() == interface.interface_index()
+            })
+        {
+            return self;
+        }
+        let mask = u32::MAX << (32 - prefix);
+        self.interfaces
+            .push((interface, RemoteIp::PickerLan { local, mask }));
+        self
+    }
+
+    /// Never advertise, accept or dial IP alternatives for this session.
+    #[must_use]
+    pub fn bluetooth_only(mut self) -> Self {
+        self.bluetooth_only = true;
+        self.interfaces.clear();
+        self
+    }
+
+    /// Additional routes allowed for automatic recovery, in preference order.
+    /// An empty list permits only redial of the failed route.
+    #[must_use]
+    pub fn with_fallbacks(mut self, links: Vec<LinkSelection>) -> Self {
+        // Keep policy snapshots bounded by the finite set of supported links,
+        // even if a platform reports the same route many times.
+        let mut ordered = Vec::new();
+        for link in links {
+            if link.is_supported() && !ordered.contains(&link) {
+                ordered.push(link);
+            }
+        }
+        self.fallbacks = ordered;
+        self
+    }
+
+    /// Set the idle heartbeat interval. A stall timeout must exceed the
+    /// opposite endpoint's interval.
+    #[must_use]
+    pub fn with_heartbeat_interval(mut self, duration: Duration) -> Self {
+        self.timing.heartbeat = duration.clamp(Duration::from_millis(1), Duration::from_secs(300));
+        self
+    }
+
+    /// Set the maximum time to read or write a continuity record.
+    #[must_use]
+    pub fn with_stall_timeout(mut self, duration: Duration) -> Self {
+        self.timing.stall = duration.clamp(Duration::from_millis(1), Duration::from_secs(300));
+        self
+    }
+
     /// Permit a second already authorized IP interface (including Wi-Fi Direct).
     /// The peer address must match the peer's advertised listener on that interface.
     ///
@@ -112,7 +241,8 @@ impl SessionPaths {
         interface: Arc<dyn LocalInterfaceLease>,
         peer: Ipv4Addr,
     ) -> io::Result<Self> {
-        if self.interfaces.len() >= MAX_EXTRA
+        if self.bluetooth_only
+            || self.interfaces.len() >= MAX_EXTRA
             || !interface.local_addr().is_ipv4()
             || peer.is_unspecified()
             || peer.is_multicast()
@@ -125,8 +255,9 @@ impl SessionPaths {
         Ok(self)
     }
 
-    /// Allow a secure Bluetooth service. Dial a configured, authorized Classic
-    /// endpoint or a bonded device the authenticated peer advertises.
+    /// Allow the provider's selected Classic service. Automatic System dials
+    /// require a current bond. Automatic Application dials require a previously
+    /// authenticated RFCOMM endpoint in this logical session.
     #[must_use]
     pub fn with_bluetooth(
         mut self,
@@ -156,50 +287,82 @@ impl SessionPaths {
 }
 
 impl PeerRuntime {
-    /// A direct Wi-Fi handoff can return to the picker's authorized LAN.
-    /// A narrower explicit peer allow-list always takes precedence.
+    /// Restrict subsequent logical sessions to Classic Bluetooth.
+    #[must_use]
+    pub fn bluetooth_only(&self) -> Self {
+        self.with_session_paths(self.2.mobile.clone().bluetooth_only())
+    }
+
+    pub(crate) fn approved_rfcomm_endpoint(&self) -> Option<RfcommEndpoint> {
+        self.2
+            .mobile
+            .bluetooth
+            .as_ref()
+            .and_then(|(_, _, endpoint)| *endpoint)
+    }
+
+    pub(crate) fn with_rfcomm_endpoint(&self, endpoint: RfcommEndpoint) -> Self {
+        let mut paths = self.2.mobile.clone();
+        if let Some((_, service, remote)) = &mut paths.bluetooth
+            && *service == endpoint.service
+        {
+            *remote = Some(endpoint);
+        }
+        self.with_session_paths(paths)
+    }
+
+    pub(crate) fn rfcomm_settings(&self) -> Option<(Arc<dyn RfcommProvider>, RfcommService)> {
+        self.2
+            .mobile
+            .bluetooth
+            .as_ref()
+            .filter(|(provider, service, remote)| {
+                provider.pairing_mode().validate_service(*service).is_ok()
+                    && remote.is_none_or(|e| e.service == *service)
+            })
+            .map(|(provider, service, _)| (provider.clone(), *service))
+    }
+
     pub(crate) fn with_picker_lan(
         &self,
         interface: Arc<dyn LocalInterfaceLease>,
         prefix: u8,
     ) -> Self {
-        let IpAddr::V4(local) = interface.local_addr() else {
-            return self.clone();
-        };
-        let mut paths = self.2.mobile.clone();
-        if !(1..=31).contains(&prefix)
-            || interface.path_kind() != PathKind::Lan
-            || local.is_unspecified()
-            || local.is_broadcast()
-            || local.is_multicast()
-            || interface.is_lost()
-            || paths.interfaces.len() >= MAX_EXTRA
-            || paths.interfaces.iter().any(|(other, _)| {
-                other.local_addr() == interface.local_addr()
-                    && other.interface_index() == interface.interface_index()
-            })
-        {
-            return self.clone();
-        }
-        let mask = u32::MAX << (32 - prefix);
-        paths
-            .interfaces
-            .push((interface, RemoteIp::PickerLan { local, mask }));
-        self.with_session_paths(paths)
+        self.with_session_paths(self.2.mobile.clone().with_picker_lan(interface, prefix))
     }
 
     pub(crate) fn with_default_rfcomm(&self, provider: Option<Arc<dyn RfcommProvider>>) -> Self {
         if self.2.mobile.automatic_bluetooth
+            && self.2.mobile.bluetooth.is_none()
             && let Some(provider) = provider
         {
-            self.with_session_paths(self.2.mobile.clone().with_bluetooth(
-                provider,
-                peer_platform::bluetooth::DEFAULT_SERVICE,
-                None,
-            ))
+            let mut paths = self.2.mobile.clone();
+            let service = provider.pairing_mode().default_service();
+            paths.bluetooth = Some((provider, service, None));
+            self.with_session_paths(paths)
         } else {
             self.clone()
         }
+    }
+
+    pub(crate) fn with_explicit_rfcomm(&self, provider: Arc<dyn RfcommProvider>) -> Self {
+        if !self.2.mobile.automatic_bluetooth {
+            // An explicit session service keeps its endpoint restrictions. If
+            // the picker also specifies a policy, both choices must agree.
+            if let Some((configured, _, _)) = &self.2.mobile.bluetooth
+                && configured.pairing_mode() != provider.pairing_mode()
+            {
+                return self.with_session_paths(self.2.mobile.clone().without_bluetooth());
+            }
+            return self.clone();
+        }
+        let service = provider.pairing_mode().default_service();
+        self.with_session_paths(
+            self.2
+                .mobile
+                .clone()
+                .with_bluetooth(provider, service, None),
+        )
     }
 
     /// Customize the paths and recovery deadline of subsequent logical sessions.
@@ -295,6 +458,82 @@ impl PeerRuntime {
         Box::pin(self.promote(peer, side, binding)).await
     }
 
+    async fn negotiate_session(
+        &self,
+        peer: ConnectedPeer,
+        side: Side,
+        binding: &[u8],
+    ) -> Result<(Tunnel, Work, Option<bool>, hmac::Key), Error> {
+        if self.2.mobile.bluetooth_only
+            && (peer.path_kind() != PathKind::Bluetooth
+                || matches!(side, Side::Client(Some(_)) | Side::Server(Some(_), _)))
+        {
+            return Err(Error::Protocol(
+                "IP paths disabled for Bluetooth-only session",
+            ));
+        }
+        let id = peer.peer_id();
+        let role = side.role();
+        let (shared, owner) = peer
+            .binding
+            .as_ref()
+            .ok_or(Error::Protocol("missing channel binding"))?;
+        if !owner.matches(self) || !self.is_pinned(id) {
+            return Err(Error::UntrustedPeer);
+        }
+        let key = hmac::Key::new(hmac::HMAC_SHA256, shared.as_ref());
+        let (path, work, dynamic) = timeout(HANDSHAKE, async {
+            let mut path = Tunnel::open(peer, role).await?;
+            path.peer.notify(live::capability(&self.2.mobile)).await?;
+            let dynamic = live::negotiate(&path.peer, &self.2.mobile).await?;
+            let (runtime, side) = if dynamic == Some(true) {
+                if path.peer.path_kind() != PathKind::Bluetooth {
+                    return Err(Error::Protocol(
+                        "Bluetooth-only peer requires a Classic path",
+                    ));
+                }
+                // A mixed endpoint may already hold an IP listener when its
+                // peer requests Bluetooth only. Drop it before even PCM1.
+                let restricted = match side {
+                    Side::Client(_) => Side::Client(None),
+                    Side::Server(_, bluetooth) => Side::Server(None, bluetooth),
+                };
+                (self.bluetooth_only(), restricted)
+            } else {
+                (self.clone(), side)
+            };
+            let mut work = Work::prepare(&runtime, id, side).await?;
+            work.negotiate(&runtime, &mut path.pipe, &key, binding)
+                .await?;
+            Ok::<_, Error>((path, work, dynamic))
+        })
+        .await
+        .map_err(|_| Error::Timeout)??;
+        Ok((path, work, dynamic, key))
+    }
+
+    fn authorized_session_paths(
+        &self,
+        peer: &ConnectedPeer,
+        side: &Side,
+    ) -> Result<SessionPaths, Error> {
+        let mut paths = self.2.mobile.clone();
+        paths.application_peer = Arc::default();
+        if let Some(radio) = peer.authenticated_radio() {
+            paths.bind_service(radio.service)?;
+            if radio.service == APPLICATION_SERVICE
+                && let Some(remote) = radio.remote
+            {
+                let _ = paths.application_peer.set(remote);
+            }
+        }
+        if let Side::Server(_, Some(host)) = side {
+            paths.bind_service(host.listener.service())?;
+        }
+        paths.validate_radio()?;
+        Ok(paths)
+    }
+
     async fn promote(
         &self,
         peer: ConnectedPeer,
@@ -305,27 +544,16 @@ impl PeerRuntime {
         let epoch = self.trust_epoch();
         let role = side.role();
         let initial = (peer.path_kind(), peer.control_route());
-        let (shared, owner) = peer
-            .binding
-            .as_ref()
-            .ok_or(Error::Protocol("missing channel binding"))?;
-        if !owner.matches(self) || !self.is_pinned(id) {
-            return Err(Error::UntrustedPeer);
-        }
-        let key = hmac::Key::new(hmac::HMAC_SHA256, shared.as_ref());
-        let (path, work) = timeout(HANDSHAKE, async {
-            let mut path = Tunnel::open(peer, role).await?;
-            let mut work = Work::prepare(self, id, side).await?;
-            work.negotiate(self, &mut path.pipe, &key, binding).await?;
-            Ok::<_, Error>((path, work))
-        })
-        .await
-        .map_err(|_| Error::Timeout)??;
+        let paths = self.authorized_session_paths(&peer, &side)?;
+        let application_peer = paths.application_peer.clone();
+        let runtime = self.with_session_paths(paths);
+        let (path, work, dynamic, key) = runtime.negotiate_session(peer, side, binding).await?;
         // A physical lease owns only its own connection. Revocation still
         // closes every session sharing this identity, including while suspended.
         let detached = self.scoped(SocketRoute::default());
         let cancellation = detached.admit(epoch, id).await?;
-        let (stream, controller) = continuity::start(path, 0, self.2.mobile.recovery);
+        let (stream, controller) =
+            continuity::start_with(path, 0, self.2.mobile.recovery, self.2.mobile.timing);
         let (route, current) = watch::channel(initial);
         let logical = session::spawn_with(
             id,
@@ -338,8 +566,20 @@ impl PeerRuntime {
             super::multipath::PathSetup::TcpOnly,
         );
         logical.track_route(current);
+        let (ready, initialized) = tokio::sync::oneshot::channel();
+        let (control, links) = if let Some(only) = dynamic {
+            let (control, links) =
+                timeout(HANDSHAKE, live::Control::open(&logical, role, only, ready))
+                    .await
+                    .map_err(|_| Error::Timeout)??;
+            (Some(control), Some(links))
+        } else {
+            (None, None)
+        };
+        logical.track_mobility(controller.clock.clone(), links);
         let session = logical.clone();
         let supervisor = Supervisor {
+            application_peer,
             id,
             controller,
             key,
@@ -352,7 +592,17 @@ impl PeerRuntime {
                 biased;
                 Ok(_) = restricted.wait_for(|fixed| *fixed) => true,
                 () = session.wait_closed() => false,
-                () = supervisor.run(work, &mut listeners) => false,
+                preserve = async {
+                    if let Some(control) = control {
+                        control.run(&supervisor, runtime, work, &mut listeners).await;
+                        // Losing the auxiliary control pipe disables migration.
+                        // The application still owns a healthy primary path.
+                        true
+                    } else {
+                        supervisor.run(work, &mut listeners,&runtime.2.mobile).await;
+                        false
+                    }
+                } => preserve,
             };
             if stop_recovery {
                 // Dropping the supervisor future cancels pending dials. Stop
@@ -369,6 +619,11 @@ impl PeerRuntime {
             supervisor.controller.wait_closed().await;
             Ok(())
         });
+        if dynamic.is_some() && !matches!(timeout(HANDSHAKE, initialized).await, Ok(Ok(()))) {
+            logical.request_close();
+            cleanup.abort();
+            return Err(Error::Protocol("session routes were not initialized"));
+        }
         let role = if role == Role::Client {
             BleRole::Central
         } else {
@@ -449,32 +704,26 @@ impl AsyncWrite for Tunnel {
     }
 }
 
+#[derive(Clone)]
 enum Dial {
     Ip(PeerRuntime, SocketAddr, TransportPolicy),
     Bluetooth(PeerRuntime, Arc<dyn RfcommProvider>, RfcommEndpoint),
 }
 
-fn priority(kind: PathKind) -> u8 {
-    match kind {
-        PathKind::Lan | PathKind::Usb => 0,
-        PathKind::DirectWifi | PathKind::Hotspot => 1,
-        PathKind::Bluetooth => 2,
-    }
-}
-
 impl Dial {
-    fn rank(&self) -> u8 {
-        match self {
-            Self::Ip(rt, ..) => priority(rt.1.path_kind()),
-            Self::Bluetooth(..) => priority(PathKind::Bluetooth),
-        }
-    }
-
-    async fn connect(&self, id: PeerId) -> Result<ConnectedPeer, Error> {
+    async fn connect(&self, id: PeerId, automatic: bool) -> Result<ConnectedPeer, Error> {
         match self {
             Self::Ip(rt, addr, policy) => rt.client().connect_with_policy(*addr, id, *policy).await,
             Self::Bluetooth(rt, provider, endpoint) => {
-                if let Some((_, _, None)) = &rt.2.mobile.bluetooth
+                provider.pairing_mode().validate_service(endpoint.service)?;
+                if endpoint.service == APPLICATION_SERVICE {
+                    let verified = rt.2.mobile.application_peer.get();
+                    if verified.is_some_and(|old| old != endpoint)
+                        || automatic && verified != Some(endpoint)
+                    {
+                        return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
+                    }
+                } else if (automatic || rt.approved_rfcomm_endpoint().is_none())
                     && !timeout(Duration::from_secs(1), provider.is_bonded(endpoint.address))
                         .await
                         .is_ok_and(|result| matches!(result, Ok(true)))
@@ -521,6 +770,15 @@ fn policy(flags: u8) -> TransportPolicy {
 
 impl Work {
     async fn prepare(rt: &PeerRuntime, peer: PeerId, side: Side) -> Result<Self, Error> {
+        Self::prepare_listeners(rt, peer, side, false).await
+    }
+
+    async fn prepare_listeners(
+        rt: &PeerRuntime,
+        peer: PeerId,
+        side: Side,
+        strict: bool,
+    ) -> Result<Self, Error> {
         let (primary, mut bluetooth) = match side {
             Side::Client(primary) => {
                 return Ok(Self::Dial {
@@ -541,13 +799,14 @@ impl Work {
         if bluetooth.is_none()
             && let Some((provider, service, _)) = &rt.2.mobile.bluetooth
         {
-            bluetooth = timeout(
+            let bound = timeout(
                 Duration::from_secs(2),
                 rt.host_bluetooth(provider.as_ref(), *service),
             )
             .await
-            .ok()
-            .and_then(Result::ok);
+            .map_err(|_| Error::Timeout)
+            .and_then(std::convert::identity);
+            bluetooth = if strict { Some(bound?) } else { bound.ok() };
         }
         if let Some(bt) = &bluetooth {
             if !bt.runtime.owner().matches(rt) {
@@ -557,16 +816,21 @@ impl Work {
         }
         let mut extra = Vec::new();
         for (interface, _) in &rt.2.mobile.interfaces {
-            if let Ok(scoped) = rt.on_local_interface(interface.clone()) {
+            let bind = async {
+                let scoped = rt.on_local_interface(interface.clone())?;
                 let local = SocketAddr::new(interface.local_addr(), 0);
-                let host = match scoped.host_pinned(local, peer, true).await {
+                match scoped.host_pinned(local, peer, true).await {
                     Ok(host) => Ok(host),
                     Err(_) => scoped.host_pinned(local, peer, false).await,
-                };
-                if let Ok(host) = host {
+                }
+            };
+            match bind.await {
+                Ok(host) => {
                     host.activate();
                     extra.push(host);
                 }
+                Err(error) if strict => return Err(error),
+                Err(_) => {}
             }
         }
         Ok(Self::Listen {
@@ -611,7 +875,7 @@ impl Work {
                 }
             }
             Self::Dial { .. } => {
-                hello[37] = IP;
+                hello[37] = if rt.2.mobile.bluetooth_only { 0 } else { IP };
                 if let Some((_, service, _)) = &rt.2.mobile.bluetooth {
                     hello[37] |= RFCOMM;
                     hello[38..54].copy_from_slice(service);
@@ -687,13 +951,8 @@ impl Work {
                 if bt && let Some(dial) = bluetooth_dial(rt, &other) {
                     candidates.push(dial);
                 }
-                candidates.sort_by_key(Dial::rank);
             }
-            Self::Listen { bluetooth, .. } => {
-                if !bt {
-                    *bluetooth = None;
-                }
-            }
+            Self::Listen { .. } => {}
         }
         Ok(())
     }
@@ -701,6 +960,9 @@ impl Work {
 
 fn bluetooth_dial(rt: &PeerRuntime, hello: &[u8; HELLO_SIZE]) -> Option<Dial> {
     let (provider, service, configured) = rt.2.mobile.bluetooth.as_ref()?;
+    let configured = configured
+        .as_ref()
+        .or_else(|| rt.2.mobile.application_peer.get());
     let advertised = BluetoothAddress::new(hello[ADDR_START..].try_into().ok()?).ok();
     let endpoint = match configured {
         Some(endpoint)
@@ -710,7 +972,7 @@ fn bluetooth_dial(rt: &PeerRuntime, hello: &[u8; HELLO_SIZE]) -> Option<Dial> {
             *endpoint
         }
         Some(_) => return None,
-        // Check current Classic bond state immediately before *each* automatic dial.
+        // Dial::connect rechecks the mode-specific authorization before dialing.
         None => RfcommEndpoint {
             address: advertised?,
             service: *service,
@@ -735,6 +997,7 @@ async fn confirm(
 
 #[derive(Clone)]
 struct Supervisor {
+    application_peer: Arc<OnceLock<RfcommEndpoint>>,
     id: PeerId,
     controller: Controller,
     key: hmac::Key,
@@ -742,9 +1005,30 @@ struct Supervisor {
 }
 
 impl Supervisor {
-    async fn run(&self, work: Work, tasks: &mut JoinSet<()>) {
+    async fn commit(&self, generation: u64, tunnel: Tunnel) -> Result<(), Error> {
+        let route = self.route.clone();
+        let application_peer = self.application_peer.clone();
+        let endpoint = tunnel
+            .peer
+            .authenticated_radio()
+            .filter(|radio| radio.service == APPLICATION_SERVICE)
+            .and_then(|radio| radio.remote);
+        let kind = tunnel.peer.path_kind();
+        let mut link = tunnel.peer.control_route();
+        link.identity.generation = generation;
+        self.controller
+            .attach_with(generation, tunnel, move || {
+                if let Some(endpoint) = endpoint {
+                    let _ = application_peer.set(endpoint);
+                }
+                route.send_replace((kind, link));
+            })
+            .await?;
+        Ok(())
+    }
+    async fn run(&self, work: Work, tasks: &mut JoinSet<()>, options: &SessionPaths) {
         match work {
-            Work::Dial { mut candidates, .. } => self.redial(&mut candidates).await,
+            Work::Dial { candidates, .. } => self.redial(&candidates, options).await,
             Work::Listen {
                 primary,
                 extra,
@@ -789,8 +1073,9 @@ impl Supervisor {
                                 continue;
                             }
                             let supervisor = self.clone();
+                            let options = options.clone();
                             pending.spawn(async move {
-                                let _ = timeout(HANDSHAKE, supervisor.replace(peer, None)).await;
+                                let _ = timeout(HANDSHAKE, supervisor.replace(peer, None, &options)).await;
                             });
                         }
                     }
@@ -801,33 +1086,23 @@ impl Supervisor {
         }
     }
 
-    async fn redial(&self, candidates: &mut Vec<Dial>) {
+    async fn redial(&self, candidates: &[Dial], options: &SessionPaths) {
         let mut state = self.controller.subscribe();
         let mut generation = 0_u64;
         loop {
             let snapshot = *state.borrow_and_update();
-            let ceiling = match snapshot {
+            match snapshot {
                 PathState::Closed => return,
                 PathState::Active(_) => {
-                    tokio::select! {
-                        changed = state.changed() => {
-                            if changed.is_err() { return; }
-                            continue;
-                        }
-                        () = sleep(UPGRADE) => {}
+                    if state.changed().await.is_err() {
+                        return;
                     }
-                    priority(self.route.borrow().0)
+                    continue;
                 }
-                PathState::Recovering(floor) => {
-                    generation = generation.max(floor);
-                    u8::MAX
-                }
-            };
-            for (index, candidate) in candidates
-                .iter()
-                .take_while(|c| c.rank() < ceiling)
-                .enumerate()
-            {
+                PathState::Recovering(floor) => generation = generation.max(floor),
+            }
+            let recovery = live::recovery_dials(candidates, options, *self.route.borrow());
+            for (candidate, budget) in live::dial_budgets(recovery, options.recovery) {
                 if state.has_changed().unwrap_or(true) {
                     break;
                 }
@@ -836,19 +1111,12 @@ impl Supervisor {
                 };
                 generation = next;
                 let attempt = async {
-                    let peer = candidate.connect(self.id).await?;
-                    self.replace(peer, Some(generation)).await
+                    let peer = candidate.connect(self.id, true).await?;
+                    self.replace(peer, Some(generation), options).await
                 };
-                match timeout(HANDSHAKE, attempt).await {
+                match timeout(budget, attempt).await {
                     Ok(Ok(())) => break,
-                    Ok(Err(error)) if authentication_failed(&error) => {
-                        if matches!(snapshot, PathState::Recovering(_)) {
-                            return;
-                        }
-                        // A failed optional upgrade cannot evict a working path.
-                        candidates.remove(index);
-                        break;
-                    }
+                    Ok(Err(error)) if authentication_failed(&error) => return,
                     _ => {}
                 }
             }
@@ -858,7 +1126,12 @@ impl Supervisor {
         }
     }
 
-    async fn replace(&self, peer: ConnectedPeer, proposal: Option<u64>) -> Result<(), Error> {
+    async fn replace(
+        &self,
+        peer: ConnectedPeer,
+        proposal: Option<u64>,
+        options: &SessionPaths,
+    ) -> Result<(), Error> {
         if peer.peer_id() != self.id {
             return Err(Error::UntrustedPeer);
         }
@@ -868,7 +1141,7 @@ impl Supervisor {
         } else {
             Role::Server
         };
-        let mut link = peer.control_route();
+        let link = peer.control_route();
         let kind = peer.path_kind();
         let mut tunnel = Tunnel::open(peer, role).await?;
         let pipe = &mut tunnel.pipe;
@@ -888,16 +1161,17 @@ impl Supervisor {
         let message = |dir| [JOIN.as_slice(), &[dir], &generation.to_be_bytes(), &binding].concat();
         let client = u8::from(proposal.is_some());
         confirm(pipe, &self.key, &message(client), &message(1 - client)).await?;
-        self.controller.attach(generation, tunnel).await?;
-        link.identity.generation = generation;
-        self.route.send_if_modified(|current| {
-            if *self.controller.subscribe().borrow() != PathState::Active(generation) {
-                return false;
-            }
-            *current = (kind, link);
-            true
-        });
-        Ok(())
+        if !matches!(
+            *self.controller.subscribe().borrow(),
+            PathState::Recovering(_)
+        ) || !live::can_recover(
+            options,
+            *self.route.borrow(),
+            LinkSelection::exact(kind, link.carrier),
+        ) {
+            return Err(Error::Protocol("legacy path join not authorized"));
+        }
+        self.commit(generation, tunnel).await
     }
 }
 
@@ -913,6 +1187,54 @@ fn authentication_failed(error: &Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn legacy_pcm1_without_capabilities_keeps_only_initial_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = PeerRuntime::open(dir.path().join("left")).unwrap();
+        let right = PeerRuntime::open(dir.path().join("right")).unwrap();
+        let mut host = right.host((Ipv4Addr::LOCALHOST, 0).into()).await.unwrap();
+        let endpoint = host.local_addr();
+        let invitation = host.open_invitation().unwrap();
+        let client = left
+            .client()
+            .pair(endpoint, invitation.code())
+            .await
+            .unwrap();
+        let server = host.accept().await.unwrap();
+        let legacy = async {
+            let key = hmac::Key::new(
+                hmac::HMAC_SHA256,
+                client.binding.as_ref().unwrap().0.as_ref(),
+            );
+            let mut tunnel = Tunnel::open(client, Role::Client).await.unwrap();
+            let mut work = Work::prepare(&left, right.peer_id(), Side::Client(Some(endpoint)))
+                .await
+                .unwrap();
+            work.negotiate(&left, &mut tunnel.pipe, &key, &[])
+                .await
+                .unwrap();
+            continuity::start(tunnel, 0, Duration::from_secs(5))
+        };
+        let ((mut wire, controller), session) =
+            tokio::join!(legacy, right.accept_session(server, Some(host), None));
+        let session = session.unwrap();
+        assert!(session.subscribe_candidates().is_none());
+        assert!(
+            session
+                .upgrade(LinkSelection::new(PathKind::Lan))
+                .await
+                .is_err()
+        );
+        session.notify(vec![1, 2, 3]).await.unwrap();
+        let mut byte = [0_u8; 1];
+        timeout(HANDSHAKE, wire.read_exact(&mut byte))
+            .await
+            .unwrap()
+            .unwrap();
+        controller.shutdown();
+        session.shutdown().await.unwrap();
+    }
 
     #[test]
     fn default_lan_upgrade_stays_on_the_authorized_subnet() {

@@ -23,7 +23,6 @@ fn d1_domain_and_order_vector() {
     assert_ne!(tag(&key, &[b'b'; 32], &[b'a'; 32], &bytes), [0x37, 0x71]);
 }
 type Key = Zeroizing<[u8; 32]>;
-#[derive(Clone)]
 pub(super) struct Keys {
     local: PeerId,
     entries: Vec<(PeerId, Key)>,

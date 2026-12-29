@@ -325,3 +325,84 @@ fn received_offsets_deduplicate_overlap_and_validate_window_and_fin() {
     shared.accept_fin(5).unwrap();
     assert!(shared.accept_data(5, b"after FIN").is_err());
 }
+
+#[tokio::test]
+async fn cancellation_after_sync_starts_cannot_hide_a_committed_route() {
+    timeout(WAIT, async {
+        let (p, q, _) = wire_pair(None);
+        let (mut left, lc) = start(p, 0, WAIT);
+        let (mut right, _rc) = start(q, 0, WAIT);
+        left.write_all(b"x").await.unwrap();
+        assert_eq!(right.read_u8().await.unwrap(), b'x');
+
+        let (candidate, mut remote) = duplex(64);
+        let (published, mut observed) = watch::channel(0);
+        let attaching = tokio::spawn({
+            let lc = lc.clone();
+            async move {
+                lc.attach_with(1, candidate, move || {
+                    published.send_replace(1);
+                })
+                .await
+            }
+        });
+        let mut probe = [0; 12];
+        remote.read_exact(&mut probe).await.unwrap();
+        remote.write_all(&probe).await.unwrap();
+        let mut sync = [0; 18];
+        remote.read_exact(&mut sync).await.unwrap();
+        attaching.abort();
+        assert!(attaching.await.unwrap_err().is_cancelled());
+        // The old receiver acknowledged exactly the byte sent before replacement.
+        sync[1..9].copy_from_slice(&1u64.to_be_bytes());
+        sync[9..17].copy_from_slice(&1u64.to_be_bytes());
+        remote.write_all(&sync).await.unwrap();
+        observed
+            .wait_for(|&generation| generation == 1)
+            .await
+            .unwrap();
+        lc.subscribe()
+            .wait_for(|s| *s == PathState::Active(1))
+            .await
+            .unwrap();
+        lc.shutdown();
+        lc.wait_closed().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn invalid_acknowledgements_never_discard_replay_bytes_or_release_credit() {
+    let shared = Shared::default();
+    {
+        let mut state = shared.lock();
+        state.outgoing.extend(b"abcdef");
+        state.exposed = 5;
+    }
+    let ack = |received, consumed, fin| Ack {
+        received,
+        consumed,
+        fin,
+    };
+    let prior = ack(3, 2, false);
+    shared.accept_ack(prior).unwrap();
+    shared.accept_ack(prior).unwrap();
+    for invalid in [
+        ack(2, 2, false), // receipt went backwards
+        ack(4, 1, false), // consumption went backwards
+        ack(4, 5, false), // credit for unread bytes
+        ack(6, 2, false), // last byte has never been exposed
+        ack(5, 2, true),  // FIN was not sent
+    ] {
+        assert_eq!(
+            shared.accept_ack(invalid).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let state = shared.lock();
+        assert_eq!(state.peer_ack, prior);
+        assert_eq!(state.outgoing, b"def");
+    }
+    shared.accept_ack(ack(5, 5, false)).unwrap();
+    assert_eq!(shared.lock().outgoing, b"f");
+}

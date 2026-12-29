@@ -68,7 +68,10 @@ static bool describe_uuid(struct kindle_beacon_ad *ad, const uint8_t *data, size
         (version == 0xd1 && !(uuid[7] & 0x80)) ||
         (version == 0xd2 && !(uuid[7] & 0xc0) &&
          (!(uuid[7] & 0x20) || (uuid[7] & 0x12) == 0x12)) ||
-        (version == 0xd3 && (uuid[7] & 0x92) == 0x92);
+        (version == 0xd3 && (uuid[7] & 0x92) == 0x92) ||
+        (version == 0xd4 && (uuid[7] & 0x90) == 0x10 &&
+         (!(uuid[7] & 0x40) || !(uuid[7] & 0x22)) &&
+         (!(uuid[7] & 0x20) || (uuid[7] & 0x02)));
     if ((list || name_len != 0) && width == 16 &&
         !memcmp(data + width - sizeof dynamic_suffix, dynamic_suffix, sizeof dynamic_suffix) &&
         valid_version_flags &&
@@ -175,8 +178,13 @@ bool kindle_beacon_parse(const void *record, size_t record_size,
 void kindle_beacon_describe(const kindle_beacon_result_t *result, const uint8_t *target_uuid,
                             struct kindle_beacon_ad *ad)
 {
+    if (ad == NULL)
+        return;
     *ad = (struct kindle_beacon_ad){0};
-    parse_ad(result->payload, result->payload_len, target_uuid, ad);
+    if (result == NULL || result->payload_len > sizeof(result->payload))
+        return;
+    if (!parse_ad(result->payload, result->payload_len, target_uuid, ad))
+        *ad = (struct kindle_beacon_ad){0};
 }
 
 int kindle_hex_digit(char digit)
@@ -192,7 +200,7 @@ int kindle_hex_digit(char digit)
 
 bool kindle_uuid_parse(const char *text, uint8_t uuid[16])
 {
-    if (strlen(text) != 36)
+    if (text == NULL || uuid == NULL || strlen(text) != 36)
         return false;
     for (size_t i = 0; i < 16; ++i) {
         if (i == 4 || i == 6 || i == 8 || i == 10) {

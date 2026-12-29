@@ -282,6 +282,73 @@ async fn requires_tls_pin_and_explicit_control_admission() {
 }
 
 #[tokio::test]
+async fn stalled_control_does_not_block_another_handshake() {
+    let peers = setup(Config::default(), false);
+    let server = peers.server.clone();
+    let accepting =
+        tokio::spawn(async move { server.accept().await.unwrap().accept().await.unwrap() });
+    let client = quinn::ClientConfig::new(peers.client_tls.config.clone());
+    let stalled = peers
+        .client
+        .inner
+        .connect_with(
+            client,
+            peers.server.local_addr().unwrap(),
+            "peer-connection.invalid",
+        )
+        .unwrap()
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(2), async {
+        let (_client, _server) = (peers.connect().await.unwrap(), accepting.await.unwrap());
+        assert!(stalled.close_reason().is_none());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn incorrect_same_parity_id_cannot_displace_a_valid_pipe() {
+    let peers = setup(
+        Config {
+            max_pipes: 1,
+            ..Config::default()
+        },
+        false,
+    );
+    let (a, b) = peers.admit().await;
+    let mut stream = Stream::new(a.inner.open_bi().await.unwrap(), None);
+    stream.write_all(&QuicStream::Pipe.encode()).await.unwrap();
+    let wrong = stream.pipe_id() + 2;
+    write_frame(
+        &mut stream,
+        MessageType::PipeOpen,
+        wrong,
+        b"invalid".to_vec(),
+    )
+    .await
+    .unwrap();
+    assert!(stream.read_u8().await.is_err());
+    drop(stream);
+    let mut valid = Stream::new(a.inner.open_bi().await.unwrap(), None);
+    valid.write_all(&QuicStream::Pipe.encode()).await.unwrap();
+    let id = valid.pipe_id();
+    write_frame(&mut valid, MessageType::PipeOpen, id, b"valid".to_vec())
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(2), async {
+        while !b.offers.lock().await.has_ready() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let offer = b.accept_pipe().await.unwrap();
+    assert_eq!(offer.name(), "valid");
+    assert!(matches!(b.accept_pipe().await, Err(Error::Protocol)));
+}
+
+#[tokio::test]
 async fn pipe_admission_rejects_early_data_and_expires() {
     let peers = setup(
         Config {
@@ -298,9 +365,13 @@ async fn pipe_admission_rejects_early_data_and_expires() {
         .unwrap();
     let mut early = Vec::from(QuicStream::Pipe.encode());
     early.extend_from_slice(
-        &Frame::new(MessageType::PipeOpen, 11, b"early".to_vec())
-            .unwrap()
-            .encode(),
+        &Frame::new(
+            MessageType::PipeOpen,
+            early_send.id().index() * 2 + 1,
+            b"early".to_vec(),
+        )
+        .unwrap()
+        .encode(),
     );
     early.extend_from_slice(b"unauthorized bytes");
     early_send.write_all(&early).await.unwrap();
@@ -343,7 +414,8 @@ async fn pipe_admission_rejects_early_data_and_expires() {
         .unwrap();
     let mut stream = Stream::new((timeout_send, timeout_recv), None);
     stream.write_all(&QuicStream::Pipe.encode()).await.unwrap();
-    write_frame(&mut stream, MessageType::PipeOpen, 13, b"timeout".to_vec())
+    let id = stream.pipe_id();
+    write_frame(&mut stream, MessageType::PipeOpen, id, b"timeout".to_vec())
         .await
         .unwrap();
     let pending = timeout(Duration::from_secs(2), b.accept_pipe())

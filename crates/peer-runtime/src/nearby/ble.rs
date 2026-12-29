@@ -74,6 +74,7 @@ impl Radio {
 }
 
 pub(super) struct RoutePolicy {
+    pub(super) offer_bluetooth: super::ClassicOffer,
     pub(super) automatic: bool,
     pub(super) accept_caller_group: bool,
     pub(super) prefer_owner: bool,
@@ -130,6 +131,7 @@ impl Active {
             let _ = config.rfcomm.set(provider);
         }
         let direct = match &config.route {
+            crate::bootstrap::ConnectionRoute::Bluetooth => false,
             crate::bootstrap::ConnectionRoute::WifiDirect(_) => true,
             crate::bootstrap::ConnectionRoute::Lan { interface, .. } => {
                 // A local association doesn't prove the peer shares this LAN.
@@ -145,7 +147,9 @@ impl Active {
                 .roles
                 .contains(&peer_platform::WifiRole::P2pGo);
         }
-        let advertise = peripheral && (!central || driver.supports_dual_discovery());
+        let can_host = !matches!(config.route, crate::bootstrap::ConnectionRoute::Bluetooth)
+            || matches!(config.policy.offer_bluetooth, super::ClassicOffer::Only);
+        let advertise = can_host && peripheral && (!central || driver.supports_dual_discovery());
         let hint = if advertise {
             let flags =
                 D1Hint::connectable_flags(false, direct) & if config.pair { u8::MAX } else { !4 };
@@ -157,7 +161,11 @@ impl Active {
             let hint = config.runtime.nearby_hint(flags, config.id)?;
             Some(match &config.channels {
                 Some(channels) => hint.with_group_owner(channels.selectable(), central)?,
-                None => hint,
+                None => match config.policy.offer_bluetooth {
+                    super::ClassicOffer::Only => hint.with_rfcomm(true)?,
+                    super::ClassicOffer::Mixed => hint.with_rfcomm(false)?,
+                    super::ClassicOffer::Disabled => hint,
+                },
             })
         } else {
             None
@@ -206,7 +214,7 @@ impl Active {
         if remote == config.id
             || !hint.can_accept()
             || !super::channel::should_dial(self.advertising, hint, config.channels.is_some())
-            || self.direct_filter.is_some_and(|only| hint.is_p2p() != only)
+            || !config.accepts_hint(hint, self.direct_filter)
         {
             return;
         }
@@ -345,14 +353,16 @@ impl Active {
                         self.radio.dismiss_nearby(link);
                         return Ok(());
                     }
+                    let rfcomm = bytes.starts_with(b"PCB4");
                     let path = Path::IncomingBle {
+                        rfcomm,
                         temporary,
                         generation,
                         link,
                         round,
                         uplink_mhz,
                         peer,
-                        direct: hint.is_p2p(),
+                        direct: !rfcomm && hint.is_p2p(),
                         caller_group: bytes.starts_with(b"PCO2") || bytes.starts_with(b"TCO2"),
                         ready,
                     };
@@ -445,6 +455,17 @@ impl Active {
 }
 
 impl Config {
+    fn accepts_hint(&self, hint: D1Hint, filter: Option<bool>) -> bool {
+        // A scan-only device may display a D4 row with no selectable links.
+        // It must not advertise a service or request an IP handoff in its place.
+        if hint.offers_rfcomm() {
+            return true;
+        }
+        !matches!(self.route, crate::bootstrap::ConnectionRoute::Bluetooth)
+            && !hint.bluetooth_only()
+            && filter.is_none_or(|only| hint.is_p2p() == only)
+    }
+
     fn can_offer_group(&self) -> bool {
         if !self.policy.prefer_owner {
             return false;

@@ -1,4 +1,4 @@
-//! Windows BLE, Wi-Fi Direct, LAN and key protection.
+//! Windows Classic Bluetooth, BLE, Wi-Fi Direct, LAN and key protection.
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -42,6 +42,11 @@ mod network;
 mod rfcomm;
 #[cfg(windows)]
 pub use rfcomm::WindowsRfcomm;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod pairing;
+#[cfg(windows)]
+pub use pairing::WindowsPairingDialog;
 #[cfg(any(windows, test))]
 mod wfd;
 #[cfg(windows)]

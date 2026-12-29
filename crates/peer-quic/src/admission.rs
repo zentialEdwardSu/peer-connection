@@ -199,7 +199,33 @@ pub(super) enum PipeDecision {
     Reject(u16),
 }
 
-type OfferQueue = mpsc::Sender<Result<PendingPipe, Error>>;
+#[derive(Clone)]
+struct OfferQueue {
+    ready: mpsc::Sender<PendingPipe>,
+    errors: mpsc::Sender<Error>,
+}
+
+pub(super) struct PipeOffers {
+    ready: mpsc::Receiver<PendingPipe>,
+    errors: mpsc::Receiver<Error>,
+}
+
+impl PipeOffers {
+    #[cfg(test)]
+    pub(super) fn has_ready(&self) -> bool {
+        !self.ready.is_empty()
+    }
+
+    pub(super) async fn recv(&mut self) -> Option<Result<PendingPipe, Error>> {
+        // Coalesce failures separately so they cannot displace a live stream.
+        tokio::select! {
+            biased;
+            offer = self.ready.recv() => offer.map(Ok),
+            error = self.errors.recv() => error.map(Err),
+        }
+    }
+}
+
 type Admission = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 pub(super) struct PipeManager {
@@ -214,8 +240,10 @@ impl PipeManager {
         connection: quinn::Connection,
         pipes: Arc<Semaphore>,
         config: Config,
-    ) -> (Self, mpsc::Receiver<Result<PendingPipe, Error>>) {
-        let (offers, receive) = mpsc::channel(config.max_pipes as usize);
+    ) -> (Self, PipeOffers) {
+        let (ready, receive) = mpsc::channel(config.max_pipes as usize);
+        let (errors, failures) = mpsc::channel(1);
+        let offers = OfferQueue { ready, errors };
         (
             Self {
                 connection,
@@ -223,7 +251,10 @@ impl PipeManager {
                 config,
                 offers,
             },
-            receive,
+            PipeOffers {
+                ready: receive,
+                errors: failures,
+            },
         )
     }
 
@@ -233,13 +264,13 @@ impl PipeManager {
         let mut pending: Vec<Admission> = Vec::new();
         loop {
             tokio::select! {
-                () = self.offers.closed() => return,
+                () = self.offers.ready.closed() => return,
                 raw = self.connection.accept_bi() => {
                     let Ok(raw) = raw else { return };
                     let Ok(permit) = self.pipes.clone().try_acquire_owned() else {
                         // Reject before parsing when no admission permit is available.
                         Stream::new(raw, None).abort(quinn::VarInt::from_u32(REJECT_BASE + 2));
-                        let _ = self.offers.try_send(Err(Error::AtCapacity));
+                        let _ = self.offers.errors.try_send(Error::AtCapacity);
                         continue;
                     };
                     pending.push(Box::pin(admit_pipe(
@@ -269,18 +300,21 @@ async fn admit_pipe(mut stream: Stream, offers: OfferQueue, deadline: Instant) {
     {
         Ok(open) => open,
         Err(error) => {
-            let _ = offers.try_send(Err(error));
+            stream.abort(quinn::VarInt::from_u32(REJECT_BASE + 1));
+            let _ = offers.errors.try_send(error);
             return;
         }
     };
     let state = PipeOfferGuard(SharedOffer::new());
-    if offers
-        .try_send(Ok(PendingPipe {
-            name,
-            offer: state.0.clone(),
-        }))
-        .is_err()
-    {
+    if let Err(error) = offers.ready.try_send(PendingPipe {
+        name,
+        offer: state.0.clone(),
+    }) {
+        let code = match error {
+            mpsc::error::TrySendError::Full(_) => 2,
+            mpsc::error::TrySendError::Closed(_) => 1,
+        };
+        stream.abort(quinn::VarInt::from_u32(REJECT_BASE + code));
         return;
     }
     let Ok((decision, mut complete)) = state.0.monitor(&mut stream, deadline).await else {
@@ -328,7 +362,7 @@ async fn pipe_open(stream: &mut Stream) -> Result<(u64, String), Error> {
         return Err(Error::Protocol);
     }
     let id = frame.request_id();
-    if (id % 2 == 1) != stream.client_initiated() {
+    if id != stream.pipe_id() {
         return Err(Error::Protocol);
     }
     let name = String::from_utf8(frame.into_payload()).map_err(|_| Error::Protocol)?;

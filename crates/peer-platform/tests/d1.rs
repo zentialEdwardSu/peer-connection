@@ -62,6 +62,7 @@ fn d2_has_a_whole_round_id_and_no_directed_or_paged_modes() {
 #[derive(Default)]
 struct Driver {
     events: Mutex<VecDeque<BleEvent>>,
+    disconnected: Mutex<Vec<BleLinkId>>,
     calls: Mutex<Vec<(&'static str, BleGeneration)>>,
     fail_stop: Option<BleGeneration>,
 }
@@ -126,7 +127,8 @@ impl BleDriver for Driver {
         id: CandidateId,
         hint: [u8; 10],
     ) -> io::Result<()> {
-        assert_eq!((id, hint), (ID, PHONE));
+        assert_eq!(id, ID);
+        assert!(hint == PHONE || hint[0] == 0xd3);
         self.call("connect", g);
         Ok(())
     }
@@ -141,10 +143,11 @@ impl BleDriver for Driver {
         Ok(())
     }
     fn send(&self, _: BleGeneration, _: BleLinkId, _: &[u8]) -> io::Result<()> {
-        unreachable!()
+        Ok(())
     }
-    fn disconnect(&self, _: BleGeneration, _: BleLinkId) -> io::Result<()> {
-        unreachable!()
+    fn disconnect(&self, _: BleGeneration, link: BleLinkId) -> io::Result<()> {
+        self.disconnected.lock().unwrap().push(link);
+        Ok(())
     }
 }
 
@@ -259,4 +262,108 @@ fn reused_handles_cannot_select_a_different_generation() {
     });
     assert!(pump.next_event(Duration::ZERO).unwrap().is_some());
     assert!(pump.select_incoming(ADV, LINK).is_err());
+}
+
+#[test]
+fn malformed_preface_only_disconnects_its_link() {
+    let d = Arc::new(Driver::default());
+    let mut bytes = WIN;
+    bytes[0] = 0xd2;
+    let hint = D1Hint::decode(bytes).unwrap();
+    let mut pump = BleDiscovery::start(d.clone(), SCAN, Some((ADV, hint))).unwrap();
+    let other = BleLinkId(91);
+    d.post(BleEvent::LinkReady {
+        generation: ADV,
+        link: LINK,
+        mtu: 23,
+    });
+    pump.next_event(Duration::ZERO).unwrap();
+    d.post(BleEvent::RecordReceived {
+        generation: ADV,
+        link: LINK,
+        bytes: vec![1],
+    });
+    d.post(BleEvent::LinkReady {
+        generation: ADV,
+        link: other,
+        mtu: 23,
+    });
+    d.post(BleEvent::RecordReceived {
+        generation: ADV,
+        link: other,
+        bytes: [b"PCR2".as_slice(), &[3; 8], &hint.round_id().unwrap()].concat(),
+    });
+    assert_eq!(
+        pump.nearby_request(Duration::from_secs(1)).unwrap(),
+        Some((other, [3; 8]))
+    );
+    assert_eq!(*d.disconnected.lock().unwrap(), [LINK]);
+}
+
+#[test]
+fn incoming_selection_disconnects_other_links() {
+    let d = Arc::new(Driver::default());
+    let mut pump = d.discover();
+    d.post(BleEvent::LinkReady {
+        generation: ADV,
+        link: BleLinkId(91),
+        mtu: 23,
+    });
+    pump.next_event(Duration::ZERO).unwrap();
+    let _selected = pump
+        .select_nearby(ADV, LINK, 23, [3; 8], Vec::new())
+        .unwrap();
+    assert_eq!(*d.disconnected.lock().unwrap(), [BleLinkId(91)]);
+}
+
+#[test]
+fn owner_reply_is_validated_and_does_not_hide_records() {
+    let d = Arc::new(Driver::default());
+    let mut pump = d.discover();
+    let mut bytes = PHONE;
+    bytes[0] = 0xd2;
+    let hint = D1Hint::decode(bytes)
+        .unwrap()
+        .with_group_owner(true, true)
+        .unwrap();
+    d.candidate(hint.bytes());
+    pump.next_event(Duration::ZERO).unwrap();
+    let mut selected = pump.select_outgoing(SCAN, ID, hint).unwrap();
+    selected.set_nearby_initiator([3; 8]).unwrap();
+    selected.request_owner_uplink();
+    d.post(BleEvent::LinkReady {
+        generation: SCAN,
+        link: LINK,
+        mtu: 23,
+    });
+    selected.next_event(Duration::ZERO).unwrap();
+    let response = |mhz: u16| BleEvent::RecordReceived {
+        generation: SCAN,
+        link: LINK,
+        bytes: [
+            b"R3".as_slice(),
+            &mhz.to_be_bytes(),
+            &hint.round_id().unwrap(),
+            &[3; 8],
+        ]
+        .concat(),
+    };
+    for mhz in [7116, 0x8001] {
+        d.post(response(mhz));
+        assert_eq!(
+            selected.next_event(Duration::ZERO).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+    d.post(response(5220));
+    d.post(response(5220));
+    d.post(BleEvent::RecordReceived {
+        generation: SCAN,
+        link: LINK,
+        bytes: vec![42],
+    });
+    assert!(
+        matches!(selected.next_event(Duration::from_secs(1)).unwrap(), Some(BleEvent::RecordReceived {bytes, ..}) if bytes == [42])
+    );
+    assert_eq!(selected.peer_uplink_mhz(), Some(5220));
 }

@@ -14,7 +14,7 @@ static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 #[test]
 fn dynamic_candidate_replacement_and_exact_service() {
-    for (scenario, version) in [("d1", 0xd1), ("d2", 0xd2), ("d3", 0xd3)] {
+    for (scenario, version) in [("d1", 0xd1), ("d2", 0xd2), ("d3", 0xd3), ("d4", 0xd4)] {
         verify_dynamic_candidate_replacement(scenario, version);
     }
 }
@@ -24,7 +24,11 @@ fn verify_dynamic_candidate_replacement(scenario: &str, version: u8) {
     let driver = mock.driver();
     launch_mock(|| driver.start_discovery_scan(GENERATION)).unwrap();
     assert!(matches!(next(&driver), BleEvent::Started { .. }));
-    let flags = if version == 0xd3 { 0x9e } else { 0x1f };
+    let flags = match version {
+        0xd3 => 0x9e,
+        0xd4 => 0x5c,
+        _ => 0x1f,
+    };
     let hint = [
         version, flags, 0x81, 0x73, 0x4a, 0xb2, 0x10, 0x7c, 0x55, 0xe9,
     ];

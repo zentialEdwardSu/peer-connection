@@ -4,8 +4,6 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-use std::time::Instant;
-
 use ring::{agreement, rand::SystemRandom};
 use zeroize::Zeroizing;
 
@@ -120,13 +118,15 @@ pub struct NoiseResponder {
 struct PinConfirmation {
     pin: NoisePin,
     init_hash: [u8; 32],
-    attempt: (Option<PeerId>, Instant),
+    attempt: crate::storage::NoiseAttempt,
 }
 
 impl NoiseResponder {
     /// Verify a Noise Init and generate a fresh Reply. With no expected peer, try all
     /// active PSKs, up to the store's fixed limit. The first packet reserves one attempt
     /// within a bounded window. Replay state is recorded after a valid Request.
+    /// Run on a blocking worker. For BLE listeners, use [`Self::reply_scoped`]
+    /// to limit how much of the shared budget one link can consume.
     ///
     /// # Errors
     ///
@@ -137,10 +137,28 @@ impl NoiseResponder {
         expected: Option<PeerId>,
         init: &[u8],
     ) -> Result<(Self, [u8; HANDSHAKE_LEN]), NoiseError> {
+        Self::reply_scoped(identity, pins, expected, init, None)
+    }
+
+    /// As for [`Self::reply`], with an additional unnamed-attempt limit per
+    /// local BLE link. Pass the local (generation, link ID) pair. Neither field
+    /// should come from the wire. After four unconfirmed attempts on one link
+    /// or 32 across all unnamed links, wait for the ten-second window to reset.
+    /// Call from a blocking worker, as candidate verification is synchronous.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::reply`], including rate limits.
+    pub fn reply_scoped(
+        identity: &Identity,
+        pins: &PinStore,
+        expected: Option<PeerId>,
+        init: &[u8],
+        link: Option<(u64, u64)>,
+    ) -> Result<(Self, [u8; HANDSHAKE_LEN]), NoiseError> {
         let (remote, payload) = handshake_parts(init)?;
         let init_hash = sha256(&[init]);
         pins.reject_confirmed_init(&init_hash)?;
-        let attempt = pins.reserve_noise_attempt(expected)?;
+        let attempt = pins.reserve_noise_attempt(expected, link)?;
         let local = identity.peer_id();
         let mut matched = None;
         let mut ambiguous = false;
@@ -206,7 +224,7 @@ impl NoiseResponder {
         let confirmation = self.confirmation;
         confirmation
             .pin
-            .confirm_init(confirmation.init_hash, confirmation.attempt)?;
+            .confirm_init(confirmation.init_hash, &confirmation.attempt)?;
         Ok((self.channel, request))
     }
 }

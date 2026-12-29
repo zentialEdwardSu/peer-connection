@@ -11,7 +11,7 @@ pub use spake::{
 
 const VERSION: u16 = 1;
 const VERSION_FLAGS: u8 = 0x10;
-const CAPABILITY_MASK: u16 = 0x0007;
+const CAPABILITY_MASK: u16 = 0x000f;
 
 /// An ordered role in the BLE bootstrap.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

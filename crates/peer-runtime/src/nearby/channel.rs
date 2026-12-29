@@ -14,7 +14,7 @@ pub(super) struct Channels {
 
 impl PeerSdk {
     /// Enable D3 channel planning for a static Wi-Fi Direct route, including
-    /// the fallback in an automatic LAN-first picker.
+    /// a direct route in a picker that also offers LAN.
     /// Supply the current WLAN frequency and the adapter's locally permitted,
     /// precisely selectable GO frequencies (empty for system-managed selection).
     /// Only the selected D3 advertiser receives the client's frequency hint.

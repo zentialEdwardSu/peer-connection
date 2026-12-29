@@ -10,6 +10,9 @@
 -keep class io.peerconnection.android.NativeNearbyEvent { *; }
 -keep class io.peerconnection.android.NativeNearbyLan { *; }
 -keep class io.peerconnection.android.NativeNearbyPairing { *; }
+-keep class io.peerconnection.android.NativeClassicInquiry { *; }
+-keep class io.peerconnection.android.NativeClassicDevice { *; }
+-keep class io.peerconnection.android.NativeDiscoverySourceStatus { *; }
 -keep class io.peerconnection.android.NativeHandoffCallbacks { *; }
 -keep class io.peerconnection.android.NativeHandoffResult { *; }
 -keep class io.peerconnection.android.AndroidPeerException$* { *; }

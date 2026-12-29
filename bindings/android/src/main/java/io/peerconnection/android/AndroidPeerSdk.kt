@@ -109,6 +109,7 @@ class AndroidPeerSdk private constructor(
   private val handoff: AndroidHandoffEnvironment? = null,
   private val nearbyContext: Context? = null,
   internal val canJoinGroup: Boolean = false,
+  private val bluetoothOnly: Boolean = false,
 ) : AndroidHandle(handle) {
   suspend fun peerId(): ByteArray = io { NativeBridge.peerId(it, false) }
 
@@ -168,18 +169,21 @@ class AndroidPeerSdk private constructor(
 
   /** Starts a nearby picker. The Wi-Fi address is optional when one local route is unambiguous. */
   suspend fun startNearbyDiscovery(
-    options: AndroidDiscoveryOptions = AndroidDiscoveryOptions(),
+    options: AndroidDiscoveryOptions = AndroidDiscoveryOptions(udp = !bluetoothOnly),
     lanSource: Inet4Address? = null,
     pairing: AndroidNearbyPairing? = null,
     timeoutMillis: Long = 120_000,
     bluetooth: AndroidNearbyBluetooth? = null,
     deviceName: String? = null,
     foreground: Boolean = true,
-  ): AndroidNearbyDiscovery = discover(options, lanSource, pairing, timeoutMillis, bluetooth, deviceName, foreground)
+  ): AndroidNearbyDiscovery = startNearbyDiscovery(
+    AndroidSessionOptions(bluetoothOnly = bluetoothOnly), options, lanSource, pairing, timeoutMillis, bluetooth, deviceName, foreground,
+  )
 
-  /** Compatibility overload for [startNearbyDiscovery]. */
-  suspend fun discover(
-    options: AndroidDiscoveryOptions = AndroidDiscoveryOptions(),
+  /** Starts independent discovery sources with the provided session recovery settings. */
+  suspend fun startNearbyDiscovery(
+    session: AndroidSessionOptions,
+    options: AndroidDiscoveryOptions = AndroidDiscoveryOptions(udp = !session.bluetoothOnly),
     lanSource: Inet4Address? = null,
     pairing: AndroidNearbyPairing? = null,
     timeoutMillis: Long = 120_000,
@@ -187,22 +191,59 @@ class AndroidPeerSdk private constructor(
     deviceName: String? = null,
     foreground: Boolean = true,
   ): AndroidNearbyDiscovery = ioOwned { handle ->
+    require(!bluetoothOnly || session.bluetoothOnly) { "Bluetooth-only SDK requires Bluetooth-only session options" }
     require(timeoutMillis in 1..120_000) { "Connection timeout must be 1–120000 ms" }
+    require(!session.bluetoothOnly || !options.udp) { "Disable UDP discovery for Bluetooth-only sessions" }
     val name = deviceName?.encodeToByteArray()
     require(name == null || name.size in 1..48) { "Device name must be 1–48 UTF-8 bytes" }
     val context = checkNotNull(nearbyContext) { "Start nearby discovery from the main SDK" }
-    val watcher = NativeNearbyLan.open(context, lanSource)
+    val watcher = if (!session.bluetoothOnly &&
+      TransportPermissions.missingLocalNetworkPermissions(context).isEmpty()) {
+      NativeNearbyLan.open(context, lanSource)
+    } else null
     val route = watcher?.route
     val callbacks = pairing?.takeIf { foreground }?.let(::NativeNearbyPairing)
     try {
-      AndroidNearbyDiscovery(NativeBridge.startNearbyConfigured(handle, options.ble, options.udp, route?.source?.address,
+      val timing = session.timing
+      AndroidNearbyDiscovery(NativeBridge.startNearbyWithPaths(
+        handle, options.ble, options.udp, options.classic, route?.source?.address,
         route?.prefix ?: 0, route?.index ?: 0, route?.network?.networkHandle ?: 0, watcher, callbacks,
-        bluetooth?.encode(), timeoutMillis, name, foreground))
+        bluetooth?.encode(), timeoutMillis, name, foreground, session.bluetoothOnly, session.encodeFallbacks(),
+        timing.heartbeatIntervalMillis, timing.stallTimeoutMillis, timing.recoveryTimeoutMillis,
+      ))
     } catch (failure: Throwable) {
       watcher?.close()
       callbacks?.close()
       throw failure
     }
+  }
+
+  /** Compatibility overload for [startNearbyDiscovery]. */
+  suspend fun discover(
+    options: AndroidDiscoveryOptions = AndroidDiscoveryOptions(udp = !bluetoothOnly),
+    lanSource: Inet4Address? = null,
+    pairing: AndroidNearbyPairing? = null,
+    timeoutMillis: Long = 120_000,
+    bluetooth: AndroidNearbyBluetooth? = null,
+    deviceName: String? = null,
+    foreground: Boolean = true,
+  ): AndroidNearbyDiscovery = startNearbyDiscovery(options, lanSource, pairing, timeoutMillis, bluetooth, deviceName, foreground)
+
+  /**
+   * Publishes the Classic Bluetooth service until the host closes or an accept consumes it.
+   * The application controls Android radio discoverability and invitation consent.
+   */
+  suspend fun publishClassic(
+    session: AndroidSessionOptions = AndroidSessionOptions(bluetoothOnly = true),
+    timeoutMillis: Long = 120_000,
+    bluetooth: AndroidNearbyBluetooth? = null,
+  ): AndroidClassicHost = ownedOperationIo { handle, operation ->
+    require(!bluetoothOnly || session.bluetoothOnly) { "Bluetooth-only SDK requires Bluetooth-only session options" }
+    require(timeoutMillis in 1..120_000) { "Connection timeout must be 1–120000 ms" }
+    val timing = session.timing
+    AndroidClassicHost(NativeBridge.publishClassic(handle, bluetooth?.encode(), timeoutMillis, session.bluetoothOnly,
+      session.encodeFallbacks(), timing.heartbeatIntervalMillis, timing.stallTimeoutMillis, timing.recoveryTimeoutMillis,
+      operation))
   }
 
   suspend fun leaseDetails(): AndroidLeaseDetails = io(NativeBridge::leaseDetails)
@@ -265,11 +306,29 @@ class AndroidPeerSdk private constructor(
   companion object {
     private val wirelessRequestIds = AtomicLong()
     private const val LEGACY_BLE = 32
+    private const val DUAL_DISCOVERY = 16
 
     private fun defaultDirectory(context: Context): File {
       val current = File(context.noBackupFilesDir, "peer-v5")
       val previous = File(context.noBackupFilesDir, "peer-demo-v1")
       return if (!current.exists() && previous.isDirectory) previous else current
+    }
+
+    /** Opens a Bluetooth-only SDK without initializing Android LAN or Wi-Fi Direct adapters. */
+    suspend fun openBluetoothOnly(
+      context: Context,
+      directory: File? = null,
+      wrappingKeyAlias: String = DEFAULT_WRAPPING_KEY_ALIAS,
+    ): AndroidPeerSdk = ownedIo {
+      val adapter = AndroidPlatform.bluetoothOnly(context, wrappingKeyAlias)
+      try {
+        val handle = NativeBridge.open((directory ?: defaultDirectory(context)).absolutePath, adapter,
+          DUAL_DISCOVERY or LEGACY_BLE)
+        AndroidPeerSdk(handle, nearbyContext = context.applicationContext, bluetoothOnly = true)
+      } catch (failure: Throwable) {
+        adapter.close()
+        throw failure
+      }
     }
 
     /** Compatibility entry point. Pass an explicit directory if both identities exist. */
@@ -338,7 +397,36 @@ class AndroidPeerHost internal constructor(handle: Long) : AndroidHandle(handle)
 /** Cancelling a request stops its local wait. Effects the remote peer already saw can persist. */
 class AndroidPeer internal constructor(handle: Long) : AndroidHandle(handle) {
   suspend fun peerId(): ByteArray = io { NativeBridge.peerId(it, true) }
-  suspend fun call(data: ByteArray, timeoutMillis: Long = 30_000): ByteArray =
+
+  /** The session's actual business link, including changes after recovery. */
+  suspend fun currentLink(): AndroidLinkSelection = io { AndroidLinkSelection.decode(NativeBridge.peerLink(it)) }
+
+  /** Candidates exchanged by the authenticated session. Collection does not start nearby discovery. */
+  fun linkCandidates(): kotlinx.coroutines.flow.Flow<List<AndroidLinkSelection>> = kotlinx.coroutines.flow.flow {
+    var previous: IntArray? = null
+    while (true) {
+      val next = operationIo { peer, operation -> NativeBridge.peerCandidates(peer, previous, 1_000, operation) }
+      if (next != null) {
+        previous = next
+        emit(next.map(AndroidLinkSelection::decode))
+      }
+    }
+  }
+
+  /** Checks whether both peers negotiated a switchable session. */
+  suspend fun supportsLinkChanges(): Boolean = io { NativeBridge.supportsLinkChanges(it) }
+
+  /** Requests a switch to the selected link, keeping the session and its open pipes. */
+  suspend fun upgrade(link: AndroidLinkSelection) = operationIo { peer, operation ->
+    NativeBridge.upgradePeer(peer, link.encode(), operation)
+  }
+
+  suspend fun call(data: ByteArray): ByteArray = callWithBudget(data, DEFAULT_BUSINESS_TIMEOUT)
+
+  suspend fun call(data: ByteArray, timeoutMillis: Long): ByteArray =
+    callWithBudget(data, explicitBusinessTimeout(timeoutMillis))
+
+  private suspend fun callWithBudget(data: ByteArray, timeoutMillis: Long): ByteArray =
     operationIo { peer, operation -> NativeBridge.callOperation(peer, data, timeoutMillis, operation) }
   suspend fun notify(data: ByteArray) =
     operationIo { peer, operation -> NativeBridge.notifyOperation(peer, data, operation) }
@@ -363,24 +451,46 @@ class AndroidPeer internal constructor(handle: Long) : AndroidHandle(handle) {
     }
   }
 
-  suspend fun openPipe(name: String, timeoutMillis: Long = 30_000): AndroidPipe =
+  suspend fun openPipe(name: String): AndroidPipe = openPipeWithBudget(name, DEFAULT_BUSINESS_TIMEOUT)
+
+  suspend fun openPipe(name: String, timeoutMillis: Long): AndroidPipe =
+    openPipeWithBudget(name, explicitBusinessTimeout(timeoutMillis))
+
+  private suspend fun openPipeWithBudget(name: String, timeoutMillis: Long): AndroidPipe =
     ownedOperationIo { peer, operation -> AndroidPipe(NativeBridge.openPipeOperation(peer, name, timeoutMillis, operation)) }
 }
 
 class AndroidPipe internal constructor(handle: Long) : AndroidHandle(handle) {
   enum class Carrier { GATT, TCP, QUIC, RFCOMM }
 
-  /** The actual carrier selected when this pipe opened. */
+  /** The current business carrier, including after the session switches links. */
   val carrier: Carrier get() = Carrier.entries[NativeBridge.pipeCarrier(liveHandle())]
 
-  suspend fun read(timeoutMillis: Long = 30_000): ByteArray? =
+  suspend fun read(): ByteArray? = readWithBudget(DEFAULT_BUSINESS_TIMEOUT)
+
+  suspend fun read(timeoutMillis: Long): ByteArray? = readWithBudget(explicitBusinessTimeout(timeoutMillis))
+
+  private suspend fun readWithBudget(timeoutMillis: Long): ByteArray? =
     operationIo { pipe, operation -> NativeBridge.readPipeOperation(pipe, timeoutMillis, operation) }
   /** Reads into the selected byte range, returning zero at EOF or for an empty range. */
   suspend fun readInto(
     data: ByteArray,
     offset: Int = 0,
     length: Int = data.size - offset,
-    timeoutMillis: Long = 30_000,
+  ): Int = readIntoWithBudget(data, offset, length, DEFAULT_BUSINESS_TIMEOUT)
+
+  suspend fun readInto(
+    data: ByteArray,
+    offset: Int = 0,
+    length: Int = data.size - offset,
+    timeoutMillis: Long,
+  ): Int = readIntoWithBudget(data, offset, length, explicitBusinessTimeout(timeoutMillis))
+
+  private suspend fun readIntoWithBudget(
+    data: ByteArray,
+    offset: Int,
+    length: Int,
+    timeoutMillis: Long,
   ): Int = operationIo { pipe, operation ->
     NativeBridge.readPipeIntoOperation(pipe, data, offset, length, timeoutMillis, operation)
   }
@@ -391,7 +501,7 @@ class AndroidPipe internal constructor(handle: Long) : AndroidHandle(handle) {
     write(data, 0, data.size, timeoutMillis)
 
   suspend fun write(data: ByteArray, offset: Int, length: Int) =
-    write(data, offset, length, 30_000)
+    writeWithBudget(data, offset, length, DEFAULT_BUSINESS_TIMEOUT)
 
   /**
    * Writes the selected range in bounded batches. Keep the range stable until the call returns.
@@ -400,15 +510,20 @@ class AndroidPipe internal constructor(handle: Long) : AndroidHandle(handle) {
    * close the pipe. The peer may already have received a prefix.
    */
   suspend fun write(data: ByteArray, offset: Int, length: Int, timeoutMillis: Long) =
+    writeWithBudget(data, offset, length, explicitBusinessTimeout(timeoutMillis))
+
+  private suspend fun writeWithBudget(data: ByteArray, offset: Int, length: Int, timeoutMillis: Long) =
     writeIo { NativeBridge.writePipe(it, data, offset, length, timeoutMillis) }
 
-  suspend fun finish() = finish(30_000)
+  suspend fun finish() = finishWithBudget(DEFAULT_BUSINESS_TIMEOUT)
 
   /**
    * Finishes the write half within [timeoutMillis] (0 to 120,000 ms).
    * A timeout throws [SocketTimeoutException]. Both timeout and cancellation close the pipe.
    */
-  suspend fun finish(timeoutMillis: Long) = writeIo { NativeBridge.finishPipe(it, timeoutMillis) }
+  suspend fun finish(timeoutMillis: Long) = finishWithBudget(explicitBusinessTimeout(timeoutMillis))
+
+  private suspend fun finishWithBudget(timeoutMillis: Long) = writeIo { NativeBridge.finishPipe(it, timeoutMillis) }
 
   private suspend fun writeIo(operation: (Long) -> Unit) {
     try {

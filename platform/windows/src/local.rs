@@ -222,14 +222,14 @@ fn gateway_source<'a>(
 ) -> Option<&'a WindowsLocalInterface> {
     let first = candidates.next()?;
     let Some(second) = candidates.next() else {
-        return Some(first);
+        return (first.prefix_len != 0).then_some(first);
     };
     let mut best = None;
     let mut best_prefix = None;
     for candidate in [first, second].into_iter().chain(candidates) {
         let prefix = candidate.prefix_len;
         let offset = u32::from(candidate.address) ^ u32::from(gateway);
-        if u32::from(prefix) > offset.leading_zeros() {
+        if prefix == 0 || u32::from(prefix) > offset.leading_zeros() {
             continue;
         }
         if best_prefix.is_none_or(|best| prefix > best) {
@@ -357,6 +357,11 @@ mod tests {
         let c = fixture("192.0.2.75", 26);
         assert_eq!(b.prefix_len(), 26);
         let gw = "192.0.2.65".parse().unwrap();
+        let unknown = fixture("192.0.2.66", 0);
+        assert!(gateway_source([&unknown].into_iter(), gw).is_none());
+        assert!(
+            gateway_source([&unknown, &a].into_iter(), "198.51.100.1".parse().unwrap()).is_none()
+        );
         assert_eq!(
             gateway_source([&a, &b].into_iter(), gw).unwrap().address,
             b.address

@@ -17,10 +17,55 @@ use std::{
 
 pub use discovery::Candidate;
 pub use nearby::{
-    Connection, Device, DeviceId, DirectRole, Discovery, DiscoveryEvent, DiscoveryOptions, PeerSdk,
+    BluetoothStatus, Connection, Device, DeviceId, DirectRole, Discovery, DiscoveryEvent,
+    DiscoveryOptions, DiscoverySources, PeerSdk,
 };
-pub use peer_core::{Carrier, StreamCheckpoint, TransferId};
+pub use peer_core::{Carrier, LinkRoute, StreamCheckpoint, TransferId};
+pub use peer_platform::bluetooth::BluetoothPairingMode;
 pub use peer_platform::{LocalInterfaceLease, PathKind};
+
+/// Caller-selected business transport. A missing carrier permits negotiation
+/// only within the selected medium. Discovery and GATT are never data links.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LinkSelection {
+    /// Physical route, including the distinction between a LAN and a hotspot.
+    pub path: PathKind,
+    /// Required carrier, or `None` to negotiate within this route.
+    pub carrier: Option<Carrier>,
+}
+
+impl LinkSelection {
+    /// Choose a medium and negotiate a supported carrier on that medium.
+    #[must_use]
+    pub const fn new(path: PathKind) -> Self {
+        Self {
+            path,
+            carrier: None,
+        }
+    }
+
+    /// Require both a particular medium and a particular carrier.
+    #[must_use]
+    pub const fn exact(path: PathKind, carrier: Carrier) -> Self {
+        Self {
+            path,
+            carrier: Some(carrier),
+        }
+    }
+
+    /// Whether this selection can describe a business path in the current build.
+    /// Runtime availability still depends on the adapter, peer and permissions.
+    #[must_use]
+    pub const fn is_supported(self) -> bool {
+        match (self.path, self.carrier) {
+            (_, None) | (PathKind::Bluetooth, Some(Carrier::Rfcomm)) => true,
+            (PathKind::Bluetooth, _) => false,
+            (_, Some(Carrier::Tcp)) => true,
+            (_, Some(Carrier::Quic)) => cfg!(feature = "quic"),
+            _ => false,
+        }
+    }
+}
 #[cfg(feature = "quic")]
 pub use peer_quic::{Config as QuicConfig, ConnectionStats, UdpBackend, UdpBufferConfig};
 pub use peer_security::{PeerId, SuiteOrder, TlsPolicy};
@@ -131,6 +176,15 @@ impl std::error::Error for Error {
 }
 
 impl Error {
+    /// Whether opening the persistent trust store failed due to a concurrent writer.
+    #[must_use]
+    pub fn is_store_in_use(&self) -> bool {
+        matches!(
+            self.root_cause(),
+            Self::Security(peer_security::Error::StoreInUse)
+        )
+    }
+
     /// Returns the underlying failure even for a coalesced dial.
     #[must_use]
     pub fn root_cause(&self) -> &Self {

@@ -41,8 +41,9 @@ impl Stream {
         }
     }
 
-    pub(crate) fn client_initiated(&self) -> bool {
-        self.send.inner.id().initiator().is_client()
+    pub(crate) fn pipe_id(&self) -> u64 {
+        let id = self.send.inner.id();
+        id.index() * 2 + if id.initiator().is_client() { 1 } else { 2 }
     }
 
     pub(crate) fn prioritize(&self) {

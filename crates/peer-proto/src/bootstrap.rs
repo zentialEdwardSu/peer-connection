@@ -12,7 +12,8 @@ use std::{
 mod payload;
 pub use payload::{
     BootstrapAbort, BootstrapAccept, BootstrapCapabilities, BootstrapMessage, BootstrapMode,
-    BootstrapOffer, BootstrapRequest, BootstrapRole, HandoffId, MAX_HANDOFF_TTL_SECONDS, WifiBand,
+    BootstrapOffer, BootstrapRequest, BootstrapRole, HandoffId, MAX_HANDOFF_TTL_SECONDS,
+    RfcommOffer, WifiBand,
 };
 
 const VERSION_FLAGS: u8 = 0x10;

@@ -1,9 +1,8 @@
 # V5 wire protocol
 
-The [nearby protocol](multi-medium.md) uses parallel PCD6 and D2 discovery,
-secure RFCOMM sockets and a logical session inside authenticated V5 pipes.
-Nearby connections negotiate migration by default. The direct transport
-primitives described below also supply the individual paths for that session.
+The [nearby protocol](multi-medium.md) supports PCD6, legacy BLE D2/D3/D4 and Classic inquiry with SDP. A D4 selection uses a GATT bootstrap followed by an authenticated RFCOMM byte stream. Classic inquiry can skip BLE entirely. RFCOMM carries the ordinary pinned and invitation handshakes (modes 0 and 1), or a dedicated first-pair handoff (mode 2). BLE carries no application data. Nearby connections can negotiate [session mobility](session-mobility.md) on the selected physical route.
+
+System RFCOMM preserves the original wire format. Application pairing reserves service `c3a52106-0991-40d1-9e4c-0c049e7c7d35` and requires mutual opt-in. The encrypted GATT offer must match the locally selected service. For direct invitation and pinned socket opens, including recovery, the caller writes the 16 service UUID octets in network order before V5. The listener rejects a mismatched preface. GATT first-pair mode 2 uses the authenticated handoff instead of the direct preface. The UUID is public and confers no trust. After TLS, Application mode binds the authenticated service into the session exporter with HMAC-SHA-256, keyed by the exporter over the 16 UUID bytes. Both policies still require the invitation or the pinned identity. See [Bluetooth pairing policy and recovery](session-mobility.md#choose-the-bluetooth-pairing-mode).
 
 V5 peers discover candidate TCP addresses over UDP and authenticate over TCP
 or QUIC. A TCP client writes the five bytes `50 43 56 35 mode`. A listener
@@ -165,14 +164,17 @@ After authenticating the peer and validating the control preface, the server
 sends an empty V5 Pong with ID zero on the control stream. The initiator waits
 for acknowledgement before starting application traffic. Both peers exchange
 Ping, Pong, Call, Reply, Notify, and Error as V5 frames on this stream.
-Loss of the control stream ends its session and all associated Pipes.
+Loss of the control stream ends the physical session and its native pipes.
+For a negotiated [mobile session](session-mobility.md), the logical connection
+and application pipes can outlive that physical session.
 
 A native pipe occupies one bidirectional QUIC stream. Following the Pipe
 preface, the opener sends one V5 PipeOpen frame. Its name is 1 through 128
 UTF-8 bytes, so the entire request frame fits in 144 bytes. The other endpoint
 admits the pipe with a PipeAccept frame (16 bytes total), echoing the opener's
-nonzero ID. As on TCP, client-opened pipe IDs are odd and server-opened IDs
-are even. A receiver that stops reading uses application code `0x020000`.
+nonzero ID. The ID must equal twice the zero-based bidirectional stream index
+plus 1 for a client opener or 2 for a server opener. The client Control stream
+occupies index 0. A receiver that stops reading uses application code `0x020000`.
 A dropped unfinished writer uses `0x020001`. After admission the runtime
 reports writer abandonment as code 1. An unopened offer dropped by the receiver
 uses `0x010001` and a full admission table uses `0x010002`.
@@ -193,7 +195,7 @@ provide credit, half-close, and abort.
 
 ## Pinned reconnection
 
-After pairing, the default dial policy tries Direct QUIC at the discovered
+After pairing, the default IP dial policy tries Direct QUIC at the discovered
 or previously authenticated address and port. A dual-carrier host binds UDP
 and TCP on the same port. When QUIC transport is unavailable before peer
 authentication, the dialer may open a fresh pinned TCP session within the
@@ -201,9 +203,10 @@ original deadline. Authentication errors, malformed admission, revocation,
 lease loss and user cancellation terminate the attempt. The explicit QUIC-only
 and TCP-only policies each use one carrier.
 
-A new connection has its own IDs, admission decisions and lifetime. Disconnect
-terminates its in-flight operations. Applications decide whether to initiate
-a new operation on a new session. Concurrent dials sharing identity, route,
+A new independent connection has its own IDs, admission decisions and lifetime.
+A terminal disconnect ends in-flight operations. During negotiated recovery,
+the existing logical session retains those operations and their IDs. Concurrent
+dials sharing identity, route,
 profile, endpoint and policy share their result. During simultaneous dials the
 lower peer ID keeps its outbound connection.
 

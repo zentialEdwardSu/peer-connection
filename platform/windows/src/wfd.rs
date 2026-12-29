@@ -116,9 +116,7 @@ impl Fields {
 
 impl<const N: usize> Drop for Buffer<N> {
     fn drop(&mut self) {
-        if self.len != 0 {
-            crate::wipe(&mut self.data);
-        }
+        crate::wipe(&mut self.data);
     }
 }
 

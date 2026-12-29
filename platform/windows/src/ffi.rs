@@ -528,18 +528,13 @@ impl RadioApi for Dll {
         }
         let bridge = self.discovery_exports()?;
         let len = length(data.len())?;
-        // Older native bridges accept the original ten-byte hint only.
-        if self
-            .checked("start named Windows BLE discovery advertiser", || {
-                // SAFETY: the combined buffer remains live through the synchronous call.
-                unsafe { (bridge.nl_ble_discovery_advertise_v5)(generation.0, data.as_ptr(), len) }
-            })
-            .is_ok()
-        {
-            Ok(())
-        } else {
-            self.discovery_advertise(generation, hint)
-        }
+        // The bridge retries without optional name data only for its explicit
+        // without_hint result, after confirming the first advertiser stopped.
+        // A generic failure (-1) cannot distinguish a legacy DLL from a radio error.
+        self.checked("start named Windows BLE discovery advertiser", || {
+            // SAFETY: the combined buffer remains live through the synchronous call.
+            unsafe { (bridge.nl_ble_discovery_advertise_v5)(generation.0, data.as_ptr(), len) }
+        })
     }
 
     fn discovery_connect(

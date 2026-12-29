@@ -6,7 +6,9 @@ use std::{
 
 use peer_platform::{BleGeneration, BleLinkId, CandidateId, D1Hint};
 
-use super::{Device, DiscoveryEvent, DiscoveryName, Incoming, PeerId, Source, lan};
+use super::{
+    Device, DiscoveryEvent, DiscoveryName, Incoming, Media, PeerId, RfcommEndpoint, Source, lan,
+};
 use crate::discovery::{MAX_CANDIDATES, nearby_peer_hint};
 
 const PATH_TTL: Duration = super::PICKER_PATH_TTL;
@@ -15,6 +17,10 @@ type RoundId = [u8; 8];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Path {
+    Classic {
+        endpoint: RfcommEndpoint,
+        name: Option<DiscoveryName>,
+    },
     Ble {
         generation: BleGeneration,
         id: CandidateId,
@@ -26,6 +32,7 @@ pub(super) enum Path {
         name_available: bool,
     },
     IncomingBle {
+        rfcomm: bool,
         temporary: bool,
         generation: BleGeneration,
         link: BleLinkId,
@@ -41,6 +48,31 @@ pub(super) enum Path {
 }
 
 impl Path {
+    pub(super) fn media(self, access: Media) -> Media {
+        match self {
+            Self::Classic { .. } => Media {
+                bluetooth: access.bluetooth,
+                ..Media::default()
+            },
+            Self::Ble { hint, .. } => Media {
+                local: access
+                    .local
+                    .filter(|_| !hint.is_p2p() && !hint.bluetooth_only()),
+                direct: access.direct && hint.is_p2p(),
+                bluetooth: access.bluetooth && hint.offers_rfcomm(),
+            },
+            Self::IncomingBle { direct, rfcomm, .. } => Media {
+                local: access.local.filter(|_| !direct && !rfcomm),
+                direct: access.direct && direct && !rfcomm,
+                bluetooth: access.bluetooth && rfcomm,
+            },
+            Self::Lan(_) | Self::IncomingLan(_) => Media {
+                local: access.local,
+                ..Media::default()
+            },
+        }
+    }
+
     fn retain_name(self, previous: Self) -> Self {
         if self.evidence().round != previous.evidence().round {
             return self;
@@ -78,6 +110,7 @@ impl Path {
     }
     pub(super) const fn source(self) -> Source {
         match self {
+            Self::Classic { .. } => Source::Classic,
             Self::Ble { .. } | Self::IncomingBle { .. } => Source::Ble,
             Self::Lan(_) | Self::IncomingLan(_) => Source::Udp,
         }
@@ -113,6 +146,8 @@ impl Path {
 
     fn evidence(self) -> Evidence {
         match self {
+            // An SDP address and name alone do not identify a BLE/UDP peer.
+            Self::Classic { .. } => Evidence::default(),
             Self::Ble { hint, peer, .. } => Evidence {
                 round: hint.round_id(),
                 peer,
@@ -138,6 +173,7 @@ impl Path {
 
     fn same_handle(self, other: Self) -> bool {
         match (self, other) {
+            (Self::Classic { endpoint: a, .. }, Self::Classic { endpoint: b, .. }) => a == b,
             (
                 Self::Ble {
                     generation: a,
@@ -168,7 +204,9 @@ impl Path {
                     && (a.id != b.id || a.peer_hint == b.peer_hint)
             }
             (Self::IncomingLan(a), Self::IncomingLan(b)) => {
-                a.source == b.source && (a.client != b.client || a.peer_hint == b.peer_hint)
+                a.commitment.is_some() == b.commitment.is_some()
+                    && a.source == b.source
+                    && (a.client != b.client || a.peer_hint == b.peer_hint)
             }
             (a, b) => a == b,
         }
@@ -229,6 +267,12 @@ struct Row {
 }
 
 impl Row {
+    // A public round ID cannot authorize changing the requested trust mode.
+    // Keep temporary invitations separate from ordinary discovery and accepts.
+    fn temporary(&self) -> bool {
+        self.paths.first().is_some_and(|(path, _)| path.temporary())
+    }
+
     fn selectable(&self, path: Path, previously_pinned: bool) -> bool {
         let pin = self.evidence.peer;
         path.usable()
@@ -236,7 +280,37 @@ impl Row {
             && pin.is_none_or(|peer| path.evidence().peer == Some(peer))
     }
 
-    fn device(&self, round: u64, id: u64, previously_pinned: bool) -> Option<Device> {
+    fn identity(&self, round: u64, id: u64) -> Device {
+        Device {
+            round,
+            row: id,
+            incoming: None,
+            incoming_media: Media::default(),
+            ready: false,
+            short_code: self
+                .evidence
+                .round
+                .map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]])),
+            direct: false,
+            rssi: None,
+            peer: self.evidence.peer,
+            sources: [false; 3],
+            service: None,
+            bluetooth: super::BluetoothStatus::NotOffered,
+            media: Media::default(),
+            display_name: None,
+            remote_round: self.evidence.round,
+            remote_tag: self.evidence.tag,
+        }
+    }
+
+    fn device(
+        &self,
+        round: u64,
+        id: u64,
+        previously_pinned: bool,
+        access: Media,
+    ) -> Option<Device> {
         if self.paths.is_empty()
             || (self.published.is_none()
                 && !self
@@ -246,37 +320,30 @@ impl Row {
         {
             return None;
         }
-        let mut device = Device {
-            round,
-            row: id,
-            incoming: None,
-            ready: false,
-            short_code: self
-                .evidence
-                .round
-                .map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]])),
-            direct: false,
-            rssi: None,
-            peer: self.evidence.peer,
-            sources: [false; 2],
-            display_name: None,
-            remote_round: self.evidence.round,
-            remote_tag: self.evidence.tag,
-        };
+        let mut device = self.identity(round, id);
         let mut observed_signal = None;
         let mut named_lan = None;
         let mut named_ble = None;
         for &(path, seen) in &self.paths {
-            device.ready |= self.selectable(path, previously_pinned);
+            if self.selectable(path, previously_pinned) {
+                device.media.include(path.media(access));
+                device.ready = device.media != Media::default();
+            }
             if path.incoming() && self.selectable(path, previously_pinned) {
-                if path.temporary() {
-                    device.incoming = Some(Incoming::Temporary);
+                device.incoming_media.include(path.media(access));
+                device.incoming = Some(if path.temporary() {
+                    Incoming::Temporary
                 } else {
-                    device.incoming.get_or_insert(Incoming::Ordinary);
-                }
+                    Incoming::Ordinary
+                });
             }
             device.sources[path.source() as usize] = true;
             match path {
+                Path::Classic { endpoint, name } => {
+                    device.bluetooth = super::BluetoothStatus::ServiceDiscovered;
+                    device.service = Some(endpoint);
+                    named_ble = Some((seen, name));
+                }
                 Path::Ble {
                     hint,
                     rssi,
@@ -284,6 +351,13 @@ impl Row {
                     name_available,
                     ..
                 } => {
+                    if hint.offers_rfcomm() {
+                        device.bluetooth = if access.bluetooth {
+                            super::BluetoothStatus::NeedsBootstrap
+                        } else {
+                            super::BluetoothStatus::NoLocalProvider
+                        };
+                    }
                     device.direct |= hint.is_p2p();
                     if observed_signal.is_none_or(|current| seen > current) {
                         observed_signal = Some(seen);
@@ -296,7 +370,16 @@ impl Row {
                         named_ble = Some((seen, name));
                     }
                 }
-                Path::IncomingBle { direct, .. } => device.direct |= direct,
+                Path::IncomingBle { direct, rfcomm, .. } => {
+                    if rfcomm {
+                        device.bluetooth = if access.bluetooth {
+                            super::BluetoothStatus::NeedsBootstrap
+                        } else {
+                            super::BluetoothStatus::NoLocalProvider
+                        };
+                    }
+                    device.direct |= direct;
+                }
                 Path::Lan(offer)
                     if Some(offer.id) == self.evidence.round
                         && offer.name_available
@@ -327,6 +410,7 @@ impl Row {
 
 pub(super) struct Rows {
     round: u64,
+    pub(super) access: Media,
     next: u64,
     entries: BTreeMap<u64, Row>,
     aliases: HashMap<u64, u64>,
@@ -338,6 +422,11 @@ impl Rows {
     pub(super) fn new(round: u64) -> Self {
         Self {
             round,
+            access: Media {
+                local: Some(crate::PathKind::Lan),
+                direct: true,
+                bluetooth: true,
+            },
             next: 1,
             entries: BTreeMap::new(),
             aliases: HashMap::new(),
@@ -359,7 +448,10 @@ impl Rows {
             .entries
             .iter()
             .filter_map(|(&id, row)| {
-                (evidence.round.is_some() && row.evidence.accepts(evidence)).then_some(id)
+                (evidence.round.is_some()
+                    && row.temporary() == path.temporary()
+                    && row.evidence.accepts(evidence))
+                .then_some(id)
             })
             .collect();
         // An observation without identity evidence cannot choose between
@@ -424,6 +516,12 @@ impl Rows {
             self.merge(id, other);
         }
         self.publish(id);
+        if let Some((owner, _)) = existing
+            && owner != id
+            && self.entries.contains_key(&owner)
+        {
+            self.publish(owner);
+        }
     }
 
     fn find_handle(&mut self, path: Path, evidence: Evidence) -> Option<(u64, usize)> {
@@ -433,7 +531,9 @@ impl Rows {
                 .position(|(old, _)| path.same_handle(*old))
                 .map(|index| (id, index))
         })?;
-        if self.entries[&id].evidence.accepts(evidence) {
+        if self.entries[&id].temporary() == path.temporary()
+            && self.entries[&id].evidence.accepts(evidence)
+        {
             return Some((id, index));
         }
         self.entries.get_mut(&id).unwrap().paths.swap_remove(index);
@@ -526,7 +626,10 @@ impl Rows {
             .evidence
             .round
             .is_some_and(|round| self.history.contains(&round));
-        match (row.published, row.device(self.round, id, pinned)) {
+        match (
+            row.published,
+            row.device(self.round, id, pinned, self.access),
+        ) {
             (Some(old), None) => self.events.push_back(DiscoveryEvent::Removed(old.id())),
             (old, Some(new)) if old != Some(new) => {
                 self.events.push_back(DiscoveryEvent::Upsert(new));
@@ -575,7 +678,8 @@ impl Rows {
                 .evidence
                 .round
                 .is_some_and(|round| self.history.contains(&round));
-            row.device(self.round, id, pinned).filter(Device::incoming)
+            row.device(self.round, id, pinned, self.access)
+                .filter(|device| device.incoming() && !device.temporary_invitation())
         })
     }
 }
@@ -625,6 +729,7 @@ mod tests {
 
     fn incoming_ble(peer: Option<PeerId>) -> Path {
         Path::IncomingBle {
+            rfcomm: false,
             temporary: false,
             generation: BleGeneration(2),
             link: BleLinkId(34),
@@ -642,6 +747,92 @@ mod tests {
             DiscoveryEvent::Upsert(device) => device,
             event => panic!("unexpected {event:?}"),
         }
+    }
+
+    #[test]
+    fn temporary_datagram_cannot_replace_an_ordinary_incoming_request() {
+        let mut spoof = incoming([9; 32]);
+        let Path::IncomingLan(ref mut request) = spoof else {
+            unreachable!()
+        };
+        request.commitment = Some([42; 32]);
+        for ordinary in [incoming_ble(None), incoming([9; 32])] {
+            for order in [[ordinary, spoof], [spoof, ordinary]] {
+                let mut rows = Rows::new(7);
+                for path in order {
+                    rows.observe(path, Instant::now());
+                }
+                let a = upsert(&mut rows);
+                let b = upsert(&mut rows);
+                assert_ne!(a.id(), b.id());
+                assert!(!rows.incoming().unwrap().temporary_invitation());
+                for device in [a, b] {
+                    let path = if device.temporary_invitation() {
+                        spoof
+                    } else {
+                        ordinary
+                    };
+                    assert_eq!(rows.paths(device.row), [path]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn failed_merge_still_publishes_the_updated_owner() {
+        let now = Instant::now();
+        let mut rows = Rows::new(7);
+        // Two previously independent rows can become compatible after a
+        // pin resolves. Simulate an older row already at its path limit.
+        let pin = Some([9; 32]);
+        for index in 1..=32 {
+            rows.observe(ble(index, pin), now);
+        }
+        let mut other = Rows::new(7);
+        other.next = 2;
+        other.observe(ble(33, pin), now);
+        rows.entries.append(&mut other.entries);
+        rows.events.clear();
+        let mut update = ble(33, pin);
+        if let Path::Ble { rssi, .. } = &mut update {
+            *rssi = Some(-65);
+        }
+        rows.observe(update, now);
+        let event = upsert(&mut rows);
+        assert_eq!(event.row, 2);
+        assert_eq!(event.rssi, Some(-65));
+        assert_eq!(rows.paths(2), vec![update]);
+    }
+
+    #[test]
+    fn source_withdrawal_preserves_the_other_route_without_retargeting_a_snapshot() {
+        let now = Instant::now();
+        let mut rows = Rows::new(7);
+        rows.observe(lan("127.0.0.2:44222", None, [9; 32]), now);
+        let lan_only = upsert(&mut rows);
+        let mut d4 = ble(1, None);
+        let Path::Ble { ref mut hint, .. } = d4 else {
+            unreachable!()
+        };
+        *hint = hint.with_rfcomm(true).unwrap();
+        rows.observe(d4, now);
+        let both = upsert(&mut rows);
+        assert!(both.only_medium().is_err());
+        rows.remove_source(Source::Udp);
+        let remaining = upsert(&mut rows);
+        assert_eq!(lan_only.id(), remaining.id());
+        assert_eq!(lan_only.only_medium().unwrap().path, crate::PathKind::Lan);
+        assert_eq!(
+            remaining.only_medium().unwrap().path,
+            crate::PathKind::Bluetooth
+        );
+        assert!(remaining.has_ble() && !remaining.has_lan());
+        assert_eq!(rows.paths(remaining.row), [d4]);
+        rows.remove_source(Source::Ble);
+        assert_eq!(
+            rows.events.pop_front(),
+            Some(DiscoveryEvent::Removed(remaining.id()))
+        );
     }
 
     #[test]

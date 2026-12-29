@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     io,
     net::Ipv4Addr,
     sync::{Arc, Mutex},
@@ -7,25 +8,30 @@ use std::{
 
 use jni::{
     JNIEnv, JavaVM,
-    objects::{GlobalRef, JByteArray, JClass, JObject, JValue},
-    sys::{jboolean, jint, jlong, jobject},
+    objects::{GlobalRef, JByteArray, JClass, JIntArray, JObject, JValue},
+    sys::{jboolean, jbyteArray, jint, jlong, jobject, jobjectArray},
 };
 use peer_platform::bluetooth::{
-    BluetoothAddress, DEFAULT_SERVICE, RfcommEndpoint, RfcommService, validate_service,
+    BluetoothAddress, BluetoothPairingMode, DEFAULT_SERVICE, RfcommEndpoint, RfcommProvider,
+    RfcommService,
 };
 use peer_platform::{BleRole, LeaseLoss, LocalInterfaceLease, WirelessDriver};
 use peer_runtime::{
-    ConnectedPeer, Connection, DiscoveryEvent, DiscoveryOptions, PeerRuntime, PeerSdk,
-    SessionPaths,
+    BluetoothHost, BluetoothStatus, ConnectedPeer, Connection, DiscoveryEvent, DiscoverySources,
+    LinkSelection, PeerRuntime, PeerSdk, SessionPaths,
     bootstrap::{ConnectionRoute, SpakeInvitation, WifiDirectOptions},
 };
 use tokio::sync::{Mutex as AsyncMutex, watch};
 use zeroize::Zeroizing;
 
 use super::{
-    Handle, JResult, Resource, Scope, as_u64, bytes, discovery::RadioAdmission, duration, entry,
-    executor, invalid, live_handoff::LanLease, lock, lookup, message, optional_array,
-    run_operation, scope, store,
+    Handle, JResult, Resource, Scope, as_u64, byte_array, bytes,
+    discovery::RadioAdmission,
+    duration, entry, executor, invalid,
+    live_handoff::LanLease,
+    lock, lookup, message, optional_array, run_operation, scope,
+    session_paths::{Config, decode_link, encode_links},
+    store,
 };
 use crate::rfcomm::with_env;
 
@@ -230,13 +236,33 @@ pub(super) struct NearbyDiscovery {
     sdk: AsyncMutex<PeerSdk>,
     picker: AsyncMutex<peer_runtime::Discovery>,
     stopped: watch::Sender<bool>,
+    cleanup_done: watch::Sender<bool>,
     route: Option<Arc<NearbyRoute>>,
+    prefix: u8,
     pairing: Option<Arc<Callback>>,
-    _radio: Option<RadioAdmission>,
+    radio: AsyncMutex<Option<RadioAdmission>>,
+    app: Arc<super::App>,
+    config: Config,
+    bluetooth: BluetoothConfig,
+    provider: Option<Arc<dyn RfcommProvider>>,
+    statuses: Arc<Mutex<SourceStatuses>>,
 }
 
+type SourceStatuses = BTreeMap<&'static str, (bool, String)>;
+
+static CLEANUPS: Mutex<BTreeMap<Handle, watch::Receiver<bool>>> = Mutex::new(BTreeMap::new());
+
 impl NearbyDiscovery {
-    pub(super) fn close(self: Arc<Self>) {
+    pub(super) fn track_cleanup(&self, handle: Handle) {
+        lock(&CLEANUPS).insert(handle, self.cleanup_done.subscribe());
+    }
+
+    fn released(&self, handle: Handle) {
+        self.cleanup_done.send_replace(true);
+        lock(&CLEANUPS).remove(&handle);
+    }
+
+    pub(super) fn close(self: Arc<Self>, handle: Handle) {
         self.stopped.send_replace(true);
         if let Some(pairing) = self.pairing.as_ref() {
             pairing.close();
@@ -244,7 +270,12 @@ impl NearbyDiscovery {
         if let Ok(executor) = executor() {
             executor.spawn(async move {
                 let _ = self.sdk.lock().await.stop_discovery().await;
+                self.radio.lock().await.take();
+                self.released(handle);
             });
+        } else {
+            // A picker is created only after executor initialization.
+            self.released(handle);
         }
     }
 
@@ -262,11 +293,39 @@ pub(super) struct ManagedPeer {
     pub(super) peer: ConnectedPeer,
     session: Mutex<Option<Connection>>,
     route: Option<Arc<NearbyRoute>>,
+    monitor: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+pub(super) struct ClassicHost {
+    sdk: PeerSdk,
+    host: Mutex<Option<BluetoothHost>>,
+    stop: watch::Sender<bool>,
+    platform: Arc<crate::AndroidPlatform>,
+    config: Config,
+    bluetooth: BluetoothConfig,
+    provider: Arc<dyn RfcommProvider>,
+}
+
+impl ClassicHost {
+    pub(super) fn close(&self) {
+        self.stop.send_replace(true);
+        lock(&self.host).take();
+    }
+}
+
+fn classic_host(handle: Handle) -> io::Result<(Handle, Arc<ClassicHost>)> {
+    match lookup(handle)? {
+        (owner, Resource::ClassicHost(host)) => Ok((owner, host)),
+        _ => Err(invalid("invalid Classic Bluetooth listener handle")),
+    }
 }
 
 impl ManagedPeer {
     pub(super) fn close(&self) {
         self.peer.close();
+        if let Some(monitor) = lock(&self.monitor).take() {
+            monitor.abort();
+        }
         if let Some(session) = lock(&self.session).take()
             && let Ok(executor) = executor()
         {
@@ -286,8 +345,10 @@ fn discovery(handle: Handle) -> io::Result<(Handle, Arc<NearbyDiscovery>)> {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct BluetoothConfig {
     service: RfcommService,
+    pairing: BluetoothPairingMode,
     local: Option<BluetoothAddress>,
     remote: Option<RfcommEndpoint>,
 }
@@ -296,6 +357,7 @@ impl Default for BluetoothConfig {
     fn default() -> Self {
         Self {
             service: DEFAULT_SERVICE,
+            pairing: BluetoothPairingMode::System,
             local: None,
             remote: None,
         }
@@ -307,7 +369,12 @@ impl BluetoothConfig {
         let malformed = || invalid("invalid nearby RFCOMM configuration");
         let (&flags, payload) = encoded.split_first().ok_or_else(malformed)?;
         let (&service, remaining) = payload.split_first_chunk::<16>().ok_or_else(malformed)?;
-        validate_service(service)?;
+        let pairing = if flags & 4 == 0 {
+            BluetoothPairingMode::System
+        } else {
+            BluetoothPairingMode::Application
+        };
+        pairing.validate_service(service)?;
         let (local, remaining) = if flags & 1 != 0 {
             let (&address, remaining) = remaining.split_first_chunk::<6>().ok_or_else(malformed)?;
             (Some(BluetoothAddress::new(address)?), remaining)
@@ -318,7 +385,7 @@ impl BluetoothConfig {
             let (&address, remaining) = remaining.split_first_chunk::<6>().ok_or_else(malformed)?;
             let (&service, remaining) =
                 remaining.split_first_chunk::<16>().ok_or_else(malformed)?;
-            validate_service(service)?;
+            pairing.validate_service(service)?;
             (
                 Some(RfcommEndpoint {
                     address: BluetoothAddress::new(address)?,
@@ -329,31 +396,64 @@ impl BluetoothConfig {
         } else {
             (None, remaining)
         };
-        if flags & !3 != 0 || !remaining.is_empty() {
+        if flags & !7 != 0 || !remaining.is_empty() {
             return Err(malformed());
         }
         Ok(Self {
             service,
+            pairing,
             local,
             remote,
         })
     }
 
-    pub(super) fn runtime(&self, scope: &Scope) -> PeerRuntime {
-        let Ok(mut provider) = scope.app.platform.rfcomm() else {
-            // Keep the session extension available when Classic is unavailable.
-            return scope.runtime.with_session_paths(SessionPaths::default());
-        };
+    fn provider(&self, platform: &crate::AndroidPlatform) -> io::Result<Arc<dyn RfcommProvider>> {
+        let mut provider = platform.rfcomm()?.with_pairing_mode(self.pairing);
         if let Some(address) = self.local {
             provider = provider.with_local_address(address);
         }
+        Ok(Arc::new(provider))
+    }
+
+    fn paths(&self, config: &Config, provider: Option<Arc<dyn RfcommProvider>>) -> SessionPaths {
+        let paths = config.paths();
+        if let Some(provider) = provider {
+            paths.with_bluetooth(provider, self.service, self.remote)
+        } else {
+            paths.without_bluetooth()
+        }
+    }
+
+    pub(super) fn runtime(&self, scope: &Scope) -> PeerRuntime {
+        let provider = self.provider(&scope.app.platform).ok();
         scope
             .runtime
-            .with_session_paths(SessionPaths::default().with_bluetooth(
-                Arc::new(provider),
-                self.service,
-                self.remote,
-            ))
+            .with_session_paths(self.paths(&Config::default(), provider))
+    }
+}
+
+#[cfg(test)]
+mod bluetooth_config_tests {
+    use super::*;
+    use peer_platform::bluetooth::APPLICATION_SERVICE;
+
+    #[test]
+    fn pairing_flag_and_reserved_service_must_match() {
+        let mut config = [0; 17];
+        config[1..].copy_from_slice(&DEFAULT_SERVICE);
+        assert_eq!(
+            BluetoothConfig::parse(&config).unwrap().pairing,
+            BluetoothPairingMode::System
+        );
+        config[0] = 4;
+        assert!(BluetoothConfig::parse(&config).is_err());
+        config[1..].copy_from_slice(&APPLICATION_SERVICE);
+        assert_eq!(
+            BluetoothConfig::parse(&config).unwrap().pairing,
+            BluetoothPairingMode::Application
+        );
+        config[0] = 0;
+        assert!(BluetoothConfig::parse(&config).is_err());
     }
 }
 
@@ -374,8 +474,20 @@ jni!(
     0,
     |env| {
         start_nearby(
-            env, handle, ble, udp, &source, prefix, index, network, &watcher, &pairing, &bluetooth,
-            timeout, None, true,
+            env,
+            handle,
+            sources(ble, udp, 0),
+            &source,
+            prefix,
+            index,
+            network,
+            &watcher,
+            &pairing,
+            &bluetooth,
+            timeout,
+            None,
+            true,
+            Config::default(),
         )
     }
 );
@@ -409,8 +521,7 @@ jni!(
         start_nearby(
             env,
             handle,
-            ble,
-            udp,
+            sources(ble, udp, 0),
             &source,
             prefix,
             index,
@@ -421,7 +532,191 @@ jni!(
             timeout,
             name.as_deref(),
             foreground != 0,
+            Config::default(),
         )
+    }
+);
+
+jni!(
+    Java_io_peerconnection_android_NativeBridge_startNearbyWithPaths(
+        handle: jlong,
+        ble: jboolean,
+        udp: jboolean,
+        classic: jboolean,
+        source: JByteArray<'_>,
+        prefix: jint,
+        index: jint,
+        network: jlong,
+        watcher: JObject<'_>,
+        pairing: JObject<'_>,
+        bluetooth: JByteArray<'_>,
+        timeout: jlong,
+        device_name: JByteArray<'_>,
+        foreground: jboolean,
+        bluetooth_only: jboolean,
+        fallbacks: JIntArray<'_>,
+        heartbeat: jlong,
+        stall: jlong,
+        recovery: jlong,
+    ) -> jlong,
+    0,
+    |env| {
+        let name = if device_name.is_null() {
+            None
+        } else {
+            Some(
+                String::from_utf8(bytes(env, &device_name, PeerSdk::MAX_DEVICE_NAME_BYTES)?)
+                    .map_err(|_| invalid("invalid UTF-8 device name"))?,
+            )
+        };
+        let config = Config::parse(
+            env,
+            bluetooth_only != 0,
+            &fallbacks,
+            heartbeat,
+            stall,
+            recovery,
+        )?;
+        start_nearby(
+            env,
+            handle,
+            sources(ble, udp, classic),
+            &source,
+            prefix,
+            index,
+            network,
+            &watcher,
+            &pairing,
+            &bluetooth,
+            timeout,
+            name.as_deref(),
+            foreground != 0,
+            config,
+        )
+    }
+);
+
+fn sources(ble: jboolean, udp: jboolean, classic: jboolean) -> DiscoverySources {
+    DiscoverySources {
+        ble: ble != 0,
+        udp: udp != 0,
+        classic: classic != 0,
+    }
+}
+
+jni!(
+    Java_io_peerconnection_android_NativeBridge_publishClassic(
+        handle: jlong,
+        bluetooth: JByteArray<'_>,
+        timeout: jlong,
+        bluetooth_only: jboolean,
+        fallbacks: JIntArray<'_>,
+        heartbeat: jlong,
+        stall: jlong,
+        recovery: jlong,
+        operation: jlong,
+    ) -> jlong,
+    0,
+    |env| {
+        let (owner, scope) = scope(handle)?;
+        if owner != handle {
+            return Err(
+                invalid("Classic Bluetooth listener requires the main Android SDK handle").into(),
+            );
+        }
+        let platform = scope.app.platform.clone();
+        let config = Config::parse(
+            env,
+            bluetooth_only != 0,
+            &fallbacks,
+            heartbeat,
+            stall,
+            recovery,
+        )?;
+        let bluetooth = if bluetooth.is_null() {
+            BluetoothConfig::default()
+        } else {
+            BluetoothConfig::parse(&bytes(env, &bluetooth, 45)?)?
+        };
+        let provider = bluetooth.provider(&platform)?;
+        let runtime = scope
+            .runtime
+            .with_session_paths(bluetooth.paths(&config, Some(provider.clone())));
+        let sdk = if config.bluetooth_only {
+            PeerSdk::bluetooth(runtime, provider.clone())
+        } else {
+            PeerSdk::with_optional_ble(
+                runtime,
+                ConnectionRoute::WifiDirect(WifiDirectOptions::new(Arc::new(platform.wireless()))),
+            )
+            .with_rfcomm(provider.clone())
+        }
+        .with_timeout(duration(timeout)?);
+        let host = executor()?.block_on(run_operation(handle, operation, async {
+            Ok(sdk.publish_classic().await?)
+        }))?;
+        Ok(store(
+            owner,
+            Resource::ClassicHost(Arc::new(ClassicHost {
+                sdk,
+                host: Mutex::new(Some(host)),
+                stop: watch::channel(false).0,
+                platform,
+                config,
+                bluetooth,
+                provider,
+            })),
+        )?)
+    }
+);
+
+jni!(
+    Java_io_peerconnection_android_NativeBridge_classicInvitation(handle: jlong) -> jbyteArray,
+    std::ptr::null_mut(),
+    |env| {
+        let (_, host) = classic_host(handle)?;
+        let host = lock(&host.host);
+        let invitation = host
+            .as_ref()
+            .ok_or_else(|| invalid("Classic Bluetooth listener already accepted"))?
+            .open_invitation()?;
+        Ok(byte_array(env, invitation.code().as_bytes())?)
+    }
+);
+
+jni!(
+    Java_io_peerconnection_android_NativeBridge_acceptClassic(
+        handle: jlong,
+        operation: jlong,
+    ) -> jlong,
+    0,
+    |_env| {
+        let (owner, state) = classic_host(handle)?;
+        let host = lock(&state.host)
+            .take()
+            .ok_or_else(|| invalid("Classic Bluetooth listener already accepted"))?;
+        let mut stop = state.stop.subscribe();
+        let session = executor()?.block_on(run_operation(handle, operation, async {
+            tokio::select! {
+                biased;
+                _ = stop.wait_for(|closed| *closed) => Err(peer_runtime::Error::Disconnected.into()),
+                result = state.sdk.accept_classic(host) => Ok(result?),
+            }
+        }))?;
+        let peer = session.peer().clone();
+        let monitor = if !state.config.bluetooth_only && peer.subscribe_candidates().is_some() {
+            Some(executor()?.spawn(watch_session_lan(
+                peer.clone(),
+                state.platform.clone(),
+                state.config.clone(),
+                state.bluetooth.clone(),
+                Some(state.provider.clone()),
+                None,
+            )))
+        } else {
+            None
+        };
+        save_managed_peer(owner, session, None, monitor)
     }
 );
 
@@ -429,8 +724,7 @@ jni!(
 fn start_nearby(
     env: &mut JNIEnv<'_>,
     handle: jlong,
-    ble: jboolean,
-    udp: jboolean,
+    mut options: DiscoverySources,
     source: &JByteArray<'_>,
     prefix: jint,
     index: jint,
@@ -441,17 +735,14 @@ fn start_nearby(
     timeout: jlong,
     device_name: Option<&str>,
     foreground: bool,
+    config: Config,
 ) -> JResult<jlong> {
     let (owner, scope) = scope(handle)?;
     if owner != handle {
         return Err(invalid("nearby discovery requires the main Android SDK handle").into());
     }
-    let options = DiscoveryOptions {
-        ble: ble != 0,
-        udp: udp != 0,
-    };
-    if !options.ble && !options.udp {
-        return Err(invalid("enable BLE, UDP, or both").into());
+    if config.bluetooth_only && (options.udp || !source.is_null()) {
+        return Err(invalid("Bluetooth-only discovery cannot use UDP or a LAN interface").into());
     }
     let timeout = duration(timeout)?;
     let bluetooth = if bluetooth.is_null() {
@@ -459,63 +750,38 @@ fn start_nearby(
     } else {
         BluetoothConfig::parse(&bytes(env, bluetooth, 45)?)?
     };
-    let runtime = bluetooth.runtime(&scope);
-    let pairing = Callback::new(env, pairing)?;
-    let route = if source.is_null() {
-        None
-    } else {
-        let source: [u8; 4] = bytes(env, source, 4)?
-            .try_into()
-            .map_err(|_| invalid("nearby LAN requires IPv4"))?;
-        let monitor =
-            Callback::new(env, watcher)?.ok_or_else(|| invalid("nearby LAN watcher required"))?;
-        if !(1..=32).contains(&prefix) {
-            return Err(invalid("invalid nearby IPv4 prefix length").into());
-        }
-        Some(NearbyRoute::watch(
-            monitor,
-            source.into(),
-            u32::try_from(index)?,
-            as_u64(network),
-        )?)
-    };
     let platform = &scope.app.platform;
+    let provider = bluetooth.provider(platform).ok();
+    let runtime = scope
+        .runtime
+        .with_session_paths(bluetooth.paths(&config, provider.clone()));
+    let pairing = Callback::new(env, pairing)?;
+    let prefix = u8::try_from(prefix)?;
+    let route = initial_lan_route(env, source, watcher, prefix, index, network)?;
+    let statuses = Arc::new(Mutex::new(SourceStatuses::new()));
     let admission = if options.ble {
-        Some(RadioAdmission::acquire(&scope.app)?)
+        match RadioAdmission::acquire(&scope.app) {
+            Ok(admission) => Some(admission),
+            Err(error)
+                if options.udp && route.is_some() || options.classic && provider.is_some() =>
+            {
+                options.ble = false;
+                lock(&statuses).insert("ble", (false, error.to_string()));
+                None
+            }
+            Err(error) => return Err(error.into()),
+        }
     } else {
         None
     };
-    let wifi = Arc::new(platform.wireless());
-    let has_direct = !wifi.capabilities().roles.is_empty();
-    let mut sdk = match (route.as_ref(), admission.is_some(), has_direct) {
-        (Some(route), true, true) => PeerSdk::automatic(
-            runtime,
-            platform.clone(),
-            route.lease.clone(),
-            u8::try_from(prefix)?,
-            WifiDirectOptions::new(wifi),
-        ),
-        (Some(route), true, false) => PeerSdk::new(
-            runtime,
-            platform.clone(),
-            ConnectionRoute::Lan {
-                interface: route.lease.clone(),
-                prefix: u8::try_from(prefix)?,
-            },
-        ),
-        (Some(route), false, _) => {
-            PeerSdk::lan(runtime, route.lease.clone(), u8::try_from(prefix)?)
-        }
-        (None, true, _) => PeerSdk::new(
-            runtime,
-            platform.clone(),
-            ConnectionRoute::WifiDirect(WifiDirectOptions::new(wifi)),
-        ),
-        (None, false, _) => PeerSdk::with_optional_ble(
-            runtime,
-            ConnectionRoute::WifiDirect(WifiDirectOptions::new(wifi)),
-        ),
-    }
+    let mut sdk = nearby_sdk(
+        runtime,
+        platform,
+        provider.clone(),
+        route.as_deref(),
+        prefix,
+        config.bluetooth_only,
+    )?
     .with_timeout(timeout)
     .with_foreground(foreground)
     .prefer_wifi_direct_owner();
@@ -527,33 +793,139 @@ fn start_nearby(
             callback.exchange(role, deadline, cancelled)
         });
     }
-    let picker = executor()?.block_on(sdk.discover_with_options(options))?;
-    Ok(store(
-        owner,
-        Resource::NearbyDiscovery(Arc::new(NearbyDiscovery {
-            sdk: AsyncMutex::new(sdk),
-            picker: AsyncMutex::new(picker),
-            stopped: watch::channel(false).0,
-            route,
-            pairing,
-            _radio: admission,
-        })),
-    )?)
+    let on_status = statuses.clone();
+    sdk = sdk.with_discovery_status(move |source, ready, detail| {
+        lock(&on_status).insert(source, (ready, detail));
+    });
+    let picker = executor()?.block_on(sdk.discover_with_sources(options))?;
+    let state = Arc::new(NearbyDiscovery {
+        sdk: AsyncMutex::new(sdk),
+        picker: AsyncMutex::new(picker),
+        stopped: watch::channel(false).0,
+        cleanup_done: watch::channel(false).0,
+        route,
+        prefix,
+        pairing,
+        radio: AsyncMutex::new(admission),
+        app: scope.app,
+        config,
+        bluetooth,
+        provider,
+        statuses,
+    });
+    match store(owner, Resource::NearbyDiscovery(state.clone())) {
+        Ok(handle) => Ok(handle),
+        Err(error) => {
+            state.close(0);
+            Err(error.into())
+        }
+    }
+}
+
+fn initial_lan_route(
+    env: &mut JNIEnv<'_>,
+    source: &JByteArray<'_>,
+    watcher: &JObject<'_>,
+    prefix: u8,
+    index: jint,
+    network: jlong,
+) -> JResult<Option<Arc<NearbyRoute>>> {
+    if source.is_null() {
+        return Ok(None);
+    }
+    let source: [u8; 4] = bytes(env, source, 4)?
+        .try_into()
+        .map_err(|_| invalid("nearby LAN requires IPv4"))?;
+    let monitor =
+        Callback::new(env, watcher)?.ok_or_else(|| invalid("nearby LAN watcher required"))?;
+    if !(1..=32).contains(&prefix) {
+        return Err(invalid("invalid nearby IPv4 prefix length").into());
+    }
+    Ok(Some(NearbyRoute::watch(
+        monitor,
+        source.into(),
+        u32::try_from(index)?,
+        as_u64(network),
+    )?))
+}
+
+fn nearby_sdk(
+    runtime: PeerRuntime,
+    platform: &Arc<crate::AndroidPlatform>,
+    provider: Option<Arc<dyn RfcommProvider>>,
+    route: Option<&NearbyRoute>,
+    prefix: u8,
+    bluetooth_only: bool,
+) -> JResult<PeerSdk> {
+    if bluetooth_only {
+        let provider = provider.ok_or_else(|| invalid("Classic Bluetooth adapter unavailable"))?;
+        let driver = platform.clone();
+        return Ok(
+            PeerSdk::bluetooth(runtime, provider).with_ble_factory(move || Ok(driver.clone()))
+        );
+    }
+    let wifi = Arc::new(platform.wireless());
+    let has_direct = !wifi.capabilities().roles.is_empty();
+    let sdk = match (route, has_direct) {
+        (Some(route), true) => PeerSdk::automatic(
+            runtime,
+            platform.clone(),
+            route.lease.clone(),
+            prefix,
+            WifiDirectOptions::new(wifi),
+        ),
+        (Some(route), false) => PeerSdk::new(
+            runtime,
+            platform.clone(),
+            ConnectionRoute::Lan {
+                interface: route.lease.clone(),
+                prefix,
+            },
+        ),
+        (None, _) => PeerSdk::new(
+            runtime,
+            platform.clone(),
+            ConnectionRoute::WifiDirect(WifiDirectOptions::new(wifi)),
+        ),
+    };
+    Ok(if let Some(provider) = provider {
+        sdk.with_rfcomm(provider)
+    } else {
+        sdk
+    })
 }
 
 fn encode_event(env: &mut JNIEnv<'_>, event: DiscoveryEvent) -> JResult<jobject> {
     let mut peer = None;
     let mut name = None;
     let mut rssi = i32::MIN;
-    let (mut incoming, mut lan, mut ble) = (false, false, false);
+    let mut short_code = -1;
+    let (mut incoming, mut lan, mut ble, mut classic) = (false, false, false, false);
+    let mut links = Vec::new();
+    let mut incoming_links = Vec::new();
+    let mut bluetooth_status = 0;
+    let mut classic_address = None;
     let (kind, id, target) = match event {
         DiscoveryEvent::Upsert(device) => {
             peer = device.possible_peer();
             rssi = device.signal().map_or(i32::MIN, i32::from);
+            short_code = device.short_code().map_or(-1, i32::from);
             incoming = device.incoming();
             lan = device.has_lan();
             ble = device.has_ble();
+            classic = device.has_classic();
+            links = device.links();
+            incoming_links = device.incoming_links();
+            bluetooth_status = match device.bluetooth_status() {
+                BluetoothStatus::NotOffered => 0,
+                BluetoothStatus::NoLocalProvider => 1,
+                BluetoothStatus::NeedsBootstrap => 2,
+                BluetoothStatus::ServiceDiscovered => 3,
+            };
             name = device.display_name().map(|name| name.as_bytes().to_vec());
+            classic_address = device
+                .classic_endpoint()
+                .map(|endpoint| endpoint.address.bytes());
             (0, device.id(), (0, 0))
         }
         DiscoveryEvent::Removed(id) => (1, id, (0, 0)),
@@ -561,10 +933,13 @@ fn encode_event(env: &mut JNIEnv<'_>, event: DiscoveryEvent) -> JResult<jobject>
     };
     let peer = optional_array(env, peer.as_ref().map(|peer| &peer[..]))?;
     let name = optional_array(env, name.as_deref())?;
+    let classic_address = optional_array(env, classic_address.as_ref().map(|addr| &addr[..]))?;
+    let links = JObject::from(encode_links(env, links)?);
+    let incoming_links = JObject::from(encode_links(env, incoming_links)?);
     Ok(env
         .new_object(
             "io/peerconnection/android/NativeNearbyEvent",
-            "(IJJJJ[BIZZZ[B)V",
+            "(IJJJJ[BIZZZ[BZ[II[II[B)V",
             &[
                 JValue::Int(kind),
                 JValue::Long(super::as_jlong(id.0)),
@@ -577,6 +952,12 @@ fn encode_event(env: &mut JNIEnv<'_>, event: DiscoveryEvent) -> JResult<jobject>
                 JValue::Bool(u8::from(lan)),
                 JValue::Bool(u8::from(ble)),
                 JValue::Object(&name),
+                JValue::Bool(u8::from(classic)),
+                JValue::Object(&links),
+                JValue::Int(short_code),
+                JValue::Object(&incoming_links),
+                JValue::Int(bluetooth_status),
+                JValue::Object(&classic_address),
             ],
         )?
         .into_raw())
@@ -609,6 +990,99 @@ jni!(
 );
 
 jni!(
+    Java_io_peerconnection_android_NativeBridge_nearbySourceStatuses(handle: jlong) -> jobjectArray,
+    std::ptr::null_mut(),
+    |env| {
+        let (_, nearby) = discovery(handle)?;
+        let snapshot = lock(&nearby.statuses).clone();
+        let class = "io/peerconnection/android/NativeDiscoverySourceStatus";
+        let array =
+            env.new_object_array(jint::try_from(snapshot.len())?, class, JObject::null())?;
+        for (index, (source, (ready, detail))) in snapshot.into_iter().enumerate() {
+            let name = env.auto_local(JObject::from(env.new_string(source)?));
+            let detail = env.auto_local(JObject::from(env.new_string(detail)?));
+            let status = env.new_object(
+                class,
+                "(Ljava/lang/String;ZLjava/lang/String;)V",
+                &[
+                    JValue::Object(&name),
+                    JValue::Bool(u8::from(ready)),
+                    JValue::Object(&detail),
+                ],
+            )?;
+            let status = env.auto_local(status);
+            env.set_object_array_element(&array, jint::try_from(index)?, &status)?;
+        }
+        Ok(array.into_raw())
+    }
+);
+
+jni!(
+    Java_io_peerconnection_android_NativeBridge_setNearbySources(
+        handle: jlong,
+        ble: jboolean,
+        udp: jboolean,
+        classic: jboolean,
+        operation: jlong,
+    ) -> (),
+    (),
+    |_env| {
+        let (_, nearby) = discovery(handle)?;
+        let sources = sources(ble, udp, classic);
+        if nearby.config.bluetooth_only && sources.udp {
+            return Err(invalid("Bluetooth-only discovery cannot use UDP").into());
+        }
+        executor()?.block_on(run_operation(
+            handle,
+            operation,
+            nearby.run(async {
+                let mut radio = nearby.radio.lock().await;
+                let admission = if sources.ble && radio.is_none() {
+                    Some(RadioAdmission::acquire(&nearby.app)?)
+                } else {
+                    None
+                };
+                nearby
+                    .sdk
+                    .lock()
+                    .await
+                    .set_discovery_sources(sources)
+                    .await?;
+                lock(&nearby.statuses).retain(|source, _| match *source {
+                    "ble" => sources.ble,
+                    "lan" => sources.udp,
+                    "classic" => sources.classic,
+                    _ => false,
+                });
+                if let Some(admission) = admission {
+                    *radio = Some(admission);
+                } else if !sources.ble {
+                    *radio = None;
+                }
+                Ok(())
+            }),
+        ))
+    }
+);
+
+jni!(
+    Java_io_peerconnection_android_NativeBridge_shutdownNearby(handle: jlong) -> (),
+    (),
+    |_env| {
+        if discovery(handle).is_ok() {
+            super::close(handle);
+        }
+        let Some(mut cleanup) = lock(&CLEANUPS).get(&handle).cloned() else {
+            return Ok(());
+        };
+        executor()?.block_on(async {
+            let _ = cleanup.wait_for(|done| *done).await;
+        });
+        Ok(())
+    }
+);
+
+jni!(
     Java_io_peerconnection_android_NativeBridge_connectNearby(
         handle: jlong,
         round: jlong,
@@ -616,33 +1090,151 @@ jni!(
         operation: jlong,
     ) -> jlong,
     0,
+    |_env| { connect_nearby(handle, round, row, operation, None, None) }
+);
+
+jni!(
+    Java_io_peerconnection_android_NativeBridge_connectNearbyVia(
+        handle: jlong,
+        round: jlong,
+        row: jlong,
+        selection: jint,
+        operation: jlong,
+    ) -> jlong,
+    0,
     |_env| {
-        let (owner, nearby) = discovery(handle)?;
-        let session = executor()?.block_on(run_operation(
+        connect_nearby(
             handle,
+            round,
+            row,
             operation,
-            nearby.run(async {
-                let session = nearby
-                    .sdk
-                    .lock()
-                    .await
-                    .connect_by_id((as_u64(round), as_u64(row)))
-                    .await?;
-                nearby.stopped.send_replace(true);
-                Ok(session)
-            }),
-        ))?;
-        let peer = Arc::new(ManagedPeer {
-            peer: session.peer().clone(),
-            session: Mutex::new(Some(session)),
-            route: nearby.route.clone(),
-        });
-        match store(owner, Resource::NearbyPeer(peer.clone())) {
-            Ok(handle) => Ok(handle),
-            Err(error) => {
-                peer.close();
-                Err(error.into())
-            }
-        }
+            Some(decode_link(selection)?),
+            None,
+        )
     }
 );
+
+jni!(
+    Java_io_peerconnection_android_NativeBridge_connectClassicPinned(
+        handle: jlong,
+        round: jlong,
+        row: jlong,
+        peer: JByteArray<'_>,
+        operation: jlong,
+    ) -> jlong,
+    0,
+    |env| {
+        let peer = bytes(env, &peer, 32)?
+            .try_into()
+            .map_err(|_| invalid("expected a 32-byte peer identity"))?;
+        connect_nearby(handle, round, row, operation, None, Some(peer))
+    }
+);
+
+fn connect_nearby(
+    handle: jlong,
+    round: jlong,
+    row: jlong,
+    operation: jlong,
+    link: Option<LinkSelection>,
+    pin: Option<peer_runtime::PeerId>,
+) -> JResult<jlong> {
+    let (owner, nearby) = discovery(handle)?;
+    let id = (as_u64(round), as_u64(row));
+    let session = executor()?.block_on(run_operation(
+        handle,
+        operation,
+        nearby.run(async {
+            let mut sdk = nearby.sdk.lock().await;
+            let session = if let Some(pin) = pin {
+                sdk.connect_classic_pinned_by_id(id, pin).await?
+            } else if let Some(link) = link {
+                sdk.connect_by_id_via(id, link).await?
+            } else {
+                sdk.connect_by_id(id).await?
+            };
+            nearby.stopped.send_replace(true);
+            Ok(session)
+        }),
+    ))?;
+    let connected = session.peer().clone();
+    let monitor = if !nearby.config.bluetooth_only && connected.subscribe_candidates().is_some() {
+        Some(executor()?.spawn(watch_session_lan(
+            connected.clone(),
+            nearby.app.platform.clone(),
+            nearby.config.clone(),
+            nearby.bluetooth.clone(),
+            nearby.provider.clone(),
+            nearby.route.clone().map(|route| (route, nearby.prefix)),
+        )))
+    } else {
+        None
+    };
+    save_managed_peer(owner, session, nearby.route.clone(), monitor)
+}
+
+fn save_managed_peer(
+    owner: Handle,
+    session: Connection,
+    route: Option<Arc<NearbyRoute>>,
+    monitor: Option<tokio::task::JoinHandle<()>>,
+) -> JResult<jlong> {
+    let peer = Arc::new(ManagedPeer {
+        peer: session.peer().clone(),
+        session: Mutex::new(Some(session)),
+        route,
+        monitor: Mutex::new(monitor),
+    });
+    match store(owner, Resource::NearbyPeer(peer.clone())) {
+        Ok(handle) => Ok(handle),
+        Err(error) => {
+            peer.close();
+            Err(error.into())
+        }
+    }
+}
+
+async fn watch_session_lan(
+    peer: ConnectedPeer,
+    platform: Arc<crate::AndroidPlatform>,
+    config: Config,
+    bluetooth: BluetoothConfig,
+    provider: Option<Arc<dyn RfcommProvider>>,
+    mut initial: Option<(Arc<NearbyRoute>, u8)>,
+) {
+    let mut current: Option<(Arc<NearbyRoute>, u8)> = None;
+    let mut refresh = tokio::time::interval(std::time::Duration::from_secs(2));
+    loop {
+        tokio::select! {
+            () = peer.wait_closed() => break,
+            _ = refresh.tick() => {}
+        }
+        if current
+            .as_ref()
+            .is_some_and(|(route, _)| !route.lease.is_lost())
+        {
+            continue;
+        }
+        let candidate =
+            if let Some(route) = initial.take().filter(|(route, _)| !route.lease.is_lost()) {
+                Some(route)
+            } else {
+                let platform = platform.clone();
+                tokio::task::spawn_blocking(move || NearbyRoute::current(&platform).ok().flatten())
+                    .await
+                    .ok()
+                    .flatten()
+                    .filter(|(route, _)| !route.lease.is_lost())
+            };
+        if current.is_none() && candidate.is_none() {
+            continue;
+        }
+        let mut paths = bluetooth.paths(&config, provider.clone());
+        if let Some((route, prefix)) = &candidate {
+            paths = paths.with_picker_lan(route.lease.clone(), *prefix);
+        }
+        if peer.update_session_paths(paths).await.is_ok() {
+            current = candidate;
+        }
+    }
+}

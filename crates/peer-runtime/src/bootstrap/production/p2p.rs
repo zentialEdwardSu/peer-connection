@@ -223,16 +223,15 @@ pub(super) fn establish(
             async |transport| Ok(transport),
         );
         if associated.is_err() {
-            runtime.close_owned_wireless()?;
+            let _ = runtime.close_owned_wireless();
         }
         Ok((runtime, associated?))
     })();
     if result.is_err() {
-        let listener = Listener::close(executor, prepared_listener);
-        let lease = owner
+        let _ = Listener::close(executor, prepared_listener);
+        let _ = owner
             .into_inner()
             .map_or(Ok(()), |owner| owner.close_owned_wireless());
-        listener.and(lease)?;
     }
     result
 }
@@ -318,7 +317,7 @@ impl Handoff<'_> {
             })
         })();
         if result.is_err() {
-            Listener::close(self.executor, listener)?;
+            let _ = Listener::close(self.executor, listener);
         }
         result
     }
@@ -474,11 +473,7 @@ async fn prepare_route(
         .wireless_lease()
         .is_none_or(|lease| lease.path_kind() != PathKind::DirectWifi)
     {
-        if cancelled.is_some() {
-            tokio::task::spawn_blocking(move || runtime.close_owned_wireless())
-                .await
-                .map_err(io::Error::other)??;
-        }
+        let _ = tokio::task::spawn_blocking(move || runtime.close_owned_wireless()).await;
         return Err(Error::Protocol("expected a Wi-Fi Direct lease"));
     }
     Ok(runtime)

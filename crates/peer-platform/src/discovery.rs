@@ -41,6 +41,13 @@ impl D1Hint {
             0xd2 => bytes[1] & 0xc0 == 0 && (bytes[1] & 0x20 == 0 || bytes[1] & 0x12 == 0x12),
             // D3 is exclusively a connectable Wi-Fi Direct owner advertisement.
             0xd3 => bytes[1] & 0x92 == 0x92,
+            // D4 adds a Classic service to the D2 picker. Bit 6 marks
+            // Bluetooth-only operation. Transport addresses never go on air.
+            0xd4 => {
+                bytes[1] & 0x90 == 0x10
+                    && (bytes[1] & 0x40 == 0 || bytes[1] & 0x22 == 0)
+                    && (bytes[1] & 0x20 == 0 || bytes[1] & 0x02 != 0)
+            }
             _ => false,
         };
         if !valid_flags || bytes[1] & 0x0c == 0 || bytes[2..6] == [0; 4] {
@@ -57,7 +64,7 @@ impl D1Hint {
     #[must_use]
     pub const fn round_id(self) -> Option<[u8; 8]> {
         match self.0 {
-            [0xd2 | 0xd3, _, round @ ..] => Some(round),
+            [0xd2..=0xd4, _, round @ ..] => Some(round),
             _ => None,
         }
     }
@@ -66,7 +73,33 @@ impl D1Hint {
     /// This is only a routing hint, never permission to change networks.
     #[must_use]
     pub const fn accepts_caller_group(self) -> bool {
-        self.0[0] == 0xd2 && self.0[1] & 0x20 != 0
+        matches!(self.0[0], 0xd2 | 0xd4) && self.0[1] & 0x20 != 0
+    }
+
+    /// Whether GATT can provide a verified BR/EDR service endpoint.
+    #[must_use]
+    pub const fn offers_rfcomm(self) -> bool {
+        self.0[0] == 0xd4
+    }
+
+    /// Whether the advertising side excludes all IP handoffs.
+    #[must_use]
+    pub const fn bluetooth_only(self) -> bool {
+        self.offers_rfcomm() && self.0[1] & 0x40 != 0
+    }
+
+    /// Add RFCOMM bootstrap to a connectable D2 advertisement.
+    ///
+    /// # Errors
+    /// Rejects other versions and incompatible network flags.
+    pub fn with_rfcomm(self, only: bool) -> io::Result<Self> {
+        let mut bytes = self.0;
+        if bytes[0] != 0xd2 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        bytes[0] = 0xd4;
+        bytes[1] |= u8::from(only) << 6;
+        Self::decode(bytes)
     }
 
     /// Upgrade a direct nearby advertisement to the opt-in channel planning format.
@@ -652,7 +685,7 @@ impl BleDiscovery {
     /// Consume only the preface. The handoff still gets `LinkReady` and all secure records.
     ///
     /// # Errors
-    /// Rejects stale or closed links, malformed prefaces and requests for other rounds.
+    /// Rejects a stale round or stopped driver. Invalid links are disconnected individually.
     pub fn nearby_request(
         &mut self,
         timeout: Duration,
@@ -675,8 +708,14 @@ impl BleDiscovery {
                     BleEvent::RecordReceived { link, bytes, .. }
                         if self.pending_links.contains_key(&link) =>
                     {
-                        let (remote, uplink) = parse_preface(&bytes, hint)?;
                         let mtu = self.pending_links.remove(&link).ok_or_else(stale)?;
+                        let Ok((remote, uplink)) = parse_preface(&bytes, hint) else {
+                            let _ = self.driver.disconnect(generation, link);
+                            if start.elapsed() >= timeout {
+                                return Ok(None);
+                            }
+                            continue;
+                        };
                         for (unused, _) in self.pending_links.drain() {
                             let _ = self.driver.disconnect(generation, unused);
                         }
@@ -698,9 +737,6 @@ impl BleDiscovery {
                         link: Some(link), ..
                     } => {
                         self.pending_links.remove(&link);
-                        if self.pending_links.is_empty() {
-                            return Err(stale());
-                        }
                     }
                     BleEvent::Failed { link: None, .. } | BleEvent::Stopped { .. } => {
                         return Err(stale());
@@ -743,6 +779,11 @@ impl BleDiscovery {
             ));
         }
         self.stop_scan()?;
+        for (unused, _) in self.pending_links.drain() {
+            if unused != link {
+                let _ = self.driver.disconnect(generation, unused);
+            }
+        }
         self.adv = None;
         let mut selected = SelectedBle::new(
             &self.driver,
@@ -755,7 +796,9 @@ impl BleDiscovery {
             }),
         );
         selected.initiator = self.incoming_round;
-        selected.caller_group = self.caller_group;
+        if self.caller_group {
+            selected.request = RequestedRoute::CallerGroup;
+        }
         selected.reply_requested = self.reply_requested;
         selected.peer_uplink = self.incoming_uplink;
         Ok(selected)
@@ -838,14 +881,22 @@ impl Drop for BleDiscovery {
 
 // One ATT value at the minimum MTU. Correlation only, verified against the
 // authenticated peer on both sides before the runtime accepts a new pin.
+fn uplink(mhz: u16) -> io::Result<Option<u16>> {
+    if mhz > 7115 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok((mhz != 0).then_some(mhz))
+}
+
 fn parse_preface(bytes: &[u8], hint: D1Hint) -> io::Result<([u8; 8], Option<u16>)> {
     let local = hint.round_id().ok_or_else(stale)?;
     let frequency = match (hint.group_owner(), bytes) {
-        (None, [b'P' | b'T', b'C', b'R', b'2', ..]) => None,
+        (None, [b'P', b'C', b'B', b'4', ..]) if hint.offers_rfcomm() => None,
+        (None, [b'P' | b'T', b'C', b'R', b'2', ..]) if !hint.bluetooth_only() => None,
         (None, [b'P' | b'T', b'C', b'O', b'2', ..]) if hint.accepts_caller_group() => None,
         (Some(_), [b'P' | b'T', b'3', hi, lo, ..]) => {
             let mhz = u16::from_be_bytes([*hi & 0x7f, *lo]);
-            (mhz != 0).then_some(mhz)
+            uplink(mhz)?
         }
         _ => return Err(io::ErrorKind::InvalidData.into()),
     };
@@ -861,9 +912,17 @@ fn request_id(bytes: &[u8], local: [u8; 8]) -> io::Result<[u8; 8]> {
     Ok(remote)
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum RequestedRoute {
+    Default,
+    CallerGroup,
+    Rfcomm,
+}
+
 /// One-shot handoff of a single active generation. Does not permit restarting the driver.
 pub struct SelectedBle {
     temporary: bool,
+    request: RequestedRoute,
     driver: Arc<dyn BleDriver>,
     generation: BleGeneration,
     hint: D1Hint,
@@ -871,7 +930,6 @@ pub struct SelectedBle {
     first: Mutex<VecDeque<BleEvent>>,
     initiator: Option<[u8; 8]>,
     uplink_mhz: u16,
-    caller_group: bool,
     reply_requested: bool,
     peer_uplink: Option<u16>,
     reply: OnceLock<Option<u16>>,
@@ -880,6 +938,23 @@ pub struct SelectedBle {
     stopped: OnceLock<StopResult>,
 }
 impl SelectedBle {
+    /// Request a Classic SDP endpoint on an outgoing D4 link.
+    ///
+    /// # Errors
+    /// Rejects stale, temporary or incompatible selections.
+    pub fn request_rfcomm(&mut self) -> io::Result<()> {
+        if self.role != BleRole::Central
+            || !self.hint.offers_rfcomm()
+            || self.initiator.is_none()
+            || self.temporary
+            || self.sent.get().is_some()
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.request = RequestedRoute::Rfcomm;
+        Ok(())
+    }
+
     /// Mark a nearby outgoing preface as an invitation to a temporary session.
     /// The marker only selects a UI prompt. It conveys no trust or consent.
     pub fn request_temporary(&mut self) {
@@ -894,18 +969,19 @@ impl SelectedBle {
         if self.role != BleRole::Central
             || self.initiator.is_none()
             || !self.hint.accepts_caller_group()
+            || self.request == RequestedRoute::Rfcomm
             || self.sent.get().is_some()
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        self.caller_group = true;
+        self.request = RequestedRoute::CallerGroup;
         Ok(())
     }
 
     /// Whether the GATT caller hosts the Wi-Fi Direct group for this selection.
     #[must_use]
     pub const fn caller_group(&self) -> bool {
-        self.caller_group
+        matches!(self.request, RequestedRoute::CallerGroup)
     }
 
     /// Ask the D3 owner to return its original station frequency. Older
@@ -963,6 +1039,7 @@ impl SelectedBle {
     ) -> Self {
         Self {
             temporary: false,
+            request: RequestedRoute::Default,
             driver: driver.clone(),
             generation,
             hint,
@@ -974,7 +1051,6 @@ impl SelectedBle {
             first: Mutex::new(first.into_iter().collect()),
             initiator: None,
             uplink_mhz: 0,
-            caller_group: false,
             reply_requested: false,
             peer_uplink: None,
             reply: OnceLock::new(),
@@ -1047,30 +1123,38 @@ impl BleDriver for SelectedBle {
             }
             return Ok(Some(first));
         }
-        let event = self.driver.next_event(timeout)?;
-        if self.reply_requested
-            && self.role == BleRole::Central
-            && let Some(BleEvent::RecordReceived {
-                generation,
-                link,
-                bytes,
-            }) = &event
-            && *generation == self.generation
-            && self.request_link.get() == Some(link)
-            && bytes.len() == 20
-            && bytes.starts_with(b"R3")
-        {
-            if bytes[4..12] != self.hint.round_id().ok_or_else(stale)?
-                || bytes[12..] != self.initiator.ok_or_else(stale)?
+        let start = Instant::now();
+        let event = loop {
+            let event = self
+                .driver
+                .next_event(timeout.saturating_sub(start.elapsed()))?;
+            if self.reply_requested
+                && self.role == BleRole::Central
+                && let Some(BleEvent::RecordReceived {
+                    generation,
+                    link,
+                    bytes,
+                }) = &event
+                && *generation == self.generation
+                && self.request_link.get() == Some(link)
+                && bytes.len() == 20
+                && bytes.starts_with(b"R3")
             {
-                return Err(stale());
+                if bytes[4..12] != self.hint.round_id().ok_or_else(stale)?
+                    || bytes[12..] != self.initiator.ok_or_else(stale)?
+                {
+                    return Err(stale());
+                }
+                let mhz = u16::from_be_bytes([bytes[2], bytes[3]]);
+                // Retransmissions cannot override the first valid reply.
+                let _ = self.reply.set(uplink(mhz)?);
+                if start.elapsed() >= timeout {
+                    return Ok(None);
+                }
+                continue;
             }
-            let mhz = u16::from_be_bytes([bytes[2], bytes[3]]);
-            self.reply
-                .set((mhz != 0).then_some(mhz))
-                .map_err(|_| stale())?;
-            return Ok(None);
-        }
+            break event;
+        };
         if let Some(BleEvent::LinkReady {
             generation,
             link,
@@ -1085,7 +1169,9 @@ impl BleDriver for SelectedBle {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             let mut request = [0; 20];
-            if self.hint.group_owner().is_some() {
+            if self.request == RequestedRoute::Rfcomm {
+                request[..4].copy_from_slice(b"PCB4");
+            } else if self.hint.group_owner().is_some() {
                 request[..2].copy_from_slice(b"P3");
                 request[2..4].copy_from_slice(&self.uplink_mhz.to_be_bytes());
                 if self.reply_requested {
@@ -1093,7 +1179,11 @@ impl BleDriver for SelectedBle {
                     self.request_link.set(*link).map_err(|_| stale())?;
                 }
             } else {
-                request[..4].copy_from_slice(if self.caller_group { b"PCO2" } else { b"PCR2" });
+                request[..4].copy_from_slice(if self.caller_group() {
+                    b"PCO2"
+                } else {
+                    b"PCR2"
+                });
             }
             if self.temporary {
                 request[0] = b'T';
@@ -1122,6 +1212,32 @@ impl Drop for SelectedBle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn d4_classic_requests_are_scoped_and_cannot_redirect_a_pure_advertiser() {
+        let d2 = D1Hint::decode([0xd2, 0x1c, 1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        let pure = d2.with_rfcomm(true).unwrap();
+        let mixed = d2.with_rfcomm(false).unwrap();
+        assert_eq!(D1Hint::from_uuid(pure.uuid()).unwrap(), pure);
+        assert!(pure.bluetooth_only() && mixed.offers_rfcomm() && !mixed.bluetooth_only());
+        let peer = [7; 8];
+        let mut bytes = [b"PCB4".as_slice(), &peer, &d2.round_id().unwrap()].concat();
+        assert_eq!(bytes.len(), 20);
+        assert_eq!(parse_preface(&bytes, pure).unwrap(), (peer, None));
+        assert_eq!(parse_preface(&bytes, mixed).unwrap(), (peer, None));
+        assert!(parse_preface(&bytes, d2).is_err());
+        bytes[19] ^= 1;
+        assert!(parse_preface(&bytes, pure).is_err());
+        bytes[19] ^= 1;
+        bytes[..4].copy_from_slice(b"PCR2");
+        assert!(parse_preface(&bytes, pure).is_err());
+        assert_eq!(parse_preface(&bytes, mixed).unwrap(), (peer, None));
+        for flags in [0x0c, 0x10, 0x3c, 0x5e, 0x7e, 0x9e] {
+            let mut wire = pure.bytes();
+            wire[1] = flags;
+            assert!(D1Hint::decode(wire).is_err());
+        }
+    }
 
     #[test]
     fn d3_preface_binds_rounds_and_version_without_consuming_the_nonce() {

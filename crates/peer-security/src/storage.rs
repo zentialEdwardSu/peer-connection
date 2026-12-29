@@ -23,7 +23,7 @@ use crate::{AuthenticatedPin, Error, PeerId, peer_id_from_spki};
 
 mod discovery;
 mod noise_psk;
-pub(crate) use noise_psk::NoisePin;
+pub(crate) use noise_psk::{NoiseAttempt, NoisePin};
 
 pub(crate) const ED25519_SPKI_PREFIX: &[u8] = b"\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00";
 const IDENTITY_MAX: u64 = 128;
@@ -184,7 +184,32 @@ impl Identity {
     }
 }
 
+// Open the file once, then check that same descriptor before reading or locking.
+fn open_private(path: &Path, lock: bool) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(lock).create(lock).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.permissions().mode() & 0o077 != 0 {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+    }
+    Ok(file)
+}
+
 struct Database {
+    // Serialize pin mutations with replay commits without blocking TLS readers.
+    writer: Mutex<()>,
     disk: Option<DiskStore>,
     pins: Mutex<PinRecords>,
     confirmed_inits: Mutex<VecDeque<[u8; 32]>>,
@@ -194,9 +219,12 @@ struct Database {
 struct DiskStore {
     path: PathBuf,
     _lock: File,
+    // Rust drops fields in declaration order. A weak observer of this token
+    // can see completion only after the OS file handle above has been closed.
+    lock_lifetime: Arc<()>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct PinRecords {
     serial: u64,
     entries: BTreeMap<PeerId, PinRecord>,
@@ -256,11 +284,28 @@ pub struct FirstPinSnapshot {
 }
 
 impl PinStore {
+    /// Observe this writer's lifetime without retaining it or its pin records.
+    /// In-memory stores do not own a file lock.
+    #[doc(hidden)]
+    pub fn writer_pending(&self) -> impl Fn() -> bool + Send + Sync + use<> {
+        let lifetime = self
+            .0
+            .disk
+            .as_ref()
+            .map(|disk| Arc::downgrade(&disk.lock_lifetime));
+        move || {
+            lifetime
+                .as_ref()
+                .is_some_and(|token| token.strong_count() != 0)
+        }
+    }
+
     /// Isolated trust scope for a single temporary connection. The store has
     /// no filesystem path and cannot modify device trust or replay state.
     #[must_use]
     pub fn temporary() -> Self {
         Self(Arc::new(Database {
+            writer: Mutex::default(),
             disk: None,
             pins: Mutex::default(),
             confirmed_inits: Mutex::default(),
@@ -316,19 +361,14 @@ impl PinStore {
         let path = parent(path).canonicalize()?.join(name);
         let mut lock_name = path.as_os_str().to_os_string();
         lock_name.push(".lock");
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(lock_name)?;
+        let lock = open_private(Path::new(&lock_name), true)?;
         match lock.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => return Err(Error::StoreInUse),
             Err(TryLockError::Error(error)) => return Err(error.into()),
         }
         let mut pins = PinRecords::default();
-        match File::open(&path) {
+        match open_private(&path, false) {
             Ok(file) => {
                 let max_size = PIN_MAGIC_V2.len() + 8 + PIN_LIMIT * PIN_RECORD_LEN;
                 let mut bytes = Vec::new();
@@ -379,7 +419,12 @@ impl PinStore {
         }
         let confirmed = noise_psk::load_replays(&path)?;
         Ok(Self(Arc::new(Database {
-            disk: Some(DiskStore { path, _lock: lock }),
+            writer: Mutex::default(),
+            disk: Some(DiskStore {
+                path,
+                _lock: lock,
+                lock_lifetime: Arc::new(()),
+            }),
             pins: Mutex::new(pins),
             confirmed_inits: Mutex::new(confirmed),
             noise_attempts: Mutex::default(),
@@ -436,8 +481,15 @@ impl PinStore {
     where
         E: From<Error>,
     {
-        let mut pins = self.0.pins.lock().map_err(|_| Error::InvalidStore)?;
-        let mut next = pins.clone();
+        let _writer = self.0.writer.lock().map_err(|_| Error::InvalidStore)?;
+        let mut next = {
+            let pins = self.0.pins.lock().map_err(|_| Error::InvalidStore)?;
+            PinRecords {
+                serial: pins.serial,
+                entries: pins.entries.clone(),
+                discovery: None,
+            }
+        };
         if !change(&mut next)? {
             return Ok(false);
         }
@@ -445,8 +497,7 @@ impl PinStore {
             return Err(Error::InvalidStore.into());
         }
         let Some(DiskStore { path, .. }) = &self.0.disk else {
-            next.discovery = None;
-            *pins = next;
+            *self.0.pins.lock().map_err(|_| Error::InvalidStore)? = next;
             return Ok(true);
         };
         let mut bytes =
@@ -460,8 +511,7 @@ impl PinStore {
             .map_err(Error::Io)?
             .persist(path)
             .map_err(|error| Error::Io(error.error))?;
-        next.discovery = None;
-        *pins = next;
+        *self.0.pins.lock().map_err(|_| Error::InvalidStore)? = next;
         sync_parent(path).map_err(Error::CommittedNotSynced)?;
         Ok(true)
     }
@@ -502,7 +552,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pins");
         let peer = [13; 32];
-        fs::write(&path, [PIN_MAGIC, &peer].concat()).unwrap();
+        write_temp(&path, &[PIN_MAGIC, &peer].concat())
+            .unwrap()
+            .persist(&path)
+            .unwrap();
         let pins = PinStore::open(&path).unwrap();
         assert_eq!(pins.noise_epoch(peer), Some(0));
         assert!(pins.contains(peer));
@@ -523,6 +576,46 @@ mod tests {
         );
         pins.commit(AuthenticatedPin(peer)).unwrap();
         assert!(pins.noise_epoch(peer).unwrap() > 0);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn rejects_public_and_symlinked_store_files() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        for name in ["pins", "pins.lock", "pins.replay"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("pins");
+            let file = dir.path().join(name);
+            let data: &[u8] = match name {
+                "pins" => PIN_MAGIC,
+                "pins.replay" => b"PCRW1",
+                _ => b"",
+            };
+            fs::write(&file, data).unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(PinStore::open(&path).is_err());
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+            drop(PinStore::open(&path).unwrap());
+            let target = dir.path().join("target");
+            fs::rename(&file, &target).unwrap();
+            symlink(target, file).unwrap();
+            assert!(PinStore::open(&path).is_err());
+        }
+    }
+
+    #[test]
+    fn mutations_leave_tls_reads_available_and_discard_cached_keys() {
+        let store = PinStore::temporary();
+        let peer = [8; 32];
+        store.commit(AuthenticatedPin(peer)).unwrap();
+        store
+            .update::<Error>(|next| {
+                assert!(store.0.writer.try_lock().is_err());
+                assert!(store.0.pins.try_lock().unwrap().entries.contains_key(&peer));
+                assert!(next.discovery.is_none());
+                Ok(false)
+            })
+            .unwrap();
     }
 
     #[test]

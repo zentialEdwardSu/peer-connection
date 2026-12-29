@@ -75,6 +75,9 @@ impl Invitation<'_> {
 /// The local network authorized for this connection.
 #[derive(Clone)]
 pub enum ConnectionRoute {
+    /// Authenticating over GATT and dialing the advertised Classic service.
+    /// Use `PeerRuntime::bluetooth_only` to also exclude IP recovery paths.
+    Bluetooth,
     /// Use an existing LAN interface and restrict handoff to its subnet.
     Lan {
         /// Caller-owned interface lease. Keep it open through session shutdown.
@@ -210,7 +213,7 @@ impl PeerRuntime {
     fn selected_on(
         &self,
         executor: super::Executor<'_>,
-        selected: SelectedBle,
+        mut selected: SelectedBle,
         options: ConnectOptions<'_>,
     ) -> Result<HandoffSession, Error> {
         let ConnectOptions {
@@ -227,7 +230,15 @@ impl PeerRuntime {
         let result = (|| {
             let lan;
             let p2p;
+            let classic;
             let route = match route {
+                ConnectionRoute::Bluetooth => {
+                    if selected.role() == BleRole::Central {
+                        selected.request_rfcomm()?;
+                    }
+                    classic = self.with_default_rfcomm(selected.rfcomm_provider());
+                    Route::Bluetooth(&classic)
+                }
                 ConnectionRoute::Lan { interface, prefix } => {
                     lan = LanScope::new(self.on_local_interface(interface)?, prefix)?;
                     Route::Lan(&lan, port)
@@ -408,6 +419,7 @@ impl HandoffSession {
 
 #[derive(Clone, Copy)]
 pub(super) enum Route<'a> {
+    Bluetooth(&'a PeerRuntime),
     Lan(&'a LanScope, Option<u16>),
     P2p(&'a PeerRuntime, &'a P2p),
 }
@@ -446,6 +458,36 @@ fn validate_selected_peer(
     Ok(())
 }
 
+fn validate_route<'a>(
+    route: &Route<'a>,
+    ble: &SelectedBle,
+) -> Result<(&'a PeerRuntime, bool, bool), Error> {
+    let (runtime, port, is_p2p) = match *route {
+        Route::Bluetooth(runtime) => (
+            runtime,
+            (ble.role() == BleRole::Peripheral).then_some(0),
+            false,
+        ),
+        Route::Lan(lan, port) => (lan.runtime(), port, false),
+        Route::P2p(runtime, p2p) => (runtime, p2p.port, true),
+    };
+    let hint = ble.hint();
+    let role = ble.role();
+    let incoming = role == BleRole::Peripheral;
+    // GATT and UI roles stay fixed. Only the authenticated offer, listener
+    // and reconnection roles follow the selected group owner.
+    let responder = incoming != ble.caller_group();
+    let classic = matches!(route, Route::Bluetooth(_));
+    if responder != port.is_some()
+        || (classic && (!hint.offers_rfcomm() || runtime.is_temporary()))
+        || (!classic && (hint.bluetooth_only() || hint.is_p2p() != is_p2p))
+        || (ble.caller_group() && (!is_p2p || !hint.accepts_caller_group()))
+    {
+        return Err(Error::Protocol("selected BLE role or route changed"));
+    }
+    Ok((runtime, responder, is_p2p))
+}
+
 pub(super) fn establish(
     executor: super::Executor<'_>,
     ble: &SelectedBle,
@@ -465,25 +507,12 @@ pub(super) fn establish(
     if Instant::now() >= deadline {
         return Err(Error::Timeout);
     }
-    let (runtime, port, is_p2p) = match route {
-        Route::Lan(lan, port) => (lan.runtime(), port, false),
-        Route::P2p(runtime, p2p) => (runtime, p2p.port, true),
-    };
-    let hint = ble.hint();
+    let (runtime, responder, is_p2p) = validate_route(&route, ble)?;
     let role = ble.role();
     let incoming = role == BleRole::Peripheral;
-    // GATT and UI roles stay fixed. Only the authenticated offer, listener
-    // and reconnection roles follow the selected group owner.
-    let responder = incoming != ble.caller_group();
-    if responder != port.is_some()
-        || hint.is_p2p() != is_p2p
-        || (ble.caller_group() && (!is_p2p || !hint.accepts_caller_group()))
-    {
-        return Err(Error::Protocol("selected BLE role or route changed"));
-    }
     runtime.check_route()?;
     let trust_epoch = runtime.trust_epoch();
-    let capabilities = hint.bytes()[1];
+    let capabilities = ble.hint().bytes()[1];
     validate_selected_peer(runtime, ble, peer, invitation.as_ref())?;
     let expected = peer
         .map(|id| TrustSnapshot::capture_at(runtime, id, trust_epoch).map(|trust| (trust, id)))
@@ -520,6 +549,11 @@ pub(super) fn establish(
         },
     };
     let (runtime, transport) = match route {
+        Route::Bluetooth(runtime) => {
+            let session =
+                super::bluetooth::establish(executor, runtime, &attempt, handshake, on_stage)?;
+            return session.publish(executor, deadline, &*cancelled, on_stage);
+        }
         Route::Lan(lan, port) => (
             runtime.clone(),
             lan_handoff(executor, lan, port, &attempt, handshake, on_stage)?,
@@ -594,7 +628,7 @@ fn promote_handoff(
             let original = handoff.session.into_peer();
             original.close();
             executor.block_on(original.wait_closed());
-            runtime.close_owned_wireless()?;
+            let _ = runtime.close_owned_wireless();
             return Err(error);
         }
     };
@@ -618,8 +652,9 @@ fn promote_handoff(
         } else {
             cleanup.await
         };
+        result.map_err(io::Error::other)??;
         release.map_err(io::Error::other)??;
-        result.map_err(io::Error::other)?
+        Ok(())
     });
     Ok(session)
 }
@@ -893,7 +928,7 @@ fn lan_handoff(
         })
     })();
     if handoff.is_err() {
-        Listener::close(executor, listener.take())?;
+        let _ = Listener::close(executor, listener.take());
     }
     Ok(AssociatedTransport::new(handoff?, listener))
 }

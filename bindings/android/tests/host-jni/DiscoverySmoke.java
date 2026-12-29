@@ -77,6 +77,67 @@ final class DiscoverySmoke {
             until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
             while (radio.discoveryScan != 0 && System.nanoTime() < until) Thread.sleep(10);
             check(radio.discoveryScan == 0, "closing the nearby picker releases the scanner");
+
+            nearby = NativeBridge.startNearbyWithPaths(sdk, true, false, false, null, 0, 0, 0, null,
+                    pairing, null, 5_000, null, true, false, new int[]{23}, 10, 100, 250);
+            final long livePicker = nearby;
+            until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (radio.discoveryScan == 0 && System.nanoTime() < until) Thread.sleep(10);
+            long firstScan = radio.discoveryScan;
+            check(firstScan != 0, "picker with explicit session timing starts BLE");
+            check(radio.reportDiscoveryCandidate(HexFormat.of().parseHex("d41e11223344aabbccdd")),
+                    "Bluetooth candidate delivered to the configurable picker");
+            NativeNearbyEvent selected = NativeBridge.pollNearby(livePicker, 2_000, 0);
+            check(selected != null && selected.getBle() && !selected.getClassic() && selected.getShortCode() == 0x1122
+                            && Arrays.stream(selected.getLinks()).anyMatch(link -> link == 23),
+                    "RFCOMM is a business selection on a BLE discovery row");
+            check(Arrays.stream(NativeBridge.nearbySourceStatuses(livePicker))
+                            .anyMatch(status -> status.getSource().equals("ble") && status.getAvailable()),
+                    "BLE readiness is available independently of the other discovery sources");
+            NativeBridge.setNearbySources(livePicker, false, false, false, 0);
+            NativeNearbyEvent removed = NativeBridge.pollNearby(livePicker, 2_000, 0);
+            check(removed != null && removed.getKind() == 1 && removed.getRow() == selected.getRow(),
+                    "disabling a source removes its observation");
+            check(radio.discoveryScan == 0, "pause stopped the BLE source");
+            NativeBridge.setNearbySources(livePicker, true, false, false, 0);
+            until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (radio.discoveryScan == 0 && System.nanoTime() < until) Thread.sleep(10);
+            check(radio.discoveryScan != 0 && radio.discoveryScan != firstScan, "BLE starts a fresh radio generation");
+            check(radio.reportDiscoveryCandidate(HexFormat.of().parseHex("d41e11223345aabbccdd")),
+                    "fresh candidate delivered after resuming scan");
+            NativeNearbyEvent resumed = NativeBridge.pollNearby(livePicker, 2_000, 0);
+            check(resumed != null && resumed.getKind() == 0 && resumed.getRound() == selected.getRound(),
+                    "source pause preserves the discovery round");
+
+            NativeBridge.shutdownNearby(livePicker);
+            nearby = 0;
+            check(radio.discoveryScan == 0 && radio.discoveryAdvertisement == 0,
+                    "awaited shutdown releases both BLE discovery legs for the next picker");
+            NativeNearbyPairing purePairing = new NativeNearbyPairing(new AndroidNearbyPairing(
+                    continuation -> null, (code, continuation) -> false));
+            nearby = NativeBridge.startNearbyWithPaths(sdk, true, false, false, null, 0, 0, 0,
+                    null, purePairing, null, 5_000, null, true, true, new int[0], 10, 100, 250);
+            until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (radio.discoveryScan == 0 && System.nanoTime() < until) Thread.sleep(10);
+            check(radio.discoveryScan != 0 && radio.discoveryAdvertisement == 0,
+                    "without a local Classic address Bluetooth-only Android starts as an initiator");
+            check(radio.reportDiscoveryCandidate(HexFormat.of().parseHex("d45c11223344aabbccdd")),
+                    "initiator receives a remote Bluetooth-only GATT offer");
+            NativeNearbyEvent pure = NativeBridge.pollNearby(nearby, 2_000, 0);
+            check(pure != null && pure.getBluetoothStatus() == 2 && pure.getIncomingLinks().length == 0
+                            && Arrays.equals(pure.getLinks(), new int[]{23}),
+                    "remote Bluetooth bootstrap exposes only the RFCOMM business link");
+            try {
+                NativeBridge.connectNearbyVia(nearby, pure.getRound(), pure.getRow(), 5, 0);
+                throw new AssertionError("pure Bluetooth picker silently changed an explicit LAN selection");
+            } catch (Exception failure) {
+                check(failure instanceof IOException && !radio.connectedExactDiscovery,
+                        "failed explicit LAN selection starts neither a Bluetooth fallback nor GATT");
+            }
+            NativeBridge.close(sdk);
+            NativeBridge.shutdownNearby(nearby);
+            nearby = 0;
+            check(radio.discoveryScan == 0, "picker shutdown waits for the scanner after parent close");
         } finally {
             NativeBridge.close(nearby);
             NativeBridge.close(sdk);

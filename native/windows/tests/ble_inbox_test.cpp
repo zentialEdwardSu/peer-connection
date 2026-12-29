@@ -137,6 +137,20 @@ bool dynamic_candidates() {
     if (discovery_from_uuid(discovery_uuid(planned)) != planned) return false;
     planned[1] = 0xfc;
     if (decode_discovery_hint(planned)) return false;
+    auto classic = current;
+    classic[0] = 0xd4;
+    for (const uint8_t flags : std::array<uint8_t, 4>{0x1c, 0x1f, 0x3e, 0x5c}) {
+        classic[1] = flags;
+        auto legacy_air = air;
+        legacy_air[9] = 0xd4;
+        legacy_air[8] = flags;
+        if (discovery_from_uuid(discovery_uuid(classic)) != classic ||
+            discovery_from_ad_uuid(legacy_air) != classic) return false;
+    }
+    for (const uint8_t flags : std::array<uint8_t, 6>{0x0c, 0x10, 0x3c, 0x5e, 0x7e, 0x9e}) {
+        classic[1] = flags;
+        if (decode_discovery_hint(classic)) return false;
+    }
     discovery_candidates<int> table;
     uint64_t next = 0;
     const auto allocate = [&] { return ++next; };

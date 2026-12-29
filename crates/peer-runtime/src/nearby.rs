@@ -1,4 +1,4 @@
-//! The nearby picker runs LAN and BLE discovery independently.
+//! One picker, with independently controlled LAN, BLE and Classic discovery.
 use std::{
     collections::HashSet,
     io,
@@ -11,17 +11,19 @@ use std::{
 };
 
 use crate::{
-    Error, PeerId, PeerRuntime,
+    Carrier, Error, LinkSelection, PathKind, PeerId, PeerRuntime, TransportPolicy,
     bootstrap::{
         ConnectOptions, ConnectionRoute, PairingInvitation, SpakeInvitation, WifiDirectOptions,
     },
 };
+use peer_platform::bluetooth::{RfcommEndpoint, RfcommProvider};
 use peer_platform::{BleDriver, BleGeneration, BleRole, LocalInterfaceLease};
 use peer_proto::DiscoveryName;
 use tokio::sync::mpsc;
 
 mod ble;
 mod channel;
+mod classic;
 mod lan;
 mod rows;
 use rows::{Path, Rows};
@@ -48,47 +50,6 @@ fn generation() -> BleGeneration {
     BleGeneration(GENERATION.fetch_add(1, Ordering::Relaxed))
 }
 
-// Only loss of reachability can move a selection to the other medium.
-// Authentication, protocol, consent and local policy failures are terminal.
-fn retryable_lan_failure(error: &Error) -> bool {
-    use io::ErrorKind;
-    match error {
-        Error::Timeout | Error::Disconnected => true,
-        Error::Io(cause) => matches!(
-            cause.kind(),
-            ErrorKind::TimedOut
-                | ErrorKind::ConnectionRefused
-                | ErrorKind::ConnectionAborted
-                | ErrorKind::ConnectionReset
-                | ErrorKind::NotConnected
-                | ErrorKind::AddrNotAvailable
-                | ErrorKind::NetworkUnreachable
-                | ErrorKind::HostUnreachable
-                | ErrorKind::NetworkDown
-        ),
-        Error::SharedDial(cause) => retryable_lan_failure(cause),
-        _ => false,
-    }
-}
-
-#[test]
-fn only_reachability_loss_allows_another_medium() {
-    for cause in [
-        Error::UntrustedPeer,
-        Error::Protocol("identity mismatch"),
-        Error::Cancelled,
-        Error::InvitationUnavailable,
-        Error::Io(io::ErrorKind::PermissionDenied.into()),
-        Error::SharedDial(Arc::new(Error::UntrustedPeer)),
-    ] {
-        assert!(!retryable_lan_failure(&cause));
-    }
-    assert!(retryable_lan_failure(&Error::Timeout));
-    assert!(retryable_lan_failure(&Error::Io(
-        io::ErrorKind::ConnectionRefused.into()
-    )));
-}
-
 /// The discovery sources to start for one picker round.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DiscoveryOptions {
@@ -107,6 +68,33 @@ impl Default for DiscoveryOptions {
     }
 }
 
+/// Independently requested discovery sources. These are not business transports.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DiscoverySources {
+    /// Legacy BLE advertising and scanning, with GATT for control messages.
+    pub ble: bool,
+    /// IPv4 LAN broadcast and responses.
+    pub udp: bool,
+    /// Classic inquiry filtered by the configured RFCOMM service UUID.
+    pub classic: bool,
+}
+
+impl From<DiscoveryOptions> for DiscoverySources {
+    fn from(value: DiscoveryOptions) -> Self {
+        Self {
+            ble: value.ble,
+            udp: value.udp,
+            classic: false,
+        }
+    }
+}
+
+impl Default for DiscoverySources {
+    fn default() -> Self {
+        DiscoveryOptions::default().into()
+    }
+}
+
 /// Opaque selection key valid only in its original discovery round.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct DeviceId(u64, u64);
@@ -117,24 +105,157 @@ enum Incoming {
     Temporary,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct Media {
+    local: Option<PathKind>,
+    direct: bool,
+    bluetooth: bool,
+}
+
+impl Media {
+    fn for_sdk(sdk: &PeerSdk) -> Self {
+        let local = match &sdk.route {
+            ConnectionRoute::Lan { interface, .. } => Some(interface.path_kind()),
+            _ => None,
+        };
+        Self {
+            local,
+            direct: !matches!(sdk.route, ConnectionRoute::Bluetooth)
+                && (sdk.authorize.is_some()
+                    || sdk.direct.is_some()
+                    || matches!(sdk.route, ConnectionRoute::WifiDirect(_))),
+            bluetooth: sdk.runtime.rfcomm_settings().is_some(),
+        }
+    }
+
+    fn include(&mut self, other: Self) {
+        self.local = self.local.or(other.local);
+        self.direct |= other.direct;
+        self.bluetooth |= other.bluetooth;
+    }
+
+    fn paths(self) -> impl Iterator<Item = PathKind> {
+        [
+            self.local,
+            self.direct.then_some(PathKind::DirectWifi),
+            self.bluetooth.then_some(PathKind::Bluetooth),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    fn links(self, pinned: bool) -> impl Iterator<Item = LinkSelection> {
+        self.paths().flat_map(move |path| {
+            let bt = path == PathKind::Bluetooth;
+            [
+                Some(if bt { Carrier::Rfcomm } else { Carrier::Tcp }),
+                (cfg!(feature = "quic") && pinned && !bt).then_some(Carrier::Quic),
+            ]
+            .into_iter()
+            .flatten()
+            .map(move |carrier| LinkSelection::exact(path, carrier))
+        })
+    }
+}
+
+/// Discovery evidence for a Bluetooth business route, before authentication.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum BluetoothStatus {
+    /// None of the live sources offers a Classic data service.
+    #[default]
+    NotOffered,
+    /// A D4 advertiser is visible but this client has no enabled RFCOMM adapter.
+    NoLocalProvider,
+    /// The peer advertises a service. GATT must still authenticate its endpoint.
+    NeedsBootstrap,
+    /// A Classic inquiry found the service. Its identity remains unverified.
+    ServiceDiscovered,
+}
+
 /// An observed device row. Discovery hints never prove identity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Device {
     round: u64,
     row: u64,
     incoming: Option<Incoming>,
+    incoming_media: Media,
     ready: bool,
     short_code: Option<u16>,
     direct: bool,
     rssi: Option<i16>,
     peer: Option<PeerId>,
-    sources: [bool; 2],
+    sources: [bool; 3],
+    service: Option<RfcommEndpoint>,
+    bluetooth: BluetoothStatus,
+    media: Media,
     display_name: Option<DiscoveryName>,
     remote_round: Option<[u8; 8]>,
     remote_tag: Option<[u8; 16]>,
 }
 
+impl LinkSelection {
+    fn initial_policy(self) -> TransportPolicy {
+        match self.carrier {
+            Some(Carrier::Tcp) => TransportPolicy::TcpOnly,
+            Some(Carrier::Quic) => TransportPolicy::QuicOnly,
+            _ => TransportPolicy::Auto,
+        }
+    }
+}
+
 impl Device {
+    // Keep a single-medium selection tied to the row the caller actually saw.
+    // A merged or expired observation must never substitute another medium.
+    fn only_medium(&self) -> Result<LinkSelection, Error> {
+        let media = if self.incoming() {
+            self.incoming_media
+        } else {
+            self.media
+        };
+        let mut choices = media.paths();
+        let only = choices.next().ok_or(Error::Disconnected)?;
+        if choices.next().is_some() {
+            return Err(Error::Protocol("select a business link with connect_via"));
+        }
+        Ok(LinkSelection::new(only))
+    }
+
+    /// Whether Classic inquiry and SDP observed a service on this device.
+    #[must_use]
+    pub const fn has_classic(&self) -> bool {
+        self.sources[Source::Classic as usize]
+    }
+
+    /// Distinguish an observed service from a verified, usable connection.
+    /// Use [`Self::links`] for selectable transports and check the result of connecting.
+    #[must_use]
+    pub const fn bluetooth_status(&self) -> BluetoothStatus {
+        self.bluetooth
+    }
+
+    /// Unverified address and service from SDP, if this row has one.
+    #[must_use]
+    pub const fn classic_endpoint(&self) -> Option<RfcommEndpoint> {
+        self.service
+    }
+
+    /// Offered business links, subject to endpoint verification and consent.
+    /// First pairing over IP requires TCP. QUIC is available for a pinned peer.
+    #[must_use]
+    pub fn links(&self) -> Vec<LinkSelection> {
+        if !self.ready {
+            return Vec::new();
+        }
+        self.media.links(self.peer.is_some()).collect()
+    }
+
+    /// The subset of links requested by a live incoming connection.
+    /// A separate outgoing offer on this row does not authorize accepting it.
+    #[must_use]
+    pub fn incoming_links(&self) -> Vec<LinkSelection> {
+        self.incoming_media.links(self.peer.is_some()).collect()
+    }
+
     /// Unauthenticated, application-supplied display name when available.
     #[must_use]
     pub fn display_name(&self) -> Option<&str> {
@@ -242,12 +363,21 @@ pub enum DiscoveryEvent {
 
 pub use crate::bootstrap::HandoffSession as Connection;
 
+#[derive(Clone, Copy, Default)]
+enum ClassicOffer {
+    #[default]
+    Disabled,
+    Mixed,
+    Only,
+}
+
 /// Nearby connections on explicitly authorized platform routes.
 pub struct PeerSdk {
     discovery_status: Option<Arc<DiscoveryStatus>>,
     temporary: Option<Arc<crate::temporary::Confirm>>,
     runtime: PeerRuntime,
     driver: Option<Arc<DriverFactory>>,
+    offer_bluetooth: ClassicOffer,
     route: ConnectionRoute,
     direct: Option<WifiDirectOptions>,
     channels: Option<channel::Channels>,
@@ -256,7 +386,7 @@ pub struct PeerSdk {
     prefer_owner: bool,
     prompt: Option<Arc<Prompt>>,
     round: Option<Arc<RoundSlot>>,
-    options: DiscoveryOptions,
+    options: DiscoverySources,
     target: Option<SocketAddrV4>,
     timeout: Duration,
     device_name: Option<DiscoveryName>,
@@ -264,6 +394,35 @@ pub struct PeerSdk {
 }
 
 impl PeerSdk {
+    /// Use only Classic data paths, including during recovery. To discover
+    /// through GATT add a BLE factory, or explicitly enable Classic inquiry.
+    #[must_use]
+    pub fn bluetooth(runtime: PeerRuntime, provider: Arc<dyn RfcommProvider>) -> Self {
+        Self::with_optional_ble(runtime, ConnectionRoute::Bluetooth).with_rfcomm(provider)
+    }
+
+    /// Start discovery and the initial connection over Bluetooth with no IP
+    /// interface. Retain the runtime's authorization for later route updates,
+    /// e.g. when both applications join a LAN after connecting. Use
+    /// [`Self::bluetooth`] to restrict the whole session to Bluetooth.
+    #[must_use]
+    pub fn bluetooth_first(runtime: PeerRuntime, provider: Arc<dyn RfcommProvider>) -> Self {
+        Self::picker(runtime, ConnectionRoute::Bluetooth).with_rfcomm(provider)
+    }
+
+    /// Offer Classic as an additional, manually selectable business route.
+    /// Explicit session settings retain their service and endpoint restrictions.
+    /// Conflicting explicit pairing modes make Bluetooth unavailable. A provider
+    /// inferred from a BLE driver may be replaced by an explicit choice.
+    #[must_use]
+    pub fn with_rfcomm(mut self, provider: Arc<dyn RfcommProvider>) -> Self {
+        self.runtime = self.runtime.with_explicit_rfcomm(provider);
+        if !matches!(self.route, ConnectionRoute::Bluetooth) {
+            self.offer_bluetooth = ClassicOffer::Mixed;
+        }
+        self
+    }
+
     /// Use the application's identity and platform adapters.
     /// First pairing is disabled until [`Self::with_pairing`] is configured.
     #[must_use]
@@ -279,11 +438,31 @@ impl PeerSdk {
     /// Create an SDK for the selected route without initializing a BLE driver.
     #[must_use]
     pub fn with_optional_ble(runtime: PeerRuntime, route: ConnectionRoute) -> Self {
+        let runtime = if matches!(route, ConnectionRoute::Bluetooth) {
+            runtime.bluetooth_only()
+        } else {
+            runtime
+        };
+        Self::picker(runtime, route)
+    }
+
+    fn picker(runtime: PeerRuntime, route: ConnectionRoute) -> Self {
+        let bluetooth_only = matches!(route, ConnectionRoute::Bluetooth);
+        let runtime = if bluetooth_only {
+            runtime.scoped(crate::wireless::SocketRoute::default())
+        } else {
+            runtime
+        };
         Self {
             discovery_status: None,
             temporary: None,
             runtime,
             driver: None,
+            offer_bluetooth: if bluetooth_only {
+                ClassicOffer::Only
+            } else {
+                ClassicOffer::Disabled
+            },
             route,
             direct: None,
             channels: None,
@@ -292,7 +471,11 @@ impl PeerSdk {
             prefer_owner: false,
             prompt: None,
             round: None,
-            options: DiscoveryOptions::default(),
+            options: DiscoverySources {
+                ble: true,
+                udp: !bluetooth_only,
+                classic: false,
+            },
             target: None,
             timeout: Duration::from_secs(120),
             device_name: None,
@@ -365,7 +548,7 @@ impl PeerSdk {
         self
     }
 
-    /// Prefer the supplied LAN and also accept devices offering Wi-Fi Direct.
+    /// Discover LAN and Wi-Fi Direct routes together for explicit selection.
     #[must_use]
     pub fn automatic(
         runtime: PeerRuntime,
@@ -508,13 +691,12 @@ impl PeerSdk {
         self
     }
 
-    /// Start or continue a discovery round with both sources enabled.
+    /// Start a picker using the configured sources. Defaults to BLE and LAN for IP routes.
     ///
     /// # Errors
     /// Returns an error when the discovery round cannot be created.
     pub async fn discover(&mut self) -> Result<Discovery, Error> {
-        self.discover_with_options(DiscoveryOptions::default())
-            .await
+        self.discover_inner(None).await
     }
 
     /// Start or continue a discovery round with the selected sources.
@@ -525,23 +707,54 @@ impl PeerSdk {
         &mut self,
         options: DiscoveryOptions,
     ) -> Result<Discovery, Error> {
-        if !options.ble && !options.udp {
-            return Err(
-                io::Error::new(io::ErrorKind::InvalidInput, "enable BLE, UDP, or both").into(),
-            );
+        self.discover_with_sources(options.into()).await
+    }
+
+    /// Start or modify the requested discovery sources without restarting others.
+    ///
+    /// # Errors
+    /// Rejects empty configurations or UDP in a pure Bluetooth picker.
+    pub async fn discover_with_sources(
+        &mut self,
+        options: DiscoverySources,
+    ) -> Result<Discovery, Error> {
+        self.discover_inner(Some(options)).await
+    }
+
+    async fn discover_inner(
+        &mut self,
+        requested: Option<DiscoverySources>,
+    ) -> Result<Discovery, Error> {
+        let mut options = requested.unwrap_or(self.options);
+        if matches!(self.route, ConnectionRoute::Bluetooth) && options.udp {
+            return Err(Error::Protocol(
+                "UDP discovery disabled in Bluetooth-only mode",
+            ));
+        }
+        if requested.is_some() && !options.ble && !options.udp && !options.classic {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "enable at least one discovery source",
+            )
+            .into());
         }
         if let Some(active) = &self.round {
             let mut slot = active.control().await;
             if slot.as_ref().is_some_and(|round| {
-                round.options != options
-                    || round.device_name != self.device_name
+                round.device_name != self.device_name
                     || round.foreground != self.foreground
                     || Instant::now() >= round.expires
             }) && let Some(mut old) = slot.take()
             {
                 old.stop().await?;
             }
-            if slot.is_none() {
+            if let Some(round) = slot.as_mut() {
+                if requested.is_some() {
+                    round.configure(self, options).await?;
+                } else {
+                    options = round.options;
+                }
+            } else {
                 drop(slot);
                 self.round = None;
             }
@@ -555,6 +768,7 @@ impl PeerSdk {
             temporary: self.temporary.clone(),
             runtime: self.runtime.clone(),
             driver: self.driver.clone(),
+            offer_bluetooth: self.offer_bluetooth,
             route: self.route.clone(),
             direct: self.direct.clone(),
             channels: self.channels.clone(),
@@ -569,6 +783,28 @@ impl PeerSdk {
             device_name: self.device_name,
             foreground: self.foreground,
         }))
+    }
+
+    /// Change active discovery sources in this live picker. An empty set
+    /// pauses discovery without invalidating the round.
+    ///
+    /// # Errors
+    /// Reports expiry, a failed radio stop or a forbidden source.
+    pub async fn set_discovery_sources(&mut self, sources: DiscoverySources) -> Result<(), Error> {
+        if matches!(self.route, ConnectionRoute::Bluetooth) && sources.udp {
+            return Err(Error::Protocol(
+                "UDP discovery disabled in Bluetooth-only mode",
+            ));
+        }
+        let slot = self.round.clone().ok_or(Error::Disconnected)?;
+        let mut guard = slot.control().await;
+        let round = guard.as_mut().ok_or(Error::Disconnected)?;
+        if Instant::now() >= round.expires {
+            return Err(Error::Timeout);
+        }
+        round.configure(self, sources).await?;
+        self.options = sources;
+        Ok(())
     }
 
     /// Select a device using its opaque round-scoped identifier.
@@ -587,7 +823,8 @@ impl PeerSdk {
         if device.temporary_invitation() {
             return Err(Error::UntrustedPeer);
         }
-        self.connect_by_id(device.id()).await
+        self.connect_by_id_via(device.id(), device.only_medium()?)
+            .await
     }
 
     /// Connect to a currently live row using its round and row identifiers.
@@ -595,7 +832,35 @@ impl PeerSdk {
     /// # Errors
     /// Reports expired selections, authorization failure, timeout, or handoff failure.
     pub async fn connect_by_id(&mut self, id: (u64, u64)) -> Result<Connection, Error> {
-        self.connect_selected(id, None).await
+        self.connect_selected(id, None, None, None).await
+    }
+
+    /// Choose the first medium, optionally requiring a specific carrier.
+    /// An unsuccessful attempt is returned to the caller without fallback.
+    ///
+    /// # Errors
+    /// Rejects expired or incompatible links and unauthorized invitations.
+    pub async fn connect_via(
+        &mut self,
+        device: Device,
+        link: LinkSelection,
+    ) -> Result<Connection, Error> {
+        if device.temporary_invitation() {
+            return Err(Error::UntrustedPeer);
+        }
+        self.connect_by_id_via(device.id(), link).await
+    }
+
+    /// Select from the live row using its round-scoped key.
+    ///
+    /// # Errors
+    /// Reports selection and establishment failures without changing paths.
+    pub async fn connect_by_id_via(
+        &mut self,
+        id: (u64, u64),
+        link: LinkSelection,
+    ) -> Result<Connection, Error> {
+        self.connect_selected(id, None, Some(link), None).await
     }
 
     /// Invite an unpaired device or accept its explicit temporary invitation.
@@ -604,6 +869,27 @@ impl PeerSdk {
     /// # Errors
     /// Rejects pinned devices, background prompts, mode changes, or failed proofs.
     pub async fn connect_temporary(&mut self, device: Device) -> Result<Connection, Error> {
+        self.connect_temporary_selected(device, Some(device.only_medium()?))
+            .await
+    }
+
+    /// Invite or accept a one-shot IP connection on a chosen medium.
+    ///
+    /// # Errors
+    /// Rejects unsupported links, pinned peers and declined invitations.
+    pub async fn connect_temporary_via(
+        &mut self,
+        device: Device,
+        link: LinkSelection,
+    ) -> Result<Connection, Error> {
+        self.connect_temporary_selected(device, Some(link)).await
+    }
+
+    async fn connect_temporary_selected(
+        &mut self,
+        device: Device,
+        link: Option<LinkSelection>,
+    ) -> Result<Connection, Error> {
         if !self.foreground
             || device.possible_peer().is_some()
             || (device.incoming() && !device.temporary_invitation())
@@ -611,7 +897,7 @@ impl PeerSdk {
             return Err(Error::UntrustedPeer);
         }
         let confirm = self.temporary.clone().ok_or(Error::InvitationUnavailable)?;
-        self.connect_selected(device.id(), Some((confirm, device.incoming())))
+        self.connect_selected(device.id(), Some((confirm, device.incoming())), link, None)
             .await
     }
 
@@ -619,6 +905,8 @@ impl PeerSdk {
         &mut self,
         (round_id, row_id): (u64, u64),
         invitation: Option<(Arc<crate::temporary::Confirm>, bool)>,
+        requested: Option<LinkSelection>,
+        pinned: Option<PeerId>,
     ) -> Result<Connection, Error> {
         let active = self.round.clone().ok_or(Error::Disconnected)?;
         let mut slot = active.control().await;
@@ -626,64 +914,59 @@ impl PeerSdk {
         let deadline = Instant::now()
             .checked_add(self.timeout)
             .ok_or(Error::Timeout)?;
-        let (mut lan_path, mut ble_path) = round.lan_first(round_id, row_id, deadline).await?;
+        let (path, link) = round.selection((round_id, row_id), requested, invitation.is_some())?;
         let accepting = matches!(&invitation, Some((_, true)));
         let temporary = invitation.map(|(confirm, _)| confirm);
         let isolated = temporary.is_some();
-        if accepting
-            && ![lan_path, ble_path]
-                .into_iter()
-                .flatten()
-                .any(Path::temporary)
-        {
-            // An expired invitation cannot silently turn into an outgoing call.
+        if accepting && !path.temporary() {
             return Err(Error::Disconnected);
         }
-        for path in [lan_path, ble_path].into_iter().flatten() {
-            if (path.incoming() && path.temporary() != temporary.is_some())
-                || (temporary.is_some() && path.paired())
-            {
-                return Err(Error::UntrustedPeer);
-            }
+        if (path.incoming() && path.temporary() != isolated)
+            || (isolated && (path.paired() || link.path == PathKind::Bluetooth))
+            || (pinned.is_some() && !matches!(path, Path::Classic { .. }))
+        {
+            return Err(Error::UntrustedPeer);
         }
-        if isolated {
-            if ble_path.is_some_and(Path::temporary) {
-                lan_path = None;
-            } else if lan_path.is_some_and(Path::temporary) {
-                ble_path = None;
-            }
-        }
+        let policy = link.initial_policy();
         let mut round = slot.take().ok_or(Error::Disconnected)?;
         let mut handshake = None;
         let operation = Box::pin(async {
-            if let Some(path) = lan_path
-                && let Some(connection) = self
-                    .try_lan(
-                        &mut round,
-                        row_id,
-                        path,
-                        &mut ble_path,
-                        temporary.as_ref(),
-                        deadline,
-                    )
-                    .await?
-            {
-                return Ok(connection);
+            round.stop_classic().await;
+            if let Path::Classic { endpoint, .. } = path {
+                round.stop().await?;
+                return self.dial_classic(endpoint, pinned, deadline).await;
             }
-            let path = ble_path.ok_or(Error::Disconnected)?;
+            if path.source() == Source::Udp {
+                round.stop_ble();
+                let lan = round
+                    .lan
+                    .as_ref()
+                    .ok_or(Error::Disconnected)?
+                    .select(path)
+                    .await?;
+                return if let Some(confirm) = temporary {
+                    lan.connect_temporary(path, confirm, deadline).await
+                } else {
+                    lan.connect(path, policy, self.prompt.clone(), deadline)
+                        .await
+                };
+            }
             if let Some(lan) = round.lan.take() {
                 lan.stop().await;
             }
-            let route = self
-                .ble_route(DeviceId(round_id, row_id), path, deadline)
-                .await?;
+            let route = if link.path == PathKind::Bluetooth {
+                ConnectionRoute::Bluetooth
+            } else {
+                self.ble_route(DeviceId(round_id, row_id), path, deadline)
+                    .await?
+            };
             let selected = round
                 .ble
                 .as_ref()
                 .ok_or(Error::Disconnected)?
                 .select(path)
                 .await?;
-            handshake = Some(self.connect_ble(selected, path, route, deadline, temporary)?);
+            handshake = Some(self.connect_ble(selected, path, route, deadline, temporary, policy)?);
             let (_, result) = handshake.as_mut().ok_or(Error::Disconnected)?;
             result.await.map_err(|_| Error::Disconnected)?
         });
@@ -692,10 +975,7 @@ impl PeerSdk {
         if result.is_err()
             && let Some((cancel, completion)) = handshake
         {
-            drop(cancel);
-            if let Ok(Ok(session)) = completion.await {
-                cleanup = session.shutdown().await;
-            }
+            cleanup = cancel_handoff((cancel, completion)).await;
         }
         let stopped = round.stop().await;
         if let Err(error) = cleanup.and(stopped) {
@@ -705,6 +985,16 @@ impl PeerSdk {
             return Err(error);
         }
         let connection = result.map_err(|_| Error::Timeout)??;
+        if link
+            .carrier
+            .is_some_and(|required| connection.control_route().carrier != required)
+            || connection.path_kind() != link.path
+        {
+            connection.shutdown().await?;
+            return Err(Error::Protocol(
+                "connected transport did not match the selected link",
+            ));
+        }
         // A concurrent durable pairing may have completed since selection.
         // Never present that identity as an unpaired temporary connection.
         if isolated && self.runtime.is_pinned(connection.info().peer_id) {
@@ -712,69 +1002,6 @@ impl PeerSdk {
             return Err(Error::UntrustedPeer);
         }
         Ok(connection)
-    }
-
-    // None allows a BLE attempt. Rejecting or failing an established invitation
-    // must never start another consent flow or trigger a network change.
-    async fn try_lan(
-        &self,
-        round: &mut Round,
-        row_id: u64,
-        path: Path,
-        ble_path: &mut Option<Path>,
-        temporary: Option<&Arc<crate::temporary::Confirm>>,
-        deadline: Instant,
-    ) -> Result<Option<Connection>, Error> {
-        let use_incoming_ble = |ble: Option<Path>| {
-            !path.incoming() && matches!(ble, Some(Path::IncomingBle { direct: false, .. }))
-        };
-        if use_incoming_ble(*ble_path) {
-            return Ok(None);
-        }
-        let source = round.lan.as_ref().ok_or(Error::Disconnected)?;
-        let lan = match source.select(path).await {
-            Ok(lan) => lan,
-            Err(error) if ble_path.is_some() && retryable_lan_failure(&error) => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        round.drain();
-        if !path.incoming()
-            && let Some(incoming) = round.rows.paths(row_id).into_iter().find(|candidate| {
-                matches!(candidate, Path::IncomingBle { .. })
-                    && candidate.temporary() == temporary.is_some()
-            })
-        {
-            *ble_path = Some(incoming);
-            if use_incoming_ble(*ble_path) {
-                return Ok(None);
-            }
-        }
-        let fallback = ble_path.is_some() && matches!(path, Path::Lan(_));
-        let committed = AtomicBool::new(false);
-        let prompted = Arc::new(AtomicBool::new(false));
-        let result = if let Some(confirm) = temporary {
-            lan.connect_temporary(path, fallback, &committed, confirm.clone(), deadline)
-                .await
-        } else {
-            let prompt = self.prompt.clone().map(|prompt| {
-                let flag = prompted.clone();
-                Arc::new(move |role, until, stop: &dyn Fn() -> bool| {
-                    flag.store(true, Ordering::Release);
-                    prompt(role, until, stop)
-                }) as Arc<Prompt>
-            });
-            lan.connect(path, fallback, &committed, prompt, deadline)
-                .await
-        };
-        if fallback
-            && !committed.load(Ordering::Acquire)
-            && !prompted.load(Ordering::Acquire)
-            && result.as_ref().is_err_and(retryable_lan_failure)
-        {
-            Ok(None)
-        } else {
-            result.map(Some)
-        }
     }
 
     async fn ble_route(
@@ -825,15 +1052,19 @@ impl PeerSdk {
         route: ConnectionRoute,
         deadline: Instant,
         temporary: Option<Arc<crate::temporary::Confirm>>,
+        policy: TransportPolicy,
     ) -> Result<Handshake, Error> {
         let handle = tokio::runtime::Handle::current();
-        let direct = selected.hint().is_p2p();
-        let mut runtime = match (&self.route, direct) {
-            (ConnectionRoute::Lan { interface, prefix }, true) => {
-                self.runtime.with_picker_lan(interface.clone(), *prefix)
-            }
-            _ => self.runtime.clone(),
+        let direct = matches!(
+            route,
+            ConnectionRoute::WifiDirect(_) | ConnectionRoute::Bluetooth
+        );
+        let mut runtime = if direct {
+            self.runtime_with_picker_lan()
+        } else {
+            self.runtime.clone()
         };
+        runtime = runtime.with_initial_policy(policy);
         let mut options = ConnectOptions::new(route, deadline);
         let cancel = Cancel::default();
         let flag = cancel.0.clone();
@@ -859,11 +1090,20 @@ impl PeerSdk {
             })));
         }
         let (send, receive) = tokio::sync::oneshot::channel();
-        // A synchronous platform prompt can outlive the compact blocking pool budget.
+        // A platform callback can ignore cancellation. Charge its thread until
+        // the callback actually returns, even after the caller has timed out.
+        let slot = self.runtime.reserve_handoff()?;
         std::thread::Builder::new()
             .name("peer-handoff".into())
             .spawn(move || {
-                let _ = send.send(runtime.selected_async_worker(&handle, selected, options));
+                let _slot = slot;
+                if let Err(Ok(session)) =
+                    send.send(runtime.selected_async_worker(&handle, selected, options))
+                {
+                    handle.spawn(async move {
+                        let _ = session.shutdown().await;
+                    });
+                }
             })?;
         Ok((cancel, receive))
     }
@@ -873,10 +1113,11 @@ impl PeerSdk {
     /// # Errors
     /// Reports discovery and connection failures.
     pub async fn accept(&mut self) -> Result<Connection, Error> {
-        let mut picker = self.discover_with_options(self.options).await?;
+        let mut picker = self.discover().await?;
         let device = loop {
             if let DiscoveryEvent::Upsert(device) = picker.read_event(true).await?.0
                 && device.incoming()
+                && !device.temporary_invitation()
             {
                 break device;
             }
@@ -902,6 +1143,7 @@ impl PeerSdk {
 enum Source {
     Ble,
     Udp,
+    Classic,
 }
 
 enum Notice {
@@ -968,10 +1210,14 @@ impl RoundSlot {
 
 struct Round {
     id: u64,
-    options: DiscoveryOptions,
+    options: DiscoverySources,
+    notice: mpsc::Sender<Notice>,
+    rfcomm: RfcommProviderSlot,
+    classic: Option<tokio::task::JoinHandle<()>>,
+    classic_failure: Option<String>,
     device_name: Option<DiscoveryName>,
     foreground: bool,
-    _token: crate::transport::PickerToken,
+    token: crate::transport::PickerToken,
     expires: Instant,
     ble: Option<ble::Radio>,
     ble_cancel: Arc<AtomicBool>,
@@ -986,63 +1232,73 @@ struct Round {
 }
 
 impl Round {
-    // An instant BLE observation may beat the peer's first UDP response. Allow
-    // one probe interval before committing to a group or requesting consent.
-    async fn lan_first(
-        &mut self,
-        round: u64,
-        row: u64,
-        deadline: Instant,
-    ) -> Result<(Option<Path>, Option<Path>), Error> {
-        let grace =
-            Duration::from_millis(1600).min(deadline.saturating_duration_since(Instant::now()) / 3);
-        let until = (Instant::now() + grace).min(self.expires);
-        loop {
-            let paths = self.selection(round, row)?;
-            if paths.0.is_some()
-                || self.lan.is_none()
-                || self.lan_failure.is_some()
-                || !matches!(paths.1, Some(Path::Ble { hint, .. }) if hint.is_p2p())
-                || Instant::now() >= until
-            {
-                return Ok(paths);
-            }
-            match tokio::time::timeout_at(until.into(), self.notices.recv()).await {
-                Ok(Some(notice)) => self.handle(notice),
-                Ok(None) => return Err(Error::Disconnected),
-                Err(_) => return self.selection(round, row),
-            }
-        }
-    }
-
     fn selection(
         &mut self,
-        round_id: u64,
-        row_id: u64,
-    ) -> Result<(Option<Path>, Option<Path>), Error> {
+        (round, row): (u64, u64),
+        requested: Option<LinkSelection>,
+        temporary: bool,
+    ) -> Result<(Path, LinkSelection), Error> {
         if Instant::now() >= self.expires {
             return Err(Error::Timeout);
         }
-        if self.id != round_id {
+        if self.id != round {
             return Err(Error::Protocol("device belongs to another discovery round"));
         }
         self.drain();
-        let paths = self.rows.paths(row_id);
-        let lan_path = paths
-            .iter()
-            .find(|path| path.source() == Source::Udp)
-            .copied();
-        let ble_path = paths
-            .iter()
-            .find(|path| path.source() == Source::Ble)
-            .copied();
-        if lan_path.is_none() && ble_path.is_none() {
-            return Err(Error::Disconnected);
+        let mut paths = self.rows.paths(row);
+        let has_incoming = paths.iter().any(|p| p.incoming());
+        paths.retain(|p| !p.incoming() || p.temporary() == temporary);
+        if has_incoming && !paths.iter().any(|p| p.incoming()) {
+            return Err(Error::UntrustedPeer);
         }
-        Ok((lan_path, ble_path))
+        let access = self.rows.access;
+        let mut choices = Media::default();
+        if !access.bluetooth
+            && requested.is_some_and(|link| link.path == PathKind::Bluetooth)
+            && paths
+                .iter()
+                .any(|p| matches!(p, Path::Ble { hint, .. } if hint.offers_rfcomm()))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "no local RFCOMM provider for this device",
+            )
+            .into());
+        }
+        let incoming = paths.iter().any(|p| p.incoming());
+        for path in &paths {
+            if !incoming || path.incoming() {
+                choices.include(path.media(access));
+            }
+        }
+        let target = if let Some(link) = requested {
+            if !link.is_supported() {
+                return Err(Error::Protocol(
+                    "unsupported business carrier on this medium",
+                ));
+            }
+            link
+        } else {
+            // Selection of a single-medium row is unambiguous. A mixed row
+            // never implies consent to a different medium or to a retry.
+            let mut kinds = choices.paths();
+            let only = kinds.next().ok_or(Error::Disconnected)?;
+            if kinds.next().is_some() {
+                return Err(Error::Protocol("select a business link with connect_via"));
+            }
+            LinkSelection::new(only)
+        };
+        let selected = paths
+            .iter()
+            .copied()
+            .filter(|p| p.media(access).paths().any(|kind| kind == target.path))
+            .filter(|p| target.carrier != Some(Carrier::Quic) || p.paired())
+            .min_by_key(|p| (!p.incoming(), p.source() == Source::Ble))
+            .ok_or(Error::Protocol("selected business link is unavailable"))?;
+        Ok((selected, target))
     }
 
-    fn start(sdk: &PeerSdk, options: DiscoveryOptions) -> Result<Self, Error> {
+    fn start(sdk: &PeerSdk, options: DiscoverySources) -> Result<Self, Error> {
         if sdk.channels.is_some()
             && (sdk.authorize.is_some()
                 || (sdk.direct.is_some() && matches!(sdk.route, ConnectionRoute::WifiDirect(_))))
@@ -1054,19 +1310,21 @@ impl Round {
         let (notice, notices) = mpsc::channel(512);
         let picker_token = sdk.runtime.nearby_picker_id()?;
         let expires = picker_token.expires;
-        let token = picker_token.id;
         let id = generation().0;
-        let rfcomm = RfcommProviderSlot::default();
         let ble_cancel = Arc::new(AtomicBool::new(false));
         let mut round = Self {
             id,
             options,
             device_name: sdk.device_name,
             foreground: sdk.foreground,
-            _token: picker_token,
+            token: picker_token,
+            notice,
+            rfcomm: RfcommProviderSlot::default(),
+            classic: None,
+            classic_failure: None,
             expires,
             ble: None,
-            ble_cancel: ble_cancel.clone(),
+            ble_cancel,
             lan: None,
             notices,
             ble_failure: None,
@@ -1076,9 +1334,81 @@ impl Round {
             delivered: HashSet::new(),
             rows: Rows::new(id),
         };
-        if options.ble {
+        round.rows.access = Media::for_sdk(sdk);
+        round.start_sources(sdk);
+        Ok(round)
+    }
+
+    async fn stop_classic(&mut self) {
+        if let Some(task) = self.classic.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+
+    async fn configure(&mut self, sdk: &PeerSdk, options: DiscoverySources) -> Result<(), Error> {
+        if self.options == options {
+            return Ok(());
+        }
+        if !options.classic {
+            self.stop_classic().await;
+        }
+        if !options.udp
+            && let Some(lan) = self.lan.take()
+        {
+            lan.stop().await;
+        }
+        if !options.ble
+            && let Some(ble) = self.ble.take()
+        {
+            self.stop_ble();
+            ble.stop().await?;
+        }
+        // Workers have terminated. Discard their buffered sightings before
+        // withdrawing the source, even when the same source is enabled again.
+        self.drain();
+        for (source, enabled) in [
+            (Source::Ble, options.ble),
+            (Source::Udp, options.udp),
+            (Source::Classic, options.classic),
+        ] {
+            if !enabled {
+                self.rows.events.retain(|event| !matches!(event, DiscoveryEvent::Upsert(d) if d.sources[source as usize]));
+                self.rows.remove_source(source);
+                match source {
+                    Source::Ble => self.ble_failure = None,
+                    Source::Udp => self.lan_failure = None,
+                    Source::Classic => self.classic_failure = None,
+                }
+            }
+        }
+        self.options = options;
+        self.reported_failure = false;
+        self.start_sources(sdk);
+        Ok(())
+    }
+
+    fn start_sources(&mut self, sdk: &PeerSdk) {
+        let options = self.options;
+        let expires = self.expires;
+        let token = self.token.id;
+        let rfcomm = self.rfcomm.clone();
+        let notice = self.notice.clone();
+        if options.classic && self.classic.is_none() {
+            self.classic = Some(classic::inquire(
+                sdk.runtime.clone(),
+                SourceEvents {
+                    expires,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    notice: notice.clone(),
+                },
+            ));
+        }
+        if options.ble && self.ble.is_none() {
+            self.ble_cancel = Arc::new(AtomicBool::new(false));
+            let ble_cancel = self.ble_cancel.clone();
             if let Some(factory) = &sdk.driver {
-                round.ble = Some(ble::Radio::start(
+                self.ble = Some(ble::Radio::start(
                     factory.clone(),
                     SourceEvents {
                         expires,
@@ -1091,6 +1421,15 @@ impl Round {
                         fallback: sdk.direct.clone().filter(|_| sdk.authorize.is_none()),
                         channels: sdk.channels.clone(),
                         policy: ble::RoutePolicy {
+                            offer_bluetooth: if sdk
+                                .runtime
+                                .rfcomm_settings()
+                                .is_some_and(|(provider, _)| provider.can_offer_endpoint())
+                            {
+                                sdk.offer_bluetooth
+                            } else {
+                                ClassicOffer::Disabled
+                            },
                             accept_caller_group: sdk.accept_caller_group,
                             prefer_owner: sdk.prefer_owner
                                 && sdk.authorize.is_none()
@@ -1106,15 +1445,15 @@ impl Round {
                     },
                 ));
             } else {
-                round.handle(Notice::Failed(
+                self.handle(Notice::Failed(
                     Source::Ble,
                     "BLE adapter unavailable".into(),
                 ));
             }
         }
-        if options.udp {
+        if options.udp && self.lan.is_none() {
             if let ConnectionRoute::Lan { interface, prefix } = &sdk.route {
-                round.lan = Some(lan::SourceTask::start(
+                self.lan = Some(lan::SourceTask::start(
                     lan::Config {
                         runtime: sdk.runtime.clone(),
                         interface: interface.clone(),
@@ -1133,17 +1472,17 @@ impl Round {
                     },
                 ));
             } else {
-                round.handle(Notice::Failed(
+                self.handle(Notice::Failed(
                     Source::Udp,
                     "authorized LAN interface unavailable".into(),
                 ));
             }
         }
-        Ok(round)
     }
 
     async fn stop(&mut self) -> Result<(), Error> {
         self.stop_ble();
+        self.stop_classic().await;
         if let Some(lan) = self.lan.take() {
             lan.stop().await;
         }
@@ -1177,6 +1516,7 @@ impl Round {
         let (name, previous) = match source {
             Source::Ble => ("ble", &mut self.ble_failure),
             Source::Udp => ("lan", &mut self.lan_failure),
+            Source::Classic => ("classic", &mut self.classic_failure),
         };
         // A failed driver retries every second. Report the same cause once.
         if reason.is_some() && *previous == reason {
@@ -1211,15 +1551,21 @@ impl Round {
                 return Ok(event);
             }
             if !self.reported_failure
+                && (self.options.classic || self.options.ble || self.options.udp)
+                && (!self.options.classic || self.classic_failure.is_some())
                 && (!self.options.ble || self.ble_failure.is_some())
                 && (!self.options.udp || self.lan_failure.is_some())
             {
                 self.reported_failure = true;
-                let reason = [self.ble_failure.as_deref(), self.lan_failure.as_deref()]
-                    .into_iter()
-                    .flatten()
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let reason = [
+                    self.ble_failure.as_deref(),
+                    self.lan_failure.as_deref(),
+                    self.classic_failure.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(", ");
                 return Err(
                     io::Error::other(format!("no discovery sources available ({reason})")).into(),
                 );
@@ -1235,6 +1581,9 @@ impl Round {
 impl Drop for Round {
     fn drop(&mut self) {
         self.stop_ble();
+        if let Some(task) = &self.classic {
+            task.abort();
+        }
         if let Some(lan) = &self.lan {
             lan.abort();
         }
@@ -1245,6 +1594,32 @@ type Handshake = (
     Cancel,
     tokio::sync::oneshot::Receiver<Result<Connection, Error>>,
 );
+
+async fn cancel_handoff((cancel, completion): Handshake) -> Result<(), Error> {
+    drop(cancel);
+    tokio::time::timeout(Duration::from_millis(250), async {
+        if let Ok(Ok(session)) = completion.await {
+            session.shutdown().await?;
+        }
+        Ok(())
+    })
+    .await
+    .unwrap_or(Ok(()))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn cancellation_has_a_deadline_even_when_the_worker_ignores_it() {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let cancel = Cancel::default();
+    let flag = cancel.0.clone();
+    tokio::time::timeout(Duration::from_secs(2), cancel_handoff((cancel, receive)))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(flag.load(Ordering::Acquire));
+    assert!(send.is_closed());
+}
 
 #[derive(Default)]
 struct Cancel(Arc<AtomicBool>);
@@ -1265,6 +1640,43 @@ async fn worker<T: Send + 'static>(
 /// A live stream of changes in the picker.
 pub struct Discovery(PeerSdk);
 impl Discovery {
+    /// Display the same rotating, public four-hex-digit marker as remote
+    /// pickers. It is not a pairing code or a proof of identity.
+    ///
+    /// # Errors
+    /// Reports a stopped or expired discovery round.
+    pub async fn local_short_code(&self) -> Result<u16, Error> {
+        let slot = self.0.round.as_ref().ok_or(Error::Disconnected)?;
+        let guard = slot.control().await;
+        let round = guard.as_ref().ok_or(Error::Disconnected)?;
+        if Instant::now() >= round.expires {
+            return Err(Error::Timeout);
+        }
+        let token = round.token.id;
+        Ok(u16::from_be_bytes([token[0], token[1]]))
+    }
+
+    /// Change active discovery sources in this live picker. An empty set
+    /// pauses discovery without invalidating the round.
+    ///
+    /// # Errors
+    /// Reports expiry, a failed radio stop or a forbidden source.
+    pub async fn set_sources(&mut self, sources: DiscoverySources) -> Result<(), Error> {
+        self.0.set_discovery_sources(sources).await
+    }
+
+    /// Connect through exactly the selected medium and optional protocol.
+    ///
+    /// # Errors
+    /// Reports the selected connection's failure without a second attempt.
+    pub async fn connect_via(
+        mut self,
+        device: Device,
+        link: LinkSelection,
+    ) -> Result<Connection, Error> {
+        self.0.connect_via(device, link).await
+    }
+
     /// Return each visible row once, even when another medium finds it later.
     /// Use `next_event` for changes, including incoming requests on existing rows.
     /// Selection always resolves to the latest available paths.
@@ -1293,6 +1705,18 @@ impl Discovery {
     /// Reports stale selections, declined confirmation or failed authentication.
     pub async fn connect_temporary(mut self, device: Device) -> Result<Connection, Error> {
         self.0.connect_temporary(device).await
+    }
+
+    /// Choose the medium and optional protocol for a one-shot IP connection.
+    ///
+    /// # Errors
+    /// Rejects unsupported links, pinned peers and declined invitations.
+    pub async fn connect_temporary_via(
+        mut self,
+        device: Device,
+        link: LinkSelection,
+    ) -> Result<Connection, Error> {
+        self.0.connect_temporary_via(device, link).await
     }
 
     /// Stop this picker and wait for its workers.

@@ -2,7 +2,7 @@ use std::{
     future::pending,
     io,
     net::{IpAddr, SocketAddr, UdpSocket},
-    sync::{Arc, OnceLock, Weak},
+    sync::{Arc, Mutex, Weak},
 };
 
 use peer_platform::{
@@ -60,7 +60,7 @@ struct HeldLease {
     lease: Arc<dyn LocalInterfaceLease>,
     wireless: Option<Arc<dyn WirelessLease>>,
     owned: bool,
-    closed: OnceLock<Result<(), io::ErrorKind>>,
+    closed: Mutex<bool>,
     generation: u64,
 }
 
@@ -84,7 +84,7 @@ impl Drop for HeldLease {
                 let _ = self.0.close();
             }
         }
-        if !self.owned || self.closed.get().is_some() {
+        if !self.owned || *crate::lock(&self.closed) {
             return;
         }
         let release = Release(self.lease.clone());
@@ -143,7 +143,7 @@ impl PeerRuntime {
             lease,
             wireless,
             owned: false,
-            closed: OnceLock::new(),
+            closed: Mutex::new(false),
             generation: 0,
         })));
         route.check()?;
@@ -206,9 +206,7 @@ impl PeerRuntime {
         attempt.cancel();
         if let Ok(route) = task.await.map_err(io::Error::other)? {
             // The worker may have finished just before cancellation won the select.
-            tokio::task::spawn_blocking(move || route.close_owned_wireless())
-                .await
-                .map_err(io::Error::other)??;
+            let _ = tokio::task::spawn_blocking(move || route.close_owned_wireless()).await;
         }
         Err(interrupted)
     }
@@ -227,7 +225,7 @@ fn prepare_on_worker(
             if !caps.roles.contains(&plan.role) {
                 continue;
             }
-            let impact = match driver.preflight(plan) {
+            let impact = match driver.preflight_attempt(&attempt, plan) {
                 Err(e) if e.kind() == io::ErrorKind::Unsupported => continue,
                 result => result?,
             };
@@ -249,14 +247,14 @@ fn prepare_on_worker(
                 }
             });
             if let Err(error) = valid {
-                lease.close()?;
+                let _ = lease.close();
                 return Err(error);
             }
             let held = Arc::new(HeldLease {
                 lease: Arc::new(WirelessInterface(lease.clone())),
                 wireless: Some(lease.clone()),
                 owned: true,
-                closed: OnceLock::new(),
+                closed: Mutex::new(false),
                 generation: attempt.generation(),
             });
             return Ok(SocketRoute(Some(held)));
@@ -273,9 +271,12 @@ impl SocketRoute {
         let Some(held) = self.0.as_ref().filter(|held| held.owned) else {
             return Ok(());
         };
-        held.closed
-            .get_or_init(|| held.lease.close().map_err(|e| e.kind()))
-            .map_err(Into::into)
+        let mut closed = crate::lock(&held.closed);
+        if !*closed {
+            held.lease.close()?;
+            *closed = true;
+        }
+        Ok(())
     }
 
     pub(crate) fn lan_source(&self) -> Option<IpAddr> {

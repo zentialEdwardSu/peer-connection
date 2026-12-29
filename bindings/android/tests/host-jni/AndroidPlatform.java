@@ -1,6 +1,9 @@
 package io.peerconnection.android;
 
 import java.util.Arrays;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /** Desktop test double for the SDK platform callbacks used by the JNI smoke. */
 public final class AndroidPlatform {
@@ -13,13 +16,21 @@ public final class AndroidPlatform {
     volatile long discoveryAdvertisement;
     byte[] discoveryCandidate;
     boolean connectedExactDiscovery;
+    final AtomicInteger unwraps = new AtomicInteger();
+    private CountDownLatch enteredClose;
+    private CountDownLatch finishClose;
+
+    public android.bluetooth.BluetoothAdapter rfcommAdapter() {
+        return new android.bluetooth.BluetoothAdapter();
+    }
 
     public void bleStartDiscovery(long handle, long generation, int role, byte[] hint) {
         bleHandle = handle;
         if (role == 0 && hint == null) discoveryScan = generation;
-        // A nameless D2 advertisement includes the SDK's clear-name byte.
+        // A nameless advertisement includes the SDK's clear-name byte.
         else if (role == 1 && hint != null && (hint.length == 10 ||
-                (hint.length == 11 && hint[0] == (byte) 0xd2 && hint[10] == 0))) discoveryAdvertisement = generation;
+                (hint.length == 11 && (hint[0] == (byte) 0xd2 || hint[0] == (byte) 0xd4)
+                        && hint[10] == 0))) discoveryAdvertisement = generation;
         else throw new AssertionError("invalid discovery leg");
         NativeBridge.bleEvent(handle, generation, 0, 0, null, null, 0, 0);
     }
@@ -41,6 +52,7 @@ public final class AndroidPlatform {
     }
 
     public byte[] unprotect(byte[] bytes) {
+        unwraps.incrementAndGet();
         return bytes.clone();
     }
 
@@ -80,7 +92,21 @@ public final class AndroidPlatform {
 
     void failNextScan() { scanFailed = true; }
 
+    void pauseClose(CountDownLatch entered, CountDownLatch finish) {
+        enteredClose = entered;
+        finishClose = finish;
+    }
+
     public void close() {
+        if (enteredClose != null) {
+            enteredClose.countDown();
+            try {
+                if (!finishClose.await(5, TimeUnit.SECONDS)) throw new AssertionError("close latch timeout");
+            } catch (InterruptedException failure) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(failure);
+            }
+        }
         closed = true;
     }
 

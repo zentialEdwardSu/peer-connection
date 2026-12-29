@@ -6,6 +6,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -35,6 +36,7 @@ public final class HostJniSmoke {
             check(hostIdentity.length == 32 && clientIdentity.length == 32, "peer ID lengths");
             check(!Arrays.equals(hostIdentity, clientIdentity), "independent identities");
             verifyWirelessRequestReuse(server);
+            verifyStoreReopen(directory.resolve("store-close-race"), io);
             verifyBleBridge(directory.resolve("raw-ble"));
             DiscoverySmoke.verify(directory.resolve("production-discovery"));
             DiscoverySmoke.verifyNearby(directory.resolve("nearby-discovery"));
@@ -63,13 +65,15 @@ public final class HostJniSmoke {
             check(Arrays.equals(clientIdentity, NativeBridge.peerId(client, false)), "persistent client identity");
             long clientPeer = NativeBridge.connect(client, endpoint, hostIdentity, TCP);
             long serverPeer = NativeBridge.accept(listener, TIMEOUT_MS);
+            check(NativeBridge.peerLink(clientPeer) == 5 && !NativeBridge.supportsLinkChanges(clientPeer),
+                    "direct TCP reports its actual link without advertising switchability");
 
-            Future<byte[]> reply = io.submit(() -> NativeBridge.call(clientPeer, bytes("request"), TIMEOUT_MS));
+            Future<byte[]> reply = io.submit(() -> NativeBridge.call(clientPeer, bytes("request"), -1));
             NativePeerEvent call = NativeBridge.poll(serverPeer, TIMEOUT_MS);
             check(call != null && call.getKind() == 1, "inbound call type");
             check(Arrays.equals(call.getPayload(), bytes("request")), "call payload");
             NativeBridge.reply(call.getToken(), bytes("reply"));
-            check(Arrays.equals(reply.get(TIMEOUT_MS, TimeUnit.MILLISECONDS), bytes("reply")), "call reply");
+            check(Arrays.equals(reply.get(TIMEOUT_MS, TimeUnit.MILLISECONDS), bytes("reply")), "default budget call reply");
 
             Future<Long> pipe = io.submit(() -> NativeBridge.openPipe(clientPeer, "jni-smoke", TIMEOUT_MS));
             NativePeerEvent offer = NativeBridge.poll(serverPeer, TIMEOUT_MS);
@@ -124,6 +128,60 @@ public final class HostJniSmoke {
                     Files.delete(path);
                 }
             }
+        }
+    }
+
+    private static void verifyStoreReopen(Path directory, ExecutorService io) throws Exception {
+        AndroidPlatform oldPlatform = new AndroidPlatform();
+        long old = NativeBridge.open(directory.toString(), oldPlatform, 0);
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        Future<?> closing = null;
+        Future<Long> opening = null;
+        try {
+            byte[] identity = NativeBridge.peerId(old, false);
+            checkStoreInUse(directory);
+            oldPlatform.pauseClose(entered, release);
+            closing = io.submit(() -> NativeBridge.close(old));
+            check(entered.await(TIMEOUT_MS, TimeUnit.MILLISECONDS), "old platform entered close");
+            AndroidPlatform newPlatform = new AndroidPlatform();
+            opening = io.submit(() -> NativeBridge.open(directory.resolve(".").toString(), newPlatform, 0));
+            checkPending(opening, "open waits for the exact closing store");
+            check(newPlatform.unwraps.get() == 1, "wait does not repeatedly load the protected identity");
+            release.countDown();
+            closing.get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            long reopened = opening.get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            check(newPlatform.unwraps.get() == 2, "open retries once after release");
+            check(Arrays.equals(identity, NativeBridge.peerId(reopened, false)), "reopen preserves identity");
+            checkStoreInUse(directory);
+        } finally {
+            release.countDown();
+            if (closing != null) closing.get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            if (opening != null) {
+                try { NativeBridge.close(opening.get(TIMEOUT_MS, TimeUnit.MILLISECONDS)); }
+                catch (ExecutionException ignored) { /* An already reported open failure owns no handle. */ }
+            }
+            NativeBridge.close(old);
+        }
+        Path notADirectory = Files.createFile(directory.resolve("not-a-directory"));
+        try {
+            NativeBridge.open(notADirectory.toString(), new AndroidPlatform(), 0);
+            throw new AssertionError("open treated a regular file as a directory");
+        } catch (Exception failure) {
+            check(failure instanceof IOException && !(failure instanceof AndroidPeerException.StoreInUse),
+                    "unrelated open errors remain distinct");
+        }
+    }
+
+    private static void checkStoreInUse(Path directory) {
+        AndroidPlatform duplicate = new AndroidPlatform();
+        try {
+            long unexpected = NativeBridge.open(directory.toString(), duplicate, 0);
+            NativeBridge.close(unexpected);
+            throw new AssertionError("opened a store with a live owner");
+        } catch (Exception failure) {
+            check(failure instanceof AndroidPeerException.StoreInUse && duplicate.unwraps.get() == 1,
+                    "a live SDK keeps its exclusive store and duplicate open fails without retry");
         }
     }
 

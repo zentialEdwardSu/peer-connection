@@ -1,6 +1,59 @@
 use super::*;
 
 #[test]
+fn accept_errors_distinguish_transient_failures_from_a_closed_listener() {
+    for kind in [
+        io::ErrorKind::ConnectionAborted,
+        io::ErrorKind::Interrupted,
+        io::ErrorKind::WouldBlock,
+    ] {
+        assert!(!terminal_accept(&kind.into()));
+    }
+    assert!(terminal_accept(&io::ErrorKind::NotConnected.into()));
+}
+
+#[tokio::test]
+async fn transient_accept_and_bad_proof_leave_listener_armed() {
+    let calls = std::cell::Cell::new(0);
+    let winner = first_authenticated(
+        || {
+            let current = calls.replace(calls.get() + 1);
+            std::future::ready(if current == 0 {
+                Err(io::ErrorKind::ConnectionAborted.into())
+            } else {
+                Ok(current)
+            })
+        },
+        Duration::from_secs(1),
+        |value| async move { Ok(value) },
+        |&value| value == 2,
+    )
+    .await
+    .unwrap();
+    assert_eq!(winner, 2);
+}
+
+#[test]
+fn cleanup_observer_tracks_only_the_original_store_until_its_last_owner() {
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = PeerRuntime::open(directory.path()).unwrap();
+    let pending = runtime.store_cleanup_pending();
+    assert!(pending());
+    assert!(!runtime.temporary_scope().unwrap().store_cleanup_pending()());
+    let in_flight = runtime.0.pins.clone();
+    drop(runtime);
+    assert!(pending());
+    let locked = PeerRuntime::open(directory.path()).err().unwrap();
+    assert!(locked.is_store_in_use());
+    assert!(!Error::Disconnected.is_store_in_use());
+    drop(in_flight);
+    assert!(!pending());
+    let reopened = PeerRuntime::open(directory.path()).unwrap();
+    assert!(reopened.store_cleanup_pending()());
+    assert!(!pending());
+}
+
+#[test]
 fn picker_token_reuse_is_limited_to_active_rounds_and_recent_refreshes() {
     let directory = tempfile::tempdir().unwrap();
     let runtime = PeerRuntime::open(directory.path()).unwrap();

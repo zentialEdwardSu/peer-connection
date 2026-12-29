@@ -15,6 +15,7 @@ zeroize = "1"
 rustix = { version = "1", features = ["fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 peer-windows-private = { path = "../peer-windows-private" }
 
 [dev-dependencies]

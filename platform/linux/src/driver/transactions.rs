@@ -1,12 +1,9 @@
-use std::{
-    collections::BTreeMap, fmt::Write as _, io, os::unix::net::UnixDatagram, sync::Arc,
-    time::Instant,
-};
+use std::{collections::BTreeMap, fmt::Write as _, fs::File, io, sync::Arc, time::Instant};
 
 use peer_platform::{WifiCredentials, WifiRole, WirelessAttempt, WirelessPlan};
 use zeroize::Zeroizing;
 
-const MAX_BASE_NETWORKS: usize = 24;
+use crate::journal::MAX_BASE_NETWORKS;
 
 use super::{
     Control, Identity, Lease, LinuxDriver, Pending, Store, denied, invalid_reply, next_event,
@@ -22,7 +19,7 @@ impl LinuxDriver {
         &self,
         attempt: &WirelessAttempt,
         plan: &WirelessPlan,
-        guard: UnixDatagram,
+        guard: File,
         identity: Identity,
         store: Store,
     ) -> io::Result<Arc<Lease>> {
@@ -118,7 +115,7 @@ impl LinuxDriver {
         &self,
         attempt: &WirelessAttempt,
         plan: &WirelessPlan,
-        guard: UnixDatagram,
+        guard: File,
         identity: Identity,
         store: Store,
     ) -> io::Result<Arc<Lease>> {

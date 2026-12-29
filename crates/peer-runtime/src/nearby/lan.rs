@@ -3,10 +3,7 @@ use std::{
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
     num::NonZeroU16,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -201,7 +198,7 @@ pub(super) struct Active {
     seeker: ProbeSocket,
     listen: UdpSocket,
     next_probe: time::Instant,
-    requests: HashMap<(SocketAddr, RoundId), (Request, Instant)>,
+    requests: HashMap<(SocketAddr, RoundId, bool), (Request, Instant)>,
     response_budget: (Instant, u8),
     packet: Vec<u8>,
 }
@@ -379,7 +376,7 @@ impl Active {
         }
         self.requests
             .retain(|_, (_, seen)| seen.elapsed() < Duration::from_secs(15));
-        let key = (source, client);
+        let key = (source, client, commitment.is_some());
         if self.requests.get(&key).is_some_and(|(previous, _)| {
             previous.peer_hint != peer_hint || previous.commitment != commitment
         }) {
@@ -390,7 +387,7 @@ impl Active {
                 || self
                     .requests
                     .keys()
-                    .filter(|(addr, _)| addr.ip() == source.ip())
+                    .filter(|(addr, _, _)| addr.ip() == source.ip())
                     .count()
                     >= 4)
         {
@@ -418,7 +415,7 @@ impl Active {
             Path::Lan(offer) => self.network.allows(offer.endpoint),
             Path::IncomingLan(request) => self
                 .requests
-                .get(&(request.source, request.client))
+                .get(&(request.source, request.client, request.commitment.is_some()))
                 .is_some_and(|(stored, seen)| {
                     *stored == request && seen.elapsed() < Duration::from_secs(15)
                 }),
@@ -429,11 +426,11 @@ impl Active {
     pub(super) async fn connect(
         mut self,
         path: Path,
-        fallback: bool,
-        committed: &AtomicBool,
+        policy: crate::TransportPolicy,
         prompt: Option<Arc<Prompt>>,
         deadline: Instant,
     ) -> Result<Connection, Error> {
+        self.runtime = self.runtime.with_initial_policy(policy);
         match path {
             Path::IncomingLan(request) => self.accept(request, prompt, deadline).await,
             Path::Lan(offer) => {
@@ -446,9 +443,6 @@ impl Active {
                 }
                 .encode();
                 let mut retry = time::interval(Duration::from_millis(350));
-                // Only a missing acknowledgement permits another medium. A live
-                // receiver may require human selection or consent before Ready.
-                let acknowledge_until = time::Instant::now() + Duration::from_millis(2500);
                 loop {
                     tokio::select! {
                         biased;
@@ -462,7 +456,7 @@ impl Active {
                             {
                                 let local_yields = offer.peer.map_or(client > server, |peer| self.runtime.peer_id() > peer);
                                 if local_yields {
-                                    committed.store(true, Ordering::Release);
+
                                     return self.accept(request, prompt, deadline).await;
                                 }
                             }
@@ -472,24 +466,24 @@ impl Active {
                             if source == offer.responder {
                                 match Packet::decode(bytes) {
                                     Ok(Packet::Ready { client: from, server: to }) if (from, to) == (client, server) => {
-                                        committed.store(true, Ordering::Release);
+
                                         break;
-                                    }
-                                    Ok(Packet::Pending { client: from, server: to }) if (from, to) == (client, server) => {
-                                        committed.store(true, Ordering::Release);
                                     }
                                     _ => {}
                                 }
                             }
                         }
-                        () = time::sleep_until(acknowledge_until), if fallback && !committed.load(Ordering::Acquire) => return Err(Error::Timeout),
+
                         _ = retry.tick() => {
                             self.seeker.socket.send_to(&packet, offer.responder).await?;
                         }
                     }
                 }
                 let connection = if let Some(peer) = offer.peer {
-                    self.runtime.client().connect(offer.endpoint, peer).await?
+                    self.runtime
+                        .client()
+                        .connect_with_policy(offer.endpoint, peer, policy)
+                        .await?
                 } else {
                     let invitation = prompt_code(prompt, BleRole::Central, deadline).await?;
                     self.runtime
@@ -567,6 +561,10 @@ impl Active {
                         && nearby_peer_hint(connection.peer_id(), request.client) == request.peer_hint
                         && request.peer.is_none_or(|peer| connection.peer_id() == peer)
                     {
+                        if !self.runtime.can_reuse(&connection, connection.peer_id(), self.runtime.initial_policy()) {
+                            connection.close();
+                            return Err(Error::Protocol("incoming carrier did not match the selection"));
+                        }
                         break connection;
                     }
                     connection.close();
@@ -655,12 +653,14 @@ fn binding(client: RoundId, server: RoundId) -> [u8; 16] {
     value
 }
 
-fn invitation_code(invitation: &crate::bootstrap::SpakeInvitation) -> Result<&str, Error> {
+pub(super) fn invitation_code(
+    invitation: &crate::bootstrap::SpakeInvitation,
+) -> Result<&str, Error> {
     let code = invitation.code().map_err(io::Error::other)?;
     std::str::from_utf8(code).map_err(|_| Error::InvitationUnavailable)
 }
 
-async fn prompt_code(
+pub(super) async fn prompt_code(
     prompt: Option<Arc<Prompt>>,
     role: BleRole,
     deadline: Instant,

@@ -11,8 +11,10 @@ use jni::{
     JNIEnv, JavaVM,
     objects::{GlobalRef, JClass, JObject, JString, JValue},
 };
-use peer_platform::{LocalInterfaceLease, WifiRole, WirelessAttempt, WirelessDriver};
-use peer_runtime::{PeerRuntime, bootstrap::WifiDirectOptions};
+use peer_platform::{
+    LocalInterfaceLease, WifiRole, WirelessAttempt, WirelessDriver, bluetooth::RfcommProvider,
+};
+use peer_runtime::{PeerRuntime, SessionPaths, bootstrap::WifiDirectOptions};
 use std::{io, sync::Arc};
 
 /// An application context that can be moved from an Activity callback to a worker.
@@ -123,7 +125,7 @@ impl AndroidSdk {
             let (handle, mut scope) = open_scope(
                 java_vm,
                 adapter.clone(),
-                directory,
+                &directory,
                 flags,
                 Some(Box::new(consent)),
             )
@@ -145,6 +147,13 @@ impl AndroidSdk {
         &self.scope.runtime
     }
 
+    /// Apply caller-specified health timers and recovery paths to the Rust runtime.
+    #[must_use]
+    pub fn with_session_paths(mut self, paths: SessionPaths) -> Self {
+        self.scope.runtime = self.scope.runtime.with_session_paths(paths);
+        self
+    }
+
     /// Select the current Wi-Fi LAN and check current permissions and radio
     /// availability. Keep the returned guard through the entire discovery round
     /// and connection. A later call re-reads permissions and network state.
@@ -162,11 +171,17 @@ impl AndroidSdk {
         let direct = radio.is_some()
             && sources & 2 != 0
             && !platform.wireless().capabilities().roles.is_empty();
+        let classic = if sources & 4 != 0 {
+            Some(Arc::new(platform.rfcomm()?) as Arc<dyn RfcommProvider>)
+        } else {
+            None
+        };
         Ok(AndroidRoutes {
             platform,
             lan,
             radio,
             direct,
+            classic,
         })
     }
 }
@@ -184,6 +199,7 @@ pub struct AndroidRoutes<'a> {
     lan: Option<(Arc<NearbyRoute>, u8)>,
     radio: Option<RadioAdmission>,
     direct: bool,
+    classic: Option<Arc<dyn RfcommProvider>>,
 }
 
 impl AndroidRoutes<'_> {
@@ -206,6 +222,12 @@ impl AndroidRoutes<'_> {
     #[must_use]
     pub fn ble(&self) -> Option<Arc<AndroidPlatform>> {
         self.radio.as_ref().map(|_| self.platform.clone())
+    }
+
+    /// Classic Inquiry/SDP and RFCOMM when Bluetooth and its permissions are available.
+    #[must_use]
+    pub fn classic(&self) -> Option<Arc<dyn RfcommProvider>> {
+        self.classic.clone()
     }
 
     /// Wi-Fi Direct options restricted to the verified roles and current permissions.

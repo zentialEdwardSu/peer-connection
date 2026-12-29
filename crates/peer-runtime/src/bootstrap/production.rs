@@ -1,4 +1,4 @@
-//! Real-device SPAKE2 and Noise bootstrap for LAN and supervised Wi-Fi Direct.
+//! Real-device SPAKE2 and Noise bootstrap for LAN, Wi-Fi Direct and Classic Bluetooth.
 
 use std::{
     io,
@@ -57,6 +57,7 @@ impl Executor<'_> {
     }
 }
 
+mod bluetooth;
 mod p2p;
 pub use p2p::{P2p, P2pClientMode, prepare_group_owner};
 #[cfg(test)]
@@ -87,9 +88,9 @@ struct BleAttempt<'a> {
     cancelled: &'a dyn Fn() -> bool,
 }
 
-struct BleExchange<T> {
+struct BleExchange<T, E = SocketAddrV4> {
     pending: PendingBootstrap,
-    endpoint: SocketAddrV4,
+    endpoint: E,
     state: T,
     deadline: Instant,
 }
@@ -213,12 +214,30 @@ impl BleAttempt<'_> {
 
     fn exchange<T>(
         &self,
-        mut activity: Activity<'_>,
+        activity: Activity<'_>,
         incoming: bool,
         responder: bool,
         network: BootstrapMode,
         exchange: impl FnOnce(&mut RecordLink<'_, '_>, Instant) -> io::Result<BleExchange<T>>,
     ) -> io::Result<(PendingBootstrap, VerificationEvidence, T)> {
+        let BleExchange {
+            pending,
+            endpoint,
+            state,
+            ..
+        } = self.exchange_endpoint(activity, incoming, responder, network, exchange)?;
+        let evidence = VerificationEvidence::new(&pending, endpoint, self.deadline);
+        Ok((pending, evidence, state))
+    }
+
+    fn exchange_endpoint<T, E>(
+        &self,
+        mut activity: Activity<'_>,
+        incoming: bool,
+        responder: bool,
+        network: BootstrapMode,
+        exchange: impl FnOnce(&mut RecordLink<'_, '_>, Instant) -> io::Result<BleExchange<T, E>>,
+    ) -> io::Result<BleExchange<T, E>> {
         let exchange = (|| {
             let mut link = activity.link(!incoming, self.deadline)?;
             let deadline = if network == BootstrapMode::Lan {
@@ -229,15 +248,10 @@ impl BleAttempt<'_> {
             if !responder {
                 link.settle(Duration::from_millis(125), deadline)?;
             }
-            let BleExchange {
-                pending,
-                endpoint,
-                state,
-                deadline,
-            } = exchange(&mut link, deadline)?;
-            let evidence = VerificationEvidence::new(&pending, endpoint, self.deadline);
-            let close = deadline
-                .min(pending.deadline())
+            let result = exchange(&mut link, deadline)?;
+            let close = result
+                .deadline
+                .min(result.pending.deadline())
                 .min(Instant::now() + Duration::from_secs(4));
             // Only the physical GATT central can reliably disconnect.
             if incoming {
@@ -245,7 +259,7 @@ impl BleAttempt<'_> {
             } else {
                 link.close_after_accept(Duration::from_millis(350), close)?;
             }
-            Ok::<_, io::Error>((pending, evidence, state))
+            Ok::<_, io::Error>(result)
         })();
         let stopped = activity.stop();
         let accepted = exchange?;
@@ -307,7 +321,14 @@ fn noise_with_peer(
         } else {
             link.receive_flight(RecordKind::ResumeInit, deadline)?
         };
-        let (noise, reply) = NoiseResponder::reply(identity, pins, peer, &init).map_err(auth)?;
+        let (noise, reply) =
+            NoiseResponder::reply_scoped(identity, pins, peer, &init, Some(link.link_scope()))
+                .map_err(|error| match error {
+                    peer_security::noise::NoiseError::RateLimited => {
+                        io::Error::new(io::ErrorKind::WouldBlock, error)
+                    }
+                    _ => auth(error),
+                })?;
         link.send_flight(RecordKind::ResumeReply, &reply, deadline)?;
         let request = link.receive(deadline)?;
         SecureBootstrap::confirm_resume_peer(noise, &request).map_err(auth)

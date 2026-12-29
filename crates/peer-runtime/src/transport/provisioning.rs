@@ -68,49 +68,59 @@ impl BleProvisioner {
     /// A failure after either write means provisioning may be incomplete. Repeat this
     /// explicitly on both peers using a new authenticated connection.
     pub async fn provision(self) -> Result<(), Error> {
-        let mut epoch = self.runtime.0.epoch.subscribe();
-        let (socket, _) = tokio::select! {
-            biased;
-            () = self.runtime.1.lost() => return Err(Error::Disconnected),
-            _ = epoch.changed() => return Err(Error::UntrustedPeer),
-            result = timeout_at(self.expires, self.listener.accept()) => result.map_err(|_| Error::Timeout)??,
-        };
-        let deadline = self.expires.min(Instant::now() + HANDSHAKE_TIMEOUT);
         let runtime = self.runtime;
         let exchange = async {
-            let mut socket = socket;
-            let mut preface = [0; PROVISION.len()];
-            socket.read_exact(&mut preface).await?;
-            if preface != *PROVISION {
-                return Err(Error::Protocol("unexpected BLE provisioning preamble"));
-            }
-            let mut tls = runtime.2.tcp_server.accept(socket).await?;
-            if authenticated_peer(tls.get_ref().1)? != self.peer
-                || runtime.provisioning_snapshot(self.peer)? != self.snapshot
-            {
-                return Err(Error::UntrustedPeer);
-            }
-            write_status(&mut tls, READY).await?;
-            read_status(&mut tls, STORED).await?;
-            let mut tls = persist(
-                &runtime,
-                self.peer,
-                self.snapshot,
-                deadline,
-                tls,
-                |rt, peer, pin, tls| {
-                    rt.0.pins.install_noise_psk_as_server(
-                        &rt.0.identity,
-                        peer,
-                        pin,
-                        tls.get_ref().1,
-                    )
+            let expected = self.peer;
+            let mut tls = super::first_authenticated(
+                || async { self.listener.accept().await.map(|(socket, _)| socket) },
+                HANDSHAKE_TIMEOUT,
+                |mut socket| {
+                    let acceptor = runtime.2.tcp_server.clone();
+                    async move {
+                        let mut preface = [0; PROVISION.len()];
+                        socket.read_exact(&mut preface).await?;
+                        if preface != *PROVISION {
+                            return Err(Error::Protocol("unexpected BLE provisioning preamble"));
+                        }
+                        let tls = acceptor.accept(socket).await?;
+                        if authenticated_peer(tls.get_ref().1)? != expected {
+                            return Err(Error::UntrustedPeer);
+                        }
+                        Ok(tls)
+                    }
                 },
+                |_| true,
             )
             .await?;
-            write_status(&mut tls, STORED).await
+            if runtime.provisioning_snapshot(self.peer)? != self.snapshot {
+                return Err(Error::UntrustedPeer);
+            }
+            let deadline = self.expires.min(Instant::now() + HANDSHAKE_TIMEOUT);
+            timeout_at(deadline, async {
+                write_status(&mut tls, READY).await?;
+                read_status(&mut tls, STORED).await?;
+                let mut tls = persist(
+                    &runtime,
+                    self.peer,
+                    self.snapshot,
+                    deadline,
+                    tls,
+                    |rt, peer, pin, tls| {
+                        rt.0.pins.install_noise_psk_as_server(
+                            &rt.0.identity,
+                            peer,
+                            pin,
+                            tls.get_ref().1,
+                        )
+                    },
+                )
+                .await?;
+                write_status(&mut tls, STORED).await
+            })
+            .await
+            .map_err(|_| Error::Timeout)?
         };
-        guarded(&runtime, deadline, exchange).await
+        guarded(&runtime, self.expires, exchange).await
     }
 }
 
@@ -171,7 +181,7 @@ async fn persist<T: Send + 'static>(
 ) -> Result<T, Error> {
     let runtime = runtime.clone();
     blocking(move || {
-        let _admission = runtime.0.admissions.blocking_lock();
+        let _writer = crate::lock(&runtime.0.trust_writes);
         runtime.1.check()?;
         if Instant::now() >= deadline {
             return Err(Error::Timeout);
@@ -183,6 +193,11 @@ async fn persist<T: Send + 'static>(
             peer_security::noise::NoiseError::Security(error) => Error::Security(error),
             _ => Error::UntrustedPeer,
         })?;
+        let _admission = runtime.0.admissions.blocking_lock();
+        runtime.1.check()?;
+        if runtime.trust_epoch() != epoch {
+            return Err(Error::UntrustedPeer);
+        }
         Ok(tls)
     })
     .await
@@ -215,4 +230,25 @@ async fn write_status(stream: &mut (impl AsyncWrite + Unpin), status: u8) -> Res
     stream.write_u8(status).await?;
     stream.flush().await?;
     Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn provisioning_serializes_trust_writes_without_blocking_admissions() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = PeerRuntime::open(dir.path()).unwrap();
+    persist(
+        &runtime,
+        [1; 32],
+        (runtime.trust_epoch(), 0),
+        Instant::now() + HANDSHAKE_TIMEOUT,
+        (),
+        |rt, _, _, ()| {
+            assert!(rt.0.trust_writes.try_lock().is_err());
+            assert!(rt.0.admissions.try_lock().is_ok());
+            Ok(1)
+        },
+    )
+    .await
+    .unwrap();
 }

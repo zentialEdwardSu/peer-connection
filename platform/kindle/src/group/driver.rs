@@ -3,6 +3,7 @@ use std::{
     net::{IpAddr, Ipv4Addr},
     process::{Command, Stdio},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use peer_platform::{
@@ -156,14 +157,21 @@ impl WirelessDriver for KindleGroupDriver {
     }
 
     fn preflight(&self, plan: &WirelessPlan) -> io::Result<WirelessImpact> {
+        self.preflight_attempt(
+            &WirelessAttempt::new(0, 0, Instant::now() + Duration::from_secs(5)),
+            plan,
+        )
+    }
+
+    fn preflight_attempt(
+        &self,
+        attempt: &WirelessAttempt,
+        plan: &WirelessPlan,
+    ) -> io::Result<WirelessImpact> {
+        attempt.check()?;
         let target = self.target(plan)?;
         let authorized = self.heartbeat.as_ref().is_none_or(|beat| beat())
-            && self
-                .command("--preflight", &target, 0)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .status()?
-                .success();
+            && run_probe(self.command("--preflight", &target, 0), attempt)?;
         Ok(WirelessImpact {
             may_interrupt_uplink: false,
             credentials_ready: true,
@@ -178,7 +186,7 @@ impl WirelessDriver for KindleGroupDriver {
     ) -> io::Result<Arc<dyn WirelessLease>> {
         attempt.check()?;
         let target = self.target(plan)?;
-        if !self.preflight(plan)?.authorized {
+        if !self.preflight_attempt(attempt, plan)?.authorized {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "Kindle group preflight rejected",
@@ -196,6 +204,39 @@ impl WirelessDriver for KindleGroupDriver {
         attempt.check()?;
         Ok(Arc::new(lease))
     }
+}
+
+fn run_probe(mut command: Command, attempt: &WirelessAttempt) -> io::Result<bool> {
+    attempt.check()?;
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::null()).spawn()?;
+    loop {
+        match attempt.check().and_then(|()| child.try_wait()) {
+            Ok(Some(status)) => return Ok(status.success()),
+            Ok(None) => std::thread::sleep(
+                Duration::from_millis(20)
+                    .min(attempt.deadline().saturating_duration_since(Instant::now())),
+            ),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn preflight_reaps_a_stalled_helper_at_the_deadline() {
+    let mut command = Command::new("sleep");
+    command.arg("10");
+    let attempt = WirelessAttempt::new(1, 1, Instant::now() + Duration::from_millis(50));
+    let start = Instant::now();
+    assert_eq!(
+        run_probe(command, &attempt).unwrap_err().kind(),
+        io::ErrorKind::TimedOut
+    );
+    assert!(start.elapsed() < Duration::from_secs(2));
 }
 
 fn is_printable(byte: u8) -> bool {

@@ -67,9 +67,13 @@ impl Listener {
 
 #[cfg(windows)]
 async fn open_pipe(id: Address) -> io::Result<Stream> {
+    use windows_sys::Win32::Storage::FileSystem::{SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT};
     let name = pipe_name(id);
     loop {
-        match net::windows::named_pipe::ClientOptions::new().open(&name) {
+        match net::windows::named_pipe::ClientOptions::new()
+            .security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
+            .open(&name)
+        {
             Ok(pipe) => return Ok(Box::new(pipe)),
             Err(error) if error.raw_os_error() == Some(231) => {
                 tokio::time::sleep(Duration::from_millis(10)).await;

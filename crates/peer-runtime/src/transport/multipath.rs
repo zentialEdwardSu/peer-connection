@@ -103,7 +103,7 @@ impl DirectPath {
                 }
                 Ok(_) | Err(peer_quic::Error::Closed) => break,
                 Err(_) if connection.is_closed() => break,
-                Err(_) => (),
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
             }
         }
     }
@@ -193,7 +193,7 @@ pub(super) async fn serve(
                         };
                     }
                     Err(peer_quic::Error::Closed) => return,
-                    Err(_) => (),
+                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
                 }
             }
         });
@@ -216,10 +216,6 @@ async fn admit(
         pending.reject();
         return Err(Error::UntrustedPeer);
     }
-    let Ok(delivery) = incoming.try_reserve() else {
-        pending.reject();
-        return Ok(());
-    };
     let cancellation = runtime.admit(epoch, peer).await?;
     let attempt = match runtime.inbound_dial(peer, Carrier::Quic) {
         Some(_) if runtime.peer_id() < peer => {
@@ -237,6 +233,10 @@ async fn admit(
         None => None,
     };
     let connection = pending.accept().await?;
+    let Ok(delivery) = incoming.try_reserve() else {
+        connection.close();
+        return Ok(());
+    };
     let connected = direct_session(connection, Role::Server, cancellation, runtime)?;
     if let Some(attempt) = attempt {
         attempt.offer(connected.clone());

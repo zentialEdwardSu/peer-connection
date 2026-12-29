@@ -1,7 +1,8 @@
 use std::{
-    fs, io,
+    fs,
+    fs::File,
+    io,
     net::{IpAddr, TcpListener, UdpSocket},
-    os::unix::net::UnixDatagram,
     path::PathBuf,
     sync::{Arc, Mutex},
     thread,
@@ -191,7 +192,7 @@ impl LinuxDriver {
         self.recover_store(&store, &identity)
     }
 
-    fn exclusive(&self, attempt: &WirelessAttempt) -> io::Result<(UnixDatagram, Identity, Store)> {
+    fn exclusive(&self, attempt: &WirelessAttempt) -> io::Result<(File, Identity, Store)> {
         attempt.check()?;
         let interface = self.recovery_interface()?;
         let lock = lock(interface.index)?;
@@ -287,7 +288,7 @@ impl LinuxDriver {
 
     fn transaction(
         &self,
-        guard: UnixDatagram,
+        guard: File,
         identity: Identity,
         store: Store,
         pending: &Pending,
@@ -452,7 +453,7 @@ struct Transaction {
     driver: LinuxDriver,
     identity: Identity,
     store: Store,
-    guard: Option<UnixDatagram>,
+    guard: Option<File>,
 }
 
 impl Transaction {
@@ -523,11 +524,7 @@ impl Lease {
                     if lease.loss.is_lost() {
                         break;
                     }
-                    let transaction = lease
-                        .transaction
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if !lease.live(&transaction) {
+                    if !lease.live() {
                         lease.loss.mark_lost();
                         break;
                     }
@@ -536,22 +533,26 @@ impl Lease {
         Ok(lease)
     }
 
-    fn live(&self, transaction: &Transaction) -> bool {
+    fn live(&self) -> bool {
+        let (expected, station) = {
+            let transaction = self
+                .transaction
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                transaction.identity.clone(),
+                transaction.driver.control.clone(),
+            )
+        };
         if !self.binding.present().unwrap_or(false) {
             return false;
         }
-        if !Identity::new(
-            transaction.identity.index(),
-            &transaction.driver.control.endpoint,
-        )
-        .is_ok_and(|identity| identity == transaction.identity)
+        if !Identity::new(expected.index(), &station.endpoint)
+            .is_ok_and(|identity| identity == expected)
         {
             return false;
         }
-        let control = self
-            .group_control
-            .as_ref()
-            .unwrap_or(&transaction.driver.control);
+        let control = self.group_control.as_ref().unwrap_or(&station);
         match control.query("STATUS", control.deadline()) {
             Ok(status) => {
                 field(&status, "wpa_state") == Some("COMPLETED")

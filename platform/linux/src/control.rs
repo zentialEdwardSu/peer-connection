@@ -5,14 +5,12 @@ use std::{
         unix::net::{SocketAddr, UnixDatagram},
     },
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
 use zeroize::{Zeroize, Zeroizing};
 
 const MAX_REPLY: usize = 65536;
-static CLIENT_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Verified responses to read-only supplicant queries.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,12 +111,10 @@ fn receive(socket: &UnixDatagram, deadline: Instant) -> io::Result<Zeroizing<Str
 fn client(endpoint: &Path) -> io::Result<UnixDatagram> {
     // Abstract addresses disappear when the descriptor closes, including after
     // crashes. Connected datagrams accept replies only from this supplicant.
-    let address = format!(
-        "peer-connection.wpa.{}.{}",
-        std::process::id(),
-        CLIENT_ID.fetch_add(1, Ordering::Relaxed)
-    );
-    let socket = UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(address.as_bytes())?)?;
+    let mut address = [0u8; 24];
+    getrandom::fill(&mut address)
+        .map_err(|_| io::Error::other("cannot generate client address"))?;
+    let socket = UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(address)?)?;
     socket.connect(endpoint)?;
     Ok(socket)
 }

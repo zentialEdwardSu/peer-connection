@@ -168,6 +168,31 @@ async fn pause_in_proof(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_promotion_does_not_delay_a_valid_proof() {
+    let peers = TestPeers::new();
+    let (server, listener, address) = peers.armed().await;
+    let (client_pending, server_pending) = peers.pending(10);
+    let stalled = TcpStream::connect(address).await.unwrap();
+    let accepted = server.accept_stream(
+        || async { listener.0.accept().await.map(|(stream, _)| stream) },
+        server_pending,
+        Duration::from_secs(8),
+    );
+    tokio::time::timeout(Duration::from_secs(4), async {
+        let (a, b) = tokio::try_join!(
+            Box::pin(accepted),
+            Box::pin(start(&peers.client).dial(address, client_pending))
+        )
+        .unwrap();
+        a.close();
+        b.close();
+    })
+    .await
+    .unwrap();
+    drop(stalled);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wrong_modes_handoff_identity_or_tag_do_not_consume_single_pending() {
     let peers = TestPeers::new();
     let (server, listener, address) = peers.armed().await;

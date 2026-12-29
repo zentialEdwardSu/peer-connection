@@ -1,5 +1,44 @@
 use super::*;
 
+#[test]
+fn classic_service_offer_is_not_an_ip_endpoint() {
+    let request = BootstrapMessage::Request(BootstrapRequest {
+        capabilities: BootstrapCapabilities::RFCOMM,
+        mode: BootstrapMode::Rfcomm,
+        peer_id: None,
+    });
+    assert_eq!(encoded(&request), [0, 8, 3, 0]);
+    for peer_id in [None, Some([0x31; 32])] {
+        let offer = BootstrapMessage::RfcommOffer(RfcommOffer {
+            handoff_id: HandoffId::new([0x41; 16]).unwrap(),
+            ttl_seconds: 60,
+            address: [4, 3, 2, 1, 0, 7],
+            service: [0x21; 16],
+            peer_id,
+        });
+        let bytes = encoded(&offer);
+        let kind = offer.record_kind();
+        assert_eq!(bytes.len(), if peer_id.is_some() { 75 } else { 43 });
+        assert_eq!(&bytes[16..20], &[0, 60, 4, 3]);
+        assert_eq!(&bytes[20..26], &[4, 3, 2, 1, 0, 7]);
+        assert_eq!(BootstrapMessage::decode(kind, &bytes), Ok(offer));
+        for len in 0..bytes.len() {
+            assert!(BootstrapMessage::decode(kind, &bytes[..len]).is_err());
+        }
+        for field in [16..18, 18..19, 19..20, 20..26, 26..42] {
+            let mut invalid = bytes.clone();
+            invalid[field].fill(0);
+            assert!(BootstrapMessage::decode(kind, &invalid).is_err());
+        }
+        let mut placeholder = bytes.clone();
+        placeholder[20..26].copy_from_slice(&[2, 0, 0, 0, 0, 0]);
+        assert!(BootstrapMessage::decode(kind, &placeholder).is_err());
+        let mut padded = bytes;
+        padded.push(0);
+        assert!(BootstrapMessage::decode(kind, &padded).is_err());
+    }
+}
+
 fn p2p_offer() -> BootstrapOffer<'static> {
     BootstrapOffer {
         handoff_id: HandoffId::new([0x42; 16]).unwrap(),
@@ -264,7 +303,11 @@ fn frequency_conversion_is_exact_in_both_directions() {
         assert_eq!(WifiBand::from_frequency_mhz(mhz), Some((band, channel)));
         assert_eq!(band.frequency_mhz(channel), Some(mhz));
     }
-    for mhz in [0, 2413, 5221, 5960, 7000, u32::MAX] {
+    assert!(WifiBand::valid_channel(3, 2));
+    for (band, channel) in [(0, 0), (2, 37), (2, 80), (3, 3), (3, 232)] {
+        assert!(!WifiBand::valid_channel(band, channel));
+    }
+    for mhz in [0, 2413, 5185, 5221, 5960, 7000, u32::MAX] {
         assert_eq!(WifiBand::from_frequency_mhz(mhz), None);
     }
 }

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Authenticated V5 Control and Pipe streams on Quinn UDP endpoints.
 
 mod admission;
@@ -315,8 +317,11 @@ impl ServerTls {
 #[derive(Clone)]
 pub struct Endpoint {
     inner: quinn::Endpoint,
+    incoming: Arc<std::sync::OnceLock<Mutex<Incoming>>>,
     config: Config,
 }
+
+type Incoming = mpsc::Receiver<Result<PendingConnection, Error>>;
 
 impl Endpoint {
     /// Adopts a bound UDP socket on the current Tokio runtime.
@@ -443,7 +448,11 @@ impl Endpoint {
             runtime.wrap_udp_socket(socket)
         })?;
         let inner = quinn::Endpoint::new_with_abstract_socket(endpoint, server, socket, runtime)?;
-        Ok(Self { inner, config })
+        Ok(Self {
+            inner,
+            config,
+            incoming: Arc::default(),
+        })
     }
 
     /// Returns the configured resource limits and window settings.
@@ -548,15 +557,46 @@ impl Endpoint {
     ///
     /// Returns an error for a closed endpoint, invalid preface, or failed handshake.
     pub async fn accept(&self) -> Result<PendingConnection, Error> {
-        let incoming = self.inner.accept().await.ok_or(Error::Closed)?;
-        let (inner, peer) = timeout(self.config.connect_timeout, async {
+        let ready = self.incoming.get_or_init(|| {
+            let limit = if self.config.compact_admission { 4 } else { 16 };
+            let (send, receive) = mpsc::channel(limit);
+            let endpoint = self.inner.clone();
+            let config = self.config;
+            tokio::spawn(async move {
+                let mut tasks = tokio::task::JoinSet::new();
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = send.closed() => break,
+                        _ = tasks.join_next(), if !tasks.is_empty() => {},
+                        next = endpoint.accept(), if tasks.len() < limit => {
+                            let Some(next) = next else { break };
+                            let ready = send.clone();
+                            tasks.spawn(async move {
+                                let result = Self::handshake(next, config).await;
+                                let _ = ready.send(result).await;
+                            });
+                        }
+                    }
+                }
+            });
+            Mutex::new(receive)
+        });
+        ready.lock().await.recv().await.ok_or(Error::Closed)?
+    }
+
+    async fn handshake(
+        incoming: quinn::Incoming,
+        config: Config,
+    ) -> Result<PendingConnection, Error> {
+        let (inner, peer) = timeout(config.connect_timeout, async {
             let inner = Unadmitted(incoming.await?, false);
             let peer = authenticated_peer(&inner.0)?;
             Ok::<_, Error>((inner, peer))
         })
         .await
         .map_err(|_| Error::Timeout)??;
-        let deadline = Instant::now() + self.config.admission_timeout;
+        let deadline = Instant::now() + config.admission_timeout;
         let control = timeout_at(deadline, async {
             let mut control = Stream::new(inner.0.accept_bi().await?, None);
             control.prioritize();
@@ -572,7 +612,7 @@ impl Endpoint {
             inner,
             peer,
             control,
-            self.config,
+            config,
             deadline,
             offer.clone(),
         ));
@@ -758,7 +798,7 @@ pub struct Connection {
     control: Option<Stream>,
     pipes: Arc<Semaphore>,
     config: Config,
-    offers: Mutex<mpsc::Receiver<Result<PendingPipe, Error>>>,
+    offers: Mutex<admission::PipeOffers>,
 }
 
 impl Connection {
@@ -855,14 +895,8 @@ impl Connection {
             .map_err(|_| Error::AtCapacity)?;
         timeout(self.config.admission_timeout, async {
             let raw = self.inner.open_bi().await?;
-            let stream_id = raw.0.id();
-            let id = stream_id.index() * 2
-                + if stream_id.initiator().is_client() {
-                    1
-                } else {
-                    2
-                };
             let mut stream = Stream::new(raw, Some(permit));
+            let id = stream.pipe_id();
             let open = Frame::new(MessageType::PipeOpen, id, name.as_bytes().to_vec())
                 .map_err(|_| Error::Protocol)?;
             let preface = QuicStream::Pipe.encode();

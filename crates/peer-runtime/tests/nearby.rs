@@ -14,7 +14,10 @@ use peer_platform::{
     BleCandidate, BleDriver, BleEvent, BleGeneration, BleLinkId, BleRole, CandidateId, D1Hint,
     LeaseLoss, LocalInterfaceLease, PathKind, Socket,
 };
-use peer_runtime::{DiscoveryOptions, Event, PeerRuntime, PeerSdk, bootstrap::SpakeInvitation};
+use peer_runtime::{
+    Carrier, DiscoveryOptions, DiscoverySources, Event, LinkSelection, PeerRuntime, PeerSdk,
+    bootstrap::SpakeInvitation,
+};
 
 #[derive(Default)]
 struct Gate {
@@ -687,7 +690,7 @@ async fn simultaneous_lan_selection_delivers_one_connection_and_one_prompt_per_p
 }
 
 #[tokio::test]
-async fn unreachable_lan_uses_the_correlated_ble_offer_before_any_prompt() {
+async fn requested_lan_failure_never_selects_the_correlated_ble_offer() {
     use peer_proto::NearbyDiscovery as Datagram;
     use std::num::NonZeroU16;
 
@@ -732,6 +735,7 @@ async fn unreachable_lan_uses_the_correlated_ble_offer_before_any_prompt() {
             move || Ok(radio.clone())
         })
         .with_udp_discovery_target(SocketAddrV4::new(remote_address, port))
+        .with_timeout(Duration::from_secs(1))
         .with_pairing(|_, _, _| panic!("preauthorization should not call the pairing prompt"));
     let device = within(async {
         let mut picker = sdk.discover().await.unwrap();
@@ -745,17 +749,78 @@ async fn unreachable_lan_uses_the_correlated_ble_offer_before_any_prompt() {
         first
     })
     .await;
-    assert!(within(sdk.connect(device)).await.is_err());
+    assert!(matches!(
+        within(sdk.connect_via(device, LinkSelection::new(PathKind::Lan))).await,
+        Err(peer_runtime::Error::Timeout)
+    ));
     assert!(
         knocks.load(Ordering::Acquire) > 0,
         "UDP readiness must precede TCP admission"
     );
-    assert_eq!(radio.selected.load(Ordering::Acquire), 1);
+    assert_eq!(radio.selected.load(Ordering::Acquire), 0);
     responder.abort();
 }
 
 #[tokio::test]
-async fn delayed_lan_response_wins_before_direct_consent_even_when_ble_is_selected_first() {
+async fn callers_can_pause_and_resume_each_source_without_restarting_the_picker() {
+    use peer_runtime::DiscoveryEvent;
+    let directory = tempfile::tempdir().unwrap();
+    let radio = Arc::new(Radio::default());
+    let mut sdk = PeerSdk::lan(
+        PeerRuntime::open(directory.path()).unwrap(),
+        Loopback::new(44, None),
+        8,
+    )
+    .with_ble_factory({
+        let radio = radio.clone();
+        move || Ok(radio.clone())
+    })
+    .with_pairing(|_, _, _| panic!("must not connect"));
+    let paused = DiscoverySources {
+        udp: false,
+        ble: false,
+        classic: false,
+    };
+    let ble = DiscoverySources {
+        ble: true,
+        ..paused
+    };
+    let mut picker = sdk.discover_with_sources(ble).await.unwrap();
+    let row = within(picker.next()).await.unwrap();
+    assert!(row.has_ble());
+    // A failed, unrelated backend must not stop or replace BLE.
+    sdk.set_discovery_sources(DiscoverySources {
+        classic: true,
+        ..ble
+    })
+    .await
+    .unwrap();
+    picker.set_sources(ble).await.unwrap();
+    assert_eq!(radio.stops.load(Ordering::Acquire), 0);
+    picker.set_sources(paused).await.unwrap();
+    assert_eq!(radio.stops.load(Ordering::Acquire), 1);
+    let mut again = sdk.discover().await.unwrap();
+    assert_eq!(
+        within(again.next_event()).await.unwrap(),
+        DiscoveryEvent::Removed(row.id())
+    );
+    assert!(sdk.connect(row).await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), picker.next())
+            .await
+            .is_err()
+    );
+    sdk.set_discovery_sources(ble).await.unwrap();
+    let next = within(picker.next()).await.unwrap();
+    assert_eq!(next.id().0, row.id().0);
+    assert_ne!(next.id(), row.id());
+    assert!(next.has_ble());
+    picker.stop().await.unwrap();
+    assert_eq!(radio.stops.load(Ordering::Acquire), 2);
+}
+
+#[tokio::test]
+async fn mixed_row_requires_explicit_selection_and_uses_only_the_chosen_medium() {
     use peer_proto::NearbyDiscovery as Packet;
     let ip = Ipv4Addr::new(127, 0, 0, 25);
     let udp = tokio::net::UdpSocket::bind((ip, 0)).await.unwrap();
@@ -784,8 +849,7 @@ async fn delayed_lan_response_wins_before_direct_consent_even_when_ble_is_select
         udp.send_to(&Packet::Pending { client, server }.encode(), source)
             .await
             .unwrap();
-        // The user can take much longer than the reachability fallback window
-        // to accept the request and obtain a pairing invitation.
+        // The caller may take time to accept the invitation.
         tokio::time::sleep(Duration::from_millis(3000)).await;
         udp.send_to(&Packet::Ready { client, server }.encode(), source)
             .await
@@ -819,7 +883,39 @@ async fn delayed_lan_response_wins_before_direct_consent_even_when_ble_is_select
     let first = within(picker.next()).await.unwrap();
     assert!(first.is_wifi_direct() && !first.has_lan());
     selected.send(()).unwrap();
-    assert!(within(sdk.connect(first)).await.is_err());
+    let both = within(async {
+        loop {
+            if let peer_runtime::DiscoveryEvent::Upsert(d) = picker.next_event().await.unwrap()
+                && d.has_lan()
+                && d.is_wifi_direct()
+            {
+                break d;
+            }
+        }
+    })
+    .await;
+    assert_eq!(both.id(), first.id());
+    assert_eq!(
+        both.links(),
+        [
+            LinkSelection::exact(PathKind::Lan, Carrier::Tcp),
+            LinkSelection::exact(PathKind::DirectWifi, Carrier::Tcp),
+        ]
+    );
+    assert!(matches!(
+        sdk.connect(both).await,
+        Err(peer_runtime::Error::Protocol(_))
+    ));
+    assert!(
+        sdk.connect_via(both, LinkSelection::exact(PathKind::Lan, Carrier::Quic))
+            .await
+            .is_err()
+    );
+    assert!(
+        within(sdk.connect_via(both, LinkSelection::exact(PathKind::Lan, Carrier::Tcp)))
+            .await
+            .is_err()
+    );
     within(responder).await.unwrap();
     assert_eq!(prompts.load(Ordering::Relaxed), 1);
     assert_eq!(radio.selected.load(Ordering::Acquire), 0);

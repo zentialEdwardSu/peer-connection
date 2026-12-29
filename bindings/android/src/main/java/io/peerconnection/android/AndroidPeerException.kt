@@ -7,6 +7,7 @@ sealed class AndroidPeerException(message: String) : IOException(message) {
   class InvitationUnavailable internal constructor(message: String) : AndroidPeerException(message)
   class UntrustedPeer internal constructor(message: String) : AndroidPeerException(message)
   class Disconnected internal constructor(message: String) : AndroidPeerException(message)
+  class StoreInUse internal constructor(message: String) : AndroidPeerException(message)
   class Rejected internal constructor(val code: Int, val peerMessage: String) :
     AndroidPeerException("Peer rejected the operation ($code): $peerMessage")
 }

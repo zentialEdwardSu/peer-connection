@@ -85,7 +85,12 @@ impl DiscoveryName {
         let text = std::str::from_utf8(bytes).map_err(|_| DiscoveryError)?;
         if text.trim().is_empty()
             || bytes.len() > Self::MAX_BYTES
-            || text.chars().any(char::is_control)
+            || text.chars().any(|c| {
+                c.is_control()
+                    || matches!(c,
+                '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' |
+                '\u{2066}'..='\u{2069}' | '\u{feff}')
+            })
         {
             return Err(DiscoveryError);
         }
@@ -466,6 +471,12 @@ mod nearby_tests {
         assert!(NearbyDiscovery::decode(&wire).is_err());
         for name in [b"".as_slice(), b"  ", b"bad\nname", &[0xff]] {
             assert!(DiscoveryName::new(name).is_err());
+        }
+        for c in [
+            '\u{061c}', '\u{200b}', '\u{200d}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202e}',
+            '\u{2066}', '\u{2069}', '\u{feff}',
+        ] {
+            assert!(DiscoveryName::new(format!("a{c}b").as_bytes()).is_err());
         }
         let mut malformed = packet(Some(name)).encode();
         *malformed.last_mut().unwrap() = 0xff;

@@ -9,8 +9,9 @@ use std::{
 };
 
 use peer_platform::bluetooth::{
-    BlockingRfcommSocket, BluetoothAddress, BoxBluetoothStream, BufferedRfcommStream,
-    RfcommEndpoint, RfcommFuture, RfcommListener, RfcommProvider, RfcommService, validate_service,
+    BlockingRfcommSocket, BluetoothAddress, BluetoothPairingMode, BoxBluetoothStream,
+    BufferedRfcommStream, ClassicInquiry, RfcommEndpoint, RfcommFuture, RfcommListener,
+    RfcommProvider, RfcommService, validate_service,
 };
 use windows_sys::{
     Win32::{
@@ -27,15 +28,19 @@ use windows_sys::{
     core::GUID,
 };
 
+mod inquiry;
+
 const BT_PORT_ANY: u32 = u32::MAX;
 const ADDRESS_SIZE: i32 = 30;
 const _: () = assert!(size_of::<SOCKADDR_BTH>() == 30);
 const RFCOMM_PROTOCOL: i32 = BTHPROTO_RFCOMM.cast_signed();
 
-/// Secure RFCOMM over the Windows Bluetooth Winsock provider.
+/// RFCOMM over Windows Winsock. System authentication and encryption are
+/// required by default. Application pairing requires an authenticated SDK session.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WindowsRfcomm {
     local_address: Option<BluetoothAddress>,
+    mode: BluetoothPairingMode,
 }
 
 impl WindowsRfcomm {
@@ -44,11 +49,39 @@ impl WindowsRfcomm {
     pub const fn with_local_address(local_address: BluetoothAddress) -> Self {
         Self {
             local_address: Some(local_address),
+            mode: BluetoothPairingMode::System,
         }
+    }
+
+    /// Choose the policy for inquiry, listening, and dialing. The application
+    /// service never registers an OS pairing callback or overrides OS policy.
+    #[must_use]
+    pub const fn with_pairing_mode(mut self, mode: BluetoothPairingMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// Resolve the selected Classic radio without advertising or connecting.
+    ///
+    /// # Errors
+    /// Returns the Windows radio enumeration error if no usable adapter exists.
+    pub fn radio_address(&self) -> io::Result<BluetoothAddress> {
+        local_radio(self.local_address).map(|(_, address)| address)
     }
 }
 
 impl RfcommProvider for WindowsRfcomm {
+    fn pairing_mode(&self) -> BluetoothPairingMode {
+        self.mode
+    }
+
+    fn inquire(&self, service: RfcommService) -> RfcommFuture<'_, Box<dyn ClassicInquiry>> {
+        Box::pin(async move {
+            self.mode.validate_service(service)?;
+            inquiry::start(self.local_address, service).await
+        })
+    }
+
     fn is_bonded(&self, address: BluetoothAddress) -> RfcommFuture<'_, bool> {
         Box::pin(async move {
             let preferred = self.local_address;
@@ -78,11 +111,12 @@ impl RfcommProvider for WindowsRfcomm {
 
     fn listen(&self, service: RfcommService) -> RfcommFuture<'_, Box<dyn RfcommListener>> {
         Box::pin(async move {
-            validate_service(service)?;
+            let mode = self.mode;
+            mode.validate_service(service)?;
             let address = self.local_address;
             let reservation = ServiceReservation::acquire(service).await?;
             let listener = tokio::task::spawn_blocking(move || {
-                Listener::register(service, address, reservation)
+                Listener::register(service, address, reservation, mode)
             })
             .await
             .map_err(io::Error::other)??;
@@ -92,13 +126,14 @@ impl RfcommProvider for WindowsRfcomm {
 
     fn dial(&self, endpoint: RfcommEndpoint) -> RfcommFuture<'_, BoxBluetoothStream> {
         Box::pin(async move {
-            validate_service(endpoint.service)?;
+            let mode = self.mode;
+            mode.validate_service(endpoint.service)?;
             let cancel = Cancel::default();
             let cancelled = cancel.0.clone();
             let preferred = self.local_address;
             let socket = tokio::task::spawn_blocking(move || {
                 let (_, local) = local_radio(preferred)?;
-                let socket = RfcommSocket::new()?;
+                let socket = RfcommSocket::new(mode)?;
                 let local = sockaddr(local, [0; 16], 0);
                 // SAFETY: the socket is owned and local is an initialized SOCKADDR_BTH of ADDRESS_SIZE bytes.
                 check(unsafe { ws::bind(socket.raw, from_ref(&local).cast(), ADDRESS_SIZE) })?;
@@ -262,11 +297,16 @@ impl RfcommSocket {
         Ok(socket)
     }
 
-    fn new() -> io::Result<Self> {
+    fn new(mode: BluetoothPairingMode) -> io::Result<Self> {
         let winsock = Winsock::start()?;
         // SAFETY: Winsock is initialized by the guard and these constants select RFCOMM.
         let raw = unsafe { ws::socket(i32::from(AF_BTH), ws::SOCK_STREAM, RFCOMM_PROTOCOL) };
         let socket = Self::owned(raw, winsock)?;
+        if mode == BluetoothPairingMode::Application {
+            // Leave the radio's own policy intact. Only the separate application
+            // service can reach this branch. The SDK authenticates above RFCOMM.
+            return Ok(socket);
+        }
         let enabled = 1u32;
         for option in [SO_BTH_AUTHENTICATE, SO_BTH_ENCRYPT] {
             // SAFETY: the option data is an initialized DWORD and the socket is live.
@@ -450,6 +490,27 @@ impl Drop for ServiceReservation {
 
 #[cfg(test)]
 #[tokio::test]
+async fn mismatched_service_fails_before_opening_the_radio() {
+    use BluetoothPairingMode::{Application, System};
+    let default = WindowsRfcomm::default();
+    assert_eq!(default.pairing_mode(), System);
+    let address = BluetoothAddress::new([1; 6]).unwrap();
+    for (local, other) in [(System, Application), (Application, System)] {
+        let rfcomm = default.with_pairing_mode(local);
+        let service = other.default_service();
+        let endpoint = RfcommEndpoint { address, service };
+        for error in [
+            rfcomm.listen(service).await.err(),
+            rfcomm.dial(endpoint).await.err(),
+            rfcomm.inquire(service).await.err(),
+        ] {
+            assert_eq!(error.unwrap().kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
 async fn service_reopen_waits_for_sdp_deletion() {
     let id = [23; 16];
     let active = ServiceReservation::acquire(id).await.unwrap();
@@ -485,9 +546,10 @@ impl Listener {
         service: RfcommService,
         address: Option<BluetoothAddress>,
         reservation: ServiceReservation,
+        mode: BluetoothPairingMode,
     ) -> io::Result<Self> {
         let (_, address) = local_radio(address)?;
-        let socket = RfcommSocket::new()?;
+        let socket = RfcommSocket::new(mode)?;
         let mut bound = sockaddr(address, [0; 16], BT_PORT_ANY);
         let mut length = ADDRESS_SIZE;
         // SAFETY: `bound` is an initialized SOCKADDR_BTH, and then acts as the output for getsockname.

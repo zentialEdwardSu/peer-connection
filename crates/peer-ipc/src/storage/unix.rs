@@ -129,5 +129,5 @@ pub(super) fn write_private_new(path: &Path, data: &[u8]) -> io::Result<()> {
         .ok_or_else(|| wire::invalid("IPC file has no parent"))?;
     validate_ancestors(parent)?;
     private_tempfile(parent, data)?.persist_noclobber(path)?;
-    Ok(())
+    File::open(parent)?.sync_all()
 }

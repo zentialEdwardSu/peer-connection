@@ -60,12 +60,12 @@ def main():
         assert select.select([endpoint], [], [], 2)[0]
         return
     kind, req, gen, obj, body = receive()
-    dynamic = SCENARIO in ("d1", "d2", "d3", "round-ended")
+    dynamic = SCENARIO in ("d1", "d2", "d3", "d4", "round-ended")
     assert (kind, req, obj, body) == (6 if dynamic else 1, 1, 0, b"")
     emit(0xff, 0, gen - 1)
     emit(0x81, req, gen)
-    version = SCENARIO if SCENARIO in ("d2", "d3") else "d1"
-    hint = bytes.fromhex(version + ("9e" if version == "d3" else "1f") + "81734ab2107c55e9")
+    version = SCENARIO if SCENARIO in ("d2", "d3", "d4") else "d1"
+    hint = bytes.fromhex(version + {"d3": "9e", "d4": "5c"}.get(version, "1f") + "81734ab2107c55e9")
     if SCENARIO == "round-ended":
         emit(0x8a, req, gen)
     elif dynamic:

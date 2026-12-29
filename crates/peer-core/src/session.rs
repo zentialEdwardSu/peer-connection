@@ -666,6 +666,9 @@ impl Core {
                     self.pipes.remove(&id);
                     return Ok(None);
                 }
+                // Reset is valid even for an incoming offer. Both endpoints
+                // retire the ID immediately. Monotonic IDs let us discard late
+                // frames without retaining a tombstone for every closed pipe.
                 // A reset can take over this pipe's queued acceptance or credits.
                 if self.controls.len() == MAX_QUEUED_CONTROLS
                     && !self.controls.iter().any(|frame| is_pipe_control(frame, id))

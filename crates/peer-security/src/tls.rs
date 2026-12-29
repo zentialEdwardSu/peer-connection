@@ -108,6 +108,7 @@ enum Trust {
 }
 
 struct Verifier {
+    local_peer: PeerId,
     trust: Trust,
     provider: Arc<CryptoProvider>,
 }
@@ -121,8 +122,9 @@ impl fmt::Debug for Verifier {
 }
 
 impl Verifier {
-    fn new(trust: Trust, order: SuiteOrder) -> Arc<Self> {
+    fn new(local_peer: PeerId, trust: Trust, order: SuiteOrder) -> Arc<Self> {
         Arc::new(Self {
+            local_peer,
             trust,
             provider: provider(order),
         })
@@ -143,7 +145,7 @@ impl Verifier {
                 expected.is_none_or(|expected| peer == expected) && pins.contains(peer)
             }
         };
-        if !trusted {
+        if peer == self.local_peer || !trusted {
             return Err(CertificateError::UnknownIssuer.into());
         }
         Ok(())
@@ -374,7 +376,7 @@ fn client(
     trust: Trust,
     policy: TlsPolicy,
 ) -> Result<Arc<ClientConfig>, Error> {
-    let verifier = Verifier::new(trust, policy.order);
+    let verifier = Verifier::new(identity.peer_id(), trust, policy.order);
     let mut config = ClientConfig::builder_with_provider(Arc::clone(&verifier.provider))
         .with_protocol_versions(&[&TLS13])?
         .dangerous()
@@ -393,7 +395,7 @@ fn server(
     trust: Trust,
     policy: TlsPolicy,
 ) -> Result<Arc<ServerConfig>, Error> {
-    let verifier = Verifier::new(trust, policy.order);
+    let verifier = Verifier::new(identity.peer_id(), trust, policy.order);
     let mut config = ServerConfig::builder_with_provider(Arc::clone(&verifier.provider))
         .with_protocol_versions(&[&TLS13])?
         .with_client_cert_verifier(verifier)
@@ -456,6 +458,23 @@ mod tests {
             }
         }
         panic!("handshake did not finish");
+    }
+
+    #[test]
+    fn local_key_is_rejected_even_when_pinned() {
+        let (_dir, a, _, _) = setup();
+        let pins = PinStore::temporary();
+        pins.commit(AuthenticatedPin(a.peer_id())).unwrap();
+        for trust in [
+            Trust::Pending(a.peer_id()),
+            Trust::Persistent {
+                pins,
+                expected: None,
+            },
+        ] {
+            let verifier = Verifier::new(a.peer_id(), trust, SuiteOrder::default());
+            assert!(verifier.check(&a.certified_key.cert[0], &[]).is_err());
+        }
     }
 
     #[test]

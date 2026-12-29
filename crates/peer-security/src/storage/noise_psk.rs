@@ -29,7 +29,7 @@ pub(super) fn load_replays(
     path: &std::path::Path,
 ) -> Result<std::collections::VecDeque<[u8; 32]>, Error> {
     use std::io::Read;
-    let file = match std::fs::File::open(replay_path(path)) {
+    let file = match super::open_private(&replay_path(path), false) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(std::collections::VecDeque::new());
@@ -53,27 +53,51 @@ pub(super) fn load_replays(
 pub(super) struct AttemptWindow {
     started: Option<Instant>,
     attempts: usize,
+    links: std::collections::BTreeMap<(u64, u64), usize>,
+}
+
+pub(crate) struct NoiseAttempt {
+    bucket: Option<PeerId>,
+    ticket: Instant,
+    link: Option<(u64, u64)>,
 }
 
 impl AttemptWindow {
-    fn reserve(&mut self, now: Instant) -> Result<Instant, NoiseError> {
+    fn reserve(&mut self, now: Instant, link: Option<(u64, u64)>) -> Result<Instant, NoiseError> {
         if self
             .started
             .is_none_or(|started| now.duration_since(started) >= ATTEMPT_WINDOW)
         {
             self.started = Some(now);
             self.attempts = 0;
+            self.links.clear();
         }
         if self.attempts >= ATTEMPTS_PER_WINDOW {
             return Err(NoiseError::RateLimited);
+        }
+        // At most 32 distinct links can be charged in the shared window.
+        if let Some(link) = link {
+            let count = self.links.entry(link).or_default();
+            if *count >= 4 {
+                return Err(NoiseError::RateLimited);
+            }
+            *count += 1;
         }
         self.attempts += 1;
         Ok(self.started.expect("attempt window initialized"))
     }
 
-    fn refund(&mut self, ticket: Instant) {
+    fn refund(&mut self, ticket: Instant, link: Option<(u64, u64)>) {
         if self.started == Some(ticket) {
-            self.attempts -= 1;
+            self.attempts = self.attempts.saturating_sub(1);
+            if let Some(link) = link
+                && let Some(count) = self.links.get_mut(&link)
+            {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.links.remove(&link);
+                }
+            }
         }
     }
 }
@@ -110,55 +134,60 @@ impl NoisePin {
     pub(crate) fn confirm_init(
         &self,
         init_hash: [u8; 32],
-        attempt: (Option<PeerId>, Instant),
+        attempt: &NoiseAttempt,
     ) -> Result<(), NoiseError> {
-        self.with_current(|| {
-            let mut confirmed = self
-                .store
-                .0
-                .confirmed_inits
-                .lock()
-                .map_err(|_| Error::InvalidStore)?;
-            if confirmed.contains(&init_hash) {
-                return Err(NoiseError::Replay);
+        let _writer = self
+            .store
+            .0
+            .writer
+            .lock()
+            .map_err(|_| Error::InvalidStore)?;
+        self.ensure_current()?;
+        let mut confirmed = self
+            .store
+            .0
+            .confirmed_inits
+            .lock()
+            .map_err(|_| Error::InvalidStore)?;
+        if confirmed.contains(&init_hash) {
+            return Err(NoiseError::Replay);
+        }
+        let mut next = confirmed.clone();
+        if next.len() == REPLAY_WINDOW {
+            next.pop_front();
+        }
+        next.push_back(init_hash);
+        let path = self
+            .store
+            .0
+            .disk
+            .as_ref()
+            .map(|disk| replay_path(&disk.path));
+        if let Some(path) = &path {
+            let mut bytes = REPLAY_MAGIC.to_vec();
+            for hash in &next {
+                bytes.extend_from_slice(hash);
             }
-            let mut next = confirmed.clone();
-            if next.len() == REPLAY_WINDOW {
-                next.pop_front();
-            }
-            next.push_back(init_hash);
-            let path = self
-                .store
-                .0
-                .disk
-                .as_ref()
-                .map(|disk| replay_path(&disk.path));
-            if let Some(path) = &path {
-                let mut bytes = REPLAY_MAGIC.to_vec();
-                for hash in &next {
-                    bytes.extend_from_slice(hash);
-                }
-                super::write_temp(path, &bytes)
-                    .map_err(Error::Io)?
-                    .persist(path)
-                    .map_err(|err| Error::Io(err.error))?;
-            }
-            *confirmed = next;
-            if let Some(path) = &path {
-                super::sync_parent(path).map_err(Error::CommittedNotSynced)?;
-            }
-            if let Some(bucket) = self
-                .store
-                .0
-                .noise_attempts
-                .lock()
-                .map_err(|_| Error::InvalidStore)?
-                .get_mut(&attempt.0)
-            {
-                bucket.refund(attempt.1);
-            }
-            Ok(())
-        })
+            super::write_temp(path, &bytes)
+                .map_err(Error::Io)?
+                .persist(path)
+                .map_err(|err| Error::Io(err.error))?;
+        }
+        *confirmed = next;
+        if let Some(path) = &path {
+            super::sync_parent(path).map_err(Error::CommittedNotSynced)?;
+        }
+        if let Some(bucket) = self
+            .store
+            .0
+            .noise_attempts
+            .lock()
+            .map_err(|_| Error::InvalidStore)?
+            .get_mut(&attempt.bucket)
+        {
+            bucket.refund(attempt.ticket, attempt.link);
+        }
+        Ok(())
     }
 }
 
@@ -238,7 +267,8 @@ impl PinStore {
     pub(crate) fn reserve_noise_attempt(
         &self,
         expected: Option<PeerId>,
-    ) -> Result<(Option<PeerId>, Instant), NoiseError> {
+        link: Option<(u64, u64)>,
+    ) -> Result<NoiseAttempt, NoiseError> {
         // Only current PSK records can create a dedicated bucket. An arbitrary
         // untrusted hint must never allocate a new per-peer counter.
         let pins = self.0.pins.lock().map_err(|_| Error::InvalidStore)?;
@@ -248,19 +278,22 @@ impl PinStore {
                 .is_some_and(|record| record.wrapped_psk.is_some())
         };
         let bucket = expected.filter(eligible);
+        let link = link.filter(|_| bucket.is_none());
         let mut attempts = self
             .0
             .noise_attempts
             .lock()
             .map_err(|_| Error::InvalidStore)?;
         attempts.retain(|id, _| id.as_ref().is_none_or(eligible));
-        Ok((
+        let ticket = attempts
+            .entry(bucket)
+            .or_default()
+            .reserve(Instant::now(), link)?;
+        Ok(NoiseAttempt {
             bucket,
-            attempts
-                .entry(bucket)
-                .or_default()
-                .reserve(Instant::now())?,
-        ))
+            ticket,
+            link,
+        })
     }
 
     pub(crate) fn reject_confirmed_init(&self, init_hash: &[u8; 32]) -> Result<(), NoiseError> {
@@ -526,15 +559,41 @@ mod tests {
         let mut window = AttemptWindow::default();
         let now = Instant::now();
         for _ in 0..ATTEMPTS_PER_WINDOW {
-            assert_eq!(window.reserve(now).unwrap(), now);
+            assert_eq!(window.reserve(now, None).unwrap(), now);
         }
-        assert!(matches!(window.reserve(now), Err(NoiseError::RateLimited)));
-        window.refund(now);
-        assert!(window.reserve(now).is_ok());
-        assert!(matches!(window.reserve(now), Err(NoiseError::RateLimited)));
-        assert!(window.reserve(now + ATTEMPT_WINDOW).is_ok());
-        window.refund(now);
+        assert!(matches!(
+            window.reserve(now, None),
+            Err(NoiseError::RateLimited)
+        ));
+        window.refund(now, None);
+        assert!(window.reserve(now, None).is_ok());
+        assert!(matches!(
+            window.reserve(now, None),
+            Err(NoiseError::RateLimited)
+        ));
+        assert!(window.reserve(now + ATTEMPT_WINDOW, None).is_ok());
+        window.refund(now, None);
         assert_eq!(window.attempts, 1);
+    }
+
+    #[test]
+    fn unnamed_links_share_a_ceiling_but_not_a_single_link_budget() {
+        let pins = PinStore::temporary();
+        for _ in 0..4 {
+            pins.reserve_noise_attempt(None, Some((1, 7))).unwrap();
+        }
+        assert!(matches!(
+            pins.reserve_noise_attempt(None, Some((1, 7))),
+            Err(NoiseError::RateLimited)
+        ));
+        pins.reserve_noise_attempt(None, Some((2, 7))).unwrap();
+        for link in 8..35 {
+            pins.reserve_noise_attempt(None, Some((1, link))).unwrap();
+        }
+        assert!(matches!(
+            pins.reserve_noise_attempt(None, Some((1, 36))),
+            Err(NoiseError::RateLimited)
+        ));
     }
 
     #[test]

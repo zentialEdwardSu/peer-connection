@@ -2,6 +2,7 @@ use std::{
     collections::HashMap,
     io,
     ops::Range,
+    path::Path,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicI64, Ordering},
@@ -34,6 +35,7 @@ type Handle = i64;
 
 struct App {
     platform: Arc<AndroidPlatform>,
+    store_cleanup: Option<store_lifecycle::StoreCleanup>,
     slot: AttemptScope,
     pending: Mutex<Option<ScheduledPreparation>>,
     discovery_active: AtomicBool,
@@ -98,7 +100,8 @@ struct HostHandle {
 }
 
 struct PipeHandle {
-    carrier: Carrier,
+    carrier: Box<dyn Fn() -> Carrier + Send + Sync>,
+    peer: ConnectedPeer,
     reader: AsyncMutex<(PipeReader, Vec<u8>)>,
     writer: AsyncMutex<(PipeWriter, Vec<u8>)>,
     stop: watch::Sender<bool>,
@@ -130,6 +133,7 @@ enum Resource {
     Operation(watch::Sender<bool>),
     Discovery(Arc<discovery::DiscoveryHandle>),
     NearbyDiscovery(Arc<nearby::NearbyDiscovery>),
+    ClassicHost(Arc<nearby::ClassicHost>),
     Selection(Arc<Mutex<Option<discovery::Selection>>>),
     HandoffRequest(Arc<live_handoff::PendingHandoff>),
     Handoff(Arc<Mutex<Option<live_handoff::LiveHandoff>>>),
@@ -223,23 +227,30 @@ fn pipe(handle: Handle) -> io::Result<Arc<PipeHandle>> {
         _ => Err(invalid("invalid pipe handle")),
     }
 }
-fn save_pipe(owner: Handle, pipe: Pipe) -> io::Result<Handle> {
-    let carrier = pipe.carrier();
+fn save_pipe(owner: Handle, peer: ConnectedPeer, pipe: Pipe) -> io::Result<Handle> {
+    let opened_carrier = pipe.carrier();
+    let route = pipe.route_observer();
     let (reader, writer) = pipe.split();
     store(
         owner,
         Resource::Pipe(Arc::new(PipeHandle {
-            carrier,
+            carrier: Box::new(move || {
+                route
+                    .as_ref()
+                    .map_or(opened_carrier, |route| route.borrow().1.carrier)
+            }),
+            peer,
             reader: AsyncMutex::new((reader, Vec::new())),
             writer: AsyncMutex::new((writer, Vec::new())),
             stop: watch::channel(false).0,
         })),
     )
 }
-fn close_resource(resource: Resource) {
+fn close_resource(handle: Handle, resource: Resource) {
     match resource {
         Resource::Peer(peer) => peer.close(),
         Resource::NearbyPeer(peer) => peer.close(),
+        Resource::ClassicHost(host) => host.close(),
         Resource::Pipe(pipe) => {
             pipe.stop.send_replace(true);
         }
@@ -257,7 +268,7 @@ fn close_resource(resource: Resource) {
             }
         }
         Resource::Discovery(discovery) => cleanup_background(move || drop(discovery)),
-        Resource::NearbyDiscovery(discovery) => discovery.close(),
+        Resource::NearbyDiscovery(discovery) => discovery.close(handle),
         Resource::Selection(selection) => cleanup_background(move || drop(lock(&selection).take())),
         Resource::HandoffRequest(request) => {
             request.cancel();
@@ -282,7 +293,13 @@ fn close(handle: Handle) {
         let Some(entry) = entries.remove(&handle) else {
             return;
         };
-        let mut resources = vec![entry.resource];
+        if entry.owner == handle
+            && let Resource::Scope(scope) = &entry.resource
+            && let Some(cleanup) = &scope.app.store_cleanup
+        {
+            cleanup.begin_close();
+        }
+        let mut resources = vec![(handle, entry.resource)];
         let mut parents = vec![handle];
         while let Some(parent) = parents.pop() {
             let children: Vec<_> = entries
@@ -292,14 +309,21 @@ fn close(handle: Handle) {
             for id in children {
                 if let Some(child) = entries.remove(&id) {
                     parents.push(id);
-                    resources.push(child.resource);
+                    resources.push((id, child.resource));
                 }
+            }
+        }
+        // Publish the completion receiver before other threads can observe
+        // removal of a picker, including recursive SDK shutdown.
+        for (id, resource) in &resources {
+            if let Resource::NearbyDiscovery(discovery) = resource {
+                discovery.track_cleanup(*id);
             }
         }
         resources
     };
-    for resource in removed.into_iter().rev() {
-        close_resource(resource);
+    for (id, resource) in removed.into_iter().rev() {
+        close_resource(id, resource);
     }
 }
 fn string(env: &mut JNIEnv<'_>, value: &JString<'_>) -> io::Result<String> {
@@ -333,7 +357,7 @@ fn byte_range(
     unsafe_code,
     reason = "JNI represents unsigned bytes as signed Java bytes"
 )]
-fn read_byte_range(
+pub(crate) fn read_byte_range(
     env: &JNIEnv<'_>,
     input: &JByteArray<'_>,
     offset: jint,
@@ -389,6 +413,23 @@ fn duration(ms: i64) -> io::Result<Duration> {
     }
     Ok(Duration::from_millis(millis))
 }
+
+const DEFAULT_BUSINESS_TIMEOUT: jlong = -1;
+const BUSINESS_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn business_timeout<F: Future>(
+    peer: &ConnectedPeer,
+    timeout: jlong,
+    operation: F,
+) -> JResult<F::Output> {
+    if timeout == DEFAULT_BUSINESS_TIMEOUT {
+        Ok(peer
+            .with_default_timeout(BUSINESS_TIMEOUT, operation)
+            .await?)
+    } else {
+        Ok(tokio::time::timeout(duration(timeout)?, operation).await?)
+    }
+}
 fn entry<T: Copy>(
     mut env: JNIEnv<'_>,
     default: T,
@@ -428,6 +469,9 @@ fn throw_error(
         return env.throw(jni::objects::JThrowable::from(exception));
     }
     let class = match error_kind {
+        Some(error) if error.is_store_in_use() => {
+            "io/peerconnection/android/AndroidPeerException$StoreInUse"
+        }
         Some(Error::InvitationUnavailable) => {
             "io/peerconnection/android/AndroidPeerException$InvitationUnavailable"
         }
@@ -486,7 +530,7 @@ macro_rules! jni {
 fn open_scope(
     vm: jni::JavaVM,
     adapter: jni::objects::GlobalRef,
-    directory: String,
+    directory: &str,
     flags: jint,
     consent: Option<Box<crate::android::RustConsent>>,
 ) -> JResult<(Handle, Scope)> {
@@ -499,9 +543,12 @@ fn open_scope(
         flags & DUAL_DISCOVERY_FLAG != 0,
         consent,
     ));
-    let runtime = PeerRuntime::open_protected(directory, platform.as_ref())?;
+    let directory = Path::new(directory);
+    let runtime = store_lifecycle::open(directory, platform.as_ref())?;
+    let store_cleanup = store_lifecycle::StoreCleanup::opened(directory, &runtime);
     let app = Arc::new(App {
         platform,
+        store_cleanup,
         slot: AttemptScope::default(),
         pending: Mutex::default(),
         discovery_active: AtomicBool::default(),
@@ -529,7 +576,7 @@ jni!(
         let (id, _) = open_scope(
             env.get_java_vm()?,
             env.new_global_ref(adapter)?,
-            directory,
+            &directory,
             flags,
             None,
         )?;
@@ -929,9 +976,8 @@ jni!(
     |env| {
         let peer = peer(handle)?;
         let payload = bytes(env, &input, PAYLOAD_LIMIT)?;
-        let timeout = duration(timeout)?;
         let result = executor()?.block_on(run_operation(handle, operation, async {
-            Ok(tokio::time::timeout(timeout, peer.call(payload)).await??)
+            Ok(business_timeout(&peer, timeout, peer.call(payload)).await??)
         }))?;
         Ok(byte_array(env, &result)?)
     }
@@ -1035,11 +1081,10 @@ jni!(
     |env| {
         let peer = peer(handle)?;
         let name = string(env, &name)?;
-        let timeout = duration(timeout)?;
         let pipe = executor()?.block_on(run_operation(handle, operation, async {
-            Ok(tokio::time::timeout(timeout, peer.open_pipe(&name)).await??)
+            Ok(business_timeout(&peer, timeout, peer.open_pipe(&name)).await??)
         }))?;
-        Ok(save_pipe(handle, pipe)?)
+        Ok(save_pipe(handle, peer, pipe)?)
     }
 );
 
@@ -1055,7 +1100,7 @@ jni!(
             .ok_or_else(|| invalid("pipe already answered"))?;
         close(handle);
         let pipe = executor()?.block_on(incoming.accept())?;
-        Ok(save_pipe(owner, pipe)?)
+        Ok(save_pipe(owner, peer(owner)?, pipe)?)
     }
 );
 
@@ -1085,7 +1130,8 @@ jni!(
     Java_io_peerconnection_android_NativeBridge_pipeCarrier(handle: jlong) -> jint,
     -1,
     |_env| {
-        Ok(match pipe(handle)?.carrier {
+        let pipe = pipe(handle)?;
+        Ok(match (pipe.carrier)() {
             Carrier::Gatt => 0,
             Carrier::Tcp => 1,
             Carrier::Quic => 2,
@@ -1102,10 +1148,10 @@ fn read_pipe<T>(
     output: impl FnOnce(&[u8]) -> JResult<T>,
 ) -> JResult<T> {
     let pipe = pipe(handle)?;
-    let timeout = duration(timeout)?;
     // The blocking future runs on this JNI thread, including the output callback.
     executor()?.block_on(run_operation(handle, operation, async {
-        tokio::time::timeout(
+        business_timeout(
+            &pipe.peer,
             timeout,
             pipe.run(async {
                 let mut read = pipe.reader.lock().await;
@@ -1179,9 +1225,9 @@ jni!(
     |env| {
         let pipe = pipe(handle)?;
         let range = byte_range(env, &input, offset, length)?;
-        let timeout = duration(timeout)?;
         let completed = run_pipe_write(
             handle,
+            &pipe.peer,
             timeout,
             pipe.run(async {
                 let mut write = pipe.writer.lock().await;
@@ -1217,7 +1263,8 @@ jni!(
         let pipe = pipe(handle)?;
         let completed = run_pipe_write(
             handle,
-            duration(timeout)?,
+            &pipe.peer,
+            timeout,
             pipe.run(async {
                 pipe.writer.lock().await.0.finish().await?;
                 Ok(())
@@ -1229,10 +1276,16 @@ jni!(
 
 fn run_pipe_write(
     handle: Handle,
-    timeout: Duration,
+    peer: &ConnectedPeer,
+    timeout: jlong,
     operation: impl Future<Output = JResult<()>>,
 ) -> JResult<bool> {
-    if timeout.is_zero() {
+    let deadline = if timeout == DEFAULT_BUSINESS_TIMEOUT {
+        BUSINESS_TIMEOUT
+    } else {
+        duration(timeout)?
+    };
+    if deadline.is_zero() {
         close(handle);
         return Ok(false);
     }
@@ -1240,13 +1293,17 @@ fn run_pipe_write(
         // Keep the pending operation pinned until after close signals waiters.
         // Its writer lock may still be held when the deadline expires.
         tokio::pin!(operation);
-        tokio::select! {
-            biased;
-            () = tokio::time::sleep(timeout) => {
+        let result = if timeout == DEFAULT_BUSINESS_TIMEOUT {
+            peer.with_default_timeout(deadline, &mut operation).await
+        } else {
+            tokio::time::timeout(deadline, &mut operation).await
+        };
+        match result {
+            Err(_) => {
                 close(handle);
                 Ok(false)
             }
-            result = &mut operation => result.map(|()| true),
+            Ok(result) => result.map(|()| true),
         }
     })
 }
@@ -1632,6 +1689,8 @@ jni!(
 mod discovery;
 #[path = "jni_api/nearby.rs"]
 mod nearby;
+mod session_paths;
+mod store_lifecycle;
 
 #[path = "jni_api/live_handoff.rs"]
 mod live_handoff;

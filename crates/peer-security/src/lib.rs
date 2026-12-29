@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! V5 peer pairing, identity storage, and pinned mutual TLS.
 
 pub mod bootstrap;

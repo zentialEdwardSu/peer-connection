@@ -43,19 +43,31 @@ pub(crate) struct Controller {
     join: mpsc::Sender<Join>,
     stop: watch::Sender<bool>,
     state: watch::Receiver<PathState>,
+    pub(crate) clock: watch::Receiver<BudgetClock>,
 }
 
 impl Controller {
+    #[cfg(test)]
     pub(crate) async fn attach(
         &self,
         generation: u64,
         stream: impl PhysicalPath,
+    ) -> io::Result<()> {
+        self.attach_with(generation, stream, || {}).await
+    }
+
+    pub(crate) async fn attach_with(
+        &self,
+        generation: u64,
+        stream: impl PhysicalPath,
+        committed: impl FnOnce() + Send + 'static,
     ) -> io::Result<()> {
         let (reply, result) = oneshot::channel();
         self.join
             .send(Join {
                 generation,
                 path: Box::new(stream),
+                committed: Box::new(committed),
                 reply,
             })
             .await
@@ -79,19 +91,104 @@ impl Controller {
     }
 }
 
+/// Coalesced watch updates must retain every interval spent in recovery.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct BudgetClock {
+    paused: Duration,
+    since: Option<Instant>,
+}
+
+impl BudgetClock {
+    fn update(&mut self, recovering: bool) {
+        if recovering {
+            self.since.get_or_insert_with(Instant::now);
+        } else if let Some(start) = self.since.take() {
+            self.paused += start.elapsed();
+        }
+    }
+
+    pub(crate) async fn run<F: Future>(
+        mut clock: watch::Receiver<Self>,
+        budget: Duration,
+        op: F,
+    ) -> Result<F::Output, tokio::time::error::Elapsed> {
+        let start = Instant::now();
+        let initial = *clock.borrow();
+        let baseline = initial.paused
+            + initial
+                .since
+                .map_or(Duration::ZERO, |t| start.saturating_duration_since(t));
+        tokio::pin!(op);
+        loop {
+            let snapshot = *clock.borrow_and_update();
+            let now = Instant::now();
+            let paused = snapshot.paused
+                + snapshot
+                    .since
+                    .map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
+            let active = (now - start).saturating_sub(paused.saturating_sub(baseline));
+            let remaining = budget.saturating_sub(active);
+            tokio::select! {
+                biased;
+                result = &mut op => return Ok(result),
+                changed = clock.changed() => if changed.is_err() {
+                    return timeout(remaining, op).await;
+                },
+                result = timeout(remaining, pending::<F::Output>()), if snapshot.since.is_none() || remaining.is_zero() => return result,
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Timing {
+    pub(crate) heartbeat: Duration,
+    pub(crate) stall: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            heartbeat: Duration::from_secs(2),
+            stall: Duration::from_secs(15),
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn start(
     initial: impl PhysicalPath,
     generation: u64,
     recovery_timeout: Duration,
 ) -> (ContinuityStream, Controller) {
-    let shared = Arc::new(Shared::default());
+    start_with(initial, generation, recovery_timeout, Timing::default())
+}
+
+pub(crate) fn start_with(
+    initial: impl PhysicalPath,
+    generation: u64,
+    recovery_timeout: Duration,
+    timing: Timing,
+) -> (ContinuityStream, Controller) {
+    let (budget, clock) = watch::channel(BudgetClock::default());
+    let shared = Arc::new(Shared {
+        timing,
+        ..Shared::default()
+    });
     let (stop, stopping) = watch::channel(false);
     let (state_tx, state) = watch::channel(PathState::Active(generation));
     let (join, arrivals) = mpsc::channel(1);
-    let initial = Attempt::synchronize(generation, Box::new(initial), shared.lock().ack(), None);
+    let initial = Attempt::synchronize(
+        generation,
+        Box::new(initial),
+        shared.lock().ack(),
+        None,
+        None,
+    );
     tokio::spawn(drive(
         shared.clone(),
         state_tx,
+        budget,
         stopping,
         arrivals,
         initial,
@@ -102,7 +199,12 @@ pub(crate) fn start(
             shared,
             stop: stop.clone(),
         },
-        Controller { join, stop, state },
+        Controller {
+            join,
+            stop,
+            state,
+            clock,
+        },
     )
 }
 
@@ -243,6 +345,7 @@ impl End {
 
 #[derive(Default)]
 struct Shared {
+    timing: Timing,
     state: Mutex<Buffers>,
     changed: Notify,
 }
@@ -378,13 +481,23 @@ fn protocol_error(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+type Commit = Box<dyn FnOnce() + Send>;
+
 struct Join {
+    committed: Commit,
     generation: u64,
     path: BoxPath,
     reply: oneshot::Sender<io::Result<()>>,
 }
 
+impl Join {
+    fn reject(self, kind: io::ErrorKind, message: &'static str) {
+        reply(Some(self.reply), Err(io::Error::new(kind, message)));
+    }
+}
+
 struct Attempt {
+    committed: Option<Commit>,
     generation: u64,
     reply: Option<oneshot::Sender<io::Result<()>>>,
     phase: Phase,
@@ -403,12 +516,14 @@ enum Progress {
 impl Attempt {
     fn probe(join: Join) -> Self {
         let Join {
+            committed,
             generation,
             path,
             reply,
         } = join;
         Self {
             generation,
+            committed: Some(committed),
             reply: Some(reply),
             phase: Phase::Probe(Box::pin(async move {
                 timeout(PROBE_TIMEOUT, wire::probe(path, generation)).await?
@@ -420,11 +535,13 @@ impl Attempt {
         generation: u64,
         path: BoxPath,
         ack: Ack,
+        committed: Option<Commit>,
         reply: Option<oneshot::Sender<io::Result<()>>>,
     ) -> Self {
         Self {
             generation,
             reply,
+            committed,
             phase: Phase::Synchronize(Box::pin(async move {
                 timeout(PROBE_TIMEOUT, wire::synchronize(path, ack)).await?
             })),
@@ -441,16 +558,9 @@ impl Attempt {
                     result = probe => Progress::Probed(result),
                 }
             }
-            Phase::Synchronize(sync) => {
-                let Some(reply) = self.reply.as_mut() else {
-                    return Progress::Synchronized(sync.await);
-                };
-                tokio::select! {
-                    biased;
-                    () = reply.closed() => Progress::Synchronized(Err(io::ErrorKind::Interrupted.into())),
-                    result = sync => Progress::Synchronized(result),
-                }
-            }
+            // Once both peers have probed the same candidate they must
+            // complete SYNC even if the initiating future has been dropped.
+            Phase::Synchronize(sync) => Progress::Synchronized(sync.await),
         }
     }
 }
@@ -460,6 +570,7 @@ type Active = PathFuture<io::Result<()>>;
 async fn drive(
     shared: Arc<Shared>,
     states: watch::Sender<PathState>,
+    budget: watch::Sender<BudgetClock>,
     mut stopping: watch::Receiver<bool>,
     mut joins: mpsc::Receiver<Join>,
     initial: Attempt,
@@ -473,6 +584,10 @@ async fn drive(
     let mut previous = None;
     let mut deadline = Some(Instant::now() + recovery_timeout);
     let mut joins_open = true;
+    let publish = |state| {
+        budget.send_modify(|clock| clock.update(matches!(state, PathState::Recovering(_))));
+        states.send_replace(state);
+    };
     let end = loop {
         tokio::select! {
             biased;
@@ -484,7 +599,7 @@ async fn drive(
                     Progress::Probed(Ok(path)) => {
                         previous = active.take();
                         attempt = Some(Attempt::synchronize(
-                            finished.generation, path, shared.lock().ack(), finished.reply,
+                            finished.generation, path, shared.lock().ack(), finished.committed, finished.reply,
                         ));
                     }
                     Progress::Probed(Err(error)) => reply(finished.reply, Err(error)),
@@ -498,7 +613,8 @@ async fn drive(
                                 generation = finished.generation;
                                 active = Some(Box::pin(path.run(shared.clone())));
                                 deadline = None;
-                                states.send_replace(PathState::Active(generation));
+                                if let Some(commit) = finished.committed { commit(); }
+                                publish(PathState::Active(generation));
                                 reply(finished.reply, Ok(()));
                             }
                             Err(error) => {
@@ -510,9 +626,9 @@ async fn drive(
                                 if previous.is_some() {
                                     active = previous.take();
                                     deadline = None;
-                                    states.send_replace(PathState::Active(generation));
+                                    publish(PathState::Active(generation));
                                 } else {
-                                    states.send_replace(PathState::Recovering(generation));
+                                    publish(PathState::Recovering(generation));
                                 }
                             }
                         }
@@ -526,20 +642,16 @@ async fn drive(
                     Err(error) if error.kind() == io::ErrorKind::InvalidData => break End::Protocol,
                     Err(_) => {
                         deadline.get_or_insert_with(|| Instant::now() + recovery_timeout);
-                        states.send_replace(PathState::Recovering(generation));
+                        publish(PathState::Recovering(generation));
                     }
                 }
             }
             join = joins.recv(), if joins_open => {
                 if let Some(join) = join {
                     if join.generation <= generation {
-                        reply(Some(join.reply), Err(io::Error::new(
-                            io::ErrorKind::InvalidInput, "stale continuity generation",
-                        )));
+                        join.reject(io::ErrorKind::InvalidInput,"stale continuity generation");
                     } else if attempt.is_some() {
-                        reply(Some(join.reply), Err(io::Error::new(
-                            io::ErrorKind::WouldBlock, "a continuity path is already joining",
-                        )));
+                        join.reject(io::ErrorKind::WouldBlock,"a continuity path is already joining");
                     } else {
                         attempt = Some(Attempt::probe(join));
                     }
@@ -560,7 +672,7 @@ async fn drive(
         let _ = timeout(CLOSE_GRACE, run_active(&mut active)).await;
     }
     drop(active);
-    states.send_replace(PathState::Closed);
+    publish(PathState::Closed);
 }
 
 async fn expires(deadline: Option<Instant>) {

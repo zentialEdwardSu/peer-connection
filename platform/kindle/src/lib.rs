@@ -69,8 +69,9 @@ impl Default for KindleWifiProbe {
     }
 }
 
-/// Read-only observations of the stock Bluetooth stack.
+/// Stock Bluetooth observations and independent SDK capabilities.
 #[derive(Debug, Default, Serialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct KindleBluetoothProbe {
     /// The stock ACE Bluetooth shared library is readable.
     pub ace_library_present: bool,
@@ -78,6 +79,11 @@ pub struct KindleBluetoothProbe {
     pub btfd_reachable: bool,
     /// The stock Bluetooth service reports whether its `BTch` component is running.
     pub btfd_btch_running: Option<bool>,
+    /// This SDK build implements an application-accessible Classic socket dialer.
+    /// Independent of the stock `BTch` service and firmware HAL symbols.
+    pub sdk_rfcomm_dial: bool,
+    /// This SDK build can register and accept an application RFCOMM service.
+    pub sdk_rfcomm_listen: bool,
 }
 
 /// Collects bounded, read-only platform evidence without returning device identifiers.

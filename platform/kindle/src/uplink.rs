@@ -220,6 +220,15 @@ impl WirelessDriver for SupervisedKindleGroupDriver {
         self.driver(plan)?.preflight(plan)
     }
 
+    fn preflight_attempt(
+        &self,
+        attempt: &WirelessAttempt,
+        plan: &WirelessPlan,
+    ) -> io::Result<WirelessImpact> {
+        attempt.check()?;
+        self.driver(plan)?.preflight_attempt(attempt, plan)
+    }
+
     fn prepare(
         &self,
         attempt: &WirelessAttempt,

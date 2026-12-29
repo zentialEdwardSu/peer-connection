@@ -491,6 +491,7 @@ impl Session {
         let mask = match mode {
             1 => 0b001,
             2 => 0b110,
+            3 => 0b1000,
             _ => return Err(BootstrapError::Malformed),
         };
         if caps & !CAPABILITY_MASK != 0 || caps & mask == 0 {
@@ -518,6 +519,33 @@ impl Session {
         let ttl = u16::from_be_bytes([prefix[16], prefix[17]]);
         let role = prefix[18];
         let mode = prefix[19];
+        // A Classic offer carries a six-byte address and an SDP UUID. Reject
+        // cross-mode offers before reading either form's variable identity.
+        if mode == 3 {
+            const RFCOMM: u16 = 0x0008;
+            let (fields, peer) = bytes
+                .split_first_chunk::<43>()
+                .ok_or(BootstrapError::Malformed)?;
+            if role != 4
+                || request.mode != mode
+                || request.caps & RFCOMM == 0
+                || handoff_id == [0; 16]
+                || !(1..=MAX_TTL).contains(&ttl)
+                || matches!(
+                    &fields[20..26],
+                    [0 | 2, 0, 0, 0, 0, 0] | [255, 255, 255, 255, 255, 255]
+                )
+                || fields[26..42] == [0; 16]
+                || matches!(self.cipher, Cipher::Spake { caps_b, .. } if caps_b & RFCOMM == 0)
+            {
+                return Err(BootstrapError::Malformed);
+            }
+            self.identity(sender, fields[42], peer)?;
+            return Ok(Offer {
+                handoff_id,
+                deadline: Instant::now() + Duration::from_secs(u64::from(ttl)),
+            });
+        }
         let band = prefix[20];
         let channel = u16::from_be_bytes([prefix[21], prefix[22]]);
         let address = Ipv4Addr::new(prefix[23], prefix[24], prefix[25], prefix[26]);
@@ -530,7 +558,7 @@ impl Session {
             (2, 2 | 3)
                 if (1..=32).contains(&ssid)
                     && (8..=63).contains(&passphrase)
-                    && valid_channel(band, channel) =>
+                    && peer_proto::bootstrap::WifiBand::valid_channel(band, channel) =>
             {
                 1 << (role - 1)
             }
@@ -586,15 +614,6 @@ impl Session {
             self.remote_peer = Some(identity);
         }
         Ok(())
-    }
-}
-
-fn valid_channel(band: u8, channel: u16) -> bool {
-    match band {
-        1 => (1..=14).contains(&channel),
-        2 => (32..=177).contains(&channel),
-        3 => (1..=233).contains(&channel),
-        _ => false,
     }
 }
 

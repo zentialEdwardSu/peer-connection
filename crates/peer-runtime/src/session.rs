@@ -1,5 +1,7 @@
 mod frames;
+mod links;
 mod pipe_io;
+pub(crate) use links::{LinkCommand, LinkControl};
 
 use frames::run_io;
 
@@ -48,6 +50,7 @@ pub enum CloseReason {
 }
 
 struct EventQueue {
+    mobility: OnceLock<Box<links::Mobility>>,
     receiver: Mutex<mpsc::Receiver<Event>>,
     publication: SyncMutex<Option<std::sync::Weak<()>>>,
     created_pin: OnceLock<u64>,
@@ -500,6 +503,12 @@ impl Pipe {
             reader: PipeReader(Reader::Quic(recv, signals.clone())),
             writer: PipeWriter(Writer::Quic(send, signals)),
         }
+    }
+
+    /// Follow this pipe's current route even after splitting the stream.
+    #[must_use]
+    pub fn route_observer(&self) -> Option<watch::Receiver<(crate::PathKind, LinkRoute)>> {
+        self.current.get().cloned()
     }
 
     /// Kind of local interface carrying this pipe.
@@ -1118,6 +1127,7 @@ where
         requests,
         actor_ready,
         events: Arc::new(EventQueue {
+            mobility: OnceLock::new(),
             receiver: Mutex::new(event_queue),
             publication: SyncMutex::new(Some(Arc::downgrade(&ticket))),
             created_pin: OnceLock::new(),

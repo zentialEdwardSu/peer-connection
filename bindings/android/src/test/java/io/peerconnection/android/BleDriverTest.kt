@@ -27,7 +27,18 @@ class BleDriverTest {
     assertArrayEquals(joinable, DynamicBleHint.fromUuid(DynamicBleHint.uuid(joinable)))
     val planned = current.copyOf().also { it[0] = 0xd3.toByte(); it[1] = 0xfe.toByte() }
     assertArrayEquals(planned, DynamicBleHint.fromUuid(DynamicBleHint.uuid(planned)))
+    for (flags in listOf(0x1e, 0x3e, 0x5c)) {
+      val classic = current.copyOf().also { it[0] = 0xd4.toByte(); it[1] = flags.toByte() }
+      assertArrayEquals(classic, DynamicBleHint.fromUuid(DynamicBleHint.uuid(classic)))
+    }
     for (invalid in listOf(
+      "d36f7a91-9452-d44c-8173-4ab2107c55e9",
+      "d36f7a91-9452-d45e-8173-4ab2107c55e9",
+      "d36f7a91-9452-d47c-8173-4ab2107c55e9",
+      "d36f7a91-9452-d43c-8173-4ab2107c55e9",
+      "d36f7a91-9452-d49c-8173-4ab2107c55e9",
+      "d36f7a91-9452-d450-8173-4ab2107c55e9",
+      "d36f7a91-9452-d45c-0000-0000107c55e9",
       "d36f7a91-9452-d3fc-8173-4ab2107c55e9",
       "b6e4f100-77b7-4d35-9f52-3b4be45c3010",
       "d36f7a91-9452-d31f-8173-4ab2107c55e9",

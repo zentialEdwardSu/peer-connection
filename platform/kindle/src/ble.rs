@@ -6,7 +6,7 @@ use std::{
     os::unix::process::CommandExt as _,
     path::PathBuf,
     process::{Child, Command, Stdio},
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex, PoisonError},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -120,8 +120,12 @@ impl KindleBleDriver {
         pair: impl FnOnce() -> io::Result<(Socket, std::os::fd::OwnedFd)>,
         dynamic: bool,
     ) -> io::Result<()> {
-        let mut worker = self.worker.lock().unwrap();
-        let mut slot = self.shared.run.lock().unwrap();
+        let mut worker = self.worker.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut slot = self
+            .shared
+            .run
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if generation.0 == 0
             || slot
                 .as_ref()
@@ -185,7 +189,11 @@ impl KindleBleDriver {
         generation: BleGeneration,
         apply: impl FnOnce(&mut Run) -> io::Result<T>,
     ) -> io::Result<T> {
-        let mut slot = self.shared.run.lock().unwrap();
+        let mut slot = self
+            .shared
+            .run
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let run = live(slot.as_mut(), generation)?;
         let result = apply(run);
         self.shared.changed.notify_all();
@@ -254,7 +262,11 @@ impl BleDriver for KindleBleDriver {
     }
 
     fn send(&self, generation: BleGeneration, link: BleLinkId, bytes: &[u8]) -> io::Result<()> {
-        let mut slot = self.shared.run.lock().unwrap();
+        let mut slot = self
+            .shared
+            .run
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let run = live(slot.as_mut(), generation)?;
         let Phase::Linked(active, mtu) = run.phase else {
             return Err(stale());
@@ -296,7 +308,12 @@ impl BleDriver for KindleBleDriver {
                     "Kindle BLE write timed out",
                 ));
             }
-            slot = self.shared.changed.wait_timeout(slot, remaining).unwrap().0;
+            slot = self
+                .shared
+                .changed
+                .wait_timeout(slot, remaining)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
         }
     }
 
@@ -313,9 +330,13 @@ impl BleDriver for KindleBleDriver {
     }
 
     fn stop(&self, generation: BleGeneration) -> io::Result<()> {
-        let mut worker = self.worker.lock().unwrap();
+        let mut worker = self.worker.lock().unwrap_or_else(PoisonError::into_inner);
         let command = {
-            let mut slot = self.shared.run.lock().unwrap();
+            let mut slot = self
+                .shared
+                .run
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             let Some(run) = slot.as_mut().filter(|run| run.generation == generation) else {
                 return Ok(());
             };
@@ -350,7 +371,11 @@ impl BleDriver for KindleBleDriver {
 
     fn next_event(&self, timeout: Duration) -> io::Result<Option<BleEvent>> {
         let began = Instant::now();
-        let mut slot = self.shared.run.lock().unwrap();
+        let mut slot = self
+            .shared
+            .run
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let Some(generation) = slot.as_ref().map(|run| run.generation) else {
             return Ok(None);
         };
@@ -364,7 +389,11 @@ impl BleDriver for KindleBleDriver {
             if run.round_ended && run.stop.is_none() && run.terminal.is_none() {
                 drop(slot);
                 self.stop(generation)?;
-                slot = self.shared.run.lock().unwrap();
+                slot = self
+                    .shared
+                    .run
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
                 continue;
             }
             if let Some(kind) = run.terminal {
@@ -374,7 +403,12 @@ impl BleDriver for KindleBleDriver {
             if remaining.is_zero() || run.socket.is_none() {
                 return Ok(None);
             }
-            slot = self.shared.changed.wait_timeout(slot, remaining).unwrap().0;
+            slot = self
+                .shared
+                .changed
+                .wait_timeout(slot, remaining)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
         }
     }
 }
@@ -385,7 +419,7 @@ impl Drop for KindleBleDriver {
             .shared
             .run
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .map(|run| run.generation);
         if let Some(generation) = generation {
@@ -756,7 +790,7 @@ fn read_events(shared: &Shared, socket: &Socket, mut child: ChildGuard) -> io::R
     let result: io::Result<()> = (|| {
         loop {
             {
-                let mut slot = shared.run.lock().unwrap();
+                let mut slot = shared.run.lock().unwrap_or_else(PoisonError::into_inner);
                 let run = slot.as_mut().unwrap();
                 if let Some(kind) = run.terminal {
                     return Err(kind.into());
@@ -790,7 +824,7 @@ fn read_events(shared: &Shared, socket: &Socket, mut child: ChildGuard) -> io::R
     })();
     socket.finish_writes();
     let deadline = {
-        let mut slot = shared.run.lock().unwrap();
+        let mut slot = shared.run.lock().unwrap_or_else(PoisonError::into_inner);
         let run = slot.as_mut().unwrap();
         if let Err(error) = &result {
             run.terminal = Some(error.kind());
@@ -802,7 +836,7 @@ fn read_events(shared: &Shared, socket: &Socket, mut child: ChildGuard) -> io::R
             .unwrap_or_else(|| Instant::now() + CLEANUP_TIMEOUT)
     };
     let result = result.and(child.finish(deadline));
-    let mut slot = shared.run.lock().unwrap();
+    let mut slot = shared.run.lock().unwrap_or_else(PoisonError::into_inner);
     let run = slot.as_mut().unwrap();
     run.socket = None;
     if result.is_ok() {

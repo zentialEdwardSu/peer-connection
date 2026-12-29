@@ -588,6 +588,7 @@ dependencies = [
  "subtle",
  "tempfile",
  "tokio",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 
@@ -691,10 +692,12 @@ name = "peer-security"
 version = "0.1.0"
 dependencies = [
  "hex",
+ "libc",
  "pakery-core",
  "pakery-crypto",
  "pakery-spake2",
  "peer-platform",
+ "peer-proto",
  "rand",
  "ring",
  "rustls",

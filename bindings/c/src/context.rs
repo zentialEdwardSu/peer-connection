@@ -350,6 +350,7 @@ impl Runtime {
     pub fn shutdown(&self) {
         let mut state = lock(&self.shared.state);
         state.shutdown = true;
+        state.ready.clear();
         for request in state.requests.values() {
             request.cancel.send_replace(true);
         }
@@ -431,6 +432,9 @@ impl Shared {
                 ..Completion::default()
             },
         };
+        if state.shutdown {
+            return;
+        }
         state.ready.push_back((id, completion));
         self.ready.notify_one();
     }
@@ -491,6 +495,19 @@ mod tests {
     use std::future::pending;
 
     use super::*;
+
+    #[test]
+    fn shutdown_discards_unpolled_and_late_completions() {
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = Runtime::new(directory.path().join("state").to_str().unwrap()).unwrap();
+        runtime.submit(1, pending()).unwrap();
+        runtime.submit(2, pending()).unwrap();
+        runtime.shared.complete(1, Err(CANCELED));
+        assert_eq!(lock(&runtime.shared.state).ready.len(), 1);
+        runtime.shutdown();
+        runtime.shared.complete(2, Err(CANCELED));
+        assert!(lock(&runtime.shared.state).ready.is_empty());
+    }
 
     #[test]
     fn shutdown_wakes_pollers_and_prevents_resubmission() {

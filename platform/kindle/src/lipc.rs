@@ -180,6 +180,9 @@ pub(crate) fn probe() -> KindleProbe {
                 .iter()
                 .any(|path| Path::new(path).is_file() && std::fs::File::open(path).is_ok()),
             btfd_reachable: btfd_running.is_ok(),
+            // The ACE adapter exposes a GATT client only. BTch cannot attest to socket access.
+            sdk_rfcomm_dial: false,
+            sdk_rfcomm_listen: false,
             btfd_btch_running: match btfd_running.as_deref().ok().and_then(property_value) {
                 Some("0") => Some(false),
                 Some("1") => Some(true),

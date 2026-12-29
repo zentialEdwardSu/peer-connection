@@ -4,7 +4,7 @@ Link `peer-platform-android` into the app's `cdylib` alongside `peer-runtime` fr
 
 Capture `AndroidContext::from_activity(env, activity)` in an Android JNI callback. The result holds the application context and can be moved to a worker thread. Call `AndroidSdk::open` on that thread with the host library name, a directory name under `noBackupFilesDir`, the Wi-Fi roles verified on the target hardware and a consent callback. Use the original directory name when migrating an existing identity. The SDK uses the same Android Keystore protection as the Kotlin client. Load a single native library per process.
 
-```rust
+```rust,no_run
 use peer_platform_android::{AndroidContext, AndroidSdk};
 use peer_runtime::{DiscoveryOptions, PeerSdk};
 

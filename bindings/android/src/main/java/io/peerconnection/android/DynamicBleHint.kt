@@ -23,13 +23,19 @@ internal object DynamicBleHint {
 
   private fun valid(hint: ByteArray): Boolean {
     if (hint.size != 10) return false
+    val flags = hint[1].toInt()
     val reserved = when (hint[0]) {
       0xd1.toByte() -> 0x80
-      0xd2.toByte() -> if (hint[1].toInt() and 0x20 == 0 || hint[1].toInt() and 0x12 == 0x12) 0xc0 else return false
-      0xd3.toByte() -> if (hint[1].toInt() and 0x92 == 0x92) 0 else return false
+      0xd2.toByte() -> if (flags and 0x20 == 0 || flags and 0x12 == 0x12) 0xc0 else return false
+      0xd3.toByte() -> if (flags and 0x92 == 0x92) 0 else return false
+      0xd4.toByte() -> {
+        if (flags and 0x10 == 0) return false
+        if (flags and 0x40 != 0 && flags and 0x22 != 0) return false
+        if (flags and 0x20 != 0 && flags and 0x12 != 0x12) return false
+        0x80
+      }
       else -> return false
     }
-    val flags = hint[1].toInt()
     return flags and reserved == 0 && flags and 0x0c != 0 &&
       (2..5).any { hint[it] != 0.toByte() }
   }

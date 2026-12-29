@@ -246,6 +246,10 @@ enum LinkEvent {
 }
 
 impl RecordLink<'_, '_> {
+    pub(super) fn link_scope(&self) -> (u64, u64) {
+        (self.activity.generation.0, self.link.0)
+    }
+
     // Temporary numeric comparison occurs between the two standard Hello
     // messages and SPAKE2. The three typed flights each fit two minimum-MTU
     // ATT values. They cannot be decoded as secure-channel fragments.

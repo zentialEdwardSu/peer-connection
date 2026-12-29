@@ -90,7 +90,24 @@ internal object NativeBridge {
     index: Int, network: Long, watcher: NativeNearbyLan?, pairing: NativeNearbyPairing?, bluetooth: ByteArray?, timeout: Long,
     deviceName: ByteArray?, foreground: Boolean): Long
   @JvmStatic external fun pollNearby(handle: Long, timeout: Long, operation: Long): NativeNearbyEvent?
+  @JvmStatic external fun shutdownNearby(handle: Long)
   @JvmStatic external fun connectNearby(handle: Long, round: Long, row: Long, operation: Long): Long
+  @JvmStatic external fun startNearbyWithPaths(handle: Long, ble: Boolean, udp: Boolean, classic: Boolean,
+    source: ByteArray?, prefix: Int, index: Int, network: Long, watcher: NativeNearbyLan?, pairing: NativeNearbyPairing?,
+    bluetooth: ByteArray?, timeout: Long, deviceName: ByteArray?, foreground: Boolean, bluetoothOnly: Boolean,
+    fallbacks: IntArray, heartbeat: Long, stall: Long, recovery: Long): Long
+  @JvmStatic external fun setNearbySources(handle: Long, ble: Boolean, udp: Boolean, classic: Boolean, operation: Long)
+  @JvmStatic external fun nearbySourceStatuses(handle: Long): Array<NativeDiscoverySourceStatus>
+  @JvmStatic external fun connectNearbyVia(handle: Long, round: Long, row: Long, selection: Int, operation: Long): Long
+  @JvmStatic external fun connectClassicPinned(handle: Long, round: Long, row: Long, peer: ByteArray, operation: Long): Long
+  @JvmStatic external fun publishClassic(handle: Long, bluetooth: ByteArray?, timeout: Long, bluetoothOnly: Boolean,
+    fallbacks: IntArray, heartbeat: Long, stall: Long, recovery: Long, operation: Long): Long
+  @JvmStatic external fun classicInvitation(handle: Long): ByteArray
+  @JvmStatic external fun acceptClassic(handle: Long, operation: Long): Long
+  @JvmStatic external fun peerLink(handle: Long): Int
+  @JvmStatic external fun supportsLinkChanges(handle: Long): Boolean
+  @JvmStatic external fun peerCandidates(handle: Long, previous: IntArray?, timeout: Long, operation: Long): IntArray?
+  @JvmStatic external fun upgradePeer(handle: Long, selection: Int, operation: Long)
   @JvmStatic external fun pollDiscoveryOperation(handle: Long, timeout: Long, operation: Long): NativeDiscoveryEvent?
   @JvmStatic fun pollDiscovery(handle: Long, timeout: Long) = pollDiscoveryOperation(handle, timeout, 0L)
   @JvmStatic external fun maintainDiscovery(handle: Long): ByteArray?

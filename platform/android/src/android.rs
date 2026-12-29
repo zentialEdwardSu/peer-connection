@@ -361,6 +361,15 @@ impl AndroidPlatform {
             loss.mark_lost();
         }
         let _operations = lock(&self.ble_operations);
+        // Capture the generations before invalidating them. Picker cleanup
+        // racing parent shutdown will observe the completed stops.
+        let generations = lock(&self.ble.state)
+            .legs
+            .each_ref()
+            .map(|leg| leg.generation);
+        for generation in generations.into_iter().flatten() {
+            let _ = self.stop_ble_locked(generation);
+        }
         self.clear_ble();
         let _ = self.java(|env, java| env.call_method(java, "close", "()V", &[])?.v());
     }
@@ -616,6 +625,36 @@ impl AndroidPlatform {
             let _ = self.cancel(request);
         }
         result
+    }
+
+    // Caller serializes platform radio operations, including parent close.
+    fn stop_ble_locked(&self, generation: BleGeneration) -> io::Result<()> {
+        let native = {
+            let mut state = lock(&self.ble.state);
+            let Some(leg) = state.activity(generation) else {
+                return Ok(());
+            };
+            if leg.stopped {
+                return Ok(());
+            }
+            leg.active = false;
+            leg.events.clear();
+            leg.queued_bytes = 0;
+            self.ble.changed.notify_all();
+            leg.native_generation
+                .ok_or_else(|| invalid("BLE generation is stale"))?
+        };
+        self.java(|env, java| {
+            env.call_method(java, "bleStop", "(J)V", &[JValue::Long(as_jlong(native.0))])?
+                .v()
+        })?;
+        let mut state = lock(&self.ble.state);
+        if let Some(leg) = state.activity(generation) {
+            leg.stopped = true;
+            leg.events.push_back(BleEvent::Stopped { generation });
+        }
+        self.ble.changed.notify_all();
+        Ok(())
     }
 
     fn clear_ble(&self) {
@@ -1168,32 +1207,7 @@ impl BleDriver for AndroidPlatform {
 
     fn stop(&self, generation: BleGeneration) -> io::Result<()> {
         let _operations = lock(&self.ble_operations);
-        let native = {
-            let mut state = lock(&self.ble.state);
-            let Some(leg) = state.activity(generation) else {
-                return Ok(());
-            };
-            if leg.stopped {
-                return Ok(());
-            }
-            leg.active = false;
-            leg.events.clear();
-            leg.queued_bytes = 0;
-            self.ble.changed.notify_all();
-            leg.native_generation
-                .ok_or_else(|| invalid("BLE generation is stale"))?
-        };
-        self.java(|env, java| {
-            env.call_method(java, "bleStop", "(J)V", &[JValue::Long(as_jlong(native.0))])?
-                .v()
-        })?;
-        let mut state = lock(&self.ble.state);
-        if let Some(leg) = state.activity(generation) {
-            leg.stopped = true;
-            leg.events.push_back(BleEvent::Stopped { generation });
-        }
-        self.ble.changed.notify_all();
-        Ok(())
+        self.stop_ble_locked(generation)
     }
 
     fn next_event(&self, timeout: Duration) -> io::Result<Option<BleEvent>> {

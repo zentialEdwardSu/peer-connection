@@ -4,6 +4,7 @@ use super::{Error, RecordKind};
 
 const REQUEST_PREFIX: usize = 4;
 const OFFER_PREFIX: usize = 32;
+const RFCOMM_PREFIX: usize = 43;
 const PEER_ID_LENGTH: usize = 32;
 const MAX_SSID: usize = 32;
 const MAX_PASSPHRASE: usize = 63;
@@ -34,8 +35,10 @@ impl BootstrapCapabilities {
     pub const WIFI_DIRECT: Self = Self(0x0002);
     /// Can join a peer's software access point.
     pub const SOFT_AP: Self = Self(0x0004);
+    /// Can dial a secured BR/EDR socket using a Classic address and SDP UUID.
+    pub const RFCOMM: Self = Self(0x0008);
     const P2P_BITS: u16 = Self::WIFI_DIRECT.0 | Self::SOFT_AP.0;
-    const KNOWN_BITS: u16 = Self::LAN.0 | Self::P2P_BITS;
+    const KNOWN_BITS: u16 = Self::LAN.0 | Self::P2P_BITS | Self::RFCOMM.0;
 
     /// Creates a capability set from the two-byte wire mask.
     ///
@@ -66,6 +69,7 @@ impl BootstrapCapabilities {
             & match mode {
                 BootstrapMode::Lan => Self::LAN.0,
                 BootstrapMode::P2p => Self::P2P_BITS,
+                BootstrapMode::Rfcomm => Self::RFCOMM.0,
             }
             != 0
     }
@@ -79,6 +83,8 @@ pub enum BootstrapMode {
     Lan = 1,
     /// Join a new peer-owned Wi-Fi network.
     P2p = 2,
+    /// Connect directly to a Bluetooth Classic service, with no IP address.
+    Rfcomm = 3,
 }
 
 impl BootstrapMode {
@@ -86,6 +92,7 @@ impl BootstrapMode {
         match value {
             1 => Ok(Self::Lan),
             2 => Ok(Self::P2p),
+            3 => Ok(Self::Rfcomm),
             _ => Err(Error::Malformed),
         }
     }
@@ -159,7 +166,10 @@ impl WifiBand {
         match (self, channel) {
             (Self::Ghz2_4, 1..=13) => Some(2407 + 5 * channel),
             (Self::Ghz2_4, 14) => Some(2484),
-            (Self::Ghz5, 32..=177) => Some(5000 + 5 * channel),
+            (Self::Ghz5, 36..=64 | 100..=144) if channel.is_multiple_of(4) => {
+                Some(5000 + 5 * channel)
+            }
+            (Self::Ghz5, 149..=177) if channel % 4 == 1 => Some(5000 + 5 * channel),
             (Self::Ghz6, 2) => Some(5935),
             (Self::Ghz6, 1..=233) if channel % 4 == 1 => Some(5950 + 5 * channel),
             _ => None,
@@ -177,13 +187,13 @@ impl WifiBand {
     }
 
     fn contains(self, channel: u16) -> bool {
-        let channels = match self {
-            Self::Unspecified => 0..=0,
-            Self::Ghz2_4 => 1..=14,
-            Self::Ghz5 => 32..=177,
-            Self::Ghz6 => 1..=233,
-        };
-        channels.contains(&channel)
+        (self == Self::Unspecified && channel == 0) || self.frequency_mhz(channel).is_some()
+    }
+
+    /// Check a wire band and primary channel for a wireless handoff.
+    #[must_use]
+    pub fn valid_channel(band: u8, channel: u16) -> bool {
+        Self::decode(band).is_ok_and(|band| band.frequency_mhz(channel).is_some())
     }
 }
 
@@ -374,6 +384,57 @@ impl<'a> BootstrapOffer<'a> {
     }
 }
 
+/// Authenticated BR/EDR offer. The 43-byte prefix shares the handoff ID,
+/// lifetime and role/mode offsets with an IP offer. No IP or WLAN fields follow.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RfcommOffer {
+    /// Unique ID for this attempt.
+    pub handoff_id: HandoffId,
+    /// Lifetime of the service offer in seconds.
+    pub ttl_seconds: u16,
+    /// Bluetooth Classic address in display order, never a BLE scan address.
+    pub address: [u8; 6],
+    /// SDP service UUID in network order.
+    pub service: [u8; 16],
+    /// Authenticated listener identity, only during first pairing.
+    pub peer_id: Option<[u8; PEER_ID_LENGTH]>,
+}
+
+impl RfcommOffer {
+    const ROLE: u8 = 4;
+
+    fn validate(self) -> Result<(), Error> {
+        if !(1..=MAX_HANDOFF_TTL_SECONDS).contains(&self.ttl_seconds)
+            || matches!(
+                self.address,
+                [0 | 2, 0, 0, 0, 0, 0] | [255, 255, 255, 255, 255, 255]
+            )
+            || self.service == [0; 16]
+        {
+            return Err(Error::Malformed);
+        }
+        Ok(())
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        let (prefix, rest) = bytes
+            .split_first_chunk::<RFCOMM_PREFIX>()
+            .ok_or(Error::Malformed)?;
+        if prefix[18] != Self::ROLE || prefix[19] != BootstrapMode::Rfcomm as u8 {
+            return Err(Error::Malformed);
+        }
+        let offer = Self {
+            handoff_id: HandoffId::new(*prefix.first_chunk::<16>().ok_or(Error::Malformed)?)?,
+            ttl_seconds: u16::from_be_bytes([prefix[16], prefix[17]]),
+            address: prefix[20..26].try_into().map_err(|_| Error::Malformed)?,
+            service: prefix[26..42].try_into().map_err(|_| Error::Malformed)?,
+            peer_id: decode_peer_id(prefix[42], rest)?,
+        };
+        offer.validate()?;
+        Ok(offer)
+    }
+}
+
 /// Affirmatively accepts the identified handoff.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BootstrapAccept {
@@ -402,6 +463,8 @@ pub enum BootstrapMessage<'a> {
     Request(BootstrapRequest),
     /// Offer a listener and the network information required to reach it.
     Offer(BootstrapOffer<'a>),
+    /// Offer a BR/EDR service without IP configuration.
+    RfcommOffer(RfcommOffer),
     /// Affirmatively accept the offered handoff.
     Accept(BootstrapAccept),
     /// End the bootstrap exchange.
@@ -414,7 +477,7 @@ impl<'a> BootstrapMessage<'a> {
     pub const fn record_kind(&self) -> RecordKind {
         match self {
             Self::Request(_) => RecordKind::EncryptedRequest,
-            Self::Offer(_) => RecordKind::EncryptedOffer,
+            Self::Offer(_) | Self::RfcommOffer(_) => RecordKind::EncryptedOffer,
             Self::Accept(_) => RecordKind::EncryptedAccept,
             Self::Abort(_) => RecordKind::EncryptedAbort,
         }
@@ -436,6 +499,10 @@ impl<'a> BootstrapMessage<'a> {
                     + offer.ssid.len()
                     + offer.passphrase.len()
                     + peer_id_length(offer.peer_id.as_ref())
+            }
+            Self::RfcommOffer(offer) => {
+                offer.validate()?;
+                RFCOMM_PREFIX + peer_id_length(offer.peer_id.as_ref())
             }
             Self::Accept(_) => ACCEPT_LENGTH,
             Self::Abort(_) => ABORT_LENGTH,
@@ -499,6 +566,18 @@ impl<'a> BootstrapMessage<'a> {
                     rest.copy_from_slice(peer_id);
                 }
             }
+            Self::RfcommOffer(offer) => {
+                output[..16].copy_from_slice(offer.handoff_id.as_bytes());
+                output[16..18].copy_from_slice(&offer.ttl_seconds.to_be_bytes());
+                output[18] = RfcommOffer::ROLE;
+                output[19] = BootstrapMode::Rfcomm as u8;
+                output[20..26].copy_from_slice(&offer.address);
+                output[26..42].copy_from_slice(&offer.service);
+                output[42] = u8::from(offer.peer_id.is_some());
+                if let Some(id) = offer.peer_id {
+                    output[RFCOMM_PREFIX..].copy_from_slice(&id);
+                }
+            }
             Self::Accept(accept) => {
                 output[..16].copy_from_slice(accept.handoff_id.as_bytes());
                 output[16] = 1;
@@ -515,6 +594,9 @@ impl<'a> BootstrapMessage<'a> {
     pub fn decode(kind: RecordKind, input: &'a [u8]) -> Result<Self, Error> {
         match kind {
             RecordKind::EncryptedRequest => BootstrapRequest::decode(input).map(Self::Request),
+            RecordKind::EncryptedOffer if input.get(19) == Some(&(BootstrapMode::Rfcomm as u8)) => {
+                RfcommOffer::decode(input).map(Self::RfcommOffer)
+            }
             RecordKind::EncryptedOffer => BootstrapOffer::decode(input).map(Self::Offer),
             RecordKind::EncryptedAccept => {
                 let (id, &[1]) = input.split_first_chunk().ok_or(Error::Malformed)? else {

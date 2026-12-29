@@ -176,6 +176,16 @@ pub struct WirelessPlan {
     pub passphrase: Option<Vec<u8>>,
 }
 
+impl std::fmt::Debug for WirelessPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WirelessPlan")
+            .field("role", &self.role)
+            .field("band", &self.band)
+            .field("frequency_mhz", &self.frequency_mhz)
+            .finish_non_exhaustive()
+    }
+}
+
 impl WirelessPlan {
     /// Constructs a role-only proposal.
     #[must_use]
@@ -493,6 +503,22 @@ pub trait WirelessDriver: Send + Sync {
     /// # Errors
     /// Returns an error for invalid plan or platform failure.
     fn preflight(&self, plan: &WirelessPlan) -> io::Result<WirelessImpact>;
+    /// Check feasibility within a cancellable preparation. Drivers with blocking
+    /// probes should override this method and poll the attempt while waiting.
+    ///
+    /// # Errors
+    /// Returns an error for cancellation, expiry or a failed probe.
+    fn preflight_attempt(
+        &self,
+        attempt: &WirelessAttempt,
+        plan: &WirelessPlan,
+    ) -> io::Result<WirelessImpact> {
+        attempt.check()?;
+        let impact = self.preflight(plan)?;
+        attempt.check()?;
+        Ok(impact)
+    }
+
     /// Recheck consent, authorize once and acquire a lease; clean up partial state on failure.
     /// # Errors
     /// Returns an error on cancellation, denial, deadline or OS failure.

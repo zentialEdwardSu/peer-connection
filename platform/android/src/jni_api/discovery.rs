@@ -76,6 +76,41 @@ struct DiscoveryState {
     matches: HashMap<CandidateId, (D1CandidateMatches, Instant)>,
 }
 
+fn remember_candidate(
+    entries: &mut HashMap<CandidateId, (D1CandidateMatches, Instant)>,
+    id: CandidateId,
+    observed: D1CandidateMatches,
+    now: Instant,
+) {
+    if entries.len() >= 64
+        && !entries.contains_key(&id)
+        && let Some((&oldest, _)) = entries.iter().min_by_key(|(_, (_, seen))| *seen)
+    {
+        entries.remove(&oldest);
+    }
+    entries.insert(id, (observed, now));
+}
+
+#[cfg(test)]
+#[test]
+fn match_cache_preserves_refreshes_and_evicts_the_oldest() {
+    let hint = D1Hint::decode([0xd1, 0x1e, 1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+    let mut entries = HashMap::new();
+    let start = Instant::now();
+    let observed = D1CandidateMatches::observe(None, hint, &[], start);
+    for (tick, id) in (0..64).chain([0, 64]).enumerate() {
+        remember_candidate(
+            &mut entries,
+            CandidateId(id),
+            observed,
+            start + Duration::from_millis(tick as u64),
+        );
+    }
+    assert_eq!(entries.len(), 64);
+    assert!(entries.contains_key(&CandidateId(0)));
+    assert!(!entries.contains_key(&CandidateId(1)));
+}
+
 impl DiscoveryState {
     fn update_advertising(
         &mut self,
@@ -342,7 +377,7 @@ jni!(
                     &matches,
                     now,
                 );
-                state.matches.insert(candidate.id, (observed, now));
+                remember_candidate(&mut state.matches, candidate.id, observed, now);
                 authentication = match observed.authentication(now) {
                     D1Authentication::Wait => 1,
                     D1Authentication::Pair if state.flags & 4 != 0 => 2,

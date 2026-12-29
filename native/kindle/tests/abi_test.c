@@ -126,6 +126,20 @@ static void test_dynamic_uuid(void)
         kindle_beacon_describe(&result, NULL, &ad);
         CHECK(!ad.has_dynamic_hint);
     }
+    result.payload[11] = 0xd4;
+    const uint8_t good_d4[] = {0x1c, 0x1f, 0x3e, 0x5c};
+    for (size_t i = 0; i < sizeof good_d4; ++i) {
+        result.payload[10] = good_d4[i];
+        kindle_beacon_describe(&result, NULL, &ad);
+        CHECK(ad.has_dynamic_hint && ad.dynamic_uuid[6] == 0xd4 &&
+              ad.dynamic_uuid[7] == good_d4[i]);
+    }
+    const uint8_t bad_d4[] = {0x0c, 0x10, 0x3c, 0x5e, 0x7e, 0x9e};
+    for (size_t i = 0; i < sizeof bad_d4; ++i) {
+        result.payload[10] = bad_d4[i];
+        kindle_beacon_describe(&result, NULL, &ad);
+        CHECK(!ad.has_dynamic_hint);
+    }
     result.payload[11] = 0xd2;
     result.payload[10] = 0x1f;
 
@@ -426,8 +440,31 @@ static void test_mock_gatt_table_lifetime(void)
     CHECK(mock_gatt_observation.notifications == 1);
 }
 
+static void test_invalid_descriptions(void)
+{
+    struct kindle_beacon_ad ad = {.uuid_count = 1};
+    kindle_beacon_result_t result = {0};
+    uint8_t uuid[16];
+    CHECK(!kindle_uuid_parse(NULL, uuid));
+    CHECK(!kindle_uuid_parse("b6e4f100-77b7-4d35-9f52-3b4be45c3010", NULL));
+    kindle_beacon_describe(&result, NULL, NULL);
+    kindle_beacon_describe(NULL, NULL, &ad);
+    CHECK(ad.uuid_count == 0);
+    result.payload_len = sizeof(result.payload) + 1;
+    ad.uuid_count = 1;
+    kindle_beacon_describe(&result, NULL, &ad);
+    CHECK(ad.uuid_count == 0);
+    /* Valid UUID followed by a truncated field must not leak partial results. */
+    const uint8_t malformed[] = {3, 3, 0x0d, 0x18, 9, 0x01};
+    memcpy(result.payload, malformed, sizeof malformed);
+    result.payload_len = sizeof malformed;
+    kindle_beacon_describe(&result, NULL, &ad);
+    CHECK(ad.uuid_count == 0 && !ad.matched_target);
+}
+
 int main(void)
 {
+    test_invalid_descriptions();
     test_layout_and_uuid();
     test_dynamic_uuid();
     test_rejections();

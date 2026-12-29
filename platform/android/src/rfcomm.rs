@@ -1,7 +1,7 @@
 use std::{
     io,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering::AcqRel},
     },
 };
@@ -9,17 +9,22 @@ use std::{
 use jni::{
     JNIEnv, JavaVM,
     errors::Result as JniResult,
-    objects::{GlobalRef, JObject, JValue},
+    objects::{GlobalRef, JByteArray, JObject, JString, JValue},
 };
 use peer_platform::bluetooth::{
-    BlockingRfcommSocket, BluetoothAddress, BoxBluetoothStream, BufferedRfcommStream,
-    RfcommEndpoint, RfcommFuture, RfcommListener, RfcommProvider, RfcommService, validate_service,
+    BlockingRfcommSocket, BluetoothAddress, BluetoothPairingMode, BoxBluetoothStream,
+    BufferedRfcommStream, ClassicDevice, ClassicInquiry, RfcommEndpoint, RfcommFuture,
+    RfcommListener, RfcommProvider, RfcommService,
 };
 
-/// Android adapter using the public secure Bluetooth socket APIs and system SDP.
+use crate::{android::lock, jni_api::read_byte_range};
+
+/// Android adapter using public Bluetooth socket APIs and system SDP.
 pub struct AndroidRfcomm {
     adapter: JavaObject,
     address: Option<BluetoothAddress>,
+    pairing: BluetoothPairingMode,
+    platform: Option<GlobalRef>,
 }
 
 impl AndroidRfcomm {
@@ -68,7 +73,9 @@ impl AndroidRfcomm {
                 .l()?;
             global_if_present(env, &adapter)
         })?;
-        Self::from_adapter(vm, adapter)
+        let mut provider = Self::from_adapter(vm, adapter)?;
+        provider.platform = Some(peer.clone());
+        Ok(provider)
     }
 
     fn from_adapter(vm: Arc<JavaVM>, adapter: Option<GlobalRef>) -> io::Result<Self> {
@@ -81,6 +88,8 @@ impl AndroidRfcomm {
         Ok(Self {
             adapter: JavaObject { vm, object },
             address: None,
+            pairing: BluetoothPairingMode::System,
+            platform: None,
         })
     }
 
@@ -92,9 +101,17 @@ impl AndroidRfcomm {
         self
     }
 
+    /// Select the RFCOMM pairing mode. Application pairing is for SDK-authenticated sessions.
+    #[must_use]
+    pub const fn with_pairing_mode(mut self, pairing: BluetoothPairingMode) -> Self {
+        self.pairing = pairing;
+        self
+    }
+
     fn create_listener(
         adapter: &JavaObject,
         service: RfcommService,
+        pairing: BluetoothPairingMode,
     ) -> io::Result<Arc<JavaSocket>> {
         adapter.call("register RFCOMM service", |env, object| {
             let uuid = make_uuid(env, service)?;
@@ -102,7 +119,12 @@ impl AndroidRfcomm {
             let socket = env
                 .call_method(
                     object,
-                    "listenUsingRfcommWithServiceRecord",
+                    match pairing {
+                        BluetoothPairingMode::System => "listenUsingRfcommWithServiceRecord",
+                        BluetoothPairingMode::Application => {
+                            "listenUsingInsecureRfcommWithServiceRecord"
+                        }
+                    },
                     "(Ljava/lang/String;Ljava/util/UUID;)Landroid/bluetooth/BluetoothServerSocket;",
                     &[JValue::Object(&name), JValue::Object(&uuid)],
                 )?
@@ -114,6 +136,7 @@ impl AndroidRfcomm {
     fn create_client(
         adapter: &JavaObject,
         endpoint: RfcommEndpoint,
+        pairing: BluetoothPairingMode,
     ) -> io::Result<Arc<JavaSocket>> {
         adapter.call("create RFCOMM client socket", |env, object| {
             let address = env.new_string(endpoint.address.to_string())?;
@@ -129,7 +152,12 @@ impl AndroidRfcomm {
             let socket = env
                 .call_method(
                     &device,
-                    "createRfcommSocketToServiceRecord",
+                    match pairing {
+                        BluetoothPairingMode::System => "createRfcommSocketToServiceRecord",
+                        BluetoothPairingMode::Application => {
+                            "createInsecureRfcommSocketToServiceRecord"
+                        }
+                    },
                     "(Ljava/util/UUID;)Landroid/bluetooth/BluetoothSocket;",
                     &[JValue::Object(&uuid)],
                 )?
@@ -137,9 +165,64 @@ impl AndroidRfcomm {
             JavaSocket::adopt(env, adapter.vm.clone(), &socket)
         })
     }
+
+    fn application_stage(&self, stage: &'static str) {
+        if self.pairing != BluetoothPairingMode::Application || self.platform.is_none() {
+            return;
+        }
+        // Fixed-stage diagnostic only. Android's log filter controls its visibility.
+        let _ = with_env(&self.adapter.vm, "record RFCOMM stage", |env| {
+            let tag = env.new_string("PeerRfcomm")?;
+            let stage = env.new_string(stage)?;
+            env.call_static_method(
+                "android/util/Log",
+                "d",
+                "(Ljava/lang/String;Ljava/lang/String;)I",
+                &[JValue::Object(&tag), JValue::Object(&stage)],
+            )?;
+            Ok(())
+        });
+    }
 }
 
 impl RfcommProvider for AndroidRfcomm {
+    fn pairing_mode(&self) -> BluetoothPairingMode {
+        self.pairing
+    }
+
+    fn can_offer_endpoint(&self) -> bool {
+        self.address.is_some()
+    }
+
+    fn inquire(&self, service: RfcommService) -> RfcommFuture<'_, Box<dyn ClassicInquiry>> {
+        Box::pin(async move {
+            self.pairing.validate_service(service)?;
+            let platform = self.platform.as_ref().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "Classic inquiry requires AndroidPlatform",
+                )
+            })?;
+            let vm = self.adapter.vm.clone();
+            let object = with_env(&vm, "start Classic Bluetooth inquiry", |env| {
+                let uuid = make_uuid(env, service)?;
+                let inquiry = env
+                    .call_method(
+                        platform.as_obj(),
+                        "classicInquiry",
+                        "(Ljava/util/UUID;)Lio/peerconnection/android/NativeClassicInquiry;",
+                        &[JValue::Object(&uuid)],
+                    )?
+                    .l()?;
+                env.new_global_ref(inquiry)
+            })?;
+            Ok(Box::new(AndroidClassicInquiry {
+                java: JavaObject { vm, object },
+                service,
+            }) as Box<dyn ClassicInquiry>)
+        })
+    }
+
     fn is_bonded(&self, address: BluetoothAddress) -> RfcommFuture<'_, bool> {
         Box::pin(async move {
             let adapter = self.adapter.clone();
@@ -196,12 +279,15 @@ impl RfcommProvider for AndroidRfcomm {
 
     fn listen(&self, service: RfcommService) -> RfcommFuture<'_, Box<dyn RfcommListener>> {
         Box::pin(async move {
-            validate_service(service)?;
+            self.pairing.validate_service(service)?;
             let adapter = self.adapter.clone();
-            let socket =
-                tokio::task::spawn_blocking(move || Self::create_listener(&adapter, service))
-                    .await
-                    .map_err(io::Error::other)??;
+            let pairing = self.pairing;
+            let socket = tokio::task::spawn_blocking(move || {
+                Self::create_listener(&adapter, service, pairing)
+            })
+            .await
+            .map_err(io::Error::other)??;
+            self.application_stage("APPLICATION_RFCOMM_LISTENING");
             Ok(Box::new(AndroidListener {
                 socket,
                 service,
@@ -213,14 +299,18 @@ impl RfcommProvider for AndroidRfcomm {
 
     fn dial(&self, endpoint: RfcommEndpoint) -> RfcommFuture<'_, BoxBluetoothStream> {
         Box::pin(async move {
-            validate_service(endpoint.service)?;
+            self.pairing.validate_service(endpoint.service)?;
+            self.application_stage("APPLICATION_RFCOMM_DIAL");
             let adapter = self.adapter.clone();
-            let socket =
-                tokio::task::spawn_blocking(move || Self::create_client(&adapter, endpoint))
-                    .await
-                    .map_err(io::Error::other)??;
+            let pairing = self.pairing;
+            let socket = tokio::task::spawn_blocking(move || {
+                Self::create_client(&adapter, endpoint, pairing)
+            })
+            .await
+            .map_err(io::Error::other)??;
             let mut cancel = CloseOnCancel(Some(socket.clone()));
             let client = socket.clone();
+            self.application_stage("APPLICATION_RFCOMM_CONNECT");
             tokio::task::spawn_blocking(move || {
                 client.java.call("connect RFCOMM socket", |env, object| {
                     env.call_method(object, "connect", "()V", &[])?.v()
@@ -228,9 +318,84 @@ impl RfcommProvider for AndroidRfcomm {
             })
             .await
             .map_err(io::Error::other)??;
+            self.application_stage("APPLICATION_RFCOMM_CONNECTED");
             cancel.0 = None;
             Ok(Box::new(BufferedRfcommStream::new(socket)) as BoxBluetoothStream)
         })
+    }
+}
+
+struct AndroidClassicInquiry {
+    java: JavaObject,
+    service: RfcommService,
+}
+
+impl ClassicInquiry for AndroidClassicInquiry {
+    fn next(&mut self) -> RfcommFuture<'_, Option<ClassicDevice>> {
+        Box::pin(async move {
+            loop {
+                let (event, stopped) =
+                    self.java
+                        .call("poll Classic Bluetooth inquiry", |env, inquiry| {
+                            let device = env
+                                .call_method(
+                                    inquiry,
+                                    "poll",
+                                    "()Lio/peerconnection/android/NativeClassicDevice;",
+                                    &[],
+                                )?
+                                .l()?;
+                            if device.is_null() {
+                                return Ok((
+                                    None,
+                                    env.call_method(inquiry, "stopped", "()Z", &[])?.z()?,
+                                ));
+                            }
+                            let bytes = JByteArray::from(
+                                env.call_method(&device, "getAddress", "()[B", &[])?.l()?,
+                            );
+                            let bytes = env.convert_byte_array(&bytes)?;
+                            let name = env
+                                .call_method(&device, "getName", "()Ljava/lang/String;", &[])?
+                                .l()?;
+                            let name = if name.is_null() {
+                                None
+                            } else {
+                                Some(env.get_string(&JString::from(name))?.into())
+                            };
+                            Ok((Some((bytes, name)), false))
+                        })?;
+                if let Some((bytes, name)) = event {
+                    let address: [u8; 6] = bytes.try_into().map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid Classic Bluetooth address",
+                        )
+                    })?;
+                    return Ok(Some(ClassicDevice {
+                        endpoint: RfcommEndpoint {
+                            address: BluetoothAddress::new(address)?,
+                            service: self.service,
+                        },
+                        name,
+                    }));
+                }
+                if stopped {
+                    return Ok(None);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        })
+    }
+}
+
+impl Drop for AndroidClassicInquiry {
+    fn drop(&mut self) {
+        let _ = self
+            .java
+            .call("stop Classic Bluetooth inquiry", |env, inquiry| {
+                env.call_method(inquiry, "close", "()V", &[])?.v()
+            });
     }
 }
 
@@ -289,6 +454,13 @@ impl Drop for CloseOnCancel {
 struct JavaSocket {
     java: JavaObject,
     closed: AtomicBool,
+    // Only reads hold this lock. Closing the socket must be able to interrupt a blocked read.
+    read_buffer: Mutex<Option<JavaReadBuffer>>,
+}
+
+struct JavaReadBuffer {
+    array: GlobalRef,
+    capacity: i32,
 }
 
 impl JavaSocket {
@@ -300,35 +472,65 @@ impl JavaSocket {
         Ok(Arc::new(Self {
             java: JavaObject { vm, object },
             closed: AtomicBool::new(false),
+            read_buffer: Mutex::new(None),
         }))
     }
 }
 
+fn checked_read_size(count: i32, requested: usize) -> io::Result<usize> {
+    if count == -1 {
+        return Ok(0);
+    }
+    usize::try_from(count)
+        .ok()
+        .filter(|&length| length <= requested)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid Android RFCOMM read length",
+            )
+        })
+}
+
 impl BlockingRfcommSocket for JavaSocket {
     fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
         let length = i32::try_from(buffer.len()).map_err(io::Error::other)?;
-        let (bytes, count) = self.java.call("read RFCOMM stream", |env, object| {
+        let mut cached = lock(&self.read_buffer);
+        self.java.call("read RFCOMM stream", |env, object| {
+            if cached
+                .as_ref()
+                .is_none_or(|buffer| buffer.capacity < length)
+            {
+                let bytes = env.new_byte_array(length)?;
+                *cached = Some(JavaReadBuffer {
+                    array: env.new_global_ref(&bytes)?,
+                    capacity: length,
+                });
+            }
+            let cache = cached.as_ref().expect("read buffer initialized");
+            let bytes: &JByteArray<'_> = cache.array.as_obj().into();
             let input = env
                 .call_method(object, "getInputStream", "()Ljava/io/InputStream;", &[])?
                 .l()?;
-            let bytes = env.new_byte_array(length)?;
             let count = env
-                .call_method(&input, "read", "([B)I", &[JValue::Object(&bytes)])?
+                .call_method(
+                    &input,
+                    "read",
+                    "([BII)I",
+                    &[JValue::Object(bytes), JValue::Int(0), JValue::Int(length)],
+                )?
                 .i()?;
-            Ok((env.convert_byte_array(&bytes)?, count))
-        })?;
-        if count == -1 {
-            return Ok(0);
-        }
-        let count = usize::try_from(count).map_err(io::Error::other)?;
-        if count > buffer.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid Android RFCOMM read length",
-            ));
-        }
-        buffer[..count].copy_from_slice(&bytes[..count]);
-        Ok(count)
+            let valid = checked_read_size(count, buffer.len());
+            if let Ok(count) = valid
+                && count > 0
+            {
+                read_byte_range(env, bytes, 0, &mut buffer[..count])?;
+            }
+            Ok(valid)
+        })?
     }
 
     fn write_all(&self, buffer: &[u8]) -> io::Result<()> {
@@ -436,4 +638,26 @@ fn make_uuid<'a>(env: &mut JNIEnv<'a>, service: RfcommService) -> JniResult<JObj
         "(JJ)V",
         &[JValue::Long(high), JValue::Long(low)],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfcomm_read_copies_only_a_valid_prefix() {
+        assert_eq!(checked_read_size(-1, 16_384).unwrap(), 0);
+        assert_eq!(checked_read_size(0, 16_384).unwrap(), 0);
+        assert_eq!(checked_read_size(143, 16_384).unwrap(), 143);
+        assert_eq!(checked_read_size(16_384, 16_384).unwrap(), 16_384);
+        // A shorter subsequent read can reuse a larger array, but cannot return more than requested.
+        assert_eq!(
+            checked_read_size(128, 64).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            checked_read_size(-2, 16_384).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
 }

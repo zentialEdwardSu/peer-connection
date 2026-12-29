@@ -9,7 +9,7 @@ use peer_security::bootstrap::PendingBootstrap;
 use tokio::time::timeout_at;
 #[cfg(test)]
 mod tests;
-use crate::{ConnectedPeer, Error, Event, Host, PeerId, PeerRuntime, TransportPolicy};
+use crate::{ConnectedPeer, Error, Event, Host, PeerId, PeerRuntime};
 #[cfg(test)]
 use std::time::Duration;
 #[cfg(test)]
@@ -100,6 +100,17 @@ pub(super) struct TrustSnapshot {
 }
 
 impl TrustSnapshot {
+    pub(super) fn check_pending(
+        self,
+        runtime: &PeerRuntime,
+        pending: &PendingBootstrap,
+    ) -> Result<(), Error> {
+        self.check(runtime, pending.peer_id())?;
+        pending
+            .validate_resume(self.peer_epoch)
+            .map_err(|_| Error::UntrustedPeer)
+    }
+
     pub(super) fn capture(runtime: &PeerRuntime, peer: PeerId) -> Result<Self, Error> {
         let snapshot = Self {
             runtime_epoch: runtime.trust_epoch(),
@@ -205,7 +216,7 @@ impl AcceptedHandoff {
 
     fn matches(&self, peer: &ConnectedPeer) -> bool {
         self.runtime
-            .can_reuse(peer, self.pending.peer_id(), TransportPolicy::Auto)
+            .can_reuse(peer, self.pending.peer_id(), self.runtime.initial_policy())
     }
 
     pub(super) async fn associate(
@@ -242,7 +253,7 @@ impl AcceptedHandoff {
                         .connect_with_policy(
                             self.evidence.endpoint.into(),
                             self.pending.peer_id(),
-                            TransportPolicy::Auto,
+                            self.runtime.initial_policy(),
                         )
                         .await?
                 }
@@ -354,9 +365,19 @@ impl VerificationEvidence {
             }
             Ok::<_, Error>(())
         };
+        Self::confirm_messages(peer, initiator, self.request(), admit).await?;
+        Ok(session)
+    }
+
+    pub(super) async fn confirm_messages<F: Future<Output = Result<(), Error>>>(
+        peer: &ConnectedPeer,
+        initiator: bool,
+        request: Vec<u8>,
+        admit: impl Fn() -> F,
+    ) -> Result<(), Error> {
         if initiator {
             admit().await?;
-            let ack = peer.call(self.request()).await?;
+            let ack = peer.call(request.clone()).await?;
             admit().await?;
             if ack != ACK {
                 return Err(Error::Protocol("handoff acknowledgement mismatch"));
@@ -371,7 +392,7 @@ impl VerificationEvidence {
             }
             call.reply(REVERSE.to_vec()).await?;
         } else {
-            if call.payload() != self.request() {
+            if call.payload() != request {
                 return Err(Error::Protocol("handoff association rejected"));
             }
             admit().await?;
@@ -380,7 +401,7 @@ impl VerificationEvidence {
                 return Err(Error::Protocol("reverse handoff acknowledgement mismatch"));
             }
         }
-        Ok(session)
+        Ok(())
     }
 
     pub(super) async fn associate_first(

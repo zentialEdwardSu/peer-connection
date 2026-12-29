@@ -85,6 +85,7 @@ struct State {
     pins: PinStore,
     admissions: AsyncMutex<Admissions>,
     trust_writes: Mutex<()>,
+    handoffs: Arc<Semaphore>,
     epoch: watch::Sender<u64>,
     dials: Mutex<HashMap<DialKey, Weak<Dial>>>,
 }
@@ -134,17 +135,26 @@ struct Admissions {
 pub struct PeerRuntime(Arc<State>, SocketRoute, Arc<TransportConfig>);
 
 #[derive(Clone)]
-pub(crate) struct RuntimeId(Weak<State>);
+pub(crate) struct RuntimeId(Arc<RuntimeOwner>);
+
+#[derive(Clone)]
+struct RuntimeOwner {
+    state: Weak<State>,
+    radio: Option<rfcomm::AuthenticatedRadio>,
+}
 
 impl RuntimeId {
     fn matches(&self, runtime: &PeerRuntime) -> bool {
-        self.0.ptr_eq(&Arc::downgrade(&runtime.0))
+        self.0.state.ptr_eq(&Arc::downgrade(&runtime.0))
     }
 }
 
 impl PeerRuntime {
     fn owner(&self) -> RuntimeId {
-        RuntimeId(Arc::downgrade(&self.0))
+        RuntimeId(Arc::new(RuntimeOwner {
+            state: Arc::downgrade(&self.0),
+            radio: None,
+        }))
     }
 }
 
@@ -154,6 +164,7 @@ type ClientTls = peer_quic::ClientTls;
 type ClientTls = Arc<rustls::ClientConfig>;
 
 struct TransportConfig {
+    initial_policy: TransportPolicy,
     mobile: mobile::Options,
     tls_policy: TlsPolicy,
     tcp_server: TlsAcceptor,
@@ -186,6 +197,7 @@ impl TransportConfig {
         let quic_server = peer_quic::ServerTls::with_policy(identity, pins, tls_policy)?;
         Ok(Self {
             mobile: mobile::Options::default(),
+            initial_policy: TransportPolicy::Auto,
             tls_policy,
             #[cfg(feature = "quic")]
             tcp_server: TlsAcceptor::from(quic_server.tcp_config()),
@@ -208,6 +220,7 @@ impl TransportConfig {
     fn scoped(&self) -> Self {
         Self {
             mobile: self.mobile.clone(),
+            initial_policy: self.initial_policy,
             tls_policy: self.tls_policy,
             tcp_server: self.tcp_server.clone(),
             #[cfg(feature = "quic")]
@@ -224,6 +237,16 @@ impl TransportConfig {
 }
 
 impl PeerRuntime {
+    pub(crate) fn with_initial_policy(&self, policy: TransportPolicy) -> Self {
+        let mut config = self.2.scoped();
+        config.initial_policy = policy;
+        Self(self.0.clone(), self.1.clone(), Arc::new(config))
+    }
+
+    pub(crate) fn initial_policy(&self) -> TransportPolicy {
+        self.2.initial_policy
+    }
+
     pub(crate) fn close_owned_wireless(&self) -> io::Result<()> {
         self.1.close_owned_wireless()
     }
@@ -250,6 +273,14 @@ impl PeerRuntime {
     /// Returns an error if the identity or pin store cannot be opened.
     pub fn open_compact(directory: impl AsRef<Path>) -> Result<Self, Error> {
         Self::open_with(directory.as_ref(), true, Identity::load_or_generate)
+    }
+
+    pub(crate) fn reserve_handoff(&self) -> io::Result<tokio::sync::OwnedSemaphorePermit> {
+        self.0
+            .handoffs
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| io::ErrorKind::WouldBlock.into())
     }
 
     fn handshake_slots(&self) -> usize {
@@ -389,6 +420,13 @@ impl PeerRuntime {
         Ok(tls)
     }
 
+    /// Track the original writer through asynchronous platform teardown without
+    /// prolonging its lifetime. A later open still needs to acquire its own lock.
+    #[doc(hidden)]
+    pub fn store_cleanup_pending(&self) -> impl Fn() -> bool + Send + Sync + use<> {
+        self.0.pins.writer_pending()
+    }
+
     /// Opens a device with an OS-wrapped persistent identity.
     ///
     /// # Errors
@@ -451,6 +489,7 @@ impl PeerRuntime {
                 pins,
                 admissions: AsyncMutex::default(),
                 trust_writes: Mutex::default(),
+                handoffs: Arc::new(Semaphore::new(4)),
                 epoch,
                 dials: Mutex::default(),
             }),
@@ -1728,6 +1767,46 @@ impl Client {
     }
 }
 
+fn terminal_accept(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::InvalidInput | io::ErrorKind::NotConnected | io::ErrorKind::Unsupported
+    )
+}
+
+// One-shot listeners race a small number of untrusted handshakes. The
+// caller owns the overall deadline and consumes the proof only for the winner.
+async fn first_authenticated<S, T, F, H>(
+    accept: impl Fn() -> F,
+    budget: Duration,
+    handshake: impl Fn(S) -> H,
+    valid: impl Fn(&T) -> bool,
+) -> Result<T, Error>
+where
+    F: Future<Output = io::Result<S>>,
+    H: Future<Output = Result<T, Error>> + Send + 'static,
+    T: Send + 'static,
+{
+    let mut tasks = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            result = tasks.join_next(), if !tasks.is_empty() => {
+                if let Some(Ok(Ok(Ok(value)))) = result && valid(&value) {
+                    return Ok(value);
+                }
+            }
+            socket = accept(), if tasks.len() < 4 => {
+                match socket {
+                    Ok(socket) => { tasks.spawn(tokio::time::timeout(budget, handshake(socket))); }
+                    Err(error) if terminal_accept(&error) => return Err(error.into()),
+                    Err(_) => tokio::time::sleep(Duration::from_millis(25)).await,
+                }
+            }
+        }
+    }
+}
+
 async fn serve(
     runtime: PeerRuntime,
     listener: TcpListener,
@@ -1743,8 +1822,14 @@ async fn serve(
             _ = stop.changed() => break,
             result = listener.accept() => result,
         };
-        let Ok((socket, _)) = accepted else {
-            break;
+        let (socket, _) = match accepted {
+            Ok(pair) => pair,
+            Err(error) if terminal_accept(&error) => break,
+            Err(_) => {
+                // Includes process/system descriptor exhaustion. Never spin.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
         };
         let Ok(slot) = handshakes.clone().try_acquire_owned() else {
             continue;

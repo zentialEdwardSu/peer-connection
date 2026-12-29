@@ -1,14 +1,14 @@
 # Peer Connection V5
 
-Peer Connection is a Rust 2024 SDK for authenticated calls, notifications, and duplex byte streams between two devices. The nearby picker starts LAN and BLE discovery together. [Multi-medium sessions](docs/multi-medium.md) can keep the same calls and streams open across TCP, QUIC and authorized Bluetooth Classic RFCOMM paths.
+Peer Connection is a Rust 2024 SDK for authenticated calls, notifications, and duplex byte streams between two devices. Applications choose LAN discovery, legacy BLE or Classic Bluetooth inquiry independently of the data transport. [Multi-medium sessions](docs/multi-medium.md) can keep the same calls and streams open across TCP, QUIC and authorized Bluetooth Classic RFCOMM paths.
 
 [Compatibility](#compatibility) · [Connection methods](#connection-methods) · [Measurements](#hardware-measurements) · [Rust SDK](#rust-sdk) · [Build and test](#build-and-test) · [Wire protocol](docs/protocol-v5.md)
 
-[SDK 审查整改记录与升级说明](docs/sdk-review-fixes.zh-CN.md)
+[高速蓝牙接入与实测](docs/high-speed-bluetooth.zh-CN.md) · [Manual route changes and recovery](docs/session-mobility.md) · [SDK 审查整改记录与升级说明](docs/sdk-review-fixes.zh-CN.md)
 
 ## Compatibility
 
-The hardware results below predate parallel discovery, RFCOMM and session migration. Those features have loopback and simulated-path coverage. Hardware interoperability and Bluetooth throughput still need measurement.
+Windows and Android support two caller-selected RFCOMM policies. System pairing remains the default. To pair independently, select `BluetoothPairingMode::Application` or `AndroidBluetoothPairingMode.APPLICATION` on both sides. On a Windows 11 PC and an Android 17 phone with no system bond, both listener roles passed first contact, pinned reconnection, simultaneous transfer and recovery of the original pipe after an interrupted upload or download. The OS can still negotiate a temporary Bluetooth link key. See [setup and hardware results](docs/high-speed-bluetooth.zh-CN.md) for the tested conditions and platform limits. Kindle Scribe has verified BLE bootstrap and IP data support. Classic sockets are unavailable through the current Scribe adapter.
 
 The M1.2-C4 hardware run at `8822295` passed **36 of 36 applicable cases**. The devices were Windows 11 with one Realtek 8922AE Wi-Fi adapter, a Xiaomi 2407FRK8EC running Android 16 with HyperOS, and a Kindle Scribe 2024 running firmware 5.20.3. The optional Android group label was added after this run.
 
@@ -22,7 +22,13 @@ Android and Kindle retained their original WLANs in every applicable run. The in
 
 ## Connection methods
 
-### First pair and code-free resume
+### Bluetooth Classic without IP
+
+Use `PeerSdk::bluetooth(runtime, provider)` or [AndroidPeerSdk.openBluetoothOnly](bindings/android/README.md). For first contact configure a private invitation and either a legacy BLE driver for authenticated GATT bootstrap or a Classic SDP listener and inquiry. OS pairing and SDK trust are separate. Use `LinkSelection::exact(PathKind::Bluetooth, Carrier::Rfcomm)` to select data over Classic. There are no BLE application streams, data broadcasts or IP fallbacks in this mode.
+
+For an application that may later join a LAN, use `PeerSdk::bluetooth_first` or a LAN picker with `with_rfcomm`. Keep the returned connection alive, publish permitted interfaces through `update_session_paths`, observe `subscribe_candidates()` and call `upgrade` after the caller selects a new route.
+
+### IP first pair and code-free resume
 
 Use the [transfer demo](demo/README.md) on Windows, Android and Kindle. Choose the same network mode on both devices. Discovery selects the roles for the pair.
 
@@ -91,12 +97,12 @@ The [V5 performance audit](docs/v5-protocol-performance-audit.zh-CN.md#4-分平�
 
 Android apps with their own Rust library can [embed the Android platform](platform/android/README.md) to open a protected runtime and obtain SDK-managed LAN, BLE and Wi-Fi Direct adapters. Kotlin-only clients can continue using `AndroidPeerSdk.open`.
 
-For nearby devices, configure the authorized network and available radio once.
+For a mixed nearby picker, configure the authorized network and available radio once.
 `PeerSdk::lan` works on a PC without Bluetooth. Add `with_ble_factory` for lazy
 radio startup or use `PeerSdk::automatic` with a driver, LAN and Wi-Fi Direct.
 `discover()` starts both sources independently by default. Use
 `discover_with_options(DiscoveryOptions { udp: true, ble: false })` for a LAN-only
-round. D2 BLE and PCD6 UDP share a per-round identifier. A failed pairing never silently
+round. Use `discover_with_sources` for Classic inquiry or concurrent sources. D2/D4 BLE and PCD6 UDP share a per-round identifier. A failed pairing never silently
 changes the network or retries under a different identity.
 
 A connection is bidirectional. To let a device host a Wi-Fi Direct group even
@@ -111,8 +117,11 @@ this decision.
 With a configured SDK, a picker can pass its selection directly to the connection call.
 
 ```rust
-let device = sdk.discover().await?.next().await?;
-let connection = sdk.connect(device).await?;
+let mut picker = sdk.discover().await?;
+let device = picker.next().await?;
+// A real UI chooses a device and one of device.links().
+let target = peer_runtime::LinkSelection::new(peer_runtime::PathKind::Lan);
+let connection = sdk.connect_via(device, target).await?;
 // Keep consuming inbound events while waiting for a reply.
 let response = tokio::select! {
     reply = connection.call(b"hello".to_vec()) => reply?,
@@ -135,9 +144,11 @@ knows the public peer ID can correlate D2 and PCD6 broadcasts across networks,
 including after revocation. A discovery round expires after 120 seconds.
 See [discovery and recovery](docs/multi-medium.md) for the threat model.
 
-Nearby connections and BLE handoffs negotiate logical sessions and recover
-automatically. Available platform drivers supply secure Classic fallback for
-bonded peers. Use `SessionPaths` to override defaults or add authorized interfaces.
+For mixed rows use `connect_via` to select a medium, optionally with a required carrier.
+Initial errors go back to the caller. A healthy session changes paths only on request.
+The default recovery policy retries the failed path. Both sides must authorize
+other paths with `SessionPaths::with_fallbacks`. A return to the former route
+also requires an explicit request while the new path remains healthy.
 
 See the [session migration tests](crates/peer-runtime/tests/mobile.rs) for the
 complete stream pattern. A `Pipe` implements Tokio `AsyncRead` and `AsyncWrite`.

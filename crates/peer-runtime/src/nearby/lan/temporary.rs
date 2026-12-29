@@ -2,9 +2,9 @@
 //! comparison. The one-shot pairing listener belongs to an isolated runtime.
 
 use super::{
-    Active, Arc, AtomicBool, BleRole, Connection, Duration, Error, Instant, NonZeroU16, Offer,
-    Ordering, Packet, Path, Request, RoundId, SocketAddr, binding, invitation_code,
-    receive_datagram, time, worker,
+    Active, Arc, BleRole, Connection, Duration, Error, Instant, NonZeroU16, Offer, Ordering,
+    Packet, Path, Request, RoundId, SocketAddr, binding, invitation_code, receive_datagram, time,
+    worker,
 };
 use crate::{
     bootstrap::SpakeInvitation,
@@ -37,8 +37,6 @@ impl Active {
     pub(in crate::nearby) async fn connect_temporary(
         mut self,
         path: Path,
-        fallback: bool,
-        committed: &AtomicBool,
         callback: Arc<Confirm>,
         deadline: Instant,
     ) -> Result<Connection, Error> {
@@ -47,10 +45,7 @@ impl Active {
         }
         self.runtime = self.runtime.temporary_scope()?;
         match path {
-            Path::Lan(offer) => {
-                self.invite(offer, fallback, committed, callback, deadline)
-                    .await
-            }
+            Path::Lan(offer) => self.invite(offer, callback, deadline).await,
             Path::IncomingLan(request) => self.accept_temporary(request, callback, deadline).await,
             _ => Err(Error::Protocol("expected a LAN invitation")),
         }
@@ -59,8 +54,6 @@ impl Active {
     async fn invite(
         mut self,
         offer: Offer,
-        fallback: bool,
-        committed: &AtomicBool,
         callback: Arc<Confirm>,
         deadline: Instant,
     ) -> Result<Connection, Error> {
@@ -76,19 +69,15 @@ impl Active {
         .encode();
         let mut retry = time::interval(Duration::from_millis(350));
         retry.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
-        let acknowledge_until = time::Instant::now() + Duration::from_millis(2500);
         let (public, port) = loop {
             tokio::select! {
                 () = self.runtime.route_lost() => return Err(Error::Disconnected),
-                () = time::sleep_until(acknowledge_until), if fallback && !committed.load(Ordering::Acquire) => return Err(Error::Timeout),
                 _ = retry.tick() => { self.seeker.socket.send_to(&invite, offer.responder).await?; }
                 received = self.seeker.recv() => {
                     let Some((bytes, source)) = receive_datagram(received)? else { continue; };
                     if source != offer.responder { continue; }
                     match Packet::decode(bytes) {
-                        Ok(Packet::Pending { client: a, server: b }) if (a,b) == (client,server) => committed.store(true, Ordering::Release),
                         Ok(Packet::TemporaryResponse { client: a, server: b, public, port }) if (a,b) == (client,server) => {
-                            committed.store(true, Ordering::Release);
                             break (public, port);
                         }
                         _ => {}

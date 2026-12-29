@@ -2,13 +2,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Read, Write},
-    os::{
-        linux::net::SocketAddrExt,
-        unix::{
-            fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt},
-            net::{SocketAddr, UnixDatagram},
-        },
-    },
+    os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
@@ -73,6 +67,8 @@ impl Identity {
     }
 }
 
+pub(crate) const MAX_BASE_NETWORKS: usize = 24;
+
 pub(crate) enum Pending {
     Sta {
         marker: String,
@@ -131,9 +127,9 @@ impl Pending {
                 for line in lines {
                     let (id, disabled) = line.split_once(' ')?;
                     let disabled = disabled.parse().ok()?;
-                    if networks.len() >= 24
-                        || disabled > 2
+                    if disabled > 2
                         || networks.insert(id.parse().ok()?, disabled).is_some()
+                        || networks.len() > MAX_BASE_NETWORKS
                     {
                         return None;
                     }
@@ -198,26 +194,7 @@ impl Store {
         if !valid_name(name) {
             return Err(invalid());
         }
-        match DirBuilder::new().mode(0o700).create(path) {
-            Ok(()) => {
-                // Persist the new directory before relying on a journal in it.
-                if let Some(parent) = path
-                    .parent()
-                    .filter(|parent| !parent.as_os_str().is_empty())
-                {
-                    File::open(parent)?.sync_all()?;
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
-            Err(error) => return Err(error),
-        }
-        let meta = fs::symlink_metadata(path)?;
-        if !meta.is_dir() || meta.mode() & 0o7777 != 0o700 || meta.uid() != uid() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "wireless state directory must be owned and mode 0700",
-            ));
-        }
+        private_directory(path)?;
         Ok(Self {
             path: path.join(format!("{name}.journal")),
         })
@@ -287,11 +264,84 @@ impl Store {
     }
 }
 
-pub(crate) fn lock(index: u32) -> io::Result<UnixDatagram> {
-    // Held for preparation, lease use and rollback. The kernel releases it on
-    // process exit, and aliases of a state directory or socket path can't
-    // bypass it for the same interface in this network namespace.
-    let name = format!("peer-connection.wireless.ifindex.{index}");
-    let addr = SocketAddr::from_abstract_name(name.as_bytes())?;
-    UnixDatagram::bind_addr(&addr)
+fn private_directory(path: &Path) -> io::Result<()> {
+    match DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => {
+            // Persist the new directory before relying on a journal in it.
+            if let Some(parent) = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+            {
+                File::open(parent)?.sync_all()?;
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+        Err(error) => return Err(error),
+    }
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_dir() || meta.mode() & 0o7777 != 0o700 || meta.uid() != uid() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "wireless state directory must be owned and mode 0700",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn lock(index: u32) -> io::Result<File> {
+    // Keep the exclusion domain independent of the caller's journal path.
+    // A private directory prevents other users from claiming the lock name.
+    let user = uid();
+    let base = if user == 0 {
+        PathBuf::from("/run")
+    } else {
+        let runtime = PathBuf::from(format!("/run/user/{user}"));
+        if runtime.try_exists()? {
+            private_directory(&runtime)?;
+            runtime
+        } else {
+            std::env::home_dir().ok_or(io::ErrorKind::NotFound)?
+        }
+    };
+    let directory = base.join(".peer-connection-locks");
+    private_directory(&directory)?;
+    let namespace = fs::metadata("/proc/self/ns/net")?.ino();
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(directory.join(format!("{namespace}-{index}.lock")))?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.uid() != user || meta.mode() & 0o077 != 0 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    file.try_lock().map_err(|error| match error {
+        fs::TryLockError::WouldBlock => io::Error::from(io::ErrorKind::AddrInUse),
+        fs::TryLockError::Error(error) => error,
+    })?;
+    Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn station_journal_accepts_exactly_the_base_limit() {
+        let mut record = Pending::Sta {
+            marker: "original".into(),
+            disconnected: false,
+            selected: true,
+            id: Some(99),
+            networks: (0..24).map(|id| (id, 0)).collect(),
+        }
+        .encode();
+        let decoded = Pending::decode(record.lines()).unwrap();
+        assert_eq!(decoded.encode(), record);
+        record.push_str("24 0\n");
+        assert!(Pending::decode(record.lines()).is_none());
+    }
 }

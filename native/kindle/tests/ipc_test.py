@@ -137,9 +137,9 @@ def wait_for(marker_name):
     assert marker_name in trace(), trace()
 
 
-for version in ("d1", "d2", "d3"):
+for version in ("d1", "d2", "d3", "d4"):
     with session(f"ipc-{version}") as conn:
-        hint = bytes.fromhex(version + ("9e" if version == "d3" else "1f") + "81734ab2107c55e9")
+        hint = bytes.fromhex(version + {"d3": "9e", "d4": "5c"}.get(version, "1f") + "81734ab2107c55e9")
         conn.send(6, 1)
         conn.event(started, 1, data=b"")
         conn.event(candidate, 1, 1, struct.pack("!h", -51) + hint)

@@ -180,9 +180,9 @@ fn real_linux_loopback_socket_factories() {
 }
 
 #[test]
-fn abstract_lock_serializes_processes_and_instances() {
+fn private_lock_serializes_processes_and_instances() {
     // A fresh process checks the kernel lock while the parent holds it.
-    const CHECK: &str = "PEER_TEST_ABSTRACT_LOCK_INDEX";
+    const CHECK: &str = "PEER_TEST_PRIVATE_LOCK_INDEX";
     if let Ok(index) = std::env::var(CHECK) {
         assert_eq!(
             lock(index.parse().unwrap()).unwrap_err().kind(),
@@ -197,7 +197,7 @@ fn abstract_lock_serializes_processes_and_instances() {
         std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "driver::tests::abstract_lock_serializes_processes_and_instances"
+                "driver::tests::private_lock_serializes_processes_and_instances"
             ])
             .env(CHECK, index.to_string())
             .status()

@@ -136,7 +136,7 @@ impl Exchange {
     ///
     /// Returns an error for an invalid point or failed SPAKE2 exchange.
     pub fn receive(self, peer_point: &[u8; 65]) -> Result<Confirm, Error> {
-        if peer_point[0] != 4 {
+        if peer_point == &self.point || peer_point[0] != 4 {
             return Err(Error::Pairing);
         }
         let output = match self.state {
@@ -253,6 +253,15 @@ mod tests {
         let a_point = a.point();
         let b_point = b.point();
         (a.receive(&b_point).unwrap(), b.receive(&a_point).unwrap())
+    }
+
+    #[test]
+    fn rejects_reflected_point() {
+        let a = Pairing::start(Role::Initiator, "054321", [1; 32]).unwrap();
+        let b = Pairing::start(Role::Responder, "054321", [2; 32]).unwrap();
+        let a = a.receive_hello(&b.hello()).unwrap();
+        let point = a.point();
+        assert!(matches!(a.receive(&point), Err(Error::Pairing)));
     }
 
     #[test]
