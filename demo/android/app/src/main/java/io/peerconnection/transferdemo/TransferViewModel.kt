@@ -4,9 +4,14 @@ import android.content.Context
 import android.net.Uri
 import android.os.SystemClock
 import io.peerconnection.android.AndroidDiscoveryOptions
+import io.peerconnection.android.AndroidBluetoothPairingMode
+import io.peerconnection.android.AndroidLinkMedium
+import io.peerconnection.android.AndroidLinkSelection
 import io.peerconnection.android.AndroidNearbyPairing
+import io.peerconnection.android.AndroidNearbyBluetooth
 import io.peerconnection.android.AndroidPeer
 import io.peerconnection.android.AndroidPeerSdk
+import io.peerconnection.android.AndroidSessionOptions
 import io.peerconnection.android.AndroidWifiRole
 import io.peerconnection.android.WirelessApproval
 import kotlinx.coroutines.CancellationException
@@ -22,6 +27,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.flow.update
@@ -50,6 +56,7 @@ internal class TransferViewModel(context: Context, private val onIdle: () -> Uni
     private var background: Job? = null
     private var sdk: AndroidPeerSdk? = null
     private var session: DemoSession? = null
+    private var peer: AndroidPeer? = null
     private var submittedPin: CompletableDeferred<ByteArray?>? = null
     private var displayPin: ByteArray? = null
     private var wirelessApproval: CompletableDeferred<Boolean>? = null
@@ -68,7 +75,7 @@ internal class TransferViewModel(context: Context, private val onIdle: () -> Uni
         }
     }
 
-    fun begin() {
+    fun begin(bluetoothOnly: Boolean = false, classicHost: Boolean = false, applicationPairing: Boolean = false) {
         scope.launch {
             lock.withLock {
                 if (closed) return@withLock
@@ -81,14 +88,30 @@ internal class TransferViewModel(context: Context, private val onIdle: () -> Uni
                     onIdle()
                     return@withLock
                 }
-                state.value = DemoScreen.Discovery(paired = pairedRows, running = true)
-                workflow = scope.launch(start = CoroutineStart.LAZY) { runNetwork(token) }
+                state.value = DemoScreen.Discovery(paired = pairedRows, running = true, bluetoothOnly = bluetoothOnly)
+                workflow = scope.launch(start = CoroutineStart.LAZY) {
+                    runNetwork(token, bluetoothOnly, classicHost, applicationPairing)
+                }
                 workflow?.start()
             }
         }
     }
 
     fun discovery(action: DiscoveryAction) { operations?.trySend(action) }
+    fun upgrade(link: AndroidLinkSelection) {
+        val live = peer ?: return
+        scope.launch {
+            try {
+                live.upgrade(link)
+                val actual = live.currentLink()
+                state.update { (it as? DemoScreen.Live)?.copy(currentLink = actual) ?: it }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                warn("无法切换至 ${link.label()}")
+            }
+        }
+    }
     fun sendFiles(uris: List<Uri>) { session?.sendFiles(uris) }
     fun decideBook(id: String, accept: Boolean) { session?.approve(id, accept) }
     fun cancelBook() { session?.cancelFile() }
@@ -118,7 +141,9 @@ internal class TransferViewModel(context: Context, private val onIdle: () -> Uni
             if (visible) return@launch
             when (val current = state.value) {
                 is DemoScreen.Discovery -> if (current.running) disconnect("发现已暂停")
-                is DemoScreen.Verifying -> disconnect("已取消未完成的验证")
+                // Android's BR/EDR pairing UI may temporarily take the whole screen.
+                is DemoScreen.Verifying -> if (current.selectedMedium != AndroidLinkMedium.CLASSIC_BLUETOOTH)
+                    disconnect("已取消未完成的验证")
                 is DemoScreen.Live -> Unit
             }
         }
@@ -128,7 +153,7 @@ internal class TransferViewModel(context: Context, private val onIdle: () -> Uni
         val current = state.value
         // The SDK tracks the selected path and permitted fallback paths itself.
         // Losing a discovery capability is not permission to force another route.
-        if (current is DemoScreen.Discovery && current.running && !DemoPermissions.canDiscover(app))
+        if (current is DemoScreen.Discovery && current.running && !DemoPermissions.canDiscover(app, current.bluetoothOnly))
             disconnect("请检查连接权限")
     }
 
@@ -196,36 +221,37 @@ internal class TransferViewModel(context: Context, private val onIdle: () -> Uni
         scope.cancel()
     }
 
-    private suspend fun runNetwork(token: Long) {
+    private suspend fun runNetwork(token: Long, bluetoothOnly: Boolean, classicHost: Boolean, applicationPairing: Boolean) {
         var owner: AndroidPeerSdk? = null
         var authenticated: AndroidPeer? = null
+        var links: Job? = null
+        var carrier: Job? = null
         var notice: String? = null
         try {
             recovery.join()
-            val lan = DemoPermissions.lanAddress(app)
-            val ble = DemoPermissions.canBle(app)
-            val direct = DemoPermissions.mayHostGroup(app)
-            if (lan == null && !direct) {
+            val lan = if (bluetoothOnly) null else DemoPermissions.lanAddress(app)
+            val ble = DemoPermissions.canBle(app, bluetoothOnly)
+            val classic = DemoPermissions.canClassic(app)
+            val direct = !bluetoothOnly && DemoPermissions.mayHostGroup(app)
+            if (if (classicHost) !DemoPermissions.canHostClassic(app) else lan == null && !ble && !classic) {
                 notice = "请检查连接权限"
                 return
             }
             val roles = if (direct) setOf(AndroidWifiRole.GROUP_OWNER, AndroidWifiRole.GROUP_CLIENT) else emptySet()
-            val peerSdk = AndroidPeerSdk.open(app, directory = directory, verifiedWifiRoles = roles,
-                consent = { approval -> confirmWireless(token, approval) })
+            val peerSdk = if (bluetoothOnly) AndroidPeerSdk.openBluetoothOnly(app, directory)
+                else AndroidPeerSdk.open(app, directory = directory, verifiedWifiRoles = roles,
+                    consent = { approval -> confirmWireless(token, approval) })
             owner = peerSdk
             sdk = peerSdk
             pairedRows = aliases.rows(peerSdk.pairedPeers())
-            val actions = Channel<DiscoveryAction>(16)
-            operations = actions
-            val live = DiscoveryWorkflow(aliases, pairedRows, actions) { screen ->
-                state.value = screen.copy(paired = pairedRows)
-            }.connect(peerSdk, AndroidDiscoveryOptions(ble = ble, udp = lan != null), lan,
-                AndroidNearbyPairing(::enterPin) { code -> showPin(code) }) { title, paired ->
-                operations = null
-                actions.close()
-                state.value = DemoScreen.Verifying(title, if (paired) "正在连接" else "正在配对")
+            val bluetooth = if (applicationPairing) AndroidNearbyBluetooth(AndroidBluetoothPairingMode.APPLICATION) else null
+            val live = if (classicHost) {
+                awaitClassicPeer(peerSdk, bluetooth)
+            } else {
+                selectPeer(peerSdk, lan, ble, classic, direct, bluetoothOnly, bluetooth)
             }
             authenticated = live
+            peer = live
             clearSecrets()
             val identity = live.peerId()
             val title = aliases.alias(identity) ?: "设备 ${identity.toHex().take(8).uppercase()}"
@@ -233,10 +259,33 @@ internal class TransferViewModel(context: Context, private val onIdle: () -> Uni
             session = business
             business.start()
             pairedRows = aliases.rows(peerSdk.pairedPeers())
-            business.ui.takeWhile { update ->
-                state.value = DemoScreen.Live(title, update)
-                if (!update.connected) notice = update.notice
-                update.connected
+            val actual = MutableStateFlow(live.currentLink())
+            val candidates = MutableStateFlow(emptyList<AndroidLinkSelection>())
+            if (live.supportsLinkChanges()) {
+                links = scope.launch {
+                    try {
+                        live.linkCandidates().collect { candidates.value = it }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        candidates.value = emptyList()
+                    }
+                }
+                carrier = scope.launch {
+                    while (true) {
+                        delay(500)
+                        actual.value = runCatching { live.currentLink() }.getOrElse { break }
+                    }
+                }
+            }
+            combine(business.ui, actual, candidates) { update, link, alternatives ->
+                DemoScreen.Live(title, update, link, alternatives.filter {
+                    it.medium != link.medium || it.protocol != null && it.protocol != link.protocol
+                })
+            }.takeWhile { update ->
+                state.value = update
+                if (!update.session.connected) notice = update.session.notice
+                update.session.connected
             }.collect { }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -248,6 +297,8 @@ internal class TransferViewModel(context: Context, private val onIdle: () -> Uni
             }
         } finally {
             withContext(NonCancellable) {
+                links?.cancelAndJoin()
+                carrier?.cancelAndJoin()
                 operations?.close()
                 operations = null
                 clearSecrets()
@@ -259,12 +310,54 @@ internal class TransferViewModel(context: Context, private val onIdle: () -> Uni
                 }
                 withContext(Dispatchers.IO) { owner?.close() }
                 session = null
+                peer = null
                 sdk = null
                 if (token == epoch) {
                     state.value = DemoScreen.Discovery(paired = pairedRows, notice = notice)
                     onIdle()
                 }
             }
+        }
+    }
+
+    private suspend fun awaitClassicPeer(sdk: AndroidPeerSdk, bluetooth: AndroidNearbyBluetooth?): AndroidPeer {
+        val host = sdk.publishClassic(bluetooth = bluetooth)
+        return try {
+            state.value = DemoScreen.Verifying("经典蓝牙", "等待对方选择并连接",
+                selectedMedium = AndroidLinkMedium.CLASSIC_BLUETOOTH)
+            val code = host.openInvitation()
+            try {
+                if (!showPin(code)) throw CancellationException("pairing prompt no longer visible")
+            } finally {
+                code.fill(0)
+            }
+            host.accept()
+        } finally {
+            host.close()
+        }
+    }
+
+    private suspend fun selectPeer(
+        sdk: AndroidPeerSdk, lan: java.net.Inet4Address?, ble: Boolean, classic: Boolean,
+        direct: Boolean, bluetoothOnly: Boolean,
+        bluetooth: AndroidNearbyBluetooth?,
+    ): AndroidPeer {
+        val actions = Channel<DiscoveryAction>(16)
+        operations = actions
+        return DiscoveryWorkflow(aliases, pairedRows, actions) { screen ->
+            state.value = screen.copy(paired = pairedRows)
+        }.connect(sdk, AndroidDiscoveryOptions(ble, lan != null, classic && !ble && lan == null),
+            AndroidDiscoveryOptions(ble, lan != null, classic),
+            AndroidSessionOptions(bluetoothOnly, listOfNotNull(
+                AndroidLinkSelection(AndroidLinkMedium.CLASSIC_BLUETOOTH).takeIf { classic },
+                AndroidLinkSelection(AndroidLinkMedium.LAN).takeUnless { bluetoothOnly },
+                AndroidLinkSelection(AndroidLinkMedium.WIFI_DIRECT).takeIf { direct },
+            )), lan,
+            AndroidNearbyPairing(::enterPin) { code -> showPin(code) }, bluetooth) { title, paired, link ->
+            operations = null
+            actions.close()
+            state.value = DemoScreen.Verifying(title, if (paired) "正在连接" else "正在配对",
+                selectedMedium = link.medium)
         }
     }
 

@@ -17,16 +17,10 @@ internal object DemoPermissions {
         (TransportPermissions.nearbyRuntimePermissions(context).toList() + Manifest.permission.ACCESS_COARSE_LOCATION)
             .distinct().filter { context.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
 
-    private fun blePermissions(context: Context): Boolean {
-        val required = buildList {
-            add(Manifest.permission.ACCESS_FINE_LOCATION)
-            if (Build.VERSION.SDK_INT >= 31) {
-                add(Manifest.permission.BLUETOOTH_SCAN)
-                add(Manifest.permission.BLUETOOTH_ADVERTISE)
-                add(Manifest.permission.BLUETOOTH_CONNECT)
-            }
-        }
-        return required.all { context.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
+    fun missingBluetooth(context: Context, hosting: Boolean): List<String> {
+        val required = if (hosting) TransportPermissions.classicHostRuntimePermissions(discoverable = true)
+        else TransportPermissions.classicDiscoveryRuntimePermissions()
+        return required.filter { context.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
     }
 
     @SuppressLint("MissingPermission")
@@ -36,7 +30,19 @@ internal object DemoPermissions {
 
     fun locationEnabled(context: Context): Boolean = context.getSystemService(LocationManager::class.java)?.isLocationEnabled == true
 
-    fun canBle(context: Context) = blePermissions(context) && bluetoothEnabled(context) && locationEnabled(context)
+    fun canBle(context: Context, bluetoothOnly: Boolean = false) =
+        (if (bluetoothOnly) TransportPermissions.classicDiscoveryRuntimePermissions()
+        else TransportPermissions.bleDiscoveryRuntimePermissions())
+            .all { context.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED } && bluetoothEnabled(context) &&
+        (Build.VERSION.SDK_INT >= 31 || locationEnabled(context))
+
+    fun canClassic(context: Context): Boolean {
+        val required = TransportPermissions.classicDiscoveryRuntimePermissions()
+        return bluetoothEnabled(context) && required.all { context.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
+    }
+
+    fun canHostClassic(context: Context): Boolean = bluetoothEnabled(context) &&
+        missingBluetooth(context, hosting = true).isEmpty()
 
     fun mayHostGroup(context: Context): Boolean = canBle(context) &&
         context.packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_DIRECT) &&
@@ -60,5 +66,6 @@ internal object DemoPermissions {
         routes.singleOrNull()?.second ?: routes.singleOrNull { it.first == manager.activeNetwork }?.second
     }.getOrNull()
 
-    fun canDiscover(context: Context): Boolean = lanAddress(context) != null || mayHostGroup(context)
+    fun canDiscover(context: Context, bluetoothOnly: Boolean = false): Boolean =
+        canBle(context, bluetoothOnly) || canClassic(context) || !bluetoothOnly && lanAddress(context) != null
 }

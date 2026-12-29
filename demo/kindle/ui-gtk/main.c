@@ -12,6 +12,8 @@
 #define TITLE "L:A_N:application_ID:io.peerconnection.transferdemo_PC:T"
 #define ROWS 12
 #define NEAR 4
+#define NEAR_CAPACITY 96
+#define DISCOVERY_NOTE "仅可发现设备，请连接 WLAN 后刷新以传输"
 #define RECENT 3
 #define HISTORY_ROWS 8
 typedef GtkWidget W;
@@ -32,7 +34,7 @@ struct row {
   Number id;
   int used, enabled, dir, automatic, incoming;
   char outcome[40];
-  char label[520], peer[65], marker[24];
+  char label[520], peer[65], marker[24], route[80];
 };
 enum section { TRANSFERS, PAIRED, LOG, SECTIONS };
 struct recent_list {
@@ -48,7 +50,7 @@ struct ui {
   struct recent_list recent_view[2];
   struct row recent[RECENT];
   unsigned recent_n;
-  bool scanning, connecting, display_pin, from_recent, recent_ok;
+  bool scanning, discovery_only, connecting, display_pin, from_recent, recent_ok;
   char connected_id[65];
   Number free_bytes, capacity;
   long long scan_begin;
@@ -69,7 +71,7 @@ struct ui {
       *send, *key[40], *history_rows[HISTORY_ROWS], *history_detail, *primary,
       *summary, *auto_button, *export_warning, *cancel_transfer,
       *receive_controls, *export_title;
-  struct row nearby[32], books[ROWS], peers[ROWS];
+  struct row nearby[NEAR_CAPACITY], books[ROWS], peers[ROWS];
   unsigned near_page, book_page, peer_page, books_n, peers_n;
   bool auto_checked;
   bool active_transfer, more_books, more_peers, connected, show_pin, editing,
@@ -279,7 +281,7 @@ static void navigation(void) {
 static struct row *online_row(const char *peer) {
   if (!u.scanning || !*peer)
     return NULL;
-  for (unsigned i = 0; i < 32; i++) {
+  for (unsigned i = 0; i < NEAR_CAPACITY; i++) {
     struct row *r = &u.nearby[i];
     if (r->used && r->enabled && r->automatic && !strcmp(peer, r->peer))
       return r;
@@ -297,7 +299,7 @@ static const char *presence(const char *peer) {
 // Each paired identity is counted once, including while discovery hints merge.
 static unsigned count_online(void) {
   unsigned n = 0;
-  for (unsigned i = 0; i < 32; i++) {
+  for (unsigned i = 0; i < NEAR_CAPACITY; i++) {
     struct row *r = &u.nearby[i];
     if (r->used && online_row(r->peer) == r)
       n++;
@@ -363,12 +365,13 @@ static void render_near(void) {
     char caption[480] = "";
     if (r->used) {
       bool conflict = false;
-      for (int j = 0; j < 32; j++)
+      for (int j = 0; j < NEAR_CAPACITY; j++)
         if (&u.nearby[j] != r && u.nearby[j].used &&
             !strcmp(u.nearby[j].label, r->label))
           conflict = true;
-      snprintf(caption, sizeof caption, "%s%s%s", r->label,
-               conflict ? "  " : "", conflict ? r->marker : "");
+      snprintf(caption, sizeof caption, "%.255s%s%s%s%s", r->label,
+               conflict ? "  " : "", conflict ? r->marker : "",
+               *r->route ? " · " : "", r->route);
     }
     row_label(u.device[i], caption);
     show(u.device[i], r->used);
@@ -387,11 +390,11 @@ static void render_near(void) {
     return;
   }
   bool has = false;
-  for (int i = 0; i < 32; i++)
+  for (int i = 0; i < NEAR_CAPACITY; i++)
     has |= u.nearby[i].used;
   show(u.near_primary, !has);
   bool more = false;
-  for (unsigned i = (u.near_page + 1) * NEAR; i < 32; i++)
+  for (unsigned i = (u.near_page + 1) * NEAR; i < NEAR_CAPACITY; i++)
     more |= u.nearby[i].used;
   show(u.near_next, more);
   show(u.near_prev, u.near_page != 0);
@@ -649,19 +652,22 @@ static void incoming(const Packet *p) {
   } else if (IS("scanning")) {
     memset(u.nearby, 0, sizeof(u.nearby));
     u.scanning = true;
+    u.discovery_only = YES(p, "discovery_only");
     u.connecting = false;
     u.scan_begin = now();
-    setlabel(u.near_primary, "正在查找设备…");
+    setlabel(u.near_primary, u.discovery_only ? "正在通过蓝牙查找设备…" : "正在查找设备…");
     u.near_page = 0;
     render_near();
     update_rail();
-    if (u.page == DISCOVER &&
+    if (u.discovery_only && u.page == DISCOVER)
+      status("%s", DISCOVERY_NOTE);
+    else if (u.page == DISCOVER &&
         (!strcmp(u.feedback, "正在断开…") || !strcmp(u.feedback, "连接中…") ||
-         !strcmp(u.feedback, "正在验证…")))
+         !strcmp(u.feedback, "正在验证…") || !strcmp(u.feedback, DISCOVERY_NOTE)))
       status("%s", "");
   } else if (IS("candidate") || IS("candidate_lost")) {
     struct row *slot = NULL;
-    for (int i = 0; i < 32; i++) {
+    for (int i = 0; i < NEAR_CAPACITY; i++) {
       struct row *r = &u.nearby[i];
       if (r->used && r->id == row) {
         slot = r;
@@ -672,7 +678,7 @@ static void incoming(const Packet *p) {
     }
     if (slot && IS("candidate_lost")) {
       if (slot->used) {
-        struct row *end = &u.nearby[31];
+        struct row *end = &u.nearby[NEAR_CAPACITY - 1];
         if (slot != end)
           memmove(slot, slot + 1, (size_t)(end - slot) * sizeof *slot);
         memset(end, 0, sizeof *end);
@@ -681,7 +687,8 @@ static void incoming(const Packet *p) {
     } else if (slot) {
       slot->used = true;
       slot->id = row;
-      slot->enabled = YES(p, "enabled");
+      slot->enabled = YES(p, "enabled") && !u.discovery_only;
+      snprintf(slot->route, sizeof slot->route, "%.79s", STR(p, "route"));
       snprintf(slot->label, sizeof(slot->label), "%.255s",
                *name ? name : "附近设备");
       snprintf(slot->marker, sizeof(slot->marker), "%.23s", STR(p, "mark"));
@@ -840,11 +847,16 @@ static void incoming(const Packet *p) {
     memcpy(r->peer, peer, 65);
     r->automatic = YES(p, "auto");
     snprintf(r->label, sizeof(r->label), "%.255s", *name ? name : "设备");
-    struct row *near = online_row(peer);
-    if (near && strcmp(near->label, r->label)) {
-      snprintf(near->label, sizeof near->label, "%.255s", name);
-      render_near();
+    bool changed = false;
+    for (unsigned j = 0; j < NEAR_CAPACITY; j++) {
+      struct row *near = &u.nearby[j];
+      if (near->used && !strcmp(near->peer, peer) && strcmp(near->label, r->label)) {
+        snprintf(near->label, sizeof near->label, "%.255s", name);
+        changed = true;
+      }
     }
+    if (changed)
+      render_near();
     if (u.connected && !strcmp(u.connected_id, peer) &&
         strcmp(u.connected_name, r->label)) {
       snprintf(u.connected_name, sizeof u.connected_name, "%.255s", name);
@@ -1187,7 +1199,20 @@ static void action(W *button, void *data) {
       break;
     case CONNECT_PAIRED: {
       struct row *r = online_row(u.peer);
-      if (r && !u.connecting && command("select", ",\"row\":%llu", r->id))
+      if (!r || u.connecting)
+        break;
+      unsigned routes = 0;
+      for (unsigned i = 0; i < NEAR_CAPACITY; i++) {
+        struct row *choice = &u.nearby[i];
+        if (choice->used && choice->enabled && !strcmp(choice->peer, u.peer))
+          routes++;
+      }
+      if (routes > 1) {
+        u.near_page = (unsigned)(r - u.nearby) / NEAR;
+        go(DISCOVER);
+        render_near();
+        status("请选择此设备的连接方式");
+      } else if (command("select", ",\"row\":%llu", r->id))
         go(DISCOVER);
       break;
     }
@@ -1212,7 +1237,7 @@ static void action(W *button, void *data) {
       }
       break;
     case NEAR_NEXT: {
-      for (unsigned i = (u.near_page + 1) * NEAR; i < 32; i++)
+      for (unsigned i = (u.near_page + 1) * NEAR; i < NEAR_CAPACITY; i++)
         if (u.nearby[i].used) {
           u.near_page = i / NEAR;
           render_near();
@@ -1444,7 +1469,7 @@ static gboolean tick(void *ctx) {
   }
   if (u.scanning && u.scan_begin && now() - u.scan_begin >= 5000) {
     u.scan_begin = 0;
-    setlabel(u.near_primary, "未发现设备");
+    setlabel(u.near_primary, u.discovery_only ? "未发现蓝牙设备" : "未发现设备");
     update_rail();
   }
   if (u.expiry && now() >= u.expiry) {

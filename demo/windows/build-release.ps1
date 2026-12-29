@@ -1,14 +1,25 @@
-param([switch]$RebuildNative)
+param(
+    [switch]$RebuildNative,
+    [ValidatePattern('^Mercury-Windows-x64-[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*$')]
+    [string]$PackageName = 'Mercury-Windows-x64-1.0.0'
+)
 $ErrorActionPreference = 'Stop'
 $demo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $repo = (Resolve-Path (Join-Path $demo '..')).Path
 $target = Join-Path $demo 'target'
-$folder = Join-Path $target 'Mercury-Windows-x64-1.0.0'
+$folder = Join-Path $target $PackageName
 $dll = Join-Path $target 'mercury-native/win32-x86-64/peer_connection_windows.dll'
-if ($RebuildNative -or -not (Test-Path -LiteralPath $dll -PathType Leaf)) {
+# The Bluetooth hint decoder lives in the DLL. An older DLL can still load
+# successfully while silently filtering the current advertisements.
+$cached = Get-Item -LiteralPath $dll -ErrorAction SilentlyContinue
+$native = Join-Path $repo 'native/windows'
+$changed = Get-ChildItem -LiteralPath $native -File -Recurse |
+    Where-Object { $_.Name -match '\.(cpp|h|hpp|cmake)$|^CMakeLists\.txt$' -and $_.LastWriteTimeUtc -gt $cached.LastWriteTimeUtc } |
+    Select-Object -First 1
+if ($RebuildNative -or -not $cached -or $changed) {
     & (Join-Path $repo 'native/windows/build-native.ps1') -OutputDirectory (Join-Path $target 'mercury-native') -BuildDirectory (Join-Path $target 'mercury-native-build') -RunTests
 }
-& cargo build --offline --release --manifest-path (Join-Path $PSScriptRoot 'Cargo.toml')
+& cargo build --locked --offline --release --manifest-path (Join-Path $PSScriptRoot 'Cargo.toml')
 if ($LASTEXITCODE -ne 0) { throw 'Mercury release compilation failed.' }
 New-Item -ItemType Directory -Force -Path $folder | Out-Null
 Copy-Item -LiteralPath (Join-Path $target 'release/peer-demo.exe') -Destination (Join-Path $folder 'Mercury.exe') -Force

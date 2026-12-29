@@ -18,7 +18,7 @@ use std::{
 use demo_core::{Command, Update};
 use peer_platform::D1Authentication;
 use peer_platform_kindle::{KindleBleDriver, KindlePowerManager, KindleTransferGuard};
-use peer_runtime::{Carrier, Device, DiscoveryEvent, Error, PeerRuntime};
+use peer_runtime::{Carrier, DiscoveryEvent, Error, PeerRuntime};
 use serde_json::{Value, json};
 use tokio::{
     runtime::Runtime,
@@ -359,7 +359,9 @@ impl App {
             }
         }
         self.generation = generation;
-        self.event("scanning", json!({})).await
+        let discovery_only = self.scan.as_ref().is_some_and(|s| s.lan.is_none());
+        self.event("scanning", json!({"discovery_only":discovery_only}))
+            .await
     }
 
     async fn close_scan(&mut self) -> io::Result<()> {
@@ -374,13 +376,18 @@ impl App {
     async fn discovery(&mut self, event: Result<DiscoveryEvent, Error>) -> io::Result<()> {
         match event {
             Ok(update) => {
-                let Some((id, device)) = self.scan.as_mut().and_then(|s| s.apply(update)) else {
+                let Some(scan) = self.scan.as_mut() else {
                     return Ok(());
                 };
-                match device {
-                    Some(dev) => self.candidate(dev).await,
-                    None => self.event("candidate_lost", json!({"row":id})).await,
+                for change in scan.apply(update) {
+                    match change {
+                        discovery::Change::Upsert(choice) => self.candidate(choice).await?,
+                        discovery::Change::Removed(id) => {
+                            self.event("candidate_lost", json!({"row":id})).await?
+                        }
+                    }
                 }
+                Ok(())
             }
             Err(Error::Timeout) if self.ipc.ready => {
                 if let Err(error) = self.start_scan().await {
@@ -492,11 +499,10 @@ impl App {
         }
         if self.transfer.is_some()
             && self.tasks.lease_started.elapsed() >= Duration::from_secs(10 * 60)
+            && let Ok(lease) = self.power.acquire_transfer(TRANSFER_BUDGET)
         {
-            if let Ok(lease) = self.power.acquire_transfer(TRANSFER_BUDGET) {
-                self.transfer = Some(lease);
-                self.tasks.lease_started = Instant::now();
-            }
+            self.transfer = Some(lease);
+            self.tasks.lease_started = Instant::now();
         }
         if let Some(link) = &self.live {
             let power = self.power.snapshot();
@@ -513,7 +519,8 @@ impl App {
         Ok(())
     }
 
-    async fn candidate(&self, row: Device) -> io::Result<()> {
+    async fn candidate(&self, choice: discovery::Choice) -> io::Result<()> {
+        let row = choice.device;
         let mark = row
             .short_code()
             .map(|s| format!("{s:04X}"))
@@ -527,9 +534,9 @@ impl App {
             .unwrap_or_else(|| format!("设备 {mark}"));
         self.event(
             "candidate",
-            json!({"row":row.id().1,"name":name,"mark":mark,
+            json!({"row":choice.id,"name":name,"mark":mark,"route":choice.label(),
             "peer":id.map(aliases::format),"paired":id.is_some(),"incoming":row.incoming(),
-            "enabled":discovery::enabled(row),"rssi":row.signal()}),
+            "enabled":choice.enabled(),"rssi":row.signal()}),
         )
         .await
     }

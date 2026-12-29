@@ -486,7 +486,7 @@ internal class DemoSession(
                         state.update { it.copy(saved = received, notice = "已保存 ${received.displayName}") }
                     }
                 }
-                pipe.finish(30_000)
+                pipe.finish()
             }
         } catch (_: TimeoutCancellationException) {
             refusalReason = DemoError.EXPIRED

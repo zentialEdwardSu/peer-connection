@@ -4,26 +4,81 @@ use crate::{
     presentation::{plain, session_command},
 };
 use demo_core::{Command, Session, Update};
-use peer_runtime::bootstrap::HandoffInfo;
+use peer_runtime::{Carrier, Connection, LinkSelection};
 use std::{borrow::Cow, time::Duration};
+
+fn upgrade_target(line: &str) -> Option<LinkSelection> {
+    let mut words = line.split_whitespace();
+    if words.next()? != "upgrade" {
+        return None;
+    }
+    let mut target = crate::automatic::route(words.next()?)?;
+    if let Some(carrier) = words.next() {
+        target.carrier = Some(crate::automatic::protocol(carrier)?);
+    }
+    (words.next().is_none() && target.is_supported()).then_some(target)
+}
+
+fn current(link: &Connection) -> LinkSelection {
+    LinkSelection::exact(link.path_kind(), link.control_route().carrier)
+}
+
+fn describe(link: LinkSelection) -> String {
+    let medium = crate::automatic::medium_name(link.path);
+    match link.carrier {
+        Some(Carrier::Tcp) => format!("{medium} TCP"),
+        Some(Carrier::Quic) => format!("{medium} QUIC"),
+        Some(Carrier::Rfcomm) => format!("{medium} RFCOMM"),
+        _ => medium.into(),
+    }
+}
+
+fn show_links(terminal: &Console, active: LinkSelection, links: &[LinkSelection]) {
+    let available: Vec<_> = links
+        .iter()
+        .copied()
+        .filter(|link| *link != active && link.is_supported())
+        .map(|link| {
+            let path = link.path.as_str();
+            let command = match link.carrier {
+                Some(carrier) => format!("upgrade {path} {carrier:?}").to_ascii_lowercase(),
+                None => format!("upgrade {path}"),
+            };
+            (describe(link), command)
+        })
+        .collect();
+    if terminal.is_gui() {
+        terminal.event(crate::gui::Event::Links(describe(active), available));
+    } else {
+        terminal.status(&format!("Active · {}", describe(active)));
+        for (label, command) in available {
+            terminal.status(&format!("  {label} · {command}"));
+        }
+    }
+}
 
 pub async fn run(
     session: &mut Session,
-    info: &HandoffInfo,
+    link: &Connection,
     terminal: &mut Console,
     root: &std::path::Path,
 ) -> Result<()> {
+    let info = link.info();
     let identity = hex::encode(info.peer_id);
-    let connection = format!(
-        "{} {}…{} · {:?} · {:?}{}",
-        plain(session.remote()),
-        &identity[..4],
-        &identity[60..],
-        info.path,
-        info.carrier,
-        info.frequency_mhz
-            .map_or_else(String::new, |frequency| format!(" · {frequency} MHz"))
-    );
+    let remote = plain(session.remote());
+    let connection = |active: LinkSelection| {
+        format!(
+            "{} {}…{} · {:?} · {:?}{}",
+            remote,
+            &identity[..4],
+            &identity[60..],
+            active.path,
+            active.carrier.unwrap_or(info.carrier),
+            info.frequency_mhz
+                .filter(|_| active.path == info.path)
+                .map_or_else(String::new, |frequency| format!(" · {frequency} MHz"))
+        )
+    };
     let mut settings = crate::settings::Devices::load(root)?;
     let device = settings.0.entry(identity.clone()).or_default();
     device.platform = session.remote().to_owned();
@@ -45,9 +100,18 @@ pub async fn run(
         root: root.to_owned(),
         active: None,
     };
+    let mut active = current(link);
+    let mut candidates = link.subscribe_candidates();
+    let mut available = candidates
+        .as_mut()
+        .map(|c| c.borrow_and_update().clone())
+        .unwrap_or_default();
+    let mut switching = tokio::task::JoinSet::new();
     display.terminal.status(&format!(
-        "Connected · {connection}\nfile \"<path>\", accept <number>, reject <number>, status, cancel, quit",
+        "Connected · {}\nfile \"<path>\", accept <number>, reject <number>, status, links, upgrade <medium> [tcp|quic|rfcomm], cancel, quit",
+        connection(active),
     ));
+    show_links(display.terminal, active, &available);
     let mut clock = tokio::time::interval(Duration::from_millis(40));
     clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -56,10 +120,41 @@ pub async fn run(
                 None | Some(Update::Closed) => break,
                 Some(update) => display.update(update, session),
             },
+            result = switching.join_next(), if !switching.is_empty() => {
+                display.terminal.status(if matches!(result, Some(Ok(Ok(())))) {
+                    "Link switch completed."
+                } else {
+                    "Link switch failed. Use links to refresh the available choices."
+                });
+            }
             _ = clock.tick() => {
-                if let Some(line) = match display.terminal.poll(Duration::ZERO) { Ok(line) => line, Err(error) => { display.finish("Disconnected"); return Err(error.into()); } }
-                    && !display.command(session, &line, &connection)
-                {
+                let now = current(link);
+                let changed = candidates.as_ref().is_some_and(|rx| rx.has_changed().unwrap_or(false));
+                if changed || active != now {
+                    active = now;
+                    if let Some(rx) = &mut candidates {
+                        available = rx.borrow_and_update().clone();
+                    }
+                    show_links(display.terminal, active, &available);
+                }
+                let line = match display.terminal.poll(Duration::ZERO) {
+                    Ok(Some(line)) => line,
+                    Ok(None) => continue,
+                    Err(error) => { display.finish("Disconnected"); return Err(error.into()); }
+                };
+                if line.trim() == "links" {
+                    show_links(display.terminal, active, &available);
+                } else if line.split_whitespace().next() == Some("upgrade") {
+                    if !switching.is_empty() {
+                        display.terminal.status("Switching link. Wait for the pending change.");
+                    } else if let Some(target) = upgrade_target(&line) {
+                        display.terminal.status("Switching link…");
+                        let peer = link.peer().clone();
+                        switching.spawn(async move { peer.upgrade(target).await });
+                    } else {
+                        display.terminal.status("Use upgrade <lan|bluetooth|usb|p2p|hotspot> [tcp|quic|rfcomm].");
+                    }
+                } else if !display.command(session, &line, &connection(active)) {
                     break;
                 }
             }
@@ -210,7 +305,7 @@ impl Display<'_> {
             Some(Quit) => return false,
             None => {
                 self.terminal
-                    .status("Invalid command. Use file, accept, reject, status, cancel, or quit.");
+                    .status("Invalid command. Use file, accept, reject, status, links, upgrade, cancel, or quit.");
                 return true;
             }
         };
@@ -243,5 +338,38 @@ impl Display<'_> {
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use peer_runtime::PathKind;
+
+    #[test]
+    fn choose_a_medium_or_an_exact_business_carrier() {
+        assert_eq!(
+            upgrade_target("upgrade bluetooth"),
+            Some(LinkSelection::new(PathKind::Bluetooth))
+        );
+        assert_eq!(
+            upgrade_target("upgrade bluetooth rfcomm"),
+            Some(LinkSelection::exact(PathKind::Bluetooth, Carrier::Rfcomm))
+        );
+        assert_eq!(
+            upgrade_target("upgrade direct_wifi tcp"),
+            upgrade_target("upgrade p2p tcp")
+        );
+        for invalid in [
+            "upgrade ble",
+            "upgrade bluetooth gatt",
+            "upgrade bluetooth tcp",
+            "upgrade lan rfcomm",
+            "upgrade lan tcp now",
+            "upgrade",
+            "automatic lan",
+        ] {
+            assert_eq!(upgrade_target(invalid), None, "{invalid}");
+        }
     }
 }

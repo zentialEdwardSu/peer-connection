@@ -1,5 +1,6 @@
 """Check the offline delivery set without installing or launching any client."""
 
+import argparse
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -11,9 +12,7 @@ from zipfile import ZipFile
 DEMO = Path(__file__).resolve().parent
 ROOT = DEMO.parent
 STAGE = DEMO / "target"
-WIN_PACKAGE = STAGE / "Mercury-Windows-x64-1.0.0.zip"
 WINDOWS = ("Mercury.exe", "peer_connection_windows.dll", "vcruntime140.dll")
-ANDROID = ("Mercury-Android-1.0.0-debug.apk",)
 KINDLE = ("peer-demo-kindle", "peer-demo-kindle-ui", "peer-kindle-ble-helper", "mercury-kfx", "mercury-jxr", "ks-share")
 LICENSES = ("LICENSE.jxrlib", "LICENSE.musl", "LICENSE.zig")
 ARCHIVE = "peer-transfer-demo_1.0.1_kindlehf.kpkg"
@@ -25,9 +24,9 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def windows():
-    folder = WIN_PACKAGE.with_suffix("")
-    with ZipFile(WIN_PACKAGE) as z:
+def windows(package, bluetooth=False):
+    folder = package.with_suffix("")
+    with ZipFile(package) as z:
         expected = [*WINDOWS, "README.md", "Install.ps1", "SHA256SUMS.txt"]
         require(z.testzip() is None and sorted(z.namelist()) == sorted(expected), "Windows ZIP")
         for name in expected:
@@ -44,11 +43,13 @@ def windows():
         require(bool(flags & 0x2000) == name.endswith(".dll"), name)
         if name.endswith(".exe"):
             require(WINDOWS[1].encode() in data, "Windows client expects a different DLL")
+            if bluetooth:
+                require(b"--pairing" in data and b"application" in data, "Windows Bluetooth pairing selector")
     sdk = STAGE / "mercury-native/win32-x86-64" / WINDOWS[1]
     require((folder / WINDOWS[1]).read_bytes() == sdk.read_bytes(), "Windows DLL differs from SDK")
 
 
-def android():
+def android(packages, bluetooth):
     sdk = ROOT / "bindings/android/build/outputs/aar/peer-android-release.aar"
     with ZipFile(sdk) as aar:
         require(b'package="io.peerconnection.android"' in aar.read("AndroidManifest.xml"),
@@ -56,6 +57,13 @@ def android():
         with ZipFile(BytesIO(aar.read("classes.jar"))) as classes:
             require("io/peerconnection/android/NativeBridge.class" in classes.namelist(),
                     "missing Android JNI bridge")
+            if bluetooth:
+                for name in ("NativeClassicInquiry", "AndroidLinkSelection", "AndroidSessionOptions",
+                             "AndroidNearbyBluetooth", "AndroidBluetoothPairingMode"):
+                    require(f"io/peerconnection/android/{name}.class" in classes.namelist(), name)
+                policy = classes.read("io/peerconnection/android/AndroidBluetoothPairingMode.class")
+                for identifier in (b"SYSTEM", b"APPLICATION", b"c3a52106-0991-40d1-9e4c-0c049e7c7d35"):
+                    require(identifier in policy, "Android Bluetooth pairing selector")
             excluded = ("AndroidBleBootstrapDiagnostic", "AndroidBleLanHandoff", "BleHandoffBridge",
                         "AndroidBleEchoDiagnostic", "AndroidWifiDirectExperiment")
             for item in classes.namelist():
@@ -65,9 +73,12 @@ def android():
             for abi in ("arm64-v8a", "x86_64")
         }
         for path, data in libraries.items():
+            if bluetooth:
+                for method in (b"publishClassic", b"connectClassicPinned", b"peerCandidates", b"upgradePeer"):
+                    require(b"NativeBridge_" + method in data, f"missing {method} in {path}")
             for method in (b"bleEchoRound", b"bleEchoPeripheral", b"bleBootstrapPeripheral", b"bleBootstrapCentral"):
                 require(b"NativeBridge_" + method not in data, f"diagnostic JNI export in {path}")
-        for name in ANDROID:
+        for name in packages:
             with ZipFile(STAGE / name) as apk:
                 require(apk.testzip() is None, f"CRC error in {name}")
                 require("AndroidManifest.xml" in apk.namelist(), name)
@@ -80,9 +91,8 @@ def android():
                     require(apk.read(path) == data, f"{name} differs from release AAR at {path}")
 
 
-def kindle():
+def kindle(folder):
     package = DEMO / "kindle/package"
-    folder = STAGE / "mercury"
     require(b"application_ID:io.peerconnection.transferdemo_PC:T" in
             (folder / "peer-demo-kindle-ui").read_bytes(), "unexpected Kindle application ID")
     overlay = (folder / "ks-share").read_bytes()
@@ -104,8 +114,15 @@ def kindle():
 
 
 if __name__ == "__main__":
-    windows()
-    android()
-    kindle()
-    for path in (WIN_PACKAGE, *(STAGE / name for name in ANDROID), STAGE / "mercury" / ARCHIVE):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bluetooth", action="store_true", help="verify the separate Bluetooth preview builds")
+    args = parser.parse_args()
+    label = "Bluetooth" if args.bluetooth else "1.0.0"
+    win = STAGE / f"Mercury-Windows-x64-{label}.zip"
+    apps = (f"Mercury-Android-{label}-debug.apk",)
+    reader = STAGE / ("mercury-bluetooth" if args.bluetooth else "mercury")
+    windows(win, args.bluetooth)
+    android(apps, args.bluetooth)
+    kindle(reader)
+    for path in (win, *(STAGE / name for name in apps), reader / ARCHIVE):
         print(sha256(path.read_bytes()).hexdigest(), path.relative_to(ROOT).as_posix(), sep="  ")

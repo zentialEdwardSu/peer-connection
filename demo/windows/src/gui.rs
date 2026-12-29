@@ -28,7 +28,8 @@ use windows_sys::Win32::{
 
 pub enum Event {
     Status(String),
-    Devices(Vec<(u64, String, bool)>, Option<u64>),
+    Devices(Vec<(u64, String, bool)>, Vec<(u64, String)>),
+    Links(String, Vec<(String, String)>),
     Searching,
     Prompt(String, bool),
     PairCode(String),
@@ -67,6 +68,12 @@ fn local_status(text: &str) -> Option<&'static str> {
     let s = text.to_ascii_lowercase();
     Some(if text == "待命" || s == "ready" {
         "待命"
+    } else if s.starts_with("link switch failed") {
+        "链路切换失败，请检查可用链路"
+    } else if s.starts_with("link switch completed") {
+        "链路已切换"
+    } else if s.starts_with("switching link") {
+        "正在切换链路…"
     } else if s.contains("scan") && s.contains("available") {
         "正在查找设备…"
     } else if s.starts_with("incoming connection") && s.contains("expired") {
@@ -131,15 +138,6 @@ fn local_status(text: &str) -> Option<&'static str> {
         "操作未完成"
     } else if s.contains("closing the connection") {
         "正在断开…"
-    } else if s.starts_with("1: ")
-        || s.contains("select <number>")
-        || s.contains("file \"<path>\"")
-        || s.starts_with("  ")
-        || s.starts_with("d3 ble")
-        || s.starts_with("wlan ")
-        || s == "ble stopped."
-    {
-        return None;
     } else {
         return None;
     })
@@ -169,6 +167,51 @@ const DISCONNECT: isize = 119;
 const FOLDER: isize = 120;
 
 const OPEN_INBOX: isize = 122;
+const LINKS: isize = 123;
+const BLUETOOTH_ONLY: isize = 124;
+const BLUETOOTH_PAIRING: isize = 125;
+
+fn popup(window: HWND, anchor: HWND, choices: &[(String, String)]) -> Option<String> {
+    // SAFETY: the UI thread owns both windows and the new popup. AppendMenuW
+    // copies the label, and the menu is destroyed once tracking has ended.
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return None;
+        }
+        if choices.is_empty() {
+            AppendMenuW(
+                menu,
+                MF_STRING | MF_GRAYED,
+                0,
+                wide("暂无其他可用链路").as_ptr(),
+            );
+        }
+        for (index, (label, _)) in choices.iter().enumerate() {
+            AppendMenuW(
+                menu,
+                MF_STRING,
+                index + 1,
+                wide(&label.replace('&', "&&")).as_ptr(),
+            );
+        }
+        let mut rect = RECT::default();
+        GetWindowRect(anchor, &mut rect);
+        let item = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_BOTTOMALIGN,
+            rect.left,
+            rect.top,
+            0,
+            window,
+            null_mut(),
+        );
+        DestroyMenu(menu);
+        choices
+            .get(usize::try_from(item).ok()?.checked_sub(1)?)
+            .map(|(_, command)| command.clone())
+    }
+}
 
 struct Ui {
     window: HWND,
@@ -192,6 +235,9 @@ struct Ui {
     progress: HWND,
     input: HWND,
     start: HWND,
+    bluetooth_only: HWND,
+    pairing_button: HWND,
+    pairing_mode: crate::args::Pairing,
     select: HWND,
     file: HWND,
     send_button: HWND,
@@ -200,6 +246,9 @@ struct Ui {
     automatic: HWND,
     forget: HWND,
     disconnect: HWND,
+    links: HWND,
+    alternatives: Vec<(String, String)>,
+    requests: Vec<(u64, String)>,
     paired: Vec<(String, crate::settings::Device)>,
     editing: Option<String>,
     files: VecDeque<PathBuf>,
@@ -227,6 +276,7 @@ impl Ui {
         let sending = self.connected && self.busy && self.pending.is_none();
         let decision = self.pending.is_some();
         let input = self.prompt || editing;
+        // SAFETY: All controls belong to this live UI and are placed on their owning thread.
         unsafe {
             let place = |handle: HWND, visible: bool, x, y, w, h| {
                 if visible {
@@ -274,6 +324,8 @@ impl Ui {
                 },
             );
             place(self.start, idle, 276, 335, 218, 44);
+            place(self.bluetooth_only, idle, 276, 389, 218, 38);
+            place(self.pairing_button, idle, 504, 474, 222, 36);
             place(
                 self.select,
                 scanning && !decision && self.selected && !self.rows.is_empty(),
@@ -288,6 +340,7 @@ impl Ui {
             place(self.inbox_button, nav, 268, 474, 112, 36);
             place(self.folder, false, 386, 474, 112, 36);
             place(self.disconnect, ready, 602, 474, 124, 36);
+            place(self.links, self.connected && !decision, 390, 474, 202, 36);
             place(
                 self.rename,
                 managing && !editing && self.selected,
@@ -408,7 +461,7 @@ impl Ui {
             let _ = tx.send(value);
         }
     }
-    fn start(&mut self) {
+    fn start(&mut self, bluetooth_only: bool) {
         if self.worker.is_some() {
             return;
         }
@@ -419,6 +472,7 @@ impl Ui {
         self.consent = false;
         self.pair_code = false;
         self.editing = None;
+        // SAFETY: The window owns the management buttons for the duration of this handler.
         unsafe {
             self.management_controls(false);
         }
@@ -426,12 +480,18 @@ impl Ui {
         let (tx, receive) = mpsc::channel();
         self.tx = Some(send);
         self.rx = Some(receive);
+        let pairing = match self.pairing_mode {
+            crate::args::Pairing::System => "system",
+            crate::args::Pairing::Application => "application",
+        };
         self.worker = Some(std::thread::spawn(move || {
             BRIDGE.with(|b| *b.borrow_mut() = Some(Bridge { tx: tx.clone(), rx }));
             let args = crate::args::parse([
                 "connect".to_owned(),
                 "--network".to_owned(),
-                "auto".to_owned(),
+                if bluetooth_only { "bluetooth" } else { "auto" }.to_owned(),
+                "--pairing".to_owned(),
+                pairing.to_owned(),
             ])
             .unwrap();
             let message = match crate::app::execute(args) {
@@ -440,6 +500,7 @@ impl Ui {
             };
             let _ = tx.send(Event::End(message));
         }));
+        // SAFETY: The worker communicates by messages. Only this UI thread changes these child controls.
         unsafe {
             EnableWindow(self.start, 0);
             EnableWindow(self.manage, 0);
@@ -457,9 +518,12 @@ impl Ui {
             return;
         }
         for event in events {
+            // SAFETY: Events own their data. The window and its children are live while the UI timer runs.
             unsafe {
                 match event {
                     Event::Searching => {
+                        self.requests.clear();
+                        self.alternatives.clear();
                         self.connected = false;
                         self.busy = false;
                         self.pending = None;
@@ -501,18 +565,41 @@ impl Ui {
                                 .get(SendMessageW(self.devices, LB_GETCURSEL, 0, 0) as usize)
                                 .is_some_and(|row| row.2);
                         }
-                        self.pending = incoming;
-                        if incoming.is_some() {
-                            set(self.detail, "收到配对请求");
+                        self.requests = incoming;
+                        self.pending = self.requests.first().map(|r| r.0);
+                        if self.requests.len() > 1 {
+                            set(self.detail, "收到多个连接请求，请选择要接受的链路");
+                        } else if let Some((_, label)) = self.requests.first() {
+                            set(self.detail, &format!("收到连接请求\n{label}"));
                         } else if !self.prompt && !self.pair_code {
                             set(self.detail, "");
                         }
+                        set(
+                            self.accept,
+                            if self.requests.len() > 1 {
+                                "选择并接受"
+                            } else {
+                                "接受"
+                            },
+                        );
+                        set(
+                            self.reject,
+                            if self.requests.len() > 1 {
+                                "全部拒绝"
+                            } else {
+                                "拒绝"
+                            },
+                        );
                         EnableWindow(
                             self.select,
-                            (!self.rows.is_empty() && incoming.is_none()) as i32,
+                            (!self.rows.is_empty() && self.pending.is_none()) as i32,
                         );
-                        EnableWindow(self.accept, incoming.is_some() as i32);
-                        EnableWindow(self.reject, incoming.is_some() as i32);
+                        EnableWindow(self.accept, self.pending.is_some() as i32);
+                        EnableWindow(self.reject, self.pending.is_some() as i32);
+                    }
+                    Event::Links(current, options) => {
+                        self.alternatives = options;
+                        set(self.links, &format!("{current}  ▾"));
                     }
                     Event::Prompt(label, secret) => {
                         self.prompt = !label.is_empty();
@@ -554,6 +641,9 @@ impl Ui {
                         }
                     }
                     Event::Connected(remote) => {
+                        self.requests.clear();
+                        set(self.accept, "接收");
+                        set(self.reject, "拒绝");
                         self.connected = true;
                         self.has_paired = true;
                         self.pending = None;
@@ -645,6 +735,7 @@ impl Ui {
         }
     }
     unsafe fn management_controls(&self, show: bool) {
+        // SAFETY: These handles identify children of the current management window.
         unsafe {
             for handle in [self.rename, self.automatic, self.forget] {
                 ShowWindow(handle, if show { SW_SHOW } else { SW_HIDE });
@@ -663,6 +754,7 @@ impl Ui {
                 self.managing = true;
                 self.selected = false;
                 self.editing = None;
+                // SAFETY: List box messages copy the supplied UTF-16 text before returning.
                 unsafe {
                     self.management_controls(true);
                     EnableWindow(self.select, 0);
@@ -700,6 +792,7 @@ impl Ui {
                     ShowWindow(self.confirm, SW_HIDE);
                 }
             }
+            // SAFETY: The status control is owned by this window.
             Err(e) => unsafe {
                 set(
                     self.status,
@@ -709,10 +802,12 @@ impl Ui {
         }
     }
     fn selected_device(&self) -> Option<&(String, crate::settings::Device)> {
+        // SAFETY: LB_GETCURSEL takes no pointers. get() below handles LB_ERR and stale indices.
         let index = unsafe { SendMessageW(self.devices, LB_GETCURSEL, 0, 0) } as usize;
         self.paired.get(index)
     }
     fn refresh_device_selection(&mut self) {
+        // SAFETY: LB_GETCURSEL takes no pointers and the resulting index is bounds checked.
         self.selected = unsafe {
             let index = SendMessageW(self.devices, LB_GETCURSEL, 0, 0) as usize;
             if self.managing {
@@ -721,6 +816,7 @@ impl Ui {
                 self.rows.get(index).is_some_and(|row| row.2)
             }
         };
+        // SAFETY: Both controls belong to this window and set() copies each label synchronously.
         unsafe {
             if let Some((_, device)) = self.selected_device() {
                 set(
@@ -743,6 +839,7 @@ impl Ui {
         };
         if action == RENAME {
             self.editing = Some(id);
+            // SAFETY: These controls remain live while the current device is edited.
             unsafe {
                 set(self.detail, "设备名称");
                 SendMessageW(self.input, EM_SETPASSWORDCHAR, 0, 0);
@@ -756,6 +853,7 @@ impl Ui {
         let result = if action == AUTO {
             crate::app::edit_device(&id, None, Some(!device.automatic), false)
         } else {
+            // SAFETY: Both strings live through this synchronous owner-window prompt.
             if unsafe {
                 MessageBoxW(
                     hwnd,
@@ -771,6 +869,7 @@ impl Ui {
         };
         match result {
             Ok(()) => self.show_paired(),
+            // SAFETY: The status control belongs to the live window.
             Err(e) => unsafe {
                 set(
                     self.status,
@@ -807,6 +906,7 @@ impl Ui {
                 self.files.push_back(path);
             }
         }
+        // SAFETY: The owner window and message strings remain valid through the synchronous prompt.
         unsafe {
             if !rejected.is_empty() {
                 MessageBoxW(
@@ -838,9 +938,11 @@ impl Ui {
         if let Some(path) = self.files.pop_front() {
             self.busy = true;
             self.sending_queue = true;
+            // SAFETY: The status control is live on this UI thread.
             unsafe {
                 set(self.status, "准备发送…");
             }
+            // SAFETY: Both buttons belong to the sender's window.
             unsafe {
                 EnableWindow(self.file, 0);
                 EnableWindow(self.send_button, 0);
@@ -852,6 +954,7 @@ impl Ui {
     }
 }
 unsafe fn choose_menu(button: HWND, entries: &[(isize, &str)]) -> isize {
+    // SAFETY: The caller provides a live child button. The popup owns copies of its labels until destroyed.
     unsafe {
         let menu = CreatePopupMenu();
         if menu.is_null() {
@@ -876,6 +979,7 @@ unsafe fn choose_menu(button: HWND, entries: &[(isize, &str)]) -> isize {
     }
 }
 unsafe fn choose_folder(hwnd: HWND) -> Option<PathBuf> {
+    // SAFETY: Buffers outlive the shell dialog. Balance successful COM initialization and free the returned PIDL.
     unsafe {
         let com = windows_sys::Win32::System::Com::CoInitializeEx(
             null_mut(),
@@ -911,12 +1015,14 @@ unsafe fn choose_folder(hwnd: HWND) -> Option<PathBuf> {
     }
 }
 unsafe fn set(hwnd: HWND, value: &str) {
+    // SAFETY: The caller supplies a live window and SetWindowTextW copies the terminated string synchronously.
     unsafe {
         SetWindowTextW(hwnd, wide(value).as_ptr());
     }
 }
 fn ui_fonts() -> (HFONT, HFONT) {
     static FONTS: OnceLock<(usize, usize)> = OnceLock::new();
+    // SAFETY: CreateFontW copies its face name. The two immutable fonts live for the process lifetime.
     let (normal, title) = *FONTS.get_or_init(|| unsafe {
         let name = wide("Segoe UI");
         let normal = CreateFontW(
@@ -956,6 +1062,7 @@ fn ui_fonts() -> (HFONT, HFONT) {
     (normal as HFONT, title as HFONT)
 }
 unsafe fn draw_button(draw: &DRAWITEMSTRUCT) {
+    // SAFETY: WM_DRAWITEM supplies a live control and drawing context for this call. Restore GDI selections before returning.
     unsafe {
         let primary = matches!(
             draw.CtlID as isize,
@@ -1000,6 +1107,7 @@ unsafe fn draw_button(draw: &DRAWITEMSTRUCT) {
     }
 }
 unsafe fn paint_hero(hwnd: HWND, idle: bool) {
+    // SAFETY: WM_PAINT supplies this window. BeginPaint and EndPaint bracket all drawing.
     unsafe {
         let mut paint = PAINTSTRUCT::default();
         let dc = BeginPaint(hwnd, &mut paint);
@@ -1049,11 +1157,9 @@ unsafe fn control(
     name: &str,
     style: u32,
     id: isize,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
+    (x, y, w, h): (i32, i32, i32, i32),
 ) -> HWND {
+    // SAFETY: Class and title strings outlive CreateWindowExW, which creates a child of the supplied parent.
     unsafe {
         let hwnd = CreateWindowExW(
             0,
@@ -1074,11 +1180,12 @@ unsafe fn control(
     }
 }
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    // SAFETY: Win32 invokes this procedure on the window thread. WM_CREATE stores the boxed UI in GWLP_USERDATA and destruction releases it.
     unsafe {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Ui;
         match msg {
             WM_CREATE => {
-                let label = |name, x, y, w, h| control(hwnd, "STATIC", name, 0, 0, x, y, w, h);
+                let label = |name, x, y, w, h| control(hwnd, "STATIC", name, 0, 0, (x, y, w, h));
                 let button = |name, id| {
                     control(
                         hwnd,
@@ -1086,27 +1193,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                         name,
                         WS_TABSTOP | BS_OWNERDRAW as u32,
                         id,
-                        0,
-                        0,
-                        1,
-                        1,
+                        (0, 0, 1, 1),
                     )
                 };
                 let title = label("Mercury", 32, 20, 350, 58);
                 SendMessageW(title, WM_SETFONT, ui_fonts().1 as usize, 1);
                 let status = label("待命", 35, 82, 700, 34);
                 let peer_label = label("", 32, 126, 706, 40);
-                let detail = control(hwnd, "STATIC", "", SS_CENTER as u32, 0, 180, 197, 430, 120);
+                let detail = control(hwnd, "STATIC", "", SS_CENTER, 0, (180, 197, 430, 120));
                 let devices = control(
                     hwnd,
                     "LISTBOX",
                     "",
                     WS_BORDER | WS_VSCROLL | WS_TABSTOP | LBS_NOTIFY as u32,
                     DEVICES,
-                    32,
-                    122,
-                    280,
-                    275,
+                    (32, 122, 280, 275),
                 );
                 let start = button("配对设备", START);
                 let select = button("连接", SELECT);
@@ -1117,7 +1218,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 let disconnect = button("切换设备", DISCONNECT);
                 let file = button("选择文件", FILE);
                 let send_button = button("发送", SEND);
-                let progress = control(hwnd, "msctls_progress32", "", 0, 0, 170, 352, 430, 14);
+                let progress = control(hwnd, "msctls_progress32", "", 0, 0, (170, 352, 430, 14));
                 let accept = button("接收", ACCEPT);
                 let reject = button("拒绝", REJECT);
                 let cancel = button("取消", CANCEL);
@@ -1127,10 +1228,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     "",
                     WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
                     INPUT,
-                    220,
-                    275,
-                    330,
-                    36,
+                    (220, 275, 330, 36),
                 );
                 let confirm = button("确认", CONFIRM);
                 let inbox_button = button("收件文件", INBOX);
@@ -1159,6 +1257,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     progress,
                     input,
                     start,
+                    bluetooth_only: button("仅用蓝牙查找", BLUETOOTH_ONLY),
+                    pairing_button: button("蓝牙 · 系统配对", BLUETOOTH_PAIRING),
+                    pairing_mode: crate::args::Pairing::System,
                     select,
                     file,
                     send_button,
@@ -1167,6 +1268,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     automatic,
                     forget,
                     disconnect,
+                    links: button("当前链路", LINKS),
+                    alternatives: Vec::new(),
+                    requests: Vec::new(),
                     paired: Vec::new(),
                     editing: None,
                     files: VecDeque::new(),
@@ -1193,7 +1297,32 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             WM_COMMAND if !ptr.is_null() => {
                 let ui = &mut *ptr;
                 match (w & 0xffff) as isize {
-                    START => ui.start(),
+                    START => ui.start(false),
+                    BLUETOOTH_ONLY => ui.start(true),
+                    BLUETOOTH_PAIRING if ui.worker.is_none() => {
+                        let modes = [
+                            ("系统配对（默认）".into(), "system".into()),
+                            ("应用独立配对（双方需选择）".into(), "application".into()),
+                        ];
+                        if let Some(mode) = popup(hwnd, ui.pairing_button, &modes) {
+                            let (selected, label, hint) = if mode == "application" {
+                                (
+                                    crate::args::Pairing::Application,
+                                    "蓝牙 · 应用独立配对",
+                                    "请在两端选择应用配对。若系统要求配对，请取消。",
+                                )
+                            } else {
+                                (
+                                    crate::args::Pairing::System,
+                                    "蓝牙 · 系统配对",
+                                    "首次连接时，请核对两端的系统配对码。",
+                                )
+                            };
+                            ui.pairing_mode = selected;
+                            set(ui.pairing_button, label);
+                            set(ui.status, hint);
+                        }
+                    }
                     MANAGE => {
                         if ui.managing {
                             ui.managing = false;
@@ -1206,14 +1335,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     }
                     DEVICES => {
                         ui.refresh_device_selection();
-                        if ((w >> 16) & 0xffff) as u32 == LBN_DBLCLK && !ui.managing {
-                            if let Some(row) = ui
+                        if ((w >> 16) & 0xffff) as u32 == LBN_DBLCLK
+                            && !ui.managing
+                            && let Some(row) = ui
                                 .rows
                                 .get(SendMessageW(ui.devices, LB_GETCURSEL, 0, 0) as usize)
                                 .filter(|row| row.2)
-                            {
-                                ui.send(format!("select {}", row.0));
-                            }
+                        {
+                            ui.send(format!("select {}", row.0));
                         }
                     }
                     RENAME | AUTO | FORGET => ui.edit_selected(hwnd, (w & 0xffff) as isize),
@@ -1228,6 +1357,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                         let i = SendMessageW(ui.devices, LB_GETCURSEL, 0, 0) as usize;
                         if let Some(row) = ui.rows.get(i).filter(|row| row.2) {
                             ui.send(format!("select {}", row.0));
+                        }
+                    }
+                    LINKS if ui.connected => {
+                        if let Some(command) = popup(hwnd, ui.links, &ui.alternatives.clone()) {
+                            ui.send(command);
+                        }
+                    }
+                    ACCEPT if !ui.connected && ui.requests.len() > 1 => {
+                        let choices: Vec<_> = ui
+                            .requests
+                            .iter()
+                            .map(|(id, name)| (name.clone(), format!("accept {id}")))
+                            .collect();
+                        if let Some(command) = popup(hwnd, ui.accept, &choices) {
+                            ui.send(command);
                         }
                     }
                     ACCEPT | REJECT => {
@@ -1364,30 +1508,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                         }
                     }
                     HISTORY => show_history(hwnd),
-                    FOLDER => {
-                        if ui.worker.is_none() {
-                            if let Some(path) = choose_folder(hwnd) {
-                                match crate::app::configure_inbox(&path) {
-                                    Ok(()) => {
-                                        ui.inbox = Some(path);
-                                        set(ui.status, "收件位置已更新");
-                                    }
-                                    Err(_) => set(ui.status, "收件位置不可用"),
+                    FOLDER if ui.worker.is_none() => {
+                        if let Some(path) = choose_folder(hwnd) {
+                            match crate::app::configure_inbox(&path) {
+                                Ok(()) => {
+                                    ui.inbox = Some(path);
+                                    set(ui.status, "收件位置已更新");
                                 }
+                                Err(_) => set(ui.status, "收件位置不可用"),
                             }
                         }
                     }
-                    CLEAR => {
+                    CLEAR
                         if MessageBoxW(
                             hwnd,
                             wide("清空传输历史？").as_ptr(),
                             wide("Mercury").as_ptr(),
                             MB_YESNO | MB_ICONQUESTION,
-                        ) == IDYES
-                        {
-                            let _guard = HISTORY_LOCK.lock().unwrap();
-                            let _ = std::fs::remove_file(history_path());
-                        }
+                        ) == IDYES =>
+                    {
+                        let _guard = HISTORY_LOCK.lock().unwrap();
+                        let _ = std::fs::remove_file(history_path());
                     }
                     _ => {}
                 };
@@ -1487,6 +1628,7 @@ pub fn history(
     }
 }
 unsafe extern "system" fn history_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    // SAFETY: The history window receives a live String pointer from show_history only during synchronous WM_CREATE. Its edit control copies the text.
     unsafe {
         match msg {
             WM_CREATE => {
@@ -1501,10 +1643,7 @@ unsafe extern "system" fn history_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LP
                         | ES_READONLY as u32
                         | ES_AUTOVSCROLL as u32,
                     1,
-                    10,
-                    10,
-                    600,
-                    410,
+                    (10, 10, 600, 410),
                 );
                 SendMessageW(edit, EM_SETSEL, 0, 0);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, edit as isize);
@@ -1514,10 +1653,7 @@ unsafe extern "system" fn history_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LP
                     "清空",
                     WS_TABSTOP | BS_OWNERDRAW as u32,
                     CLEAR,
-                    480,
-                    418,
-                    120,
-                    34,
+                    (480, 418, 120, 34),
                 );
                 if &*source == "暂无记录" {
                     ShowWindow(clear, SW_HIDE);
@@ -1593,6 +1729,7 @@ fn format_time(timestamp: u64) -> String {
     };
     let mut utc = SYSTEMTIME::default();
     let mut local = SYSTEMTIME::default();
+    // SAFETY: All FILETIME and SYSTEMTIME pointers refer to local values of the required layout.
     unsafe {
         if FileTimeToSystemTime(&file, &mut utc) == 0 {
             return timestamp.to_string();
@@ -1636,6 +1773,7 @@ unsafe fn show_history(hwnd: HWND) {
     } else {
         lines.join("\r\n\r\n")
     };
+    // SAFETY: The class and content strings outlive creation. WM_CREATE copies the content immediately.
     unsafe {
         let class = wide("MercuryHistory");
         let instance = GetModuleHandleW(null_mut());
@@ -1672,10 +1810,17 @@ fn mercury_icon() -> HICON {
     let icon = include_bytes!("mercury.ico");
     let size = u32::from_le_bytes(icon[14..18].try_into().unwrap());
     let offset = u32::from_le_bytes(icon[18..22].try_into().unwrap()) as usize;
-    // The ICO contains the original artwork scaled to native icon sizes.
-    unsafe { CreateIconFromResourceEx(icon[offset..].as_ptr(), size, 1, 0x00030000, 32, 32, 0) }
+    let Some(data) = icon
+        .get(offset..)
+        .and_then(|remaining| remaining.get(..size as usize))
+    else {
+        return null_mut();
+    };
+    // SAFETY: The bounds-checked resource is embedded for the process lifetime.
+    unsafe { CreateIconFromResourceEx(data.as_ptr(), size, 1, 0x00030000, 32, 32, 0) }
 }
 pub fn run() -> ExitCode {
+    // SAFETY: The main thread owns the registered class, window and message loop. Creation arguments remain live until the calls return.
     unsafe {
         let instance = GetModuleHandleW(null_mut());
         InitCommonControls();

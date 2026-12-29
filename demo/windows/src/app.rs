@@ -113,13 +113,36 @@ pub(crate) fn execute(args: args::Args) -> Result<()> {
     if let Command::Peers(command) = args.command {
         return peers(&open()?, &state, command);
     }
+    if let Command::ClassicListener(pairing) = args.command {
+        let executor = tokio::runtime::Runtime::new()?;
+        return executor.block_on(crate::automatic::listen_classic(
+            open()?,
+            &state,
+            pairing.into(),
+        ));
+    }
+    if let Command::Nearby(ref options) = args.command
+        && options.bluetooth_only
+        && options.discovery == ["classic"]
+    {
+        return crate::automatic::run(
+            tokio::runtime::Runtime::new()?,
+            open()?,
+            state,
+            None,
+            options,
+        );
+    }
     let path = state::dll_path().map_err(|_| {
         Failure::new(
             3,
             format!("Missing {} next to peer-demo.exe.", state::WINDOWS_DLL),
         )
     })?;
-    let platform = if matches!(args.command, Command::Connect(_) | Command::Automatic) {
+    let platform = if matches!(
+        args.command,
+        Command::Connect(_) | Command::Automatic | Command::Nearby(_)
+    ) {
         WindowsPlatform::load_for_ble_handoff(path)
     } else {
         WindowsPlatform::load(path)
@@ -143,9 +166,20 @@ pub(crate) fn execute(args: args::Args) -> Result<()> {
     };
     match args.command {
         Command::Connect(options) => app.connect(options),
-        Command::Automatic => {
-            crate::automatic::run(app.executor, app.runtime, app.state, app.platform)
-        }
+        Command::Automatic => crate::automatic::run(
+            app.executor,
+            app.runtime,
+            app.state,
+            Some(app.platform),
+            &args::Picker::default(),
+        ),
+        Command::Nearby(options) => crate::automatic::run(
+            app.executor,
+            app.runtime,
+            app.state,
+            Some(app.platform),
+            &options,
+        ),
         _ => unreachable!(),
     }
 }
@@ -393,7 +427,7 @@ pub(crate) async fn chat(
     let mut session = demo_core::Session::start(link.peer().clone(), config)
         .await
         .map_err(|_| Failure::new(4, "Application handshake failed."))?;
-    let result = shell::run(&mut session, link.info(), console, root).await;
+    let result = shell::run(&mut session, link, console, root).await;
     session.shutdown().await;
     result
 }

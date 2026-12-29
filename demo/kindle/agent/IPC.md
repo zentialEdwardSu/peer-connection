@@ -9,7 +9,7 @@ The UI starts with `{"v":1,"gen":0,"id":1,"op":"hello"}`. Each later request use
 | `hello` | First request only |
 | `overlay` | Boolean `enabled` controls the share button and saves the preference locally. |
 | `discover` | None. Start or refresh the automatic nearby picker. |
-| `select` | `row` is a current candidate handle |
+| `select` | `row` is an enabled handle for a particular device and medium in the current scan |
 | `pin` | `code` is exactly six ASCII digits, preserving leading zeros |
 | history | Zero-based page of eight local transfers |
 | clear_history | Erase only local transfer rows |
@@ -35,8 +35,8 @@ The UI starts with `{"v":1,"gen":0,"id":1,"op":"hello"}`. Each later request use
 | `export_queued` | `name` of the PDF. Clear the selection. Transfer outcome still requires a saved receipt. |
 | `ack` | `id` echoes the accepted request |
 | `overlay` | `enabled` is true only after the watcher is ready. `starting` marks startup. `message` is null or a displayable failure. |
-| `scanning` | None. Clear stale device rows while retaining the current tab. |
-| `candidate` | `row`, `mark` (public short code), `name`, `rssi`, `paired`, `peer` (pinned hint or null), `incoming`, `enabled` |
+| `scanning` | `discovery_only` disables selection when no usable WLAN is available. Clear stale rows and retain the current tab. |
+| `candidate` | `row`, `mark` (public short code), `name`, `rssi`, `paired`, `peer` (pinned hint or null), `incoming`, `enabled`, `route` (localized medium or reason for unavailability). Each route has its own handle. |
 | `candidate_lost` | `row` |
 | `pin` | `seconds` (remaining entry time) |
 | `display_pin` | `code`, `seconds`. Display without enabling entry. Clear on cancel, expiry or exit. |

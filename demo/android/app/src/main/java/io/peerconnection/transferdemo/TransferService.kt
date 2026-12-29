@@ -53,7 +53,11 @@ class TransferService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             START -> {
-                if (!DemoPermissions.canDiscover(this)) {
+                val classicHost = intent.getBooleanExtra(CLASSIC_HOST, false)
+                val bluetoothOnly = intent.getBooleanExtra(BLUETOOTH_ONLY, false)
+                val capable = if (classicHost) DemoPermissions.canHostClassic(this)
+                    else DemoPermissions.canDiscover(this, bluetoothOnly)
+                if (!capable) {
                     stopSessionNotification()
                     stopSelf(startId)
                     return START_NOT_STICKY
@@ -65,7 +69,7 @@ class TransferService : Service() {
                     return START_NOT_STICKY
                 }
                 foreground = true
-                viewModel.begin()
+                viewModel.begin(bluetoothOnly, classicHost, intent.getBooleanExtra(APPLICATION_PAIRING, false))
             }
             CANCEL -> if (foreground) viewModel.cancelBook() else stopSelf()
             DISCONNECT -> if (foreground) viewModel.disconnect() else stopSelf()
@@ -146,6 +150,9 @@ class TransferService : Service() {
 
     companion object {
         internal const val START = "io.peerconnection.transferdemo.START"
+        internal const val BLUETOOTH_ONLY = "bluetooth-only"
+        internal const val CLASSIC_HOST = "classic-host"
+        internal const val APPLICATION_PAIRING = "application-pairing"
         private const val CANCEL = "io.peerconnection.transferdemo.CANCEL"
         private const val DISCONNECT = "io.peerconnection.transferdemo.DISCONNECT"
         private const val CHANNEL_ID = "transfer"

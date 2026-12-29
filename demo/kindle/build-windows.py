@@ -22,7 +22,8 @@ def main():
     target = "armv7-unknown-linux-musleabihf"
     stage = args.out.resolve()
     stage.mkdir(parents=True, exist_ok=True)
-    zig = shutil.which(args.zig) or str(Path(args.zig).resolve())
+    # Resolve relative paths before subprocesses change into the demo directory.
+    zig = str(Path(shutil.which(args.zig) or args.zig).resolve())
     env = dict(os.environ, CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER="rust-lld",
                CC_armv7_unknown_linux_musleabihf="clang", AR_armv7_unknown_linux_musleabihf="llvm-ar",
                ZIG_GLOBAL_CACHE_DIR=str(stage / "zig-global"), ZIG_LOCAL_CACHE_DIR=str(stage / "zig-local"))

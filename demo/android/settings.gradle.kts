@@ -16,3 +16,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "peer-transfer-demo"
 include(":app")
+include(":bluetooth-smoke")

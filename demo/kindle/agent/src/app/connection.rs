@@ -14,7 +14,7 @@ use demo_core::{Config, Session};
 use peer_platform::{BleRole, D1Authentication, LocalInterfaceLease};
 use peer_platform_kindle::KindlePowerManager;
 use peer_runtime::{
-    Device, Error, PathKind,
+    Device, Error, LinkSelection, PathKind,
     bootstrap::{HandoffSession, SpakeInvitation},
 };
 use tokio::{runtime::Runtime, sync::mpsc as channel};
@@ -68,7 +68,7 @@ pub(super) struct Context {
 }
 
 impl Connecting {
-    pub fn start(context: Context, scan: Scan, row: Device) -> io::Result<Self> {
+    pub fn start(context: Context, scan: Scan, row: (Device, LinkSelection)) -> io::Result<Self> {
         let cancelled = scan.cancelled.clone();
         let worker_flag = cancelled.clone();
         let (pin, code) = mpsc::sync_channel(1);
@@ -144,11 +144,12 @@ impl Connecting {
 fn connect(
     context: &Context,
     mut scan: Scan,
-    row: Device,
+    row: (Device, LinkSelection),
     cancelled: Arc<AtomicBool>,
     events: channel::Sender<ConnectEvent>,
     code: mpsc::Receiver<Pin>,
 ) -> Result<Link, Error> {
+    let (row, link) = row;
     let deadline = Instant::now() + CONNECT_BUDGET;
     let _guard = context.power.acquire_transfer(CONNECT_BUDGET)?;
     let code = std::sync::Mutex::new(code);
@@ -199,12 +200,16 @@ fn connect(
         let result = tokio::select! {
             biased;
             () = &mut stopped => Err(Error::Cancelled),
-            result = scan.sdk.connect(row) => result,
+            result = scan.sdk.connect_via(row,link) => result,
         };
         if result.is_err() {
             scan.sdk.stop_discovery().await?;
         }
         let live=result?;
+        if live.info().path!=link.path {
+            live.shutdown().await?;
+            return Err(Error::Protocol("active medium differs from selected path"));
+        }
         if expected.is_some_and(|peer| peer != live.info().peer_id) {
             live.shutdown().await?;
             return Err(Error::UntrustedPeer);
@@ -227,7 +232,7 @@ fn connect(
                     "windows"=>"Windows",
                     _=> {session.shutdown().await;live.shutdown().await?;return Err(Error::Protocol("invalid Mercury platform"))}
                 };
-                Ok(Link{live,session,lan:(!direct).then_some(scan.lan),network:if direct {Network::P2p} else {Network::Lan},display_platform})
+                Ok(Link{live,session,lan:if direct {None} else {scan.lan},network:if direct {Network::P2p} else {Network::Lan},display_platform})
             }
             Err(e)=>{live.shutdown().await?;Err(e)}
         }

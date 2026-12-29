@@ -2,7 +2,7 @@ use hex::FromHex;
 pub use hex::encode as hex;
 use std::{collections::BTreeMap, net::Ipv4Addr, path::PathBuf, time::Duration};
 
-pub const USAGE: &str = "Usage:\n  peer-demo devices\n  peer-demo peers [show|forget --peer <64-hex-id>]\n  peer-demo connect --network auto\n  peer-demo connect --network lan|p2p [--interface IPv4/prefix] [--adapter GUID] [--discovery d3|d1]\n                    [--port 0..65535] [--allow-uplink-change true|false] [--timeout-ms 5000..120000]\n  peer-demo recover --adapter GUID\n  peer-demo connect --network p2p --mode recover --adapter GUID\n  Add --state-dir <path> to select a different private state directory.";
+pub const USAGE: &str = "Usage:\n  peer-demo devices\n  peer-demo peers [show|forget --peer <64-hex-id>]\n  peer-demo connect --network auto [--pairing system|application] [--discovery ble,udp,classic] [--fallback bluetooth,lan]\n  peer-demo connect --network bluetooth [--pairing system|application] [--discovery ble|classic|ble,classic] [--peer <64-hex-id>]\n  peer-demo connect --network bluetooth --mode listen [--pairing system|application]\n  peer-demo connect --network lan|p2p [--interface IPv4/prefix] [--adapter GUID] [--discovery d3|d1]\n                    [--port 0..65535] [--allow-uplink-change true|false] [--timeout-ms 5000..120000]\n  peer-demo recover --adapter GUID\n  peer-demo connect --network p2p --mode recover --adapter GUID\n  Add --state-dir <path> to select a different private state directory.";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Network {
@@ -37,6 +37,44 @@ pub enum Peers {
     Forget([u8; 32]),
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Picker {
+    pub bluetooth_only: bool,
+    pub pairing: Pairing,
+    pub discovery: Vec<String>,
+    pub fallback: Vec<String>,
+    pub peer: Option<[u8; 32]>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Pairing {
+    #[default]
+    System,
+    Application,
+}
+
+#[cfg(windows)]
+impl From<Pairing> for peer_platform::bluetooth::BluetoothPairingMode {
+    fn from(mode: Pairing) -> Self {
+        match mode {
+            Pairing::System => Self::System,
+            Pairing::Application => Self::Application,
+        }
+    }
+}
+
+impl Default for Picker {
+    fn default() -> Self {
+        Self {
+            bluetooth_only: false,
+            pairing: Pairing::System,
+            discovery: vec!["ble".into(), "udp".into()],
+            fallback: Vec::new(),
+            peer: None,
+        }
+    }
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum Command {
     Help,
@@ -44,6 +82,8 @@ pub enum Command {
     Peers(Peers),
     Connect(Connect),
     Automatic,
+    Nearby(Picker),
+    ClassicListener(Pairing),
     Recover([u8; 16]),
 }
 
@@ -92,9 +132,10 @@ fn connect(flags: &[&str]) -> Result<Command, &'static str> {
         return Err("missing option value or repeated option");
     }
     let network = match opts.remove("--network") {
+        Some(mode @ ("auto" | "bluetooth")) => return nearby(mode == "bluetooth", opts),
         Some("lan") => Network::Lan,
         Some("p2p") => Network::P2p,
-        _ => return Err("connect requires --network lan or p2p"),
+        _ => return Err("connect requires --network auto, bluetooth, lan or p2p"),
     };
     let adapter = opts.remove("--adapter").map(guid).transpose()?;
     if let Some(mode) = opts.remove("--mode") {
@@ -135,6 +176,60 @@ fn connect(flags: &[&str]) -> Result<Command, &'static str> {
         allow_uplink_change,
         timeout: Duration::from_millis(timeout),
     }))
+}
+
+fn nearby(only: bool, mut options: BTreeMap<&str, &str>) -> Result<Command, &'static str> {
+    let pairing = match options.remove("--pairing") {
+        None | Some("system") => Pairing::System,
+        Some("application") => Pairing::Application,
+        _ => return Err("--pairing requires system or application"),
+    };
+    if only && options.get("--mode") == Some(&"listen") {
+        options.remove("--mode");
+        return if options.is_empty() {
+            Ok(Command::ClassicListener(pairing))
+        } else {
+            Err("Classic listening takes no other options")
+        };
+    }
+    let discovery = options
+        .remove("--discovery")
+        .unwrap_or(if only { "ble" } else { "ble,udp" });
+    let mut picker = Picker {
+        bluetooth_only: only,
+        pairing,
+        discovery: Vec::new(),
+        ..Picker::default()
+    };
+    for source in discovery.split(',') {
+        if !(matches!(source, "ble" | "classic") || !only && source == "udp")
+            || picker.discovery.iter().any(|s| s == source)
+        {
+            return Err("invalid discovery source list for this network");
+        }
+        picker.discovery.push(source.to_owned());
+    }
+    if let Some(paths) = options.remove("--fallback") {
+        for path in paths.split(',') {
+            if only
+                || !matches!(path, "bluetooth" | "lan" | "p2p" | "hotspot" | "usb")
+                || picker.fallback.iter().any(|p| p == path)
+            {
+                return Err("invalid fallback list for this network");
+            }
+            picker.fallback.push(path.to_owned());
+        }
+    }
+    if let Some(peer) = options.remove("--peer") {
+        if !only || picker.discovery != ["classic"] {
+            return Err("an explicit pin requires Bluetooth with Classic inquiry only");
+        }
+        picker.peer = Some(peer_id(peer)?);
+    }
+    if !options.is_empty() {
+        return Err("unrecognized nearby option");
+    }
+    Ok(Command::Nearby(picker))
 }
 
 fn subnet(value: &str) -> Result<(Ipv4Addr, u8), &'static str> {
@@ -213,6 +308,71 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn bluetooth_discovery_cannot_enable_ip_or_silently_change_routes() {
+        let Command::Nearby(default) = parse_words("connect --network bluetooth").unwrap().command
+        else {
+            panic!("Bluetooth picker")
+        };
+        assert!(default.bluetooth_only);
+        assert_eq!(default.discovery, ["ble"]);
+        assert!(default.fallback.is_empty());
+        assert_eq!(
+            parse_words("connect --network bluetooth --mode listen")
+                .unwrap()
+                .command,
+            Command::ClassicListener(Pairing::System)
+        );
+        for suffix in [
+            "--mode invalid",
+            "--discovery udp",
+            "--fallback lan",
+            "--discovery ble,ble",
+            "--discovery gatt",
+        ] {
+            assert!(parse_words(&format!("connect --network bluetooth {suffix}")).is_err());
+        }
+        let Command::Nearby(picker) =
+            parse_words("connect --network auto --discovery ble,classic --fallback bluetooth,lan")
+                .unwrap()
+                .command
+        else {
+            panic!("mixed picker")
+        };
+        assert_eq!(picker.discovery, ["ble", "classic"]);
+        assert_eq!(picker.fallback, ["bluetooth", "lan"]);
+    }
+
+    #[test]
+    fn bluetooth_pairing_mode_is_local_and_explicit() {
+        for network in ["auto", "bluetooth"] {
+            for (flag, expected) in [
+                ("system", Pairing::System),
+                ("application", Pairing::Application),
+            ] {
+                let cmd = format!("connect --network {network} --pairing {flag}");
+                let Command::Nearby(picker) = parse_words(&cmd).unwrap().command else {
+                    panic!("Bluetooth-capable picker")
+                };
+                assert_eq!(picker.pairing, expected);
+                assert!(picker.fallback.is_empty());
+            }
+        }
+        assert_eq!(
+            parse_words("connect --network bluetooth --pairing application --mode listen")
+                .unwrap()
+                .command,
+            Command::ClassicListener(Pairing::Application)
+        );
+        for invalid in [
+            "connect --network lan --pairing application",
+            "connect --network bluetooth --pairing auto",
+            "connect --network bluetooth --pairing application --pairing system",
+        ] {
+            assert!(parse_words(invalid).is_err());
+        }
     }
 
     #[test]

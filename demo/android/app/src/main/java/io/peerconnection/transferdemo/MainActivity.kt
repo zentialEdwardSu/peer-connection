@@ -39,7 +39,17 @@ class MainActivity : Activity() {
     private var bound = false
     private var openingDocument = false
     private var pending = false
+    private var pendingDiscoverable = false
     private var autoStarted = false
+    private var discoveryMode = DemoDiscoveryMode.MIXED
+    internal val discoveryStartLabel: String get() = when (discoveryMode) {
+        DemoDiscoveryMode.MIXED -> "查找设备"
+        DemoDiscoveryMode.MIXED_APPLICATION -> "自动发现（蓝牙应用配对）"
+        DemoDiscoveryMode.BLUETOOTH -> "仅用蓝牙查找"
+        DemoDiscoveryMode.BLUETOOTH_APPLICATION -> "仅用蓝牙查找（应用配对）"
+        DemoDiscoveryMode.CLASSIC_HOST -> "等待经典蓝牙连接"
+        DemoDiscoveryMode.CLASSIC_HOST_APPLICATION -> "等待经典蓝牙连接（应用配对）"
+    }
     private var export: ReceivedBook? = null
     private var chosenFiles: List<Uri> = emptyList()
     private var chosenDestination: Uri? = null
@@ -72,6 +82,10 @@ class MainActivity : Activity() {
     @Suppress("DEPRECATION")
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        discoveryMode = DemoDiscoveryMode.stored(state?.getString("discovery-mode")
+            ?: getPreferences(MODE_PRIVATE).getString("discovery-mode", null))
+        pending = state?.getBoolean("discovery-pending") == true
+        pendingDiscoverable = state?.getBoolean("discoverable-pending") == true
         openingDocument = state?.getBoolean("document-picker") ?: false
         if (state == null) receiveShare(intent) else chosenFiles = state.getParcelableArrayList<Uri>("shared-files").orEmpty()
         frame = FrameLayout(this).apply { setBackgroundColor(Colors.paper) }
@@ -138,6 +152,9 @@ class MainActivity : Activity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putBoolean("document-picker", openingDocument)
+        outState.putString("discovery-mode", discoveryMode.name)
+        outState.putBoolean("discovery-pending", pending)
+        outState.putBoolean("discoverable-pending", pendingDiscoverable)
         outState.putParcelableArrayList("shared-files", ArrayList(chosenFiles))
         super.onSaveInstanceState(outState)
     }
@@ -157,10 +174,14 @@ class MainActivity : Activity() {
         } else super.onBackPressed()
     }
 
-    internal fun startDiscovery() {
+    internal fun startDiscovery(mode: DemoDiscoveryMode = discoveryMode) {
+        if (pending || pendingDiscoverable) return
+        discoveryMode = mode
+        getPreferences(MODE_PRIVATE).edit().putString("discovery-mode", mode.name).apply()
         autoStarted = true
         pending = true
-        val required = DemoPermissions.missing(this).toMutableSet()
+        val required = if (mode.bluetoothOnly) DemoPermissions.missingBluetooth(this, mode.classicHost).toMutableSet()
+            else DemoPermissions.missing(this).toMutableSet()
         if (Manifest.permission.ACCESS_FINE_LOCATION in required) required += Manifest.permission.ACCESS_COARSE_LOCATION
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
             !getPreferences(MODE_PRIVATE).getBoolean("asked-notifications", false)) {
@@ -176,13 +197,24 @@ class MainActivity : Activity() {
     }
 
     private fun continueStart(prompt: Boolean) {
-        if (DemoPermissions.canDiscover(this)) {
+        val bluetoothReady = DemoPermissions.canBle(this) || DemoPermissions.canClassic(this)
+        val mode = discoveryMode
+        if (mode.classicHost && DemoPermissions.canHostClassic(this)) {
             pending = false
-            val command = Intent(this, TransferService::class.java).setAction(TransferService.START)
-            runCatching { startForegroundService(command) }.onFailure { feedback("无法启动查找设备") }
+            pendingDiscoverable = true
+            @Suppress("DEPRECATION")
+            startActivityForResult(Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE)
+                .putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 120), DISCOVERABLE_BLUETOOTH)
             return
         }
-        if (DemoPermissions.missing(this).isNotEmpty()) {
+        if (!mode.classicHost && (bluetoothReady || !mode.bluetoothOnly && DemoPermissions.canDiscover(this))) {
+            pending = false
+            startTransferService()
+            return
+        }
+        val missing = if (mode.bluetoothOnly) DemoPermissions.missingBluetooth(this, mode.classicHost)
+            else DemoPermissions.missing(this)
+        if (missing.isNotEmpty()) {
             pending = false
             AlertDialog.Builder(this).setTitle("需要连接权限")
                 .setPositiveButton("应用设置") { _, _ -> appSettings() }.setNegativeButton("取消", null).show()
@@ -201,6 +233,15 @@ class MainActivity : Activity() {
         }
         pending = false
         feedback("当前无法查找设备，请检查连接权限")
+    }
+
+    private fun startTransferService() {
+        val mode = discoveryMode
+        val command = Intent(this, TransferService::class.java).setAction(TransferService.START)
+            .putExtra(TransferService.BLUETOOTH_ONLY, mode.bluetoothOnly)
+            .putExtra(TransferService.CLASSIC_HOST, mode.classicHost)
+            .putExtra(TransferService.APPLICATION_PAIRING, mode.applicationPairing)
+        runCatching { startForegroundService(command) }.onFailure { feedback("无法启动连接") }
     }
 
     internal fun chooseBook() {
@@ -237,6 +278,10 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         when (requestCode) {
             ENABLE_BLUETOOTH, ENABLE_LOCATION -> if (pending) continueStart(false)
+            DISCOVERABLE_BLUETOOTH -> if (pendingDiscoverable) {
+                pendingDiscoverable = false
+                if (resultCode > 0 && discoveryMode.classicHost) startTransferService()
+            }
             OPEN_DOCUMENT -> {
                 openingDocument = false
                 if (resultCode == RESULT_OK && data != null) {
@@ -352,7 +397,8 @@ class MainActivity : Activity() {
                 .setPositiveButton("发送") { _, _ -> service.sendFiles(files) }
                 .setNegativeButton("取消", null).show()
         }
-        if (screen is DemoScreen.Discovery && !screen.running && screen.paired.isNotEmpty() && !autoStarted &&
+        if (discoveryMode == DemoDiscoveryMode.MIXED && !pending && !pendingDiscoverable &&
+            screen is DemoScreen.Discovery && !screen.running && screen.paired.isNotEmpty() && !autoStarted &&
             visible && DemoPermissions.canDiscover(this)) {
             autoStarted = true
             pending = true
@@ -368,5 +414,6 @@ class MainActivity : Activity() {
         const val ENABLE_LOCATION = 102
         const val OPEN_DOCUMENT = 103
         const val CREATE_DOCUMENT = 104
+        const val DISCOVERABLE_BLUETOOTH = 105
     }
 }

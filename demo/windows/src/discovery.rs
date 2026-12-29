@@ -243,7 +243,10 @@ impl Discovery<'_> {
                         )
                     })
                     .collect(),
-                incoming.map(|row| row.row),
+                incoming
+                    .into_iter()
+                    .map(|row| (row.row, format!("附近设备 {}", row.row)))
+                    .collect(),
             ));
             let wait = if incoming.is_some() {
                 POLL

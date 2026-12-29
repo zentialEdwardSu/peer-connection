@@ -27,9 +27,12 @@ MOCK = r"""
 #include <unistd.h>
 static volatile sig_atomic_t stopping;
 static int logfd;
+static void log_event(const char *event, size_t length) {
+    if (write(logfd, event, length) != (ssize_t)length) _exit(8);
+}
 static void handle(int signal) {
     if (signal == SIGTERM) stopping = 1;
-    else (void)write(logfd, "raised\n", 7);
+    else log_event("raised\n", 7);
 }
 int main(int argc,char **argv) {
     int service=argc==2 && !strcmp(argv[1],"--service");
@@ -49,14 +52,14 @@ int main(int argc,char **argv) {
         fprintf(record,"%ld\n",(long)getpid()); fclose(record);
         int sock=socket(AF_UNIX,SOCK_STREAM,0);
         if (sock<0 || bind(sock,(struct sockaddr*)&address,sizeof address) || listen(sock,1)) return 7;
-        (void)write(logfd,"service-start\n",14);
+        log_event("service-start\n", 14);
         while (!stopping) nanosleep(&(struct timespec){0, 10000000}, NULL);
         close(sock); unlink(address.sun_path); unlink(pidfile);
-        (void)write(logfd,"service-stop\n",13);
+        log_event("service-stop\n", 13);
     } else {
-        (void)write(logfd, "opened\n", 7);
+        log_event("opened\n", 7);
         while (!stopping) nanosleep(&(struct timespec){0, 10000000}, NULL);
-        (void)write(logfd, "closed\n", 7);
+        log_event("closed\n", 7);
     }
     return close(logfd);
 }

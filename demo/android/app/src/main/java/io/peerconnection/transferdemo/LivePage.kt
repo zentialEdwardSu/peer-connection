@@ -1,5 +1,6 @@
 package io.peerconnection.transferdemo
 
+import android.app.AlertDialog
 import android.text.format.Formatter
 import android.view.Gravity
 import android.view.View
@@ -11,6 +12,7 @@ internal class LivePage(private val activity: MainActivity, private val model: T
     private val root = activity.column().apply { setPadding(activity.dp(24), activity.dp(20), activity.dp(24), activity.dp(20)) }
     override val view: View = root
     private val title = activity.text("", 28f, bold = true)
+    private val route = activity.text("", 14f, Colors.quiet)
     private val content = activity.column()
     private val scroll = ScrollView(activity).apply { addView(content) }
     private val illustration = TransferIllustration(activity)
@@ -20,14 +22,20 @@ internal class LivePage(private val activity: MainActivity, private val model: T
     private val picker = activity.action("选择文件", true) { activity.chooseBook() }
     private var currentFile: FileUi? = null
     private var currentSaved: ReceivedBook? = null
+    private var current: DemoScreen.Live? = null
 
     init {
         root.addFull(activity.row().apply {
             addView(title, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
             addView(activity.moreActions("连接操作") {
-                listOf("传输历史" to { activity.showHistory() }, "断开连接" to { model.disconnect() })
+                buildList {
+                    if (current?.candidates?.isNotEmpty() == true) add("切换信道" to ::chooseLink)
+                    add("传输历史" to { activity.showHistory() })
+                    add("断开连接" to { model.disconnect() })
+                }
             })
         })
+        root.addFull(route, 4)
         content.addView(illustration, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, activity.dp(180)).apply {
             topMargin = activity.dp(32)
         })
@@ -40,8 +48,10 @@ internal class LivePage(private val activity: MainActivity, private val model: T
 
     override fun render(screen: DemoScreen) {
         val live = screen as DemoScreen.Live
+        current = live
         val state = live.session
         title.text = live.label
+        route.text = live.currentLink?.label().orEmpty()
         title.contentDescription = "${live.label}，${if (state.connected) "已连接" else "连接中断"}"
         picker.isEnabled = state.ready && state.connected && state.file == null && state.queued == 0
         picker.visibility = if (state.file == null && state.queued == 0) View.VISIBLE else View.GONE
@@ -60,6 +70,14 @@ internal class LivePage(private val activity: MainActivity, private val model: T
         }
         fileCard.visibility = if (state.file == null) View.GONE else View.VISIBLE
         savedCard.visibility = if (state.saved != null && state.file == null && state.queued == 0) View.VISIBLE else View.GONE
+    }
+
+    private fun chooseLink() {
+        val candidates = current?.candidates.orEmpty()
+        if (candidates.isEmpty()) return
+        AlertDialog.Builder(activity).setTitle("切换信道")
+            .setItems(candidates.map { it.label() }.toTypedArray()) { _, index -> model.upgrade(candidates[index]) }
+            .setNegativeButton("取消", null).show()
     }
 
     private fun showFile(file: FileUi?) {

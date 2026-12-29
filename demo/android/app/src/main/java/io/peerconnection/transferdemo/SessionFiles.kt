@@ -36,18 +36,18 @@ internal object SessionFiles {
                 if (count.toLong() > offer.size - cursor) throw DemoFailure(DemoError.LENGTH)
                 cursor += count
                 digest.update(bytes, 0, count)
-                pipe.write(bytes, 0, count, 30_000)
+                pipe.write(bytes, 0, count)
                 onBytes(cursor)
             }
         }
         if (cursor != offer.size) throw DemoFailure(DemoError.LENGTH)
         if (digest.digest().toHex() != offer.sha256) throw DemoFailure(DemoError.HASH)
-        pipe.finish(30_000)
+        pipe.finish()
 
         supervisorScope {
             val reverse = async {
                 try {
-                    pipe.readInto(bytes, timeoutMillis = 30_000) == 0
+                    pipe.readInto(bytes) == 0
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
@@ -65,7 +65,7 @@ internal object SessionFiles {
         var recorded = 0L
         FileOutputStream(pending.file).use { output ->
             while (true) {
-                val count = pipe.readInto(bytes, timeoutMillis = 30_000)
+                val count = pipe.readInto(bytes)
                 if (count == 0) break
                 if (count.toLong() > pending.offer.size - recorded) throw DemoFailure(DemoError.LENGTH)
                 digest.update(bytes, 0, count)

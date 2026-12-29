@@ -19,7 +19,7 @@ fn checked(success: i32) -> io::Result<()> {
 }
 
 pub fn attach_parent() {
-    // A release GUI executable attaches only for explicitly requested diagnostic commands.
+    // SAFETY: ATTACH_PARENT_PROCESS uses the documented process sentinel and takes no pointers.
     unsafe {
         AttachConsole(ATTACH_PARENT_PROCESS);
     }

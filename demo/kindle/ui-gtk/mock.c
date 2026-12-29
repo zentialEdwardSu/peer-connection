@@ -3,6 +3,11 @@
 #define main desktop_entry
 #include "main.c"
 #undef main
+// Some optimizing cross compilers define NDEBUG. Keep the checks and
+// the socket operations inside the harness assertions enabled.
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <assert.h>
 static int mock;
 static void event(const char *s) {
@@ -72,7 +77,21 @@ int main(void) {
       "{\"v\":1,\"gen\":1,\"event\":\"candidate\",\"row\":1,\"enabled\":true,"
       "\"paired\":true,\"name\":\"Windows\",\"peer\":"
       "\"0123456789012345678901234567890101234567890123456789012345678901\"}");
+  event(
+      "{\"v\":1,\"gen\":1,\"event\":\"candidate\",\"row\":2,\"enabled\":true,"
+      "\"paired\":true,\"name\":\"Windows\",\"route\":\"Wi-Fi 直连\",\"peer\":"
+      "\"0123456789012345678901234567890101234567890123456789012345678901\"}");
   assert(u.online_count == 1);
+  CLICK(PEER_ROW);
+  CLICK(CONNECT_PAIRED);
+  assert(u.page == DISCOVER);
+  assert(!strcmp(u.nearby[1].route, "Wi-Fi 直连"));
+  CLICK(NEAR_ROW + 1);
+  read_request("select");
+  assert(number(&p, "row") == 2);
+  event("{\"v\":1,\"gen\":1,\"event\":\"candidate_lost\",\"row\":2}");
+  assert(u.nearby[0].id == 1 && u.online_count == 1);
+  puts("PASS multiple transports require explicit selection and retain surviving handles");
   assert(!strcmp(presence(u.peers[0].peer), "在线"));
   CLICK(ADD_PEER);
   assert(u.page == DISCOVER);
@@ -91,6 +110,17 @@ int main(void) {
   read_request("discover");
   assert(!*STR(&p, "network"));
   puts("PASS side tabs, recent transfers, presence and route-free discovery");
+  event("{\"v\":1,\"gen\":1,\"event\":\"scanning\",\"discovery_only\":true}");
+  event("{\"v\":1,\"gen\":1,\"event\":\"candidate\",\"row\":3,\"enabled\":false,"
+        "\"name\":\"Phone\",\"route\":\"此版本无蓝牙传输\"}");
+  assert(!strcmp(u.feedback, DISCOVERY_NOTE));
+  assert(u.nearby[0].used && !u.nearby[0].enabled);
+  CLICK(NEAR_ROW);
+  char ignored;
+  assert(recv(mock, &ignored, 1, MSG_DONTWAIT) < 0 && errno == EAGAIN);
+  event("{\"v\":1,\"gen\":1,\"event\":\"scanning\",\"discovery_only\":false}");
+  assert(!u.discovery_only && !*u.feedback);
+  puts("PASS BLE-only observations are visible and cannot connect");
   event("{\"v\":1,\"gen\":1,\"event\":\"candidate\",\"row\":7,\"enabled\":true,"
         "\"name\":\"A\\\"B\"}");
   event("{\"v\":1,\"gen\":0,\"event\":\"candidate_lost\",\"row\":7}");

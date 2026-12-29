@@ -85,10 +85,10 @@ impl Notes {
                     ORDER BY json_extract(serialized_payload,'$.start_position.shortPosition'),annotation_id LIMIT 10001;
                     COMMIT;");
                 let data = sqlite(&file.path(), &sql, true)?;
-                if let Some(map) = parse(&data, book)? {
-                    if found.replace(map).is_some() {
-                        return Err(bad());
-                    }
+                if let Some(map) = parse(&data, book)?
+                    && found.replace(map).is_some()
+                {
+                    return Err(bad());
                 }
             }
         }

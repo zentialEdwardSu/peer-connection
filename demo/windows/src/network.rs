@@ -143,13 +143,12 @@ fn choose<T>(
             Instant::now() + Duration::from_secs(60),
             &console::cancelled,
         )?;
-        let index = answer
+        answer
             .parse::<usize>()
             .ok()
             .and_then(|i| i.checked_sub(1))
             .filter(|i| *i < values.len())
-            .ok_or_else(|| Failure::new(3, "Invalid interface"))?;
-        index
+            .ok_or_else(|| Failure::new(3, "Invalid interface"))?
     } else {
         return Err(Failure::new(
             3,
